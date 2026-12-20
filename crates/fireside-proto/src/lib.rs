@@ -158,6 +158,10 @@ impl UserInfo {
     }
 }
 
+/// [`ServerMsg::Kicked`] reason when the same identity connected again from elsewhere and the
+/// newer connection took over.
+pub const REPLACED_REASON: &str = "signed in from somewhere else";
+
 /// The group that may change server settings and moderate users.
 pub const ADMIN_GROUP: &str = "admin";
 
@@ -289,7 +293,8 @@ pub enum RejectReason {
         reason: String,
     },
     ServerFull,
-    /// The same identity is already connected.
+    /// The same identity is already connected. Servers no longer send this (a new connection
+    /// replaces the old one); kept so the wire format doesn't shift.
     AlreadyConnected,
 }
 

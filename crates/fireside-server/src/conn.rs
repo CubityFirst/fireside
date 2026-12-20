@@ -89,11 +89,17 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
     // Config guards are taken into locals so none is held across an await.
     let max_clients = ctx.config().max_clients;
-    let users = match ctx.hub.register(me.clone(), tx.clone(), conn.clone(), max_clients) {
-        Ok(users) => users,
-        Err(RegisterError::AlreadyConnected) => reject!(RejectReason::AlreadyConnected),
+    let (users, displaced) = match ctx.hub.register(me.clone(), tx.clone(), conn.clone(), max_clients) {
+        Ok(registered) => registered,
         Err(RegisterError::Full) => reject!(RejectReason::ServerFull),
     };
+    if let Some(old) = displaced {
+        // Its own task sees it's no longer registered and doesn't announce it again.
+        tracing::info!(%uid, old = old.session, session, "replacing an older connection from the same identity");
+        ctx.hub.broadcast(&ServerMsg::UserLeft { session: old.session }, Some(session));
+        let _ = old.tx.send(ServerMsg::Kicked { reason: fireside_proto::REPLACED_REASON.into(), banned: false });
+        close_soon(old.conn, b"replaced by a newer connection");
+    }
 
     let server = ctx.config().server_info();
     let welcome = ServerMsg::Welcome { session, server, groups, channels: ctx.db.channels().await?, users };
@@ -390,11 +396,7 @@ impl Client {
             self.ctx.db.ban(&info.uid, &reason).await?;
         }
         let _ = tx.send(ServerMsg::Kicked { reason, banned: ban });
-        // Close after a moment so the Kicked frame gets out first.
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            conn.close(1u32.into(), b"removed by an admin");
-        });
+        close_soon(conn, b"removed by an admin");
         Ok(())
     }
 
@@ -403,6 +405,14 @@ impl Client {
         self.ctx.hub.broadcast(&ServerMsg::ChannelsUpdated(channels), None);
         Ok(())
     }
+}
+
+/// Closes a connection after a moment, so a [`ServerMsg::Kicked`] queued just before gets out.
+fn close_soon(conn: quinn::Connection, why: &'static [u8]) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        conn.close(1u32.into(), why);
+    });
 }
 
 async fn reject(send: &mut quinn::SendStream, conn: &quinn::Connection, reason: RejectReason) -> anyhow::Result<()> {

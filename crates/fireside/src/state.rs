@@ -1294,7 +1294,11 @@ impl State {
                         s.messages.insert(channel, messages);
                     }
                     ServerMsg::Kicked { reason, banned } => {
-                        let what = if banned { "Banned" } else { "Kicked" };
+                        let what = match (banned, reason == fireside_proto::REPLACED_REASON) {
+                            (true, _) => "Banned",
+                            (false, true) => "Disconnected",
+                            (false, false) => "Kicked",
+                        };
                         s.status = Status::Failed(format!("{what}: {reason}"));
                     }
                     ServerMsg::Error { message } => s.notice = Some(message),

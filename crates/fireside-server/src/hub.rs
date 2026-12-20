@@ -23,8 +23,14 @@ pub struct Hub {
 }
 
 pub enum RegisterError {
-    AlreadyConnected,
     Full,
+}
+
+/// A session pushed out by a newer connection from the same identity.
+pub struct Displaced {
+    pub session: SessionId,
+    pub tx: UnboundedSender<ServerMsg>,
+    pub conn: quinn::Connection,
 }
 
 impl Hub {
@@ -32,25 +38,33 @@ impl Hub {
         self.next_session.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Adds a session and returns everyone already connected (including the new user last).
+    /// Adds a session and returns everyone connected (including the new user), sorted by session.
+    ///
+    /// If the identity is already connected, the newer connection wins: the old session is taken
+    /// out and returned so the caller can tell everyone it left and close it. A client that
+    /// crashed or lost its network would otherwise be locked out until the old connection timed
+    /// out.
     pub fn register(
         &self,
         info: UserInfo,
         tx: UnboundedSender<ServerMsg>,
         conn: quinn::Connection,
         max_clients: usize,
-    ) -> Result<Vec<UserInfo>, RegisterError> {
+    ) -> Result<(Vec<UserInfo>, Option<Displaced>), RegisterError> {
         let mut sessions = self.sessions.lock().unwrap();
-        if sessions.values().any(|s| s.info.uid == info.uid) {
-            return Err(RegisterError::AlreadyConnected);
-        }
-        if sessions.len() >= max_clients {
+        let old = sessions.iter().find(|(_, s)| s.info.uid == info.uid).map(|(id, _)| *id);
+        if old.is_none() && sessions.len() >= max_clients {
             return Err(RegisterError::Full);
         }
+        let displaced = old.and_then(|id| sessions.remove(&id)).map(|s| Displaced {
+            session: s.info.session,
+            tx: s.tx,
+            conn: s.conn,
+        });
         sessions.insert(info.session, Session { info, tx, conn });
         let mut users: Vec<UserInfo> = sessions.values().map(|s| s.info.clone()).collect();
         users.sort_by_key(|u| u.session);
-        Ok(users)
+        Ok((users, displaced))
     }
 
     pub fn remove(&self, session: SessionId) -> Option<UserInfo> {
