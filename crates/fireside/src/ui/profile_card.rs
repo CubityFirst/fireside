@@ -117,8 +117,8 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
     let server = s.current()?;
     // Someone offline who has since come back gets their live card.
     let user = match &card.offline {
-        Some(author) => server.users.iter().find(|u| u.uid == author.uid),
-        None => card.session.and_then(|session| server.user(session)),
+        Some(author) => server.person(&author.uid),
+        None => card.uid.as_ref().and_then(|uid| server.person(uid)),
     };
     let offline = card.offline.as_ref().filter(|_| user.is_none());
     let data = match (user, offline) {
@@ -128,7 +128,8 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
         }
         (None, None) => CardData::of_me(s),
     };
-    let is_me = offline.is_none() && user.is_none_or(|u| server.session == Some(u.session));
+    // Any of your devices.
+    let is_me = offline.is_none() && user.is_none_or(|u| server.is_me(u));
     let mut body = card_body(s, &data, card.copied, p);
     let actions = match user {
         _ if is_me => Some(col().w_full().px(16.0).py(12.0).child(

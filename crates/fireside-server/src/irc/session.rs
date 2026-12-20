@@ -20,7 +20,6 @@ use super::names::{self, fold};
 use super::text;
 use crate::Ctx;
 use crate::conn::Client;
-use crate::hub::RegisterError;
 
 const VERSION: &str = concat!("fireside-server-", env!("CARGO_PKG_VERSION"));
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -101,8 +100,14 @@ struct Irc<S> {
     session: SessionId,
     uid: String,
     client: Option<Client>,
+    /// Every session, including other devices of the same people (and of us).
     users: BTreeMap<SessionId, UserInfo>,
-    nicks: HashMap<SessionId, String>,
+    /// IRC nicknames by UID: one per person, however many devices they're on.
+    nicks: HashMap<String, String>,
+    /// Ids of messages this connection sent, until their live copy comes back. Those are only
+    /// shown to clients with `echo-message`; our identity's messages from other devices always
+    /// are.
+    own_sent: HashSet<i64>,
     channels: Vec<Channel>,
     chan_names: HashMap<ChannelId, String>,
     /// Text channels this connection has left. Everyone is in every channel otherwise.
@@ -150,6 +155,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             client: None,
             users: BTreeMap::new(),
             nicks: HashMap::new(),
+            own_sent: HashSet::new(),
             channels: Vec::new(),
             chan_names: HashMap::new(),
             parted: HashSet::new(),
@@ -210,7 +216,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
 
     /// Our nickname, or what the client asked for before it's signed in.
     fn me(&self) -> String {
-        if let Some(nick) = self.nicks.get(&self.session) {
+        if let Some(nick) = self.nicks.get(&self.uid) {
             return nick.clone();
         }
         self.wanted_nick.clone().unwrap_or_else(|| "*".to_owned())
@@ -244,10 +250,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         format!("{nick}!{IDENT}@{uid}")
     }
 
-    fn mask_of(&self, session: SessionId) -> String {
-        let nick = self.nicks.get(&session).map(String::as_str).unwrap_or("*");
-        let uid = self.users.get(&session).map(|u| u.uid.as_str()).unwrap_or("*");
+    /// The hostmask of the person signed in as `uid`.
+    fn mask_of(&self, uid: &str) -> String {
+        let nick = self.nicks.get(uid).map(String::as_str).unwrap_or("*");
         Self::hostmask(nick, uid)
+    }
+
+    /// One session per person, in the order they first connected: each identity's first session
+    /// (nickname, groups and profile are the same on all of them).
+    fn people(&self) -> Vec<&UserInfo> {
+        let mut seen = HashSet::new();
+        self.users.values().filter(|u| seen.insert(u.uid.as_str())).collect()
+    }
+
+    /// The person signed in as `uid` (their first session).
+    fn person(&self, uid: &str) -> Option<&UserInfo> {
+        self.users.values().find(|u| u.uid == uid)
+    }
+
+    /// What IRC shows of a person besides their nickname: admin, and their Fireside nickname.
+    fn person_state(&self, uid: &str) -> Option<(bool, String)> {
+        self.person(uid).map(|u| (u.is_admin(), u.nickname.clone()))
+    }
+
+    fn nick_of(&self, uid: &str) -> String {
+        self.nicks.get(uid).cloned().unwrap_or_else(|| "*".to_owned())
     }
 
     fn has(&self, cap: &str) -> bool {
@@ -476,8 +503,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         Ok(Flow::Continue)
     }
 
-    /// Checks the identity may come in (not banned, security level high enough, not already here
-    /// in the Fireside app) and adds it to the hub. Returns its event queue.
+    /// Checks the identity may come in (not banned, security level high enough) and adds it to
+    /// the hub alongside any other devices it's connected from. Returns its event queue.
     async fn admit(&mut self, uid: String) -> anyhow::Result<Option<(mpsc::UnboundedReceiver<ServerMsg>, ServerInfo)>> {
         let ctx = self.ctx.clone();
         let Some(profile) = ctx.db.irc_profile(&uid).await? else {
@@ -520,28 +547,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let max_clients = ctx.config().max_clients;
-        let (users, displaced) = match ctx.hub.register(me.clone(), tx.clone(), None, max_clients) {
-            Ok(registered) => registered,
-            Err(RegisterError::Full) => {
-                self.fatal("This server is full");
-                return Ok(None);
-            }
-            Err(RegisterError::InUse) => {
-                self.fatal("You're connected from the Fireside app. IRC can sign in once it disconnects");
-                return Ok(None);
-            }
+        let Ok(users) = ctx.hub.register(me.clone(), tx.clone(), None, max_clients) else {
+            self.fatal("This server is full");
+            return Ok(None);
         };
-        if let Some(old) = displaced {
-            // An older IRC connection from the same identity, e.g. one the client lost track of.
-            ctx.hub.broadcast(&ServerMsg::UserLeft { session: old.session }, Some(session));
-            let _ = old.tx.send(ServerMsg::Kicked { reason: fireside_proto::REPLACED_REASON.into(), banned: false });
-        }
         self.session = session;
         self.uid = uid.clone();
         // Our view starts from the registration snapshot. Anything that changed since is already
         // queued and is applied on top, so nothing is lost or applied twice.
         self.users = users.into_iter().map(|u| (u.session, u)).collect();
-        self.nicks = names::assign_nicks(self.users.values().map(|u| (u.session, u.uid.as_str(), u.nickname.as_str())));
+        self.nicks = self.assign_nicks();
+        let me = self.users.get(&session).cloned().unwrap_or(me);
         let channels = ctx.db.channels().await?;
         self.chan_names = names::channel_names(&channels);
         self.channels = channels;
@@ -604,6 +620,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     async fn fireside(&mut self, msg: ClientMsg) -> anyhow::Result<()> {
         if let Some(client) = self.client.as_mut() {
             client.handle(msg, &mut VecDeque::new()).await?;
+            self.own_sent.extend(client.take_sent_texts());
         }
         Ok(())
     }
@@ -625,9 +642,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         self.chan_names.iter().find(|(_, n)| fold(n) == name).map(|(id, _)| *id)
     }
 
-    fn session_by_nick(&self, nick: &str) -> Option<SessionId> {
+    /// The UID of whoever has this IRC nickname.
+    fn uid_by_nick(&self, nick: &str) -> Option<String> {
         let nick = fold(nick);
-        self.nicks.iter().find(|(_, n)| fold(n) == nick).map(|(s, _)| *s)
+        self.nicks.iter().find(|(_, n)| fold(n) == nick).map(|(uid, _)| uid.clone())
+    }
+
+    /// A session of whoever has this IRC nickname, to name them in a Fireside request (which
+    /// acts on the whole person).
+    fn session_by_nick(&self, nick: &str) -> Option<SessionId> {
+        self.uid_by_nick(nick).and_then(|uid| self.person(&uid).map(|u| u.session))
     }
 
     /// Text channels this connection is in, in sidebar order.
@@ -678,7 +702,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                 let wanted = msg.params.join(" ");
                 let present: Vec<String> = wanted
                     .split_whitespace()
-                    .filter_map(|n| self.session_by_nick(n).and_then(|s| self.nicks.get(&s).cloned()))
+                    .filter_map(|n| self.uid_by_nick(n).and_then(|uid| self.nicks.get(&uid).cloned()))
                     .collect();
                 self.reply("303", &[], &present.join(" "));
             }
@@ -687,11 +711,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     .params
                     .iter()
                     .take(5)
-                    .filter_map(|n| self.session_by_nick(n))
-                    .map(|s| {
-                        let nick = &self.nicks[&s];
-                        format!("{nick}=+{IDENT}@{}", self.users[&s].uid)
-                    })
+                    .filter_map(|n| self.uid_by_nick(n))
+                    .map(|uid| format!("{}=+{IDENT}@{uid}", self.nicks[&uid]))
                     .collect();
                 self.reply("302", &[], &found.join(" "));
             }
@@ -713,37 +734,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
 
     async fn event(&mut self, msg: ServerMsg) -> anyhow::Result<Flow> {
         match msg {
+            // Someone's other devices come and go without a JOIN or QUIT: IRC sees the person.
             ServerMsg::UserJoined(user) => {
+                let (uid, before) = (user.uid.clone(), self.person_state(&user.uid));
                 self.users.insert(user.session, user);
                 self.refresh_nicks();
+                self.person_changed(&uid, before);
             }
             ServerMsg::UserLeft { session } => {
                 if let Some(user) = self.users.remove(&session) {
-                    let nick = self.nicks.remove(&session).unwrap_or_else(|| names::sanitize_nick(&user.nickname));
-                    if !self.joined().is_empty() {
-                        let line = Line::new(&Self::hostmask(&nick, &user.uid), "QUIT").text("Left the server");
-                        self.push(line);
-                    }
-                    self.refresh_nicks();
-                }
-            }
-            ServerMsg::UserUpdated(user) => {
-                let old = self.users.insert(user.session, user.clone());
-                self.refresh_nicks();
-                if let Some(old) = old {
-                    if old.is_admin() != user.is_admin() {
-                        let nick = self.nicks.get(&user.session).cloned().unwrap_or_default();
-                        let change = if user.is_admin() { "+o" } else { "-o" };
-                        for (_, chan) in self.joined() {
-                            let line = Line::new(&self.server, "MODE").arg(&chan).arg(change).arg(&nick).done();
+                    let gone = self.person(&user.uid).is_none();
+                    if gone {
+                        let nick = self.nicks.remove(&user.uid).unwrap_or_else(|| names::sanitize_nick(&user.nickname));
+                        if !self.joined().is_empty() {
+                            let line = Line::new(&Self::hostmask(&nick, &user.uid), "QUIT").text("Left the server");
                             self.push(line);
                         }
                     }
-                    if old.nickname != user.nickname && self.has("setname") {
-                        let line = Line::new(&self.mask_of(user.session), "SETNAME").text(&user.nickname);
-                        self.push(line);
-                    }
+                    let before = (!gone).then(|| (user.is_admin(), user.nickname.clone()));
+                    self.refresh_nicks();
+                    self.person_changed(&user.uid, before);
                 }
+            }
+            ServerMsg::UserUpdated(user) => {
+                let (uid, before) = (user.uid.clone(), self.person_state(&user.uid));
+                self.users.insert(user.session, user);
+                self.refresh_nicks();
+                self.person_changed(&uid, before);
             }
             ServerMsg::Text(message) => self.text(&message, None),
             ServerMsg::ChannelsUpdated(channels) => self.channels_updated(channels).await?,
@@ -784,14 +801,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::DmStored { .. }
             | ServerMsg::DmRejected { .. }
             // Typing notices only show in the app.
-            | ServerMsg::Typing { .. } => {}
+            | ServerMsg::Typing { .. }
+            // IRC sessions are never in voice.
+            | ServerMsg::VoiceMovedElsewhere { .. } => {}
         }
         Ok(Flow::Continue)
     }
 
     async fn welcome(&mut self, server: &ServerInfo) -> anyhow::Result<()> {
         let me = self.me();
-        let mask = self.mask_of(self.session);
+        let mask = self.mask_of(&self.uid);
         let host = self.server.clone();
         self.reply("001", &[], &format!("Welcome to {}, {mask}", server.name));
         self.reply("002", &[], &format!("Your host is {host}, running {VERSION}"));
@@ -840,28 +859,53 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         Ok(())
     }
 
+    /// Everyone's IRC nickname, by UID.
+    fn assign_nicks(&self) -> HashMap<String, String> {
+        // Nicknames come from each person's first session, like everything else about them.
+        let people = self.people();
+        names::assign_nicks(people.iter().map(|u| (u.session, u.uid.as_str(), u.nickname.as_str())))
+    }
+
+    /// Announces a change to someone already here: MODE when they became or stopped being an
+    /// admin, SETNAME when their Fireside nickname changed. `before` is what
+    /// [`Self::person_state`] said before the change.
+    fn person_changed(&mut self, uid: &str, before: Option<(bool, String)>) {
+        let (Some((was_admin, old_name)), Some((admin, name))) = (before, self.person_state(uid)) else { return };
+        if was_admin != admin {
+            let nick = self.nick_of(uid);
+            let change = if admin { "+o" } else { "-o" };
+            for (_, chan) in self.joined() {
+                let line = Line::new(&self.server, "MODE").arg(&chan).arg(change).arg(&nick).done();
+                self.push(line);
+            }
+        }
+        if old_name != name && self.has("setname") {
+            let line = Line::new(&self.mask_of(uid), "SETNAME").text(&name);
+            self.push(line);
+        }
+    }
+
     /// Recomputes everyone's IRC nickname and announces what changed: NICK for renames, JOIN for
     /// people who arrived.
     fn refresh_nicks(&mut self) {
-        let new = names::assign_nicks(self.users.values().map(|u| (u.session, u.uid.as_str(), u.nickname.as_str())));
+        let new = self.assign_nicks();
         let old = std::mem::replace(&mut self.nicks, new);
         let joined = self.joined();
-        let sessions: Vec<SessionId> = self.users.keys().copied().collect();
-        for session in sessions {
-            let nick = self.nicks[&session].clone();
-            let uid = self.users[&session].uid.clone();
-            match old.get(&session) {
+        let uids: Vec<String> = self.people().iter().map(|u| u.uid.clone()).collect();
+        for uid in uids {
+            let nick = self.nicks[&uid].clone();
+            match old.get(&uid) {
                 Some(before) if *before != nick => {
-                    if session == self.session || !joined.is_empty() {
+                    if uid == self.uid || !joined.is_empty() {
                         let line = Line::new(&Self::hostmask(before, &uid), "NICK").text(&nick);
                         self.push(line);
                     }
                 }
                 Some(_) => {}
-                None if session != self.session => {
-                    let admin = self.users[&session].is_admin();
+                None if uid != self.uid => {
+                    let admin = self.person(&uid).is_some_and(UserInfo::is_admin);
                     for (_, chan) in &joined {
-                        let line = self.join_line(session, chan);
+                        let line = self.join_line(&uid, chan);
                         self.push(line);
                         if admin {
                             let line = Line::new(&self.server, "MODE").arg(chan).arg("+o").arg(&nick).done();
@@ -874,9 +918,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         }
     }
 
-    fn join_line(&self, session: SessionId, chan: &str) -> String {
-        let line = Line::new(&self.mask_of(session), "JOIN").arg(chan);
-        match self.users.get(&session) {
+    fn join_line(&self, uid: &str, chan: &str) -> String {
+        let line = Line::new(&self.mask_of(uid), "JOIN").arg(chan);
+        match self.person(uid) {
             Some(user) if self.has("extended-join") => line.arg(&user.uid).text(&user.nickname),
             _ => line.done(),
         }
@@ -885,7 +929,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     async fn join_channel(&mut self, id: ChannelId, replay: bool) -> anyhow::Result<()> {
         let Some(name) = self.chan_names.get(&id).cloned() else { return Ok(()) };
         self.parted.remove(&id);
-        let line = self.join_line(self.session, &name);
+        let line = self.join_line(&self.uid, &name);
         self.push(line);
         let topic = self.channel(id).map(|c| c.topic.clone()).unwrap_or_default();
         if !topic.is_empty() {
@@ -901,10 +945,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     fn names(&mut self, id: ChannelId) {
         let Some(name) = self.chan_names.get(&id).cloned() else { return };
         let mut entries: Vec<String> = self
-            .users
-            .values()
+            .people()
+            .into_iter()
             .map(|u| {
-                let nick = &self.nicks[&u.session];
+                let nick = &self.nicks[&u.uid];
                 let who = if self.has("userhost-in-names") { Self::hostmask(nick, &u.uid) } else { nick.clone() };
                 if u.is_admin() { format!("@{who}") } else { who }
             })
@@ -959,8 +1003,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
 
     /// Someone's IRC nickname from their UID, or a stand-in for people who've left.
     fn author_nick(&self, uid: &str, nickname: &str) -> String {
-        if let Some(user) = self.users.values().find(|u| u.uid == uid) {
-            return self.nicks[&user.session].clone();
+        if let Some(nick) = self.nicks.get(uid) {
+            return nick.clone();
         }
         let base = names::sanitize_nick(nickname);
         if self.nicks.values().any(|n| fold(n) == fold(&base)) {
@@ -986,7 +1030,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         {
             return;
         }
-        if replay.is_none() && message.author_uid == self.uid && !self.has("echo-message") {
+        // Our own messages come back only as an echo, if the client wants one. Messages from our
+        // identity's other devices (the app on a phone, say) always show, as from us.
+        if replay.is_none() && self.own_sent.remove(&message.id) && !self.has("echo-message") {
             return;
         }
         let nick = self.author_nick(&message.author_uid, &message.author_nickname);
@@ -1020,7 +1066,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     async fn channels_updated(&mut self, channels: Vec<Channel>) -> anyhow::Result<()> {
         let old_names = std::mem::replace(&mut self.chan_names, names::channel_names(&channels));
         let old_channels = std::mem::replace(&mut self.channels, channels);
-        let me = self.mask_of(self.session);
+        let me = self.mask_of(&self.uid);
         let mut rejoin = Vec::new();
         for (id, old_name) in &old_names {
             let here = !self.parted.contains(id);
@@ -1099,7 +1145,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     }
                     Some(id) => self.fireside(ClientMsg::SendText { channel: id, body: body.clone() }).await?,
                 }
-            } else if self.session_by_nick(target).is_some() {
+            } else if self.uid_by_nick(target).is_some() {
                 if !quiet {
                     self.notice("Direct messages aren't available over IRC yet. Use a channel or the Fireside app.");
                 }
@@ -1116,7 +1162,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             return Ok(());
         };
         if targets == "0" {
-            let me = self.mask_of(self.session);
+            let me = self.mask_of(&self.uid);
             for (id, chan) in self.joined() {
                 let line = Line::new(&me, "PART").arg(&chan).done();
                 self.push(line);
@@ -1139,7 +1185,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             self.reply("461", &["PART"], "Not enough parameters");
             return;
         };
-        let me = self.mask_of(self.session);
+        let me = self.mask_of(&self.uid);
         for target in targets.split(',') {
             match self.channel_by_name(target) {
                 None => self.reply("403", &[target], "No such channel"),
@@ -1201,7 +1247,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
 
     fn list(&mut self) {
         self.reply("321", &["Channel"], "Users  Name");
-        let count = self.users.len().to_string();
+        let count = self.people().len().to_string();
         let rows: Vec<(String, String)> = self
             .channels
             .iter()
@@ -1216,27 +1262,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
 
     fn who(&mut self, msg: &Message) {
         let mask = msg.param(0).unwrap_or("*").to_owned();
-        let (chan, sessions): (String, Vec<SessionId>) = if mask.starts_with('#') {
+        let everyone: Vec<String> = self.people().iter().map(|u| u.uid.clone()).collect();
+        let (chan, uids): (String, Vec<String>) = if mask.starts_with('#') {
             match self.channel_by_name(&mask) {
-                Some(id) => (self.chan_names[&id].clone(), self.users.keys().copied().collect()),
+                Some(id) => (self.chan_names[&id].clone(), everyone),
                 None => (mask.clone(), Vec::new()),
             }
         } else {
             let all = mask == "*" || mask == "0";
-            let sessions = self
-                .users
-                .keys()
-                .copied()
-                .filter(|s| {
-                    all || names::mask_matches(&mask, &self.nicks[s]) || names::mask_matches(&mask, &self.mask_of(*s))
+            let uids = everyone
+                .into_iter()
+                .filter(|uid| {
+                    all || names::mask_matches(&mask, &self.nicks[uid])
+                        || names::mask_matches(&mask, &self.mask_of(uid))
                 })
                 .collect();
-            ("*".to_owned(), sessions)
+            ("*".to_owned(), uids)
         };
         let server = self.server.clone();
-        for session in sessions {
-            let user = &self.users[&session];
-            let (nick, uid, realname) = (self.nicks[&session].clone(), user.uid.clone(), user.nickname.clone());
+        for uid in uids {
+            let Some(user) = self.person(&uid) else { continue };
+            let (nick, realname) = (self.nicks[&uid].clone(), user.nickname.clone());
             let flags = if user.is_admin() { "H@" } else { "H" };
             self.reply("352", &[&chan, IDENT, &uid, &server, &nick, flags], &format!("0 {realname}"));
         }
@@ -1249,13 +1295,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             return;
         };
         let nick = target.split(',').next().unwrap_or("").to_owned();
-        let Some(session) = self.session_by_nick(&nick) else {
+        let Some(uid) = self.uid_by_nick(&nick) else {
             self.reply("401", &[&nick], "No such nick/channel");
             self.reply("318", &[&nick], "End of /WHOIS list");
             return;
         };
-        let user = self.users[&session].clone();
-        let nick = self.nicks[&session].clone();
+        let Some(user) = self.person(&uid).cloned() else { return };
+        let nick = self.nicks[&uid].clone();
+        let sessions: Vec<UserInfo> = self.users.values().filter(|u| u.uid == uid).cloned().collect();
         let server = self.server.clone();
         self.reply("311", &[&nick, IDENT, &user.uid, "*"], &user.nickname);
         let prefix = if user.is_admin() { "@" } else { "" };
@@ -1280,10 +1327,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             self.reply("313", &[&nick], "is a server admin");
         }
         self.reply("330", &[&nick, &user.uid], "is logged in as");
-        let how = if self.ctx.hub.is_irc(session) { "is connected over IRC" } else { "is using the Fireside app" };
-        self.reply("320", &[&nick], how);
-        if let Some(voice) = user.voice_channel.and_then(|id| self.channel(id)).map(|c| c.name.clone()) {
-            let state = match user.voice {
+        let irc = sessions.iter().filter(|u| self.ctx.hub.is_irc(u.session)).count();
+        let how = match (sessions.len() - irc, irc) {
+            (0, _) => "is connected over IRC".to_owned(),
+            (1, 0) => "is using the Fireside app".to_owned(),
+            (app, 0) => format!("is using the Fireside app on {app} devices"),
+            (1, _) => "is using the Fireside app, and IRC".to_owned(),
+            (app, _) => format!("is using the Fireside app on {app} devices, and IRC"),
+        };
+        self.reply("320", &[&nick], &how);
+        let in_voice = sessions.iter().find(|u| u.voice_channel.is_some());
+        if let Some((voice, state)) =
+            in_voice.and_then(|u| Some((self.channel(u.voice_channel?)?.name.clone(), u.voice)))
+        {
+            let state = match state {
                 v if v.deafened() => " (deafened)",
                 v if v.silenced() => " (muted)",
                 _ => "",
@@ -1305,7 +1362,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     let line = self.num("221").arg("+").done();
                     self.push(line);
                 }
-            } else if self.session_by_nick(&target).is_some() {
+            } else if self.uid_by_nick(&target).is_some() {
                 self.reply("502", &[], "Can't change mode for other users");
             } else {
                 self.reply("401", &[&target], "No such nick/channel");
@@ -1370,11 +1427,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     async fn ban(&mut self, mask: &str) -> anyhow::Result<()> {
         let mask = if mask.contains(['!', '@']) { mask.to_owned() } else { format!("{mask}!*@*") };
         let me = self.me();
+        // One ban per person: the server bans their identity, which removes all of its sessions.
         let targets: Vec<SessionId> = self
-            .users
-            .keys()
-            .copied()
-            .filter(|&s| s != self.session && names::mask_matches(&mask, &self.mask_of(s)))
+            .people()
+            .into_iter()
+            .filter(|u| u.uid != self.uid && names::mask_matches(&mask, &self.mask_of(&u.uid)))
+            .map(|u| u.session)
             .collect();
         if !targets.is_empty() {
             for session in targets {
@@ -1421,7 +1479,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         for target in targets.split(',') {
             match self.session_by_nick(target) {
                 None => self.reply("401", &[target], "No such nick/channel"),
-                Some(session) if session == self.session => self.notice("You can't kick yourself."),
+                Some(_) if self.uid_by_nick(target).as_deref() == Some(self.uid.as_str()) => {
+                    self.notice("You can't kick yourself.")
+                }
                 // Fireside kicks are from the whole server, so this is too.
                 Some(session) => {
                     self.fireside(ClientMsg::Admin(AdminAction::Kick { session, reason: reason.clone() })).await?
@@ -1444,9 +1504,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             return Ok(());
         }
         let wanted = fold(new);
-        let taken = self.users.values().any(|u| {
-            u.session != self.session
-                && (fold(&self.nicks[&u.session]) == wanted || fold(&names::sanitize_nick(&u.nickname)) == wanted)
+        let taken = self.people().into_iter().any(|u| {
+            u.uid != self.uid
+                && (fold(&self.nicks[&u.uid]) == wanted || fold(&names::sanitize_nick(&u.nickname)) == wanted)
         });
         if taken {
             self.reply("433", &[new], "Nickname is already in use");
@@ -1481,7 +1541,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     }
 
     fn lusers(&mut self) {
-        let n = self.users.len();
+        let n = self.people().len();
         self.reply("251", &[], &format!("There are {n} users and 0 invisible on 1 servers"));
         let channels = self.chan_names.len().to_string();
         self.reply("254", &[&channels], "channels formed");

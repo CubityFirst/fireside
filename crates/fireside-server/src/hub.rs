@@ -1,4 +1,9 @@
 //! Live state: who's connected, where they are, and how to reach them.
+//!
+//! One identity may be connected several times at once (phone, PC, an IRC client), each its own
+//! session. What belongs to the identity (nickname, avatar, profile, groups, server mute and
+//! deafen) is kept the same on all of its sessions; voice is per session, and only one session
+//! per identity is in voice at a time.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -22,18 +27,26 @@ pub struct Hub {
     next_session: AtomicU32,
 }
 
-pub enum RegisterError {
-    Full,
-    /// An IRC login for an identity that's connected from the Fireside app. The app always wins,
-    /// so an IRC client that reconnects on its own can't keep pushing the app off.
-    InUse,
-}
+/// The server has `max_clients` connections already.
+#[derive(Debug)]
+pub struct Full;
 
-/// A session pushed out by a newer connection from the same identity.
-pub struct Displaced {
+/// How to reach one session, to kick it. IRC sessions have no QUIC connection; they close
+/// themselves when they get [`ServerMsg::Kicked`].
+pub struct Handle {
     pub session: SessionId,
     pub tx: UnboundedSender<ServerMsg>,
     pub conn: Option<quinn::Connection>,
+}
+
+/// What [`Hub::join_voice`] changed.
+#[derive(Default)]
+pub struct VoiceJoin {
+    /// The joining session's new info, if it wasn't in that channel already.
+    pub joined: Option<UserInfo>,
+    /// Other sessions of the same identity taken out of voice, with their queues so they can be
+    /// told why.
+    pub moved: Vec<(UserInfo, UnboundedSender<ServerMsg>)>,
 }
 
 impl Hub {
@@ -41,37 +54,30 @@ impl Hub {
         self.next_session.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Adds a session and returns everyone connected (including the new user), sorted by session.
+    /// Adds a session and returns everyone connected (including the new one), sorted by session.
     ///
-    /// If the identity is already connected, the newer connection wins: the old session is taken
-    /// out and returned so the caller can tell everyone it left and close it. A client that
-    /// crashed or lost its network would otherwise be locked out until the old connection timed
-    /// out. The exception is an IRC session (`conn` is `None`) meeting a Fireside one: see
-    /// [`RegisterError::InUse`].
+    /// Each connection is a session of its own, so an identity can be here from several devices
+    /// at once. The new session takes the identity's server mute and deafen from its other
+    /// sessions, so connecting again doesn't lift them.
     pub fn register(
         &self,
-        info: UserInfo,
+        mut info: UserInfo,
         tx: UnboundedSender<ServerMsg>,
         conn: Option<quinn::Connection>,
         max_clients: usize,
-    ) -> Result<(Vec<UserInfo>, Option<Displaced>), RegisterError> {
+    ) -> Result<Vec<UserInfo>, Full> {
         let mut sessions = self.sessions.lock().unwrap();
-        let old = sessions.iter().find(|(_, s)| s.info.uid == info.uid).map(|(id, _)| *id);
-        if conn.is_none() && old.is_some_and(|id| sessions[&id].conn.is_some()) {
-            return Err(RegisterError::InUse);
+        if sessions.len() >= max_clients {
+            return Err(Full);
         }
-        if old.is_none() && sessions.len() >= max_clients {
-            return Err(RegisterError::Full);
+        if let Some(other) = sessions.values().find(|s| s.info.uid == info.uid) {
+            info.voice.server_mute = other.info.voice.server_mute;
+            info.voice.server_deaf = other.info.voice.server_deaf;
         }
-        let displaced = old.and_then(|id| sessions.remove(&id)).map(|s| Displaced {
-            session: s.info.session,
-            tx: s.tx,
-            conn: s.conn,
-        });
         sessions.insert(info.session, Session { info, tx, conn });
         let mut users: Vec<UserInfo> = sessions.values().map(|s| s.info.clone()).collect();
         users.sort_by_key(|u| u.session);
-        Ok((users, displaced))
+        Ok(users)
     }
 
     pub fn remove(&self, session: SessionId) -> Option<UserInfo> {
@@ -89,6 +95,46 @@ impl Hub {
         let before = s.info.clone();
         change(&mut s.info);
         (s.info != before).then(|| s.info.clone())
+    }
+
+    /// Applies `change` to every session of `uid`, for what belongs to the identity rather than
+    /// to one device. Returns the new info of the sessions that changed, sorted by session.
+    pub fn update_identity(&self, uid: &str, change: impl Fn(&mut UserInfo)) -> Vec<UserInfo> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let mut changed: Vec<UserInfo> = sessions
+            .values_mut()
+            .filter(|s| s.info.uid == uid)
+            .filter_map(|s| {
+                let before = s.info.clone();
+                change(&mut s.info);
+                (s.info != before).then(|| s.info.clone())
+            })
+            .collect();
+        changed.sort_by_key(|u| u.session);
+        changed
+    }
+
+    /// Puts `session` in `channel`, first taking any other session of the same identity out of
+    /// voice: an identity is in voice from one device at a time. Done under one lock, so two
+    /// devices joining at once can't both end up in voice.
+    pub fn join_voice(&self, session: SessionId, channel: ChannelId) -> VoiceJoin {
+        let mut sessions = self.sessions.lock().unwrap();
+        let Some(uid) = sessions.get(&session).map(|s| s.info.uid.clone()) else { return VoiceJoin::default() };
+        let mut moved: Vec<(UserInfo, UnboundedSender<ServerMsg>)> = sessions
+            .iter_mut()
+            .filter(|(id, s)| **id != session && s.info.uid == uid && s.info.voice_channel.is_some())
+            .map(|(_, s)| {
+                s.info.voice_channel = None;
+                (s.info.clone(), s.tx.clone())
+            })
+            .collect();
+        moved.sort_by_key(|(u, _)| u.session);
+        let me = &mut sessions.get_mut(&session).expect("looked up above").info;
+        let joined = (me.voice_channel != Some(channel)).then(|| {
+            me.voice_channel = Some(channel);
+            me.clone()
+        });
+        VoiceJoin { joined, moved }
     }
 
     /// Takes everyone out of `channel` (it was deleted). Returns their new info.
@@ -109,14 +155,25 @@ impl Hub {
         self.sessions.lock().unwrap().get(&session).is_some_and(|s| s.conn.is_none())
     }
 
-    /// How to reach a session, for kicking it. IRC sessions have no QUIC connection; they close
-    /// themselves when they get [`ServerMsg::Kicked`].
+    /// How to reach a session, and its info.
     pub fn handle(
         &self,
         session: SessionId,
     ) -> Option<(UnboundedSender<ServerMsg>, Option<quinn::Connection>, UserInfo)> {
         let sessions = self.sessions.lock().unwrap();
         sessions.get(&session).map(|s| (s.tx.clone(), s.conn.clone(), s.info.clone()))
+    }
+
+    /// Every session of `uid`, sorted by session (for kicking and banning a person).
+    pub fn sessions_of(&self, uid: &str) -> Vec<Handle> {
+        let sessions = self.sessions.lock().unwrap();
+        let mut found: Vec<Handle> = sessions
+            .values()
+            .filter(|s| s.info.uid == uid)
+            .map(|s| Handle { session: s.info.session, tx: s.tx.clone(), conn: s.conn.clone() })
+            .collect();
+        found.sort_by_key(|h| h.session);
+        found
     }
 
     /// Outbound queues of every session signed in as `uid` (for direct messages).
@@ -150,5 +207,117 @@ impl Hub {
             .filter(|(id, s)| **id != session && s.info.voice_channel == Some(channel) && !s.info.voice.deafened())
             .filter_map(|(_, s)| s.conn.clone())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fireside_proto::{UserProfile, VoiceState};
+    use tokio::sync::mpsc;
+
+    fn info(hub: &Hub, uid: &str, nickname: &str) -> UserInfo {
+        UserInfo {
+            session: hub.next_session_id(),
+            uid: uid.into(),
+            nickname: nickname.into(),
+            avatar: None,
+            groups: Vec::new(),
+            voice_channel: None,
+            voice: VoiceState::default(),
+            security_level: 8,
+            profile: UserProfile::default(),
+            public_key: [0; 32],
+        }
+    }
+
+    /// Registers a session and returns it with its queue.
+    fn join(hub: &Hub, uid: &str, nickname: &str) -> (SessionId, mpsc::UnboundedReceiver<ServerMsg>) {
+        let me = info(hub, uid, nickname);
+        let session = me.session;
+        let (tx, rx) = mpsc::unbounded_channel();
+        hub.register(me, tx, None, 100).expect("room");
+        (session, rx)
+    }
+
+    #[test]
+    fn an_identity_can_connect_from_several_devices() {
+        let hub = Hub::default();
+        let (phone, _a) = join(&hub, "ash", "Ash");
+        let (pc, _b) = join(&hub, "ash", "Ash");
+        let (misty, _c) = join(&hub, "misty", "Misty");
+        assert_ne!(phone, pc);
+        // Both stay: nobody is pushed out.
+        assert!(hub.user(phone).is_some() && hub.user(pc).is_some() && hub.user(misty).is_some());
+        assert_eq!(hub.senders_for_uid("ash").len(), 2);
+        assert_eq!(hub.sessions_of("ash").iter().map(|h| h.session).collect::<Vec<_>>(), [phone, pc]);
+
+        // Removing one device leaves the other.
+        assert!(hub.remove(phone).is_some());
+        assert!(hub.user(pc).is_some());
+        assert_eq!(hub.sessions_of("ash").len(), 1);
+        assert!(hub.remove(phone).is_none());
+    }
+
+    #[test]
+    fn max_clients_counts_connections() {
+        let hub = Hub::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        hub.register(info(&hub, "ash", "Ash"), tx.clone(), None, 2).unwrap();
+        hub.register(info(&hub, "ash", "Ash"), tx.clone(), None, 2).unwrap();
+        assert!(hub.register(info(&hub, "ash", "Ash"), tx, None, 2).is_err());
+    }
+
+    #[test]
+    fn identity_changes_reach_every_session() {
+        let hub = Hub::default();
+        let (phone, _a) = join(&hub, "ash", "Ash");
+        let (pc, _b) = join(&hub, "ash", "Ash");
+        let (misty, _c) = join(&hub, "misty", "Misty");
+        let changed = hub.update_identity("ash", |u| u.nickname = "Ash K".into());
+        assert_eq!(changed.iter().map(|u| u.session).collect::<Vec<_>>(), [phone, pc]);
+        assert!(changed.iter().all(|u| u.nickname == "Ash K"));
+        assert_eq!(hub.user(misty).unwrap().nickname, "Misty");
+        // Nothing to change: nothing to announce.
+        assert!(hub.update_identity("ash", |u| u.nickname = "Ash K".into()).is_empty());
+    }
+
+    #[test]
+    fn a_new_session_keeps_the_server_mute() {
+        let hub = Hub::default();
+        let (phone, _a) = join(&hub, "ash", "Ash");
+        hub.update_identity("ash", |u| u.voice.server_mute = true);
+        let (pc, _b) = join(&hub, "ash", "Ash");
+        assert!(hub.user(pc).unwrap().voice.server_mute);
+        assert!(hub.user(phone).unwrap().voice.server_mute);
+        let (misty, _c) = join(&hub, "misty", "Misty");
+        assert!(!hub.user(misty).unwrap().voice.server_mute);
+    }
+
+    #[test]
+    fn joining_voice_takes_your_other_device_out() {
+        let hub = Hub::default();
+        let (phone, _a) = join(&hub, "ash", "Ash");
+        let (pc, _b) = join(&hub, "ash", "Ash");
+        let (misty, _c) = join(&hub, "misty", "Misty");
+
+        let first = hub.join_voice(phone, 7);
+        assert_eq!(first.joined.unwrap().voice_channel, Some(7));
+        assert!(first.moved.is_empty());
+        assert!(hub.join_voice(misty, 7).moved.is_empty());
+
+        // The PC joins another channel: the phone leaves voice, Misty doesn't.
+        let second = hub.join_voice(pc, 8);
+        assert_eq!(second.joined.unwrap().voice_channel, Some(8));
+        let moved: Vec<_> = second.moved.iter().map(|(u, _)| (u.session, u.voice_channel)).collect();
+        assert_eq!(moved, [(phone, None)]);
+        assert_eq!(hub.user(phone).unwrap().voice_channel, None);
+        assert_eq!(hub.user(misty).unwrap().voice_channel, Some(7));
+
+        // Joining where you already are changes nothing.
+        let again = hub.join_voice(pc, 8);
+        assert!(again.joined.is_none() && again.moved.is_empty());
+        // Unknown sessions do nothing.
+        assert!(hub.join_voice(999, 8).joined.is_none());
     }
 }

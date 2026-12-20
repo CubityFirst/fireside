@@ -3,6 +3,9 @@
 //! Fireside nicknames may contain spaces and any printable character, and two people may share
 //! one. IRC nicknames must be unique and can't. Every IRC connection works out the same nicknames
 //! from the same list of people, so they all agree without the hub keeping a registry.
+//!
+//! A nickname belongs to a person (an identity), not a connection: someone on their phone, their
+//! PC and an IRC client at once is one nickname.
 
 use std::collections::{HashMap, HashSet};
 
@@ -43,17 +46,21 @@ pub fn valid_nick(nick: &str) -> bool {
     !nick.is_empty() && sanitize_nick(nick) == nick
 }
 
-/// A unique IRC nickname for everyone, as `(session, uid, nickname)`.
+/// A unique IRC nickname for every identity, by UID, from its sessions as
+/// `(session, uid, nickname)`. Several sessions of one identity share one nickname.
 ///
 /// Whoever connected first (the lowest session) keeps the plain nickname; anyone after them
 /// whose nickname looks the same gets `|` and the start of their UID, which stays put across
 /// reconnects.
-pub fn assign_nicks<'a>(users: impl IntoIterator<Item = (SessionId, &'a str, &'a str)>) -> HashMap<SessionId, String> {
+pub fn assign_nicks<'a>(users: impl IntoIterator<Item = (SessionId, &'a str, &'a str)>) -> HashMap<String, String> {
     let mut users: Vec<_> = users.into_iter().collect();
     users.sort_by_key(|(session, _, _)| *session);
     let mut taken = HashSet::new();
-    let mut out = HashMap::new();
+    let mut out: HashMap<String, String> = HashMap::new();
     for (session, uid, nickname) in users {
+        if out.contains_key(uid) {
+            continue; // Another device of someone already named.
+        }
         let base = sanitize_nick(nickname);
         let short: String = uid.chars().take(4).collect();
         let candidates =
@@ -63,7 +70,7 @@ pub fn assign_nicks<'a>(users: impl IntoIterator<Item = (SessionId, &'a str, &'a
             .find(|c| !taken.contains(&fold(c)))
             .unwrap_or_else(|| format!("{base}|{uid}|{session}"));
         taken.insert(fold(&nick));
-        out.insert(session, nick);
+        out.insert(uid.to_owned(), nick);
     }
     out
 }
@@ -150,13 +157,26 @@ mod tests {
     #[test]
     fn clashing_nicknames_get_a_uid_suffix() {
         let nicks = assign_nicks([(7, "QWERTYzzz", "ash"), (3, "ABCDxyz", "Ash"), (9, "LMNOP", "misty")]);
-        assert_eq!(nicks[&3], "Ash");
-        assert_eq!(nicks[&7], "ash|QWER");
-        assert_eq!(nicks[&9], "misty");
+        assert_eq!(nicks["ABCDxyz"], "Ash");
+        assert_eq!(nicks["QWERTYzzz"], "ash|QWER");
+        assert_eq!(nicks["LMNOP"], "misty");
         // Someone literally called "ash|QWER" can't steal it either.
         let nicks = assign_nicks([(1, "AAAA1", "ash"), (2, "QWER2", "ash"), (3, "ZZZZ3", "ash|QWER")]);
-        assert_eq!(nicks[&2], "ash|QWER");
-        assert_eq!(nicks[&3], "ash|QWER|ZZZZ");
+        assert_eq!(nicks["QWER2"], "ash|QWER");
+        assert_eq!(nicks["ZZZZ3"], "ash|QWER|ZZZZ");
+    }
+
+    #[test]
+    fn several_devices_share_one_nickname() {
+        let nicks =
+            assign_nicks([(1, "AAAA1", "ash"), (2, "BBBB2", "misty"), (3, "AAAA1", "ash"), (4, "CCCC3", "ash")]);
+        assert_eq!(nicks.len(), 3);
+        assert_eq!(nicks["AAAA1"], "ash");
+        assert_eq!(nicks["CCCC3"], "ash|CCCC");
+        // A second device doesn't take the name from someone who connected before it.
+        let nicks = assign_nicks([(1, "BBBB2", "ash"), (5, "AAAA1", "ash"), (9, "AAAA1", "ash")]);
+        assert_eq!(nicks["BBBB2"], "ash");
+        assert_eq!(nicks["AAAA1"], "ash|AAAA");
     }
 
     fn channel(id: ChannelId, name: &str, kind: ChannelKind) -> Channel {

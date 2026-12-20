@@ -188,7 +188,8 @@ impl State {
         let Some(server) = self.current() else { return };
         let id = server.bookmark.id;
         let Some(channel) = self.screen.share_of(id, session).map(|sh| sh.channel) else { return };
-        if server.session == Some(session) {
+        // Your own, from this device or another (joining to watch would end it).
+        if server.user(session).is_some_and(|u| server.is_me(u)) {
             return;
         }
         let in_channel = server.my_voice_channel() == Some(channel);

@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use fireside_core::store::{self, Bookmark, Settings};
 use fireside_core::{IdentitySummary, ImproveEvent, ServerEvent};
 use fireside_proto::{
-    Category, Channel, ChannelKind, ProfileLink, ServerInfo, TextMessage, UserInfo, UserProfile, VoiceCodec,
+    Category, Channel, ChannelKind, ProfileLink, ServerInfo, ServerMsg, TextMessage, UserInfo, UserProfile, VoiceCodec,
     VoiceSettings, VoiceState,
 };
 use rune::{App, AppSpec, ImageCache, Titlebar};
@@ -75,6 +75,8 @@ const SCENES: &[Scene] = &[
     ("slow-mode-dialog", slow_mode_dialog),
     ("typing", typing_one),
     ("typing-three", typing_three),
+    ("multi-device", multi_device),
+    ("voice-moved", voice_moved),
     ("custom-emoji", custom_emoji_chat),
     ("server-emoji", server_emoji_settings),
     ("gifs", gifs_trending),
@@ -706,6 +708,47 @@ fn typing_scene(s: &mut State, sessions: &[u32]) {
     }
 }
 
+/// Juniper is also on their phone, Wren also over IRC, and you also on a laptop: each person
+/// still shows once, and Juniper typing on both devices is one name.
+fn multi_device(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+    let server = &mut s.servers[0];
+    let devices: Vec<UserInfo> = [(7, 1), (8, 5), (9, 0)]
+        .into_iter()
+        .map(|(session, of)| UserInfo { session, voice_channel: None, ..server.users[of].clone() })
+        .collect();
+    for user in devices {
+        let msg = ServerMsg::UserJoined(user);
+        s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    }
+    let now = slow_mode::now_ms();
+    for session in [2, 7] {
+        s.servers[0].typing.started(1, session, now);
+    }
+}
+
+/// You joined Lounge from your laptop, so this device left it: it says so, and the voice tree
+/// shows you there once, on the other device.
+fn voice_moved(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+    let mut laptop = UserInfo { session: 9, voice_channel: None, ..s.servers[0].users[0].clone() };
+    let joined = ServerMsg::UserJoined(laptop.clone());
+    let mut me = s.servers[0].users[0].clone();
+    me.voice_channel = None;
+    laptop.voice_channel = Some(3);
+    s.local_speaking = false;
+    for msg in [
+        joined,
+        ServerMsg::VoiceMovedElsewhere { session: 9 },
+        ServerMsg::UserUpdated(me),
+        ServerMsg::UserUpdated(laptop),
+    ] {
+        s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    }
+}
+
 /// Editing `#general`, with slow mode set to 30 seconds.
 fn slow_mode_dialog(s: &mut State) {
     demo(s);
@@ -1009,7 +1052,7 @@ fn test_picture(w: u32, h: u32, t_ms: u64, max_w: u32, max_h: u32) -> (u32, u32,
 }
 
 fn screen_share_limits(s: &mut State) {
-    use fireside_proto::{ServerMsg, video::VideoLimits};
+    use fireside_proto::video::VideoLimits;
     let limits = VideoLimits { max_width: 1920, max_height: 1080, max_fps: 60, max_bitrate: 8_000_000 };
     let event = ServerEvent::Message(ServerMsg::ScreenShareLimits(limits));
     s.apply(fireside_core::Event::Server { server: 1, event });
@@ -1047,7 +1090,6 @@ fn share_picker(s: &mut State) {
 
 fn watching(s: &mut State) {
     use fireside_core::video::{ShareStats, SharingStatus, WatchStats};
-    use fireside_proto::ServerMsg;
     use fireside_proto::video::{ScreenShare, ShareSource};
     demo(s);
     screen_share_limits(s);
