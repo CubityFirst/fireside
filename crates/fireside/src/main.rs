@@ -11,6 +11,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod channel_admin;
+mod dms;
 mod icons;
 mod keybinds;
 mod profile;
@@ -80,6 +81,9 @@ const SCENES: &[Scene] = &[
     ("share-picker", share_picker),
     ("watching", watching),
     ("watching-full", watching_full),
+    ("dms", dms),
+    ("dms-queued", dms_queued),
+    ("dms-empty", dms_empty),
 ];
 
 fn main() {
@@ -226,6 +230,7 @@ fn demo(s: &mut State) {
         voice,
         security_level: 8 + session as u8 * 3,
         profile: Default::default(),
+        public_key: [0; 32],
     };
     let quiet = VoiceState::default();
     let mut users = vec![
@@ -261,6 +266,7 @@ fn demo(s: &mut State) {
             min_security_level: 8,
             icon: None,
             emoji: Vec::new(),
+            direct_messages: true,
         },
         groups: vec!["admin".into()],
         channels,
@@ -1047,4 +1053,87 @@ fn watching(s: &mut State) {
 fn watching_full(s: &mut State) {
     watching(s);
     s.screen.theater = true;
+}
+
+/// Demo conversations: Juniper (online on Night Owls), kestrel and Moss with unread messages,
+/// and Wren, who isn't on any connected server, with two messages queued.
+fn demo_conversations(s: &mut State) {
+    use fireside_core::dm::{Contact, Conversation, DmEvent, DmMessage};
+    let mut n = 0u8;
+    let mut msg = |outgoing: bool, body: &str, stored: bool| {
+        n += 1;
+        DmMessage {
+            id: [n; 16],
+            outgoing,
+            sent_at: 1_766_000_000 + i64::from(n) * 60,
+            body: body.into(),
+            stored_on: if outgoing && stored { vec![1] } else { vec![] },
+        }
+    };
+    let contact = |nick: &str, seen_on: &[u64]| Contact {
+        uid: format!("{nick}-uid-0000000000000000000"),
+        public_key: [0; 32],
+        nickname: nick.into(),
+        avatar: None,
+        seen_on: seen_on.iter().copied().collect(),
+    };
+    let conversations = [
+        Conversation {
+            contact: contact("Juniper", &[1]),
+            messages: vec![
+                msg(false, "are you around tonight? the raid group wants a fourth", true),
+                msg(true, "Yes, after nine. Same voice channel as last time?", true),
+                msg(false, "Listening Party, we're doing the soundtrack thing first", true),
+                msg(true, "Perfect. I'll bring the playlist.", true),
+            ],
+            unread: 0,
+        },
+        Conversation {
+            contact: contact("kestrel", &[1]),
+            messages: vec![msg(false, "patched the server, invites should work again", true)],
+            unread: 1,
+        },
+        Conversation {
+            contact: contact("Moss", &[1, 2]),
+            messages: vec![
+                msg(false, "did you see the new icon?", true),
+                msg(false, "I redid it in the brand colours", true),
+                msg(false, "tell me honestly", true),
+            ],
+            unread: 3,
+        },
+        Conversation {
+            contact: contact("Wren", &[3]),
+            messages: vec![
+                msg(false, "I'll be on the raid server tomorrow", true),
+                msg(true, "Sounds good. Here's the plan for Saturday: meet at eight, Bramble leads.", false),
+                msg(true, "And bring the level 24 identity, the raid server needs it now.", false),
+            ],
+            unread: 0,
+        },
+    ];
+    let reachable =
+        conversations.iter().filter(|c| c.contact.seen_on.contains(&1)).map(|c| c.contact.uid.clone()).collect();
+    for c in conversations {
+        s.apply(fireside_core::Event::Dm(DmEvent::Conversation(Box::new(c))));
+    }
+    s.apply(fireside_core::Event::Dm(DmEvent::Reachable(reachable)));
+}
+
+fn dms(s: &mut State) {
+    demo(s);
+    demo_conversations(s);
+    s.select_dm("Juniper-uid-0000000000000000000");
+}
+
+fn dms_queued(s: &mut State) {
+    demo(s);
+    demo_conversations(s);
+    s.select_dm("Wren-uid-0000000000000000000");
+    s.dms.draft = rune::TextEdit::new("See you there");
+}
+
+fn dms_empty(s: &mut State) {
+    demo(s);
+    s.open_dms();
 }

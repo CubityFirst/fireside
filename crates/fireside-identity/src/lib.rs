@@ -25,6 +25,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod dm;
+
 /// Domain separation for the security-level hash.
 const LEVEL_DOMAIN: &[u8] = b"fireside/identity/level/v1";
 /// Domain separation for UID derivation.

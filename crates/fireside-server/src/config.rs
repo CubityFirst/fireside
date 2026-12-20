@@ -32,6 +32,17 @@ pub struct Config {
     pub irc: IrcConfig,
     /// Largest size, frame rate and bitrate a screen share may use (the `[screen_share]` table).
     pub screen_share: crate::video::ScreenShareConfig,
+    /// Store and forward end-to-end encrypted direct messages between people who use this
+    /// server. The server can't read them; it sees who sent what to whom, when, and how big.
+    pub direct_messages: bool,
+    /// Days an undelivered direct message is kept before it's deleted.
+    pub dm_retention_days: u32,
+    /// Most undelivered direct messages kept for one recipient. Further ones are refused until
+    /// they connect and collect them.
+    pub dm_max_queued: u32,
+    /// Most undelivered direct messages one person can have waiting for one recipient, so a
+    /// single sender can't fill someone's whole inbox.
+    pub dm_max_per_sender: u32,
 }
 
 /// `[irc]` in `config.toml`: lets ordinary IRC clients read and write the text channels.
@@ -86,6 +97,10 @@ impl Default for Config {
             gifs: Default::default(),
             irc: IrcConfig::default(),
             screen_share: Default::default(),
+            direct_messages: true,
+            dm_retention_days: 30,
+            dm_max_queued: 500,
+            dm_max_per_sender: 100,
         }
     }
 }
@@ -130,6 +145,7 @@ impl Config {
                     Some(fireside_proto::CustomEmoji { name: name.clone(), image })
                 })
                 .collect(),
+            direct_messages: self.direct_messages,
         }
     }
 

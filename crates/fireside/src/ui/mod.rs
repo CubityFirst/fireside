@@ -4,6 +4,7 @@ mod add;
 mod call_stats;
 mod channel_dialog;
 pub mod custom_emoji;
+mod dms;
 pub(crate) mod embeds;
 pub mod emoji;
 pub mod emoji_picker;
@@ -51,6 +52,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::UserSettings(tab) => settings::page(s, tab, cx.window_size().0, &p),
         Page::ServerSettings(tab) => server_settings::page(s, tab, &p),
         Page::CallStats => call_stats::page(s, cx.window_size().0, &p),
+        Page::Dms => dms::page(s, &p),
     };
     let mut body = col().grow(1.0).shrink().h_full();
     if let Some(err) = &s.error {
@@ -171,6 +173,7 @@ enum Crumb {
     Server(usize, Option<ChannelId>),
     UserSettings,
     ServerSettings,
+    Dms,
 }
 
 impl Crumb {
@@ -187,6 +190,7 @@ impl Crumb {
                 let admin = s.current().is_some_and(|sv| sv.is_admin());
                 s.open_server_settings(if admin { ServerTab::Overview } else { ServerTab::Local });
             }
+            Crumb::Dms => s.open_dms(),
         }
     }
 }
@@ -247,6 +251,13 @@ fn breadcrumbs(s: &State) -> Vec<(String, Option<Crumb>)> {
             crumbs.push(page("Call stats"));
             crumbs
         }
+        Page::Dms => {
+            let mut crumbs = vec![("Direct messages".to_owned(), Some(Crumb::Dms))];
+            if let Some(c) = s.dms.current() {
+                crumbs.push((c.contact.nickname.clone(), None));
+            }
+            crumbs
+        }
     }
 }
 
@@ -267,7 +278,16 @@ fn error_bar(message: &str, p: &Palette) -> El {
 // Server rail
 
 fn rail(s: &State, p: &Palette) -> El {
-    let mut rail = col().key("rail").w(72.0).h_full().pt(10.0).gap(8.0).items_center().fill(p.chrome);
+    let mut rail = col()
+        .key("rail")
+        .w(72.0)
+        .h_full()
+        .pt(10.0)
+        .gap(8.0)
+        .items_center()
+        .fill(p.chrome)
+        .child(dms_button(s, p))
+        .child(el().w(32.0).h(2.0).radius(1.0).fill(p.separator));
     for (i, server) in s.servers.iter().enumerate() {
         let selected = s.selected == Some(i) && matches!(s.page, Page::Server | Page::ServerSettings(_));
         let radius = if selected { 16.0 } else { 24.0 };
@@ -351,4 +371,39 @@ fn rail(s: &State, p: &Palette) -> El {
                 s.open_user_settings(UserTab::Updates)
             }),
     )
+}
+
+/// Top of the rail: direct messages, with the unread count.
+fn dms_button(s: &State, p: &Palette) -> El {
+    let selected = s.page == Page::Dms;
+    let unread = s.dms.total_unread();
+    let radius = if selected { 16.0 } else { 24.0 };
+    let label = match unread {
+        0 => "Direct messages".to_owned(),
+        n => format!("Direct messages, {n} unread"),
+    };
+    let tile = el()
+        .key("rail/dms")
+        .role("button")
+        .label(label.clone())
+        .help(label)
+        .size(48.0, 48.0)
+        .radius(radius)
+        .center()
+        .fill(if selected { p.accent } else { p.surface })
+        .hover_fill(if selected { p.accent } else { p.raised })
+        .child(icon(&icons::CHAT, 22.0).color(if selected { p.on_accent } else { p.text }))
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.open_dms()
+        });
+    let pill = el().w(4.0).h(if selected { 36.0 } else { 0.0 }).radius(2.0).fill(p.text);
+    let mut holder = el().size(48.0, 48.0).ml(8.0).child(tile);
+    if unread > 0 {
+        // Ringed in the rail colour so it reads as sitting on top of the tile.
+        let badge = el().padding(3.0).radius(12.0).fill(p.chrome).child(dms::unread_pill(unread, p));
+        let x = if unread > 9 { 22.0 } else { 27.0 };
+        holder = holder.child(badge.absolute(x, 27.0));
+    }
+    row().w(72.0).h(48.0).center_y().child(pill).child(holder)
 }

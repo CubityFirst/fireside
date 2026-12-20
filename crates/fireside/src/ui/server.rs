@@ -336,7 +336,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, admin: bool, p: &Palett
 }
 
 /// Bottom of the sidebar: voice connection, then you, with mute, deafen and settings.
-fn user_panel(s: &State, p: &Palette) -> El {
+pub(super) fn user_panel(s: &State, p: &Palette) -> El {
     let mut panel = col().key("me").w_full().px(8.0).py(8.0).gap(6.0).fill(p.chrome);
     if let Some(server) = s.voice_server()
         && let Some(channel) = server.my_voice_channel().and_then(|id| server.channel(id))

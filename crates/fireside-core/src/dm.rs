@@ -1,0 +1,1030 @@
+//! Direct messages: end-to-end encrypted, stored and forwarded by the servers both people use,
+//! and kept on this machine.
+//!
+//! - **Keys.** A peer's key comes from the server (in `UserInfo` or alongside a delivered DM)
+//!   and is used only if it hashes to their UID, so a server can't substitute its own.
+//! - **Sending.** A message goes to every connected server where the peer is online or has been
+//!   seen before, as the same sealed blob. Until at least one server confirms it's stored, it
+//!   stays queued here and goes out when a shared server connects.
+//! - **Receiving.** Each delivered DM is decrypted, written to disk, and only then acknowledged,
+//!   so the server can delete it. The same message can arrive through several servers; the
+//!   random envelope id keeps just one copy.
+//! - **On disk** (`<data dir>/dms/<uid hex>.toml`): plaintext. Encrypting it with a key derived
+//!   from the identity wouldn't protect anything, because the identity file sits in the same
+//!   directory; keeping it safe at rest is the job of the OS account and disk encryption.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use fireside_identity::dm::{Sealed, verify_key};
+use fireside_identity::{Identity, Uid};
+use fireside_proto::dm::DmEnvelope;
+use fireside_proto::{
+    ClientMsg, Dm, DmRejectReason, ImageHash, MAX_TEXT_LEN, SealedDm, ServerInfo, ServerMsg, SessionId, UserInfo, image,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::images::Images;
+use crate::{Event, ServerId, Shared, Sink};
+
+/// How often queued messages are offered again to servers that refused them for a while (rate
+/// limit, full inbox).
+const RETRY_EVERY: Duration = Duration::from_secs(60);
+
+pub type MessageId = [u8; 16];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmMessage {
+    pub id: MessageId,
+    pub outgoing: bool,
+    /// The sender's clock, Unix seconds.
+    pub sent_at: i64,
+    pub body: String,
+    /// Outgoing only: servers (bookmark ids) that have stored it for the peer. Empty means it's
+    /// still queued on this machine.
+    pub stored_on: Vec<ServerId>,
+}
+
+impl DmMessage {
+    pub fn queued(&self) -> bool {
+        self.outgoing && self.stored_on.is_empty()
+    }
+}
+
+/// Someone you have a conversation with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contact {
+    pub uid: String,
+    /// Their identity key, checked against `uid`.
+    pub public_key: [u8; 32],
+    /// As last seen on any server.
+    pub nickname: String,
+    pub avatar: Option<ImageHash>,
+    /// Servers (bookmark ids) where they've been seen, so we know where to send.
+    pub seen_on: BTreeSet<ServerId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conversation {
+    pub contact: Contact,
+    /// In the order they arrived here.
+    pub messages: Vec<DmMessage>,
+    pub unread: u32,
+}
+
+impl Conversation {
+    /// For sorting the conversation list: newest activity first.
+    pub fn last_sent_at(&self) -> i64 {
+        self.messages.last().map_or(0, |m| m.sent_at)
+    }
+
+    pub fn has_queued(&self) -> bool {
+        self.messages.iter().any(DmMessage::queued)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DmCommand {
+    /// Starts (or shows) a conversation with someone currently on `server`. Answered with
+    /// [`DmEvent::Opened`].
+    Open { server: ServerId, uid: String },
+    /// Sends a message, or queues it if no shared server is connected.
+    Send { peer: String, body: String },
+    /// You've read the conversation.
+    MarkRead { peer: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum DmEvent {
+    /// A conversation changed (at startup: exists). Replaces any copy the UI has.
+    Conversation(Box<Conversation>),
+    /// Peers reachable right now through at least one connected server.
+    Reachable(BTreeSet<String>),
+    /// [`DmCommand::Open`] worked; show this conversation.
+    Opened(String),
+    /// A server refused a message that's still queued, or something else went wrong.
+    Problem { peer: String, server: Option<ServerId>, message: String },
+}
+
+// ---------------------------------------------------------------------------------------------
+// Files
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct ConversationFile {
+    uid: String,
+    public_key: String,
+    nickname: String,
+    avatar: Option<String>,
+    seen_on: Vec<ServerId>,
+    unread: u32,
+    #[serde(rename = "message")]
+    messages: Vec<MessageFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MessageFile {
+    id: String,
+    outgoing: bool,
+    sent_at: i64,
+    body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stored_on: Vec<ServerId>,
+}
+
+impl ConversationFile {
+    fn of(c: &Conversation) -> Self {
+        Self {
+            uid: c.contact.uid.clone(),
+            public_key: hex::encode(c.contact.public_key),
+            nickname: c.contact.nickname.clone(),
+            avatar: c.contact.avatar.as_ref().map(image::to_hex),
+            seen_on: c.contact.seen_on.iter().copied().collect(),
+            unread: c.unread,
+            messages: c
+                .messages
+                .iter()
+                .map(|m| MessageFile {
+                    id: hex::encode(m.id),
+                    outgoing: m.outgoing,
+                    sent_at: m.sent_at,
+                    body: m.body.clone(),
+                    stored_on: m.stored_on.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn into_conversation(self) -> anyhow::Result<Conversation> {
+        let uid = Uid::parse(&self.uid).ok_or_else(|| anyhow::anyhow!("bad uid"))?;
+        let public_key: [u8; 32] =
+            hex::decode(&self.public_key)?.try_into().map_err(|_| anyhow::anyhow!("public key isn't 32 bytes"))?;
+        verify_key(&uid, &public_key)?;
+        let messages = self
+            .messages
+            .into_iter()
+            .filter_map(|m| {
+                Some(DmMessage {
+                    id: hex::decode(&m.id).ok()?.try_into().ok()?,
+                    outgoing: m.outgoing,
+                    sent_at: m.sent_at,
+                    body: m.body,
+                    stored_on: m.stored_on,
+                })
+            })
+            .collect();
+        Ok(Conversation {
+            contact: Contact {
+                uid: self.uid,
+                public_key,
+                nickname: self.nickname,
+                avatar: self.avatar.as_deref().and_then(image::from_hex),
+                seen_on: self.seen_on.into_iter().collect(),
+            },
+            messages,
+            unread: self.unread,
+        })
+    }
+}
+
+/// One conversation file per peer, named by the UID's bytes in hex (UIDs are case-sensitive
+/// base64, which a case-insensitive file system could mix up).
+fn file_name(uid: &str) -> Option<String> {
+    Uid::parse(uid).map(|u| format!("{}.toml", hex::encode(u.as_bytes())))
+}
+
+fn load_dir(dir: &Path) -> Vec<Conversation> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "toml") {
+            continue;
+        }
+        let parsed = std::fs::read_to_string(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| Ok(toml::from_str::<ConversationFile>(&text)?))
+            .and_then(ConversationFile::into_conversation);
+        match parsed {
+            Ok(c) => out.push(c),
+            Err(e) => tracing::warn!("skipping unreadable conversation {}: {e:#}", path.display()),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// State
+
+struct Conv {
+    data: Conversation,
+    /// Every message id in `data.messages`, for dropping duplicates.
+    ids: HashSet<MessageId>,
+}
+
+impl Conv {
+    fn new(data: Conversation) -> Self {
+        let ids = data.messages.iter().map(|m| m.id).collect();
+        Self { data, ids }
+    }
+
+    /// Adds a message unless one with its id is already here. Returns whether it was new.
+    fn insert(&mut self, message: DmMessage) -> bool {
+        if !self.ids.insert(message.id) {
+            return false;
+        }
+        self.data.messages.push(message);
+        true
+    }
+}
+
+/// Someone online on a connected server, with a key that checked out.
+#[derive(Clone)]
+struct Peer {
+    uid: String,
+    public_key: [u8; 32],
+    nickname: String,
+    avatar: Option<ImageHash>,
+}
+
+/// A connected server.
+struct Link {
+    /// Identifies the connection, so a replaced one can't unregister its successor.
+    conn: usize,
+    tx: UnboundedSender<ClientMsg>,
+    enabled: bool,
+    online: HashMap<SessionId, Peer>,
+}
+
+impl Link {
+    fn has_online(&self, uid: &str) -> bool {
+        self.online.values().any(|p| p.uid == uid)
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    conversations: HashMap<String, Conv>,
+    links: HashMap<ServerId, Link>,
+    /// Sent and not answered yet: `(server, nonce)` → `(peer, message id)`.
+    inflight: HashMap<(ServerId, [u8; 24]), (String, MessageId)>,
+    reachable: BTreeSet<String>,
+}
+
+pub(crate) struct Dms {
+    dir: PathBuf,
+    inner: Mutex<Inner>,
+    sink: Sink,
+}
+
+/// Events collected under the lock and sent after it's released.
+type Out = Vec<DmEvent>;
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn short(uid: &str) -> String {
+    uid.chars().take(8).collect()
+}
+
+impl Inner {
+    /// Servers a message to `contact` should go to right now.
+    fn targets(&self, contact: &Contact) -> Vec<ServerId> {
+        let mut out: Vec<ServerId> = self
+            .links
+            .iter()
+            .filter(|(id, link)| link.enabled && (link.has_online(&contact.uid) || contact.seen_on.contains(id)))
+            .map(|(id, _)| *id)
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    fn update_reachable(&mut self, out: &mut Out) {
+        let reachable: BTreeSet<String> = self
+            .conversations
+            .values()
+            .filter(|c| !self.targets(&c.data.contact).is_empty())
+            .map(|c| c.data.contact.uid.clone())
+            .collect();
+        if reachable != self.reachable {
+            self.reachable = reachable.clone();
+            out.push(DmEvent::Reachable(reachable));
+        }
+    }
+
+    /// Connected servers where `uid` is online right now.
+    fn online_on(&self, uid: &str) -> BTreeSet<ServerId> {
+        self.links.iter().filter(|(_, l)| l.has_online(uid)).map(|(id, _)| *id).collect()
+    }
+
+    /// Someone online right now, on any server.
+    fn online_peer(&self, uid: &str) -> Option<&Peer> {
+        self.links.values().flat_map(|l| l.online.values()).find(|p| p.uid == uid)
+    }
+
+    /// Offers `peer`'s queued messages to the servers that should get them (all of them, or just
+    /// `only`), skipping any already waiting on an answer from that server.
+    fn flush(&mut self, peer: &str, identity: &Identity, only: Option<ServerId>) {
+        let Some(conv) = self.conversations.get(peer) else { return };
+        let queued: Vec<&DmMessage> = conv.data.messages.iter().filter(|m| m.queued()).collect();
+        if queued.is_empty() {
+            return;
+        }
+        let targets: Vec<ServerId> =
+            self.targets(&conv.data.contact).into_iter().filter(|s| only.is_none_or(|o| o == *s)).collect();
+        if targets.is_empty() {
+            return;
+        }
+        let contact = &conv.data.contact;
+        let key = match Uid::parse(&contact.uid)
+            .ok_or(fireside_identity::dm::DmError::KeyMismatch)
+            .and_then(|uid| identity.dm_key(&uid, &contact.public_key))
+        {
+            Ok(key) => key,
+            Err(e) => {
+                tracing::warn!(peer, "can't encrypt to this contact: {e}");
+                return;
+            }
+        };
+        let waiting: HashSet<(ServerId, MessageId)> =
+            self.inflight.iter().filter(|(_, (p, _))| p == peer).map(|((s, _), (_, id))| (*s, *id)).collect();
+        let mut sends = Vec::new();
+        for m in queued {
+            let servers: Vec<ServerId> = targets.iter().copied().filter(|s| !waiting.contains(&(*s, m.id))).collect();
+            if servers.is_empty() {
+                continue;
+            }
+            let envelope = DmEnvelope { id: m.id, sent_at: m.sent_at, body: m.body.clone(), extensions: Vec::new() };
+            let sealed = match key.seal(&envelope.to_padded_bytes()) {
+                Ok(s) => SealedDm { format: s.format, nonce: s.nonce, ciphertext: s.ciphertext },
+                Err(e) => {
+                    tracing::error!("encrypting a DM: {e}");
+                    return;
+                }
+            };
+            sends.push((m.id, servers, sealed));
+        }
+        for (id, servers, sealed) in sends {
+            for server in servers {
+                let Some(link) = self.links.get(&server) else { continue };
+                if link.tx.send(ClientMsg::SendDm { to: peer.to_owned(), sealed: sealed.clone() }).is_ok() {
+                    self.inflight.insert((server, sealed.nonce), (peer.to_owned(), id));
+                }
+            }
+        }
+    }
+
+    fn flush_all(&mut self, identity: &Identity, only: Option<ServerId>) {
+        let peers: Vec<String> =
+            self.conversations.values().filter(|c| c.data.has_queued()).map(|c| c.data.contact.uid.clone()).collect();
+        for peer in peers {
+            self.flush(&peer, identity, only);
+        }
+    }
+}
+
+impl Dms {
+    pub fn load(dir: PathBuf, sink: Sink) -> Self {
+        let conversations =
+            load_dir(&dir).into_iter().map(|c| (c.contact.uid.clone(), Conv::new(c))).collect::<HashMap<_, _>>();
+        Self { dir, inner: Mutex::new(Inner { conversations, ..Default::default() }), sink }
+    }
+
+    fn emit(&self, out: Out) {
+        for event in out {
+            (self.sink)(Event::Dm(event));
+        }
+    }
+
+    /// Writes one conversation to disk.
+    fn save(&self, c: &Conversation) -> anyhow::Result<()> {
+        let name = file_name(&c.contact.uid).ok_or_else(|| anyhow::anyhow!("bad uid"))?;
+        let text = toml::to_string_pretty(&ConversationFile::of(c))?;
+        crate::store::write_atomic(&self.dir.join(name), &text)
+    }
+
+    /// Saves and queues a UI update. Returns false (and logs) if the write failed.
+    fn commit(&self, c: &Conversation, out: &mut Out) -> bool {
+        let ok = match self.save(c) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!("saving conversation with {}: {e:#}", c.contact.uid);
+                out.push(DmEvent::Problem {
+                    peer: c.contact.uid.clone(),
+                    server: None,
+                    message: format!("couldn't save this conversation: {e:#}"),
+                });
+                false
+            }
+        };
+        out.push(DmEvent::Conversation(Box::new(c.clone())));
+        ok
+    }
+
+    /// Tells the UI about every saved conversation, and the image cache about their avatars.
+    pub fn startup(&self, images: &Images) {
+        let mut out = Vec::new();
+        {
+            let inner = self.inner.lock().unwrap();
+            for c in inner.conversations.values() {
+                if let Some(hash) = c.data.contact.avatar {
+                    images.announce_local(hash);
+                }
+                out.push(DmEvent::Conversation(Box::new(c.data.clone())));
+            }
+        }
+        out.push(DmEvent::Reachable(BTreeSet::new()));
+        self.emit(out);
+    }
+
+    /// A server welcomed us: remember who's there and send what's waiting for them.
+    pub fn connected(
+        &self,
+        server: ServerId,
+        conn: usize,
+        info: &ServerInfo,
+        users: &[UserInfo],
+        tx: UnboundedSender<ClientMsg>,
+        identity: &Identity,
+    ) {
+        let mut out = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.inflight.retain(|(s, _), _| *s != server);
+            inner.links.insert(server, Link { conn, tx, enabled: info.direct_messages, online: HashMap::new() });
+            for user in users {
+                self.saw(&mut inner, server, user, &mut out);
+            }
+            inner.flush_all(identity, Some(server));
+            inner.update_reachable(&mut out);
+        }
+        self.emit(out);
+    }
+
+    pub fn disconnected(&self, server: ServerId, conn: usize) {
+        let mut out = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.links.get(&server).is_none_or(|l| l.conn != conn) {
+                return;
+            }
+            inner.links.remove(&server);
+            // Unanswered sends stay queued and go out again later.
+            inner.inflight.retain(|(s, _), _| *s != server);
+            inner.update_reachable(&mut out);
+        }
+        self.emit(out);
+    }
+
+    /// Records someone seen on `server`, if their key checks out, and refreshes a contact's
+    /// nickname, avatar and servers.
+    fn saw(&self, inner: &mut Inner, server: ServerId, user: &UserInfo, out: &mut Out) {
+        let Some(link) = inner.links.get_mut(&server) else { return };
+        let valid = Uid::parse(&user.uid).is_some_and(|uid| verify_key(&uid, &user.public_key).is_ok());
+        if !valid {
+            tracing::warn!(server, uid = %user.uid, "server sent a key that doesn't match the UID; ignoring it");
+            link.online.remove(&user.session);
+            return;
+        }
+        link.online.insert(
+            user.session,
+            Peer {
+                uid: user.uid.clone(),
+                public_key: user.public_key,
+                nickname: user.nickname.clone(),
+                avatar: user.avatar,
+            },
+        );
+        let Some(conv) = inner.conversations.get_mut(&user.uid) else { return };
+        let contact = &mut conv.data.contact;
+        let changed =
+            contact.seen_on.insert(server) | (contact.nickname != user.nickname) | (contact.avatar != user.avatar);
+        if changed {
+            contact.nickname = user.nickname.clone();
+            contact.avatar = user.avatar;
+            self.commit(&conv.data, out);
+        }
+    }
+
+    /// Looks at a message from `server` before the UI does. DM traffic is handled here and not
+    /// passed on; presence changes are noted and passed on.
+    pub fn observe(&self, server: ServerId, msg: ServerMsg, identity: &Identity) -> Option<ServerMsg> {
+        let mut out = Vec::new();
+        let pass = {
+            let mut inner = self.inner.lock().unwrap();
+            let pass = match msg {
+                ServerMsg::UserJoined(ref user) | ServerMsg::UserUpdated(ref user) => {
+                    let here = |inner: &Inner| {
+                        inner
+                            .conversations
+                            .get(&user.uid)
+                            .is_some_and(|c| inner.targets(&c.data.contact).contains(&server))
+                    };
+                    let before = here(&inner);
+                    self.saw(&mut inner, server, user, &mut out);
+                    // Only when they've just become reachable here, so mute toggles and the like
+                    // don't resend anything.
+                    if here(&inner) && !before {
+                        inner.flush(&user.uid, identity, Some(server));
+                    }
+                    Some(msg)
+                }
+                ServerMsg::UserLeft { session } => {
+                    if let Some(link) = inner.links.get_mut(&server) {
+                        link.online.remove(&session);
+                    }
+                    Some(msg)
+                }
+                ServerMsg::ServerUpdated(ref info) => {
+                    let mut newly = false;
+                    if let Some(link) = inner.links.get_mut(&server) {
+                        newly = info.direct_messages && !link.enabled;
+                        link.enabled = info.direct_messages;
+                    }
+                    if newly {
+                        inner.flush_all(identity, Some(server));
+                    }
+                    Some(msg)
+                }
+                ServerMsg::DirectMessages(dms) => {
+                    self.received(&mut inner, server, dms, identity, &mut out);
+                    None
+                }
+                ServerMsg::DmStored { to, nonce } => {
+                    if let Some((peer, id)) = inner.inflight.remove(&(server, nonce))
+                        && let Some(conv) = inner.conversations.get_mut(&peer)
+                        && let Some(m) = conv.data.messages.iter_mut().find(|m| m.id == id)
+                        && !m.stored_on.contains(&server)
+                    {
+                        m.stored_on.push(server);
+                        self.commit(&conv.data, &mut out);
+                    } else {
+                        tracing::debug!(server, %to, "stored confirmation for an unknown send");
+                    }
+                    None
+                }
+                ServerMsg::DmRejected { to, nonce, reason } => {
+                    self.rejected(&mut inner, server, &to, nonce, reason, &mut out);
+                    None
+                }
+                other => Some(other),
+            };
+            inner.update_reachable(&mut out);
+            pass
+        };
+        self.emit(out);
+        pass
+    }
+
+    fn rejected(
+        &self,
+        inner: &mut Inner,
+        server: ServerId,
+        to: &str,
+        nonce: [u8; 24],
+        reason: DmRejectReason,
+        out: &mut Out,
+    ) {
+        let Some((peer, id)) = inner.inflight.remove(&(server, nonce)) else { return };
+        match reason {
+            DmRejectReason::Disabled => {
+                if let Some(link) = inner.links.get_mut(&server) {
+                    link.enabled = false;
+                }
+            }
+            DmRejectReason::UnknownRecipient => {
+                let online = inner.links.get(&server).is_some_and(|l| l.has_online(&peer));
+                if let Some(conv) = inner.conversations.get_mut(&peer)
+                    && !online
+                    && conv.data.contact.seen_on.remove(&server)
+                {
+                    self.commit(&conv.data, out);
+                }
+            }
+            DmRejectReason::InboxFull
+            | DmRejectReason::TooManyFromYou
+            | DmRejectReason::RateLimited
+            | DmRejectReason::Invalid => {}
+        }
+        let still_queued = inner
+            .conversations
+            .get(&peer)
+            .and_then(|c| c.data.messages.iter().find(|m| m.id == id))
+            .is_some_and(DmMessage::queued);
+        if still_queued {
+            tracing::info!(server, %to, "DM refused: {reason}");
+            out.push(DmEvent::Problem { peer, server: Some(server), message: reason.to_string() });
+        }
+    }
+
+    /// Decrypts, stores and then acknowledges delivered DMs.
+    fn received(&self, inner: &mut Inner, server: ServerId, dms: Vec<Dm>, identity: &Identity, out: &mut Out) {
+        let me = identity.uid();
+        // Server ids to acknowledge, by peer: only acknowledged once that peer's file is saved.
+        let mut acks: Vec<i64> = Vec::new();
+        let mut pending: HashMap<String, Vec<i64>> = HashMap::new();
+        for dm in dms {
+            let Some(from) = Uid::parse(&dm.from_uid).filter(|u| *u != me) else {
+                acks.push(dm.id);
+                continue;
+            };
+            let opened = identity.dm_key(&from, &dm.from_public_key).and_then(|key| {
+                let sealed =
+                    Sealed { format: dm.sealed.format, nonce: dm.sealed.nonce, ciphertext: dm.sealed.ciphertext };
+                key.open(&sealed, false)
+            });
+            let envelope = match opened {
+                Ok(plain) => DmEnvelope::from_bytes(&plain),
+                Err(fireside_identity::dm::DmError::UnknownFormat(format)) => {
+                    out.push(DmEvent::Problem {
+                        peer: dm.from_uid.clone(),
+                        server: Some(server),
+                        message: format!(
+                            "they sent a message this version can't read (format {format}); update Fireside"
+                        ),
+                    });
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!(server, from = %dm.from_uid, "dropping a DM: {e}");
+                    None
+                }
+            };
+            let Some(envelope) = envelope else {
+                // Unreadable now means unreadable forever; don't let it come back.
+                acks.push(dm.id);
+                continue;
+            };
+            let peer = dm.from_uid.clone();
+            let live = inner.online_peer(&peer).cloned();
+            let online = inner.online_on(&peer);
+            let conv = inner.conversations.entry(peer.clone()).or_insert_with(|| {
+                Conv::new(Conversation {
+                    contact: Contact {
+                        uid: peer.clone(),
+                        public_key: dm.from_public_key,
+                        nickname: live.as_ref().map_or_else(|| short(&peer), |p| p.nickname.clone()),
+                        avatar: live.as_ref().and_then(|p| p.avatar),
+                        seen_on: online,
+                    },
+                    messages: Vec::new(),
+                    unread: 0,
+                })
+            });
+            conv.data.contact.seen_on.insert(server);
+            let message = DmMessage {
+                id: envelope.id,
+                outgoing: false,
+                sent_at: envelope.sent_at,
+                body: envelope.body,
+                stored_on: Vec::new(),
+            };
+            if conv.insert(message) {
+                conv.data.unread += 1;
+            }
+            pending.entry(peer).or_default().push(dm.id);
+        }
+        for (peer, ids) in pending {
+            let Some(conv) = inner.conversations.get(&peer) else { continue };
+            if self.commit(&conv.data, out) {
+                acks.extend(ids);
+            }
+        }
+        if !acks.is_empty()
+            && let Some(link) = inner.links.get(&server)
+        {
+            let _ = link.tx.send(ClientMsg::AckDms { ids: acks });
+        }
+    }
+
+    pub fn command(&self, command: DmCommand, identity: &Identity) {
+        let mut out = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            match command {
+                DmCommand::Open { server, uid } => self.open(&mut inner, server, uid, identity, &mut out),
+                DmCommand::Send { peer, body } => self.send(&mut inner, peer, body, identity, &mut out),
+                DmCommand::MarkRead { peer } => {
+                    if let Some(conv) = inner.conversations.get_mut(&peer)
+                        && conv.data.unread > 0
+                    {
+                        conv.data.unread = 0;
+                        self.commit(&conv.data, &mut out);
+                    }
+                }
+            }
+            inner.update_reachable(&mut out);
+        }
+        self.emit(out);
+    }
+
+    fn open(&self, inner: &mut Inner, server: ServerId, uid: String, identity: &Identity, out: &mut Out) {
+        if Uid::parse(&uid) == Some(identity.uid()) {
+            return;
+        }
+        if inner.conversations.contains_key(&uid) {
+            out.push(DmEvent::Opened(uid));
+            return;
+        }
+        let Some(peer) = inner.links.get(&server).and_then(|l| l.online.values().find(|p| p.uid == uid)).cloned()
+        else {
+            out.push(DmEvent::Problem {
+                peer: uid,
+                server: Some(server),
+                message: "they're not on that server any more, or its key for them didn't check out".into(),
+            });
+            return;
+        };
+        let conv = Conv::new(Conversation {
+            contact: Contact {
+                uid: uid.clone(),
+                public_key: peer.public_key,
+                nickname: peer.nickname,
+                avatar: peer.avatar,
+                seen_on: inner.online_on(&uid),
+            },
+            messages: Vec::new(),
+            unread: 0,
+        });
+        self.commit(&conv.data, out);
+        inner.conversations.insert(uid.clone(), conv);
+        out.push(DmEvent::Opened(uid));
+    }
+
+    fn send(&self, inner: &mut Inner, peer: String, body: String, identity: &Identity, out: &mut Out) {
+        let body = body.trim().to_owned();
+        if body.is_empty() {
+            return;
+        }
+        if body.len() > MAX_TEXT_LEN {
+            out.push(DmEvent::Problem {
+                peer,
+                server: None,
+                message: format!("messages are at most {MAX_TEXT_LEN} bytes"),
+            });
+            return;
+        }
+        let mut id = [0u8; 16];
+        if let Err(e) = getrandom::fill(&mut id) {
+            out.push(DmEvent::Problem { peer, server: None, message: format!("no randomness from the OS: {e}") });
+            return;
+        }
+        let Some(conv) = inner.conversations.get_mut(&peer) else { return };
+        conv.insert(DmMessage { id, outgoing: true, sent_at: now(), body, stored_on: Vec::new() });
+        self.commit(&conv.data, out);
+        inner.flush(&peer, identity, None);
+    }
+
+    /// Offers every queued message again to the servers that should get it.
+    pub fn retry(&self, identity: &Identity) {
+        self.inner.lock().unwrap().flush_all(identity, None);
+    }
+}
+
+/// Retries queued messages every so often, for servers that refused them for a while.
+pub(crate) fn spawn_retry(shared: Arc<Shared>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(RETRY_EVERY);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            shared.dms.retry(&shared.identity.read().unwrap());
+        }
+    });
+}
+
+/// Registers a connection for DMs and unregisters it when dropped (however the connection
+/// task ends).
+pub(crate) struct LinkGuard {
+    pub shared: Arc<Shared>,
+    pub server: ServerId,
+    pub conn: usize,
+}
+
+impl Drop for LinkGuard {
+    fn drop(&mut self) {
+        self.shared.dms.disconnected(self.server, self.conn);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir() -> PathBuf {
+        let mut tag = [0u8; 8];
+        getrandom::fill(&mut tag).unwrap();
+        std::env::temp_dir().join(format!("fireside-dms-test-{}", hex::encode(tag)))
+    }
+
+    struct Side {
+        identity: Identity,
+        dms: Dms,
+        events: Arc<Mutex<Vec<DmEvent>>>,
+        dir: PathBuf,
+    }
+
+    impl Drop for Side {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn side(name: &str) -> Side {
+        let events: Arc<Mutex<Vec<DmEvent>>> = Arc::default();
+        let sink_events = events.clone();
+        let sink: Sink = Arc::new(move |e| {
+            if let Event::Dm(e) = e {
+                sink_events.lock().unwrap().push(e);
+            }
+        });
+        let dir = temp_dir();
+        Side { identity: Identity::generate(name).unwrap(), dms: Dms::load(dir.clone(), sink), events, dir }
+    }
+
+    fn info(identity: &Identity, session: SessionId) -> UserInfo {
+        UserInfo {
+            session,
+            uid: identity.uid().to_string(),
+            nickname: identity.nickname.clone(),
+            avatar: None,
+            groups: vec![],
+            voice_channel: None,
+            voice: Default::default(),
+            security_level: identity.security_level(),
+            profile: Default::default(),
+            public_key: identity.public_key(),
+        }
+    }
+
+    fn server_info() -> ServerInfo {
+        ServerInfo {
+            name: "test".into(),
+            motd: String::new(),
+            min_security_level: 0,
+            icon: None,
+            emoji: Vec::new(),
+            direct_messages: true,
+        }
+    }
+
+    fn conversation(side: &Side, peer: &Identity) -> Conversation {
+        side.dms.inner.lock().unwrap().conversations[&peer.uid().to_string()].data.clone()
+    }
+
+    /// Pretends a server stored and delivered everything `from` sent.
+    fn deliver(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMsg>,
+        from: &Identity,
+        first_id: i64,
+    ) -> (Vec<Dm>, Vec<[u8; 24]>) {
+        let mut dms = Vec::new();
+        let mut nonces = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let ClientMsg::SendDm { sealed, .. } = msg {
+                nonces.push(sealed.nonce);
+                dms.push(Dm {
+                    id: first_id + dms.len() as i64,
+                    from_uid: from.uid().to_string(),
+                    from_public_key: from.public_key(),
+                    sealed,
+                    stored_at: 0,
+                });
+            }
+        }
+        (dms, nonces)
+    }
+
+    #[test]
+    fn sends_receives_dedupes_and_persists() {
+        let alice = side("alice");
+        let bob = side("bob");
+        let (a_tx, mut a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, mut b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let users = [info(&alice.identity, 1), info(&bob.identity, 2)];
+        alice.dms.connected(1, 1, &server_info(), &users, a_tx, &alice.identity);
+        bob.dms.connected(1, 1, &server_info(), &users, b_tx, &bob.identity);
+
+        let bob_uid = bob.identity.uid().to_string();
+        alice.dms.command(DmCommand::Open { server: 1, uid: bob_uid.clone() }, &alice.identity);
+        alice.dms.command(DmCommand::Send { peer: bob_uid.clone(), body: "hi bob".into() }, &alice.identity);
+        let (dms, nonces) = deliver(&mut a_rx, &alice.identity, 10);
+        assert_eq!(dms.len(), 1);
+        assert!(conversation(&alice, &bob.identity).messages[0].queued());
+
+        // The server confirms it stored the message.
+        alice.dms.observe(1, ServerMsg::DmStored { to: bob_uid.clone(), nonce: nonces[0] }, &alice.identity);
+        assert_eq!(conversation(&alice, &bob.identity).messages[0].stored_on, vec![1]);
+
+        // Bob gets it twice (through two servers): one copy, both acknowledged.
+        bob.dms.observe(1, ServerMsg::DirectMessages(dms.clone()), &bob.identity);
+        let mut again = dms[0].clone();
+        again.id = 77;
+        bob.dms.observe(1, ServerMsg::DirectMessages(vec![again]), &bob.identity);
+        let c = conversation(&bob, &alice.identity);
+        assert_eq!(c.messages.len(), 1);
+        assert_eq!(c.messages[0].body, "hi bob");
+        assert!(!c.messages[0].outgoing);
+        assert_eq!(c.unread, 1);
+        assert_eq!(c.contact.nickname, "alice");
+        let acks: Vec<i64> = std::iter::from_fn(|| b_rx.try_recv().ok())
+            .flat_map(|m| match m {
+                ClientMsg::AckDms { ids } => ids,
+                _ => vec![],
+            })
+            .collect();
+        assert_eq!(acks, vec![10, 77]);
+
+        // A reloaded store has the same conversation.
+        let reloaded = Dms::load(bob.dir.clone(), Arc::new(|_| {}));
+        let back = reloaded.inner.lock().unwrap().conversations[&alice.identity.uid().to_string()].data.clone();
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn queues_offline_and_flushes_when_a_shared_server_connects() {
+        let alice = side("alice");
+        let bob = side("bob");
+        let (a_tx, mut a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let users = [info(&alice.identity, 1), info(&bob.identity, 2)];
+        alice.dms.connected(1, 1, &server_info(), &users, a_tx, &alice.identity);
+        let bob_uid = bob.identity.uid().to_string();
+        alice.dms.command(DmCommand::Open { server: 1, uid: bob_uid.clone() }, &alice.identity);
+        alice.dms.disconnected(1, 1);
+        assert!(!alice.dms.inner.lock().unwrap().reachable.contains(&bob_uid));
+
+        alice.dms.command(DmCommand::Send { peer: bob_uid.clone(), body: "later".into() }, &alice.identity);
+        while let Ok(msg) = a_rx.try_recv() {
+            assert!(!matches!(msg, ClientMsg::SendDm { .. }), "nothing goes out while offline");
+        }
+        assert!(conversation(&alice, &bob.identity).messages[0].queued());
+
+        // Server 1 comes back without Bob online: he's been seen there, so it goes there.
+        let (a_tx, mut a_rx) = tokio::sync::mpsc::unbounded_channel();
+        alice.dms.connected(1, 2, &server_info(), &[info(&alice.identity, 5)], a_tx, &alice.identity);
+        assert!(alice.dms.inner.lock().unwrap().reachable.contains(&bob_uid));
+        let (dms, _) = deliver(&mut a_rx, &alice.identity, 1);
+        assert_eq!(dms.len(), 1);
+        bob.dms.observe(1, ServerMsg::DirectMessages(dms), &bob.identity);
+        assert_eq!(conversation(&bob, &alice.identity).messages[0].body, "later");
+    }
+
+    #[test]
+    fn remembers_every_shared_server() {
+        let alice = side("alice");
+        let bob = side("bob");
+        let users = [info(&alice.identity, 1), info(&bob.identity, 2)];
+        let (tx1, _rx1) = tokio::sync::mpsc::unbounded_channel();
+        let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        alice.dms.connected(1, 1, &server_info(), &users, tx1, &alice.identity);
+        alice.dms.connected(2, 2, &server_info(), &users, tx2, &alice.identity);
+        let bob_uid = bob.identity.uid().to_string();
+        // Opened from server 1, but Bob is on both, so both are offline routes to him.
+        alice.dms.command(DmCommand::Open { server: 1, uid: bob_uid.clone() }, &alice.identity);
+        assert_eq!(conversation(&alice, &bob.identity).contact.seen_on, BTreeSet::from([1, 2]));
+    }
+
+    #[test]
+    fn a_substituted_key_from_the_server_is_ignored() {
+        let alice = side("alice");
+        let bob = Identity::generate("bob").unwrap();
+        let mallory = Identity::generate("mallory").unwrap();
+        let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+        // The server claims Bob's UID with Mallory's key.
+        let mut fake = info(&bob, 2);
+        fake.public_key = mallory.public_key();
+        alice.dms.connected(1, 1, &server_info(), &[fake], a_tx, &alice.identity);
+        alice.dms.command(DmCommand::Open { server: 1, uid: bob.uid().to_string() }, &alice.identity);
+        assert!(alice.dms.inner.lock().unwrap().conversations.is_empty());
+        assert!(matches!(alice.events.lock().unwrap().last(), Some(DmEvent::Problem { .. })));
+
+        // A delivered DM whose sender key doesn't hash to the sender UID is dropped (and acked).
+        let forged = Dm {
+            id: 1,
+            from_uid: bob.uid().to_string(),
+            from_public_key: mallory.public_key(),
+            sealed: SealedDm { format: 1, nonce: [0; 24], ciphertext: vec![0; 40] },
+            stored_at: 0,
+        };
+        alice.dms.observe(1, ServerMsg::DirectMessages(vec![forged]), &alice.identity);
+        assert!(alice.dms.inner.lock().unwrap().conversations.is_empty());
+    }
+
+    #[test]
+    fn a_replaced_connection_does_not_unregister_its_successor() {
+        let alice = side("alice");
+        let (tx1, _rx1) = tokio::sync::mpsc::unbounded_channel();
+        let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        alice.dms.connected(1, 1, &server_info(), &[], tx1, &alice.identity);
+        alice.dms.connected(1, 2, &server_info(), &[], tx2, &alice.identity);
+        alice.dms.disconnected(1, 1);
+        assert!(alice.dms.inner.lock().unwrap().links.contains_key(&1));
+        alice.dms.disconnected(1, 2);
+        assert!(alice.dms.inner.lock().unwrap().links.is_empty());
+    }
+}

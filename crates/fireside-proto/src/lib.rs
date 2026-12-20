@@ -16,6 +16,7 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub mod dm;
 pub mod emoji;
 pub mod gifs;
 pub mod image;
@@ -25,7 +26,7 @@ pub mod video;
 pub mod voice;
 
 /// Bumped on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 /// QUIC ALPN identifier. Stays put across protocol versions so an old client still gets a
 /// readable [`RejectReason::VersionMismatch`] instead of a TLS failure.
 pub const ALPN: &[u8] = b"fireside/1";
@@ -62,6 +63,7 @@ pub const MAX_CATEGORIES: usize = 50;
 pub type ChannelId = i64;
 pub type CategoryId = i64;
 pub type SessionId = u32;
+pub use dm::{Dm, DmRejectReason, SealedDm};
 pub use emoji::CustomEmoji;
 pub use image::{ImageFormat, ImageHash, MAX_IMAGE_BYTES};
 pub use profile::{KnownUser, ProfileLink, UserProfile};
@@ -231,6 +233,9 @@ pub struct UserInfo {
     pub security_level: u8,
     /// Bio, links and banner colour.
     pub profile: UserProfile,
+    /// ed25519 identity key. Clients encrypt direct messages to it, after checking it hashes to
+    /// `uid` (never take a server's word for a key).
+    pub public_key: [u8; 32],
 }
 
 impl UserInfo {
@@ -267,6 +272,8 @@ pub struct ServerInfo {
     pub icon: Option<ImageHash>,
     /// The server's own emoji, by name.
     pub emoji: Vec<CustomEmoji>,
+    /// The server stores and forwards end-to-end encrypted direct messages.
+    pub direct_messages: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -345,6 +352,17 @@ pub enum ClientMsg {
     /// watching, or frames went missing). The server passes it on, rate-limited.
     RequestKeyframe {
         session: SessionId,
+    },
+    /// An end-to-end encrypted direct message for `to` (a UID). The server stores it until the
+    /// recipient acknowledges it, and answers with [`ServerMsg::DmStored`] or
+    /// [`ServerMsg::DmRejected`].
+    SendDm {
+        to: String,
+        sealed: SealedDm,
+    },
+    /// The recipient has safely stored these DMs (by [`Dm::id`]); the server deletes them.
+    AckDms {
+        ids: Vec<i64>,
     },
 }
 
@@ -558,6 +576,21 @@ pub enum ServerMsg {
     /// This server's screen share limits, sent right after [`ServerMsg::Welcome`] so a client can
     /// offer only sizes and frame rates the server allows.
     ScreenShareLimits(video::VideoLimits),
+    /// Direct messages for you: everything queued, right after the welcome (in batches of at
+    /// most [`dm::DM_BATCH`]), then each new one as it arrives. Acknowledge with
+    /// [`ClientMsg::AckDms`] or they come again on the next connect.
+    DirectMessages(Vec<Dm>),
+    /// The server stored the DM with this nonce for `to`.
+    DmStored {
+        to: String,
+        nonce: [u8; 24],
+    },
+    /// The server didn't take the DM with this nonce.
+    DmRejected {
+        to: String,
+        nonce: [u8; 24],
+        reason: DmRejectReason,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
