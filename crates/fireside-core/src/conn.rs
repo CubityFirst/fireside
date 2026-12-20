@@ -13,7 +13,7 @@ use fireside_proto::{
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::{Event, ServerEvent, ServerId, Shared, Sink};
+use crate::{Event, ServerEvent, ServerId, Shared};
 
 /// Someone counts as speaking until this long after their last voice packet.
 const SPEAKING_HOLD: Duration = Duration::from_millis(300);
@@ -138,6 +138,7 @@ async fn serve(
         ServerMsg::Welcome { session, server: info, groups, channels, users } => {
             let hashes = info.icon.into_iter().chain(users.iter().filter_map(|u| u.avatar));
             fetches.extend(hashes.filter_map(|h| shared.images.want(h)));
+            shared.audio.connected(server, conn.clone(), session, &channels, &users, shared.self_voice());
             emit(ServerEvent::Connected { session, info, groups, channels, users });
         }
         ServerMsg::Rejected(reason) => {
@@ -147,6 +148,9 @@ async fn serve(
         }
         other => bail!("unexpected first reply from server: {other:?}"),
     }
+
+    // Unregisters from voice routing however this function exits, aborts included.
+    let _voice = VoiceGuard { shared: shared.clone(), server, conn: conn.stable_id() };
 
     let (self_mute, self_deaf) = *shared.voice.read().unwrap();
     if self_mute || self_deaf {
@@ -166,6 +170,7 @@ async fn serve(
             loop {
                 match read_frame::<_, ServerMsg>(&mut recv).await {
                     Ok(msg) => {
+                        shared.audio.message(server, &msg, shared.self_voice());
                         if let Some(msg) = handle_images(&shared, msg, &internal_tx) {
                             (shared.sink)(Event::Server { server, event: ServerEvent::Message(msg) });
                         }
@@ -176,9 +181,8 @@ async fn serve(
             }
         }
     });
-    // Voice packets. Playback isn't implemented yet: this is where the jitter buffer and Opus
-    // decoder plug in. For now it drives the speaking indicators.
-    let voice_rx = tokio::spawn(receive_voice(conn.clone(), sink.clone(), server));
+    // Voice packets: played by the audio engine, and they drive the speaking indicators.
+    let voice_rx = tokio::spawn(receive_voice(conn.clone(), shared.clone(), server));
 
     let reason = loop {
         tokio::select! {
@@ -232,16 +236,31 @@ fn handle_images(shared: &Shared, msg: ServerMsg, out: &mpsc::UnboundedSender<Cl
     Some(msg)
 }
 
-/// Reads relayed voice and reports who's talking.
-async fn receive_voice(conn: quinn::Connection, sink: Sink, server: ServerId) {
+/// Removes a connection from voice routing when dropped.
+struct VoiceGuard {
+    shared: Arc<Shared>,
+    server: ServerId,
+    conn: usize,
+}
+
+impl Drop for VoiceGuard {
+    fn drop(&mut self) {
+        self.shared.audio.disconnected(self.server, self.conn, self.shared.self_voice());
+    }
+}
+
+/// Reads relayed voice, hands it to the audio engine and reports who's talking.
+async fn receive_voice(conn: quinn::Connection, shared: Arc<Shared>, server: ServerId) {
     let mut last_heard: HashMap<SessionId, Instant> = HashMap::new();
+    let sink = &shared.sink;
     let emit = |session, speaking| sink(Event::Server { server, event: ServerEvent::Speaking { session, speaking } });
     let mut sweep = tokio::time::interval(Duration::from_millis(100));
     loop {
         tokio::select! {
             packet = conn.read_datagram() => {
                 let Ok(packet) = packet else { break };
-                let Some((session, _seq, opus)) = voice::decode_relayed(&packet) else { continue };
+                let Some((session, seq, opus)) = voice::decode_relayed(&packet) else { continue };
+                shared.audio.received(server, session, seq, opus);
                 if opus.is_empty() {
                     // End of a talk burst.
                     if last_heard.remove(&session).is_some() {

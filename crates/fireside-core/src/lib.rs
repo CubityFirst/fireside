@@ -11,6 +11,7 @@ pub mod invite;
 pub mod store;
 mod tls;
 pub mod update;
+mod voice;
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -22,6 +23,7 @@ use fireside_proto::{Channel, ClientMsg, ImageHash, RejectReason, ServerInfo, Se
 use tokio::sync::mpsc;
 
 pub use fireside_identity::{DEFAULT_SECURITY_LEVEL, Uid};
+pub use voice::{AudioConfig, Traffic, VoiceStats};
 
 use crate::images::Images;
 use crate::store::{Paths, Profile};
@@ -89,6 +91,35 @@ pub enum Command {
         self_mute: bool,
         self_deaf: bool,
     },
+    /// Transmit mode, voice activity threshold (dBFS) and devices (names from
+    /// [`Event::AudioDevices`]; `None` is the system default microphone and the default
+    /// communications output). Changed devices reopen at once.
+    SetAudio {
+        mode: store::VoiceMode,
+        vad_threshold_db: f32,
+        input_device: Option<String>,
+        output_device: Option<String>,
+    },
+    /// Microphone and speaker volume, 0.0 to 2.0 (1.0 unchanged).
+    SetVolumes {
+        input: f32,
+        output: f32,
+    },
+    /// Push-to-talk key pressed (`true`) or released. Only matters in push-to-talk mode.
+    PushToTalk(bool),
+    /// Local mute and playback volume (0.0 to 2.0) for one person on every server, by UID.
+    SetLocalUser {
+        uid: String,
+        muted: bool,
+        volume: f32,
+    },
+    /// Answered with [`Event::AudioDevices`].
+    ListAudioDevices,
+    /// While on, [`Event::VoiceStats`] reports the voice connection every second.
+    WatchVoiceStats(bool),
+    /// While on, the microphone stays open and [`Event::InputLevel`] reports its level (for a
+    /// settings-page meter), even outside voice channels.
+    MonitorInputLevel(bool),
     /// Looks for a newer release on GitHub. Automatic checks (`manual: false`) stay quiet unless
     /// they find something.
     CheckForUpdate {
@@ -116,6 +147,22 @@ pub enum Event {
     },
     /// Something the user asked for failed, outside any one server.
     Error(String),
+    /// Answer to [`Command::ListAudioDevices`].
+    AudioDevices {
+        inputs: Vec<String>,
+        outputs: Vec<String>,
+    },
+    /// Microphone level in dBFS (-100 is silence), about 16 times a second while
+    /// [`Command::MonitorInputLevel`] is on.
+    InputLevel(f32),
+    /// You started or stopped transmitting (for a speaking ring around your own avatar).
+    LocalSpeaking(bool),
+    /// An audio device couldn't be opened or stopped working. Reported once per failure; the core
+    /// keeps retrying while the device is needed, and everything else keeps working.
+    AudioError(String),
+    /// The voice connection's numbers, every second while [`Command::WatchVoiceStats`] is on.
+    /// `None` while you're not in a voice channel.
+    VoiceStats(Option<VoiceStats>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +246,9 @@ pub struct CoreConfig {
     /// Initial mute and deafen, sent to each server after connecting.
     pub self_mute: bool,
     pub self_deaf: bool,
+    /// Initial audio settings. `Default::default()` means voice activity at -50 dBFS on the
+    /// system default devices.
+    pub audio: AudioConfig,
 }
 
 /// State connections read while they run.
@@ -210,6 +260,8 @@ pub(crate) struct Shared {
     pub images: Images,
     pub paths: Paths,
     pub sink: Sink,
+    /// The audio engine and voice routing.
+    pub audio: voice::Voice,
 }
 
 impl Shared {
@@ -222,6 +274,10 @@ impl Shared {
     pub fn profile_msg(&self) -> ClientMsg {
         let avatar = self.profile.lock().unwrap().avatar_hash();
         ClientMsg::SetProfile { nickname: self.identity.read().unwrap().nickname.clone(), avatar }
+    }
+
+    pub fn self_voice(&self) -> (bool, bool) {
+        *self.voice.read().unwrap()
     }
 
     fn save_identity(&self, identity: &Identity) {
@@ -268,6 +324,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
         images: Images::new(store::ImageStore::new(config.paths.images()), sink.clone()),
         profile: Mutex::new(profile),
         paths: config.paths,
+        audio: voice::Voice::start(&config.audio, sink.clone()),
         sink: sink.clone(),
     });
     if let Some(avatar) = avatar {
@@ -283,6 +340,8 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
     // The UI runs the startup check itself; the ticker covers every hour after that.
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + UPDATE_INTERVAL, UPDATE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut watching_stats = false;
+    let mut stats_ticker = tokio::time::interval(voice::STATS_EVERY);
 
     loop {
         let command = tokio::select! {
@@ -295,6 +354,10 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                     continue;
                 }
                 Command::CheckForUpdate { manual: false }
+            }
+            _ = stats_ticker.tick(), if watching_stats => {
+                sink(Event::VoiceStats(shared.audio.stats()));
+                continue;
             }
         };
         match command {
@@ -354,8 +417,28 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
             }
             Command::SetVoiceState { self_mute, self_deaf } => {
                 *shared.voice.write().unwrap() = (self_mute, self_deaf);
+                // Stop transmitting first: the end-of-burst datagram must reach the server
+                // before the mute, or the server drops it and speaking indicators linger.
+                shared.audio.route((self_mute, self_deaf));
                 broadcast(&connections, ClientMsg::SetVoiceState { self_mute, self_deaf });
             }
+            Command::SetAudio { mode, vad_threshold_db, input_device, output_device } => {
+                shared.audio.audio.set_mode(voice::transmit_mode(mode), vad_threshold_db);
+                shared.audio.audio.set_devices(input_device, output_device);
+            }
+            Command::SetVolumes { input, output } => shared.audio.audio.set_volumes(input, output),
+            Command::PushToTalk(pressed) => shared.audio.audio.set_push_to_talk(pressed),
+            Command::SetLocalUser { uid, muted, volume } => {
+                shared.audio.audio.set_local_user(uid, voice::local_user(store::LocalUser { muted, volume }));
+            }
+            Command::ListAudioDevices => shared.audio.audio.list_devices(),
+            Command::WatchVoiceStats(on) => {
+                if on && !watching_stats {
+                    stats_ticker.reset_immediately();
+                }
+                watching_stats = on;
+            }
+            Command::MonitorInputLevel(on) => shared.audio.audio.set_monitor(on),
             Command::SetAutoUpdateCheck(on) => auto_update = on,
             Command::CheckForUpdate { manual } => {
                 let (sink, available) = (sink.clone(), available.clone());

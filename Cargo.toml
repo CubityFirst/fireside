@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/fireside-identity",
     "crates/fireside-proto",
+    "crates/fireside-audio",
     "crates/fireside-core",
     "crates/fireside-server",
     "crates/fireside",
@@ -21,10 +22,16 @@ publish = false
 fireside-identity = { path = "crates/fireside-identity" }
 fireside-proto = { path = "crates/fireside-proto" }
 fireside-core = { path = "crates/fireside-core" }
+fireside-audio = { path = "crates/fireside-audio" }
 
 # UI. Rune is pre-release: pin a `dev` revision and bump it deliberately
 # (see "Bumping Rune" in the Rune README).
 rune = { git = "https://github.com/anomalyco/rune", rev = "8236dd0da3d4025face24ed8e1ec17d58fe5ab10" }
+
+# Audio (client only; the server never decodes voice). opus-rs is a pure-Rust Opus port, so
+# builds need no cmake or system libopus. cpal needs libasound2-dev on Linux.
+cpal = "0.18"
+opus-rs = "0.1.42"
 
 # Networking and async.
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }

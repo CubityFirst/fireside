@@ -6,8 +6,8 @@ Fireside works like Discord (servers with text and voice channels) but has no ce
 It takes its identity model from TeamSpeak: your identity is a keypair made on your own device.
 You add servers by invite link, and each server decides who gets in.
 
-> **Status:** early scaffold. Identity, the handshake, channels, text chat and voice-packet
-> forwarding work end to end. Audio capture and playback aren't implemented yet.
+> **Status:** early. Identity, channels, text chat, profiles and voice (Opus over QUIC datagrams,
+> voice activity or push-to-talk) work end to end. Expect rough edges.
 
 ## How it fits together
 
@@ -15,6 +15,7 @@ You add servers by invite link, and each server decides who gets in.
 crates/
   fireside-identity   TeamSpeak-style identities: ed25519 keypair, UID, proof-of-work security level
   fireside-proto      wire protocol: control messages, framing, voice datagram layout
+  fireside-audio      capture, playback, Opus, voice activity, jitter buffer, mixing (no UI)
   fireside-core       client engine: identity + server list on disk, QUIC connections (no UI)
   fireside-server     the self-hosted server binary (tokio + quinn + SQLite)
   fireside            the desktop client (Rune UI)
@@ -122,11 +123,11 @@ notarised yet, so the first launch needs right-click → Open.
 
 ## Roadmap
 
-- [ ] Audio: `cpal` capture/playback, Opus encode/decode, jitter buffer, voice activity and push-to-talk
+- [x] Audio: `cpal` capture/playback, Opus encode/decode, jitter buffer, voice activity and push-to-talk
 - [ ] Noise suppression (`nnnoiseless`) and echo cancellation
-- [ ] Speaking indicators, per-user volume
-- [ ] Channel management, roles and per-channel permissions for admins
-- [ ] Identity export/import screen, nickname editing
+- [x] Speaking indicators, per-user volume
+- [ ] Roles and per-channel permissions (admins can already manage channels and moderate)
+- [ ] Identity export/import screen
 - [ ] WebTransport so a browser build of the client can connect
 - [ ] Post-quantum TLS key exchange (switch rustls from ring to aws-lc-rs)
 - [ ] End-to-end encrypted voice (SFrame/MLS)

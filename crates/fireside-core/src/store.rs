@@ -123,7 +123,8 @@ pub struct Settings {
     /// Check GitHub for a new release at startup and every hour.
     pub auto_update_check: bool,
     pub voice_mode: VoiceMode,
-    /// Push-to-talk key, as a key name (e.g. `"V"`, `"F13"`, `"Mouse4"`).
+    /// Push-to-talk chord in accelerator form (e.g. `"f8"`, `"ctrl+alt+v"`). A global shortcut
+    /// takes its key from every app, so it needs Ctrl, Alt or Super unless it's an F key.
     pub push_to_talk_key: String,
     /// Voice activity threshold in dBFS (-80 to 0). Lower is more sensitive.
     pub voice_activity_threshold: f32,
@@ -131,8 +132,15 @@ pub struct Settings {
     pub target_security_level: u8,
     pub self_mute: bool,
     pub self_deaf: bool,
+    /// Microphone device name; `None` is the system default.
     pub input_device: Option<String>,
+    /// Speaker device name; `None` is the default communications device (Windows), else the
+    /// system default.
     pub output_device: Option<String>,
+    /// Microphone volume, 0.0 to 2.0.
+    pub input_volume: f32,
+    /// Speaker volume, 0.0 to 2.0.
+    pub output_volume: f32,
     pub local_users: std::collections::BTreeMap<String, LocalUser>,
 }
 
@@ -141,13 +149,15 @@ impl Default for Settings {
         Self {
             auto_update_check: true,
             voice_mode: VoiceMode::VoiceActivity,
-            push_to_talk_key: "V".into(),
+            push_to_talk_key: "f8".into(),
             voice_activity_threshold: -50.0,
             target_security_level: 24,
             self_mute: false,
             self_deaf: false,
             input_device: None,
             output_device: None,
+            input_volume: 1.0,
+            output_volume: 1.0,
             local_users: Default::default(),
         }
     }

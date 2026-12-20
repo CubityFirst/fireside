@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 fireside-identity = { workspace = true }
 fireside-proto = { workspace = true }
+fireside-audio = { workspace = true }
 tokio = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true }
@@ -24,3 +25,6 @@ tracing = { workspace = true }
 ureq = { workspace = true }
 self-replace = { workspace = true }
 semver = { workspace = true }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }
