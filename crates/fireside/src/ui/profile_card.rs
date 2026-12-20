@@ -274,13 +274,16 @@ pub fn card_body(s: &State, data: &CardData, copied: bool, p: &Palette) -> El {
         for (i, (link, host)) in links.into_iter().enumerate() {
             let label = if link.label.is_empty() { host.clone() } else { link.label.clone() };
             let url = link.url.clone();
-            let mut lines = col()
-                .grow(1.0)
-                .shrink()
-                .child(text(label.clone()).font(theme::LABEL).color(p.text).single_line().truncate_fade());
-            if !link.label.is_empty() {
-                lines = lines.child(text(host.clone()).font(theme::SECTION).color(p.faint).single_line());
-            }
+            // The host wraps rather than truncating, so a long one can't hide its real domain.
+            let lines = if link.label.is_empty() {
+                col().grow(1.0).shrink().child(text(host.clone()).font(theme::LABEL).color(p.text).w_full().wrap())
+            } else {
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .child(text(label.clone()).font(theme::LABEL).color(p.text).single_line().truncate_fade())
+                    .child(text(host.clone()).font(theme::SECTION).color(p.faint).w_full().wrap())
+            };
             list = list.child(
                 row()
                     .key(format!("profile-card/link-{i}"))

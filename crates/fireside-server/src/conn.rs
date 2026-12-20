@@ -77,6 +77,9 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         Ok(profile) => (profile, None),
         Err(why) => (UserProfile::default(), Some(format!("your profile wasn't accepted: {why}"))),
     };
+    // Stored before registering, so a failed write can't leave a member nobody removes.
+    ctx.db.set_profile(&uid, &profile).await?;
+    ctx.db.set_security_level(&uid, level).await?;
 
     // An avatar the server hasn't seen is uploaded after the welcome; until then, none.
     let avatar_known = match &avatar {
@@ -120,8 +123,6 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     }
     ctx.hub.broadcast(&ServerMsg::UserJoined(me), Some(session));
     ctx.db.set_avatar(&uid, &nickname, avatar.as_ref().filter(|_| avatar_known)).await?;
-    ctx.db.set_profile(&uid, &profile).await?;
-    ctx.db.set_security_level(&uid, level).await?;
     tracing::info!(%remote, %uid, session, "{nickname} connected (security level {level})");
 
     // Writer: drains the outbound queue into the control stream.

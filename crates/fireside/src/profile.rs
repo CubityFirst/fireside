@@ -150,11 +150,12 @@ impl State {
     // Profile card
 
     /// Opens the card for `session` on the selected server (`None` for yourself), anchored to
-    /// the element keyed `anchor`. Clicking the same thing again closes it.
+    /// the element keyed `anchor`. Clicking the same thing again closes it (if it's still showing;
+    /// a card whose user has left is replaced).
     pub fn open_profile_card(&mut self, session: Option<SessionId>, anchor: String, side: Side) {
         let Some(server) = self.current() else { return };
         let server = server.bookmark.id;
-        if self.profile_card.as_ref().is_some_and(|c| c.anchor == anchor && c.server == server) {
+        if self.card_is_live() && self.profile_card.as_ref().is_some_and(|c| c.anchor == anchor && c.server == server) {
             self.profile_card = None;
             return;
         }
@@ -318,6 +319,43 @@ pub fn ago(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fireside_core::IdentitySummary;
+    use fireside_core::store::{Bookmark, Settings};
+    use fireside_proto::{UserInfo, VoiceState};
+
+    #[test]
+    fn author_who_left_opens_their_offline_card() {
+        let me = IdentitySummary {
+            uid: "me".into(),
+            nickname: "me".into(),
+            security_level: 8,
+            avatar: None,
+            profile: Default::default(),
+        };
+        let bookmark = Bookmark { id: 1, name: "test".into(), address: String::new(), fingerprint: None };
+        let mut s = State::new(me, vec![bookmark], Settings::default(), None, None, None);
+        s.select(0);
+        s.servers[0].users.push(UserInfo {
+            session: 7,
+            uid: "rook".into(),
+            nickname: "Rook".into(),
+            avatar: None,
+            groups: Vec::new(),
+            voice_channel: None,
+            voice: VoiceState::default(),
+            security_level: 9,
+            profile: UserProfile::default(),
+        });
+        s.open_profile_card(Some(7), "msg-1/author".into(), Side::Right);
+        assert!(s.card_is_live());
+        // They disconnect; the card disappears. Clicking their name again opens the offline card
+        // rather than toggling the invisible one off.
+        s.servers[0].users.clear();
+        assert!(!s.card_is_live());
+        s.open_offline_card("rook".into(), "Rook".into(), "msg-1/author".into(), Side::Right);
+        assert!(s.card_is_live());
+        assert_eq!(s.profile_card.as_ref().and_then(|c| c.offline.as_ref()).map(|a| a.uid.as_str()), Some("rook"));
+    }
 
     #[test]
     fn ago_reads_naturally() {

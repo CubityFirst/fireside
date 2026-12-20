@@ -190,7 +190,7 @@ fn check_url(url: &str) -> Result<&str, LinkError> {
     let (host, port) = if authority.starts_with('[') {
         let end = authority.find(']').ok_or(LinkError::Url)?;
         let inner = &authority[1..end];
-        if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') {
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(LinkError::Url);
         }
         let after = &authority[end + 1..];
@@ -292,6 +292,7 @@ mod tests {
         assert_eq!(err("https://-bad.example"), LinkError::Url);
         assert_eq!(err("https://%65vil.example"), LinkError::Url);
         assert_eq!(err("https://[::1"), LinkError::Url);
+        assert_eq!(err("https://[dead]/"), LinkError::Url);
         assert_eq!(err(&format!("https://example.com/{}", "a".repeat(MAX_LINK_URL_LEN))), LinkError::TooLong);
     }
 
