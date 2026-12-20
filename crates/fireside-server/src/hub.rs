@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use fireside_proto::{ChannelId, ServerMsg, SessionId, UserInfo};
+use fireside_proto::{ChannelId, Permissions, Role, RoleId, ServerMsg, SessionId, UserInfo};
 use tokio::sync::mpsc::UnboundedSender;
 
 struct Session {
@@ -107,6 +107,11 @@ impl Hub {
         self.sessions.lock().unwrap().get(&session).map(|s| s.info.clone())
     }
 
+    /// The connected session of identity `uid`, if any.
+    pub fn user_by_uid(&self, uid: &str) -> Option<UserInfo> {
+        self.sessions.lock().unwrap().values().find(|s| s.info.uid == uid).map(|s| s.info.clone())
+    }
+
     /// Applies `change` to a session's info and, if anything changed, tells everyone. Returns the
     /// new info if anything changed.
     ///
@@ -149,8 +154,20 @@ impl Hub {
     /// anyone watching. A device taken out hears why first, then everyone hears it leave before
     /// this session joins.
     pub fn join_voice(&self, session: SessionId, channel: ChannelId) -> VoiceJoin {
+        self.join_voice_if(session, channel, |_| true)
+    }
+
+    /// [`Hub::join_voice`] if `allowed` passes the session's info, checked under the same lock.
+    pub fn join_voice_if(
+        &self,
+        session: SessionId,
+        channel: ChannelId,
+        allowed: impl FnOnce(&UserInfo) -> bool,
+    ) -> VoiceJoin {
         let mut sessions = self.sessions.lock().unwrap();
-        let Some(uid) = sessions.get(&session).map(|s| s.info.uid.clone()) else { return VoiceJoin::default() };
+        let Some(uid) = sessions.get(&session).filter(|s| allowed(&s.info)).map(|s| s.info.uid.clone()) else {
+            return VoiceJoin::default();
+        };
         let mut moved: Vec<(UserInfo, UnboundedSender<ServerMsg>)> = sessions
             .iter_mut()
             .filter(|(id, s)| **id != session && s.info.uid == uid && s.info.voice_channel.is_some())
@@ -175,6 +192,11 @@ impl Hub {
         VoiceJoin { joined, moved }
     }
 
+    /// Everyone connected.
+    pub fn users(&self) -> Vec<UserInfo> {
+        self.sessions.lock().unwrap().values().map(|s| s.info.clone()).collect()
+    }
+
     /// Takes everyone out of `channel` (it was deleted) and tells everyone. Returns their new
     /// info.
     pub fn evict_channel(&self, channel: ChannelId) -> Vec<UserInfo> {
@@ -196,6 +218,32 @@ impl Hub {
     /// True if the session came in over IRC.
     pub fn is_irc(&self, session: SessionId) -> bool {
         self.sessions.lock().unwrap().get(&session).is_some_and(|s| s.conn.is_none())
+    }
+
+    /// Takes everyone out of voice who fails `keep` (say, they lost `CONNECT_VOICE`) and tells
+    /// everyone. Returns their new info.
+    pub fn evict_voice_unless(&self, keep: impl Fn(&UserInfo) -> bool) -> Vec<UserInfo> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let evicted: Vec<UserInfo> = sessions
+            .values_mut()
+            .filter(|s| s.info.voice_channel.is_some() && !keep(&s.info))
+            .map(|s| {
+                s.info.voice_channel = None;
+                s.info.clone()
+            })
+            .collect();
+        for info in &evicted {
+            send_all(&sessions, &ServerMsg::UserUpdated(info.clone()), None);
+        }
+        evicted
+    }
+
+    /// Takes a deleted role from everyone connected. Clients drop it themselves on
+    /// [`ServerMsg::RolesUpdated`], so nobody is told.
+    pub fn strip_role(&self, role: RoleId) {
+        for s in self.sessions.lock().unwrap().values_mut() {
+            s.info.roles.retain(|r| *r != role);
+        }
     }
 
     /// How to reach a session, and its info.
@@ -231,13 +279,13 @@ impl Hub {
     }
 
     /// Connections that should hear `session`: everyone else in its voice channel who isn't
-    /// deafened. Empty when the sender is muted (by themselves or an admin), so a muted client
-    /// can't talk by sending packets anyway.
-    pub fn voice_peers(&self, session: SessionId) -> Vec<quinn::Connection> {
+    /// deafened. Empty when the sender is muted (by themselves or an admin) or lacks `SPEAK`
+    /// under `roles`, so a muted client can't talk by sending packets anyway.
+    pub fn voice_peers(&self, session: SessionId, roles: &[Role]) -> Vec<quinn::Connection> {
         let sessions = self.sessions.lock().unwrap();
         let Some(sender) = sessions.get(&session) else { return Vec::new() };
         let Some(channel) = sender.info.voice_channel else { return Vec::new() };
-        if sender.info.voice.silenced() {
+        if sender.info.voice.silenced() || !sender.info.permissions(roles).has(Permissions::SPEAK) {
             return Vec::new();
         }
         sessions
@@ -269,7 +317,8 @@ mod tests {
             uid: uid.into(),
             nickname: nickname.into(),
             avatar: None,
-            groups: Vec::new(),
+            roles: Vec::new(),
+            first_seen: 0,
             voice_channel: None,
             voice: VoiceState::default(),
             security_level: 8,

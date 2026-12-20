@@ -1,10 +1,10 @@
-//! Join and leave chimes, synthesized at [`SAMPLE_RATE`] so there are no sound files to ship.
+//! Join, leave and mention chimes, synthesized at [`SAMPLE_RATE`] so there are no sound files to ship.
 
 use std::f32::consts::TAU;
 
 use crate::SAMPLE_RATE;
 
-/// A short sound for something happening in your voice channel.
+/// A short sound for something happening in your voice channel, or someone pinging you.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cue {
     /// You joined (or moved to) a voice channel: two notes going up.
@@ -15,6 +15,8 @@ pub enum Cue {
     PeerJoin,
     /// Someone left your channel.
     PeerLeave,
+    /// Someone mentioned you in chat: a bright fourth going up, apart from the voice cues.
+    Mention,
 }
 
 /// Seconds between the two notes.
@@ -30,11 +32,14 @@ pub fn samples(cue: Cue) -> Vec<f32> {
     const A5: f32 = 880.0;
     const E5: f32 = 659.25;
     const B5: f32 = 987.77;
+    const G5: f32 = 783.99;
+    const C6: f32 = 1046.5;
     let (notes, gain) = match cue {
         Cue::Join => ([D5, A5], 0.2),
         Cue::Leave => ([A5, D5], 0.2),
         Cue::PeerJoin => ([E5, B5], 0.1),
         Cue::PeerLeave => ([B5, E5], 0.1),
+        Cue::Mention => ([G5, C6], 0.16),
     };
     let rate = SAMPLE_RATE as f32;
     let step = (STEP * rate) as usize;
@@ -58,7 +63,7 @@ mod tests {
 
     #[test]
     fn cues_are_short_quiet_and_fade_out() {
-        for cue in [Cue::Join, Cue::Leave, Cue::PeerJoin, Cue::PeerLeave] {
+        for cue in [Cue::Join, Cue::Leave, Cue::PeerJoin, Cue::PeerLeave, Cue::Mention] {
             let s = samples(cue);
             let secs = s.len() as f32 / SAMPLE_RATE as f32;
             assert!((0.2..0.5).contains(&secs), "{cue:?} lasts {secs}s");

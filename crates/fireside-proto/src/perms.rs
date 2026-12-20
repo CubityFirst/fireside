@@ -1,0 +1,607 @@
+//! Roles and permissions, loosely after Discord.
+//!
+//! Every member has the `@everyone` role ([`EVERYONE_ROLE`]) plus any roles they've been given.
+//! Their permissions are the union of those roles' [`Permissions`], then expanded: a *parent*
+//! permission grants everything under it.
+//!
+//! ```text
+//! ADMINISTRATOR                 everything, including the base permissions
+//! ├─ SERVER_MANAGEMENT          EDIT_SERVER, MANAGE_ROLES, ASSIGN_ROLES
+//! ├─ CHANNEL_MANAGEMENT         CREATE_CHANNELS, EDIT_CHANNELS, DELETE_CHANNELS,
+//! │                             MANAGE_CATEGORIES, ARRANGE_CHANNELS
+//! ├─ TEXT_MANAGEMENT            DELETE_MESSAGES, SET_TOPICS, MENTION_EVERYONE
+//! ├─ VOICE_MANAGEMENT           MUTE_MEMBERS, DEAFEN_MEMBERS
+//! └─ MEMBER_MANAGEMENT          KICK_MEMBERS, BAN_MEMBERS, PRUNE_MEMBERS
+//! base (on @everyone by default) SEND_MESSAGES, CONNECT_VOICE, SPEAK
+//! ```
+//!
+//! Granting a group bit (say `TEXT_MANAGEMENT`) grants every child, including ones added to that
+//! group in later versions. Always test with [`Permissions::has`] on the *effective* set from
+//! [`effective_permissions`], never by comparing raw bits.
+//!
+//! Roles are ranked by [`Role::position`]: higher outranks lower, `@everyone` is always 0. You can
+//! only manage roles, and moderate members, ranked below you (see [`Hierarchy`]).
+
+use serde::{Deserialize, Serialize};
+
+pub type RoleId = i64;
+
+/// The role every member implicitly has. It can't be deleted, renamed, moved or assigned, and it
+/// never appears in [`crate::UserInfo::roles`].
+pub const EVERYONE_ROLE: RoleId = 0;
+/// Name shown for [`EVERYONE_ROLE`].
+pub const EVERYONE_NAME: &str = "@everyone";
+/// Longest role name, in characters.
+pub const MAX_ROLE_NAME_CHARS: usize = 32;
+/// Most roles a server can have, counting `@everyone`.
+pub const MAX_ROLES: usize = 50;
+
+/// A set of permission bits. Unknown bits from a newer peer are kept but mean nothing.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Permissions(pub u64);
+
+impl Permissions {
+    pub const NONE: Self = Self(0);
+
+    // Parent.
+    pub const ADMINISTRATOR: Self = Self(1 << 0);
+
+    // Groups (each a parent of its children below).
+    pub const SERVER_MANAGEMENT: Self = Self(1 << 1);
+    pub const CHANNEL_MANAGEMENT: Self = Self(1 << 2);
+    pub const TEXT_MANAGEMENT: Self = Self(1 << 3);
+    pub const VOICE_MANAGEMENT: Self = Self(1 << 4);
+    pub const MEMBER_MANAGEMENT: Self = Self(1 << 5);
+
+    // Server management.
+    /// Name, message of the day, icon and minimum security level.
+    pub const EDIT_SERVER: Self = Self(1 << 8);
+    /// Create, edit, reorder and delete roles ranked below your highest role.
+    pub const MANAGE_ROLES: Self = Self(1 << 9);
+    /// Give and take roles ranked below your highest role.
+    pub const ASSIGN_ROLES: Self = Self(1 << 10);
+    /// Add, rename and delete the server's custom emoji.
+    pub const MANAGE_EMOJI: Self = Self(1 << 11);
+
+    // Channel management.
+    pub const CREATE_CHANNELS: Self = Self(1 << 16);
+    /// Name and voice settings. The topic is [`Self::SET_TOPICS`].
+    pub const EDIT_CHANNELS: Self = Self(1 << 17);
+    pub const DELETE_CHANNELS: Self = Self(1 << 18);
+    /// Create, rename and delete categories.
+    pub const MANAGE_CATEGORIES: Self = Self(1 << 19);
+    /// Reorder channels and categories, and move channels between categories.
+    pub const ARRANGE_CHANNELS: Self = Self(1 << 20);
+
+    // Text management.
+    /// Delete other people's messages. Anyone may delete their own.
+    pub const DELETE_MESSAGES: Self = Self(1 << 24);
+    /// Change a channel's topic.
+    pub const SET_TOPICS: Self = Self(1 << 25);
+    /// Ping the whole server with `@everyone` or `@here`. Without it those are plain text.
+    pub const MENTION_EVERYONE: Self = Self(1 << 26);
+    /// Send as often as the flood limit allows, ignoring channels' slow mode.
+    pub const BYPASS_SLOW_MODE: Self = Self(1 << 27);
+
+    // Voice management.
+    /// Server-mute someone ranked below you.
+    pub const MUTE_MEMBERS: Self = Self(1 << 32);
+    /// Server-deafen someone ranked below you.
+    pub const DEAFEN_MEMBERS: Self = Self(1 << 33);
+    /// Take people out of their voice channel. They stay connected and can join again.
+    pub const DISCONNECT_MEMBERS: Self = Self(1 << 34);
+
+    // Member management.
+    pub const KICK_MEMBERS: Self = Self(1 << 40);
+    pub const BAN_MEMBERS: Self = Self(1 << 41);
+    /// Remove long-absent members ranked below you, with their roles (see
+    /// [`crate::AdminAction::PruneMembers`]).
+    pub const PRUNE_MEMBERS: Self = Self(1 << 42);
+
+    // Base permissions, on `@everyone` by default.
+    pub const SEND_MESSAGES: Self = Self(1 << 48);
+    pub const CONNECT_VOICE: Self = Self(1 << 49);
+    /// Without it the server drops your voice.
+    pub const SPEAK: Self = Self(1 << 50);
+
+    /// What a fresh `@everyone` role gets.
+    pub const DEFAULT_EVERYONE: Self = Self(Self::SEND_MESSAGES.0 | Self::CONNECT_VOICE.0 | Self::SPEAK.0);
+
+    /// Every permission this version knows.
+    pub const ALL: Self = {
+        let mut bits = 0;
+        let mut i = 0;
+        while i < PERMISSIONS.len() {
+            bits |= PERMISSIONS[i].perm.0;
+            i += 1;
+        }
+        Self(bits)
+    };
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// True if every bit of `other` is set. Use on an *effective* set (see
+    /// [`effective_permissions`]) to ask "may they do this".
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Alias of [`Self::contains`] that reads better at call sites: `perms.has(DELETE_MESSAGES)`.
+    pub const fn has(self, other: Self) -> bool {
+        self.contains(other)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Adds everything implied by parent bits: `ADMINISTRATOR` gives [`Self::ALL`], a group gives
+    /// its children. Idempotent.
+    pub fn expand(self) -> Self {
+        if self.contains(Self::ADMINISTRATOR) {
+            return Self(self.0 | Self::ALL.0);
+        }
+        let mut out = self;
+        for group in GROUPS {
+            if self.contains(group.perm) {
+                for child in PERMISSIONS.iter().filter(|p| p.parent == Some(group.perm)) {
+                    out = out.union(child.perm);
+                }
+            }
+        }
+        out
+    }
+
+    /// The known permissions in this set, in [`PERMISSIONS`] order.
+    pub fn iter(self) -> impl Iterator<Item = &'static PermissionInfo> {
+        PERMISSIONS.iter().filter(move |p| self.contains(p.perm))
+    }
+}
+
+impl std::ops::BitOr for Permissions {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        self.union(rhs)
+    }
+}
+
+impl std::ops::BitOrAssign for Permissions {
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self = self.union(rhs);
+    }
+}
+
+/// UI metadata for one permission. [`PERMISSIONS`] lists them in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionInfo {
+    pub perm: Permissions,
+    /// Stable machine name, e.g. `"delete_messages"`. Safe for configs and logs.
+    pub key: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    /// The group bit this sits under. `None` for `ADMINISTRATOR`, the groups and the base perms.
+    pub parent: Option<Permissions>,
+    /// True for `ADMINISTRATOR` and the group bits.
+    pub is_parent: bool,
+}
+
+const fn info(
+    perm: Permissions,
+    key: &'static str,
+    label: &'static str,
+    description: &'static str,
+    parent: Option<Permissions>,
+    is_parent: bool,
+) -> PermissionInfo {
+    PermissionInfo { perm, key, label, description, parent, is_parent }
+}
+
+type P = Permissions;
+
+/// Every permission, in the order a settings screen should show them: `ADMINISTRATOR`, then
+/// each group followed by its children, then the base permissions.
+pub const PERMISSIONS: &[PermissionInfo] = &[
+    info(
+        P::ADMINISTRATOR,
+        "administrator",
+        "Administrator",
+        "Every permission, now and in future versions. Grant with care.",
+        None,
+        true,
+    ),
+    info(
+        P::SERVER_MANAGEMENT,
+        "server_management",
+        "Server management",
+        "Every server management permission below.",
+        None,
+        true,
+    ),
+    info(
+        P::EDIT_SERVER,
+        "edit_server",
+        "Edit server",
+        "Change the server name, message of the day, icon and minimum security level.",
+        Some(P::SERVER_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::MANAGE_ROLES,
+        "manage_roles",
+        "Manage roles",
+        "Create, edit, reorder and delete roles ranked below their highest role.",
+        Some(P::SERVER_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::ASSIGN_ROLES,
+        "assign_roles",
+        "Assign roles",
+        "Give and take roles ranked below their highest role.",
+        Some(P::SERVER_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::MANAGE_EMOJI,
+        "manage_emoji",
+        "Manage emoji",
+        "Add, rename and delete the server's custom emoji.",
+        Some(P::SERVER_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::CHANNEL_MANAGEMENT,
+        "channel_management",
+        "Channel management",
+        "Every channel management permission below.",
+        None,
+        true,
+    ),
+    info(
+        P::CREATE_CHANNELS,
+        "create_channels",
+        "Create channels",
+        "Add text and voice channels.",
+        Some(P::CHANNEL_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::EDIT_CHANNELS,
+        "edit_channels",
+        "Edit channels",
+        "Rename channels and change voice settings.",
+        Some(P::CHANNEL_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::DELETE_CHANNELS,
+        "delete_channels",
+        "Delete channels",
+        "Delete channels and their message history.",
+        Some(P::CHANNEL_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::MANAGE_CATEGORIES,
+        "manage_categories",
+        "Manage categories",
+        "Create, rename and delete categories.",
+        Some(P::CHANNEL_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::ARRANGE_CHANNELS,
+        "arrange_channels",
+        "Arrange channels",
+        "Reorder channels and categories, and move channels between categories.",
+        Some(P::CHANNEL_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::TEXT_MANAGEMENT,
+        "text_management",
+        "Text management",
+        "Every text management permission below.",
+        None,
+        true,
+    ),
+    info(
+        P::DELETE_MESSAGES,
+        "delete_messages",
+        "Delete messages",
+        "Delete other people's messages. Everyone can delete their own.",
+        Some(P::TEXT_MANAGEMENT),
+        false,
+    ),
+    info(P::SET_TOPICS, "set_topics", "Set topics", "Change channel topics.", Some(P::TEXT_MANAGEMENT), false),
+    info(
+        P::MENTION_EVERYONE,
+        "mention_everyone",
+        "Mention @everyone and @here",
+        "Ping everyone on the server with @everyone, or everyone online with @here.",
+        Some(P::TEXT_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::BYPASS_SLOW_MODE,
+        "bypass_slow_mode",
+        "Bypass slow mode",
+        "Send messages without waiting out a channel's slow mode.",
+        Some(P::TEXT_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::VOICE_MANAGEMENT,
+        "voice_management",
+        "Voice management",
+        "Every voice management permission below.",
+        None,
+        true,
+    ),
+    info(
+        P::MUTE_MEMBERS,
+        "mute_members",
+        "Mute members",
+        "Server-mute people ranked below them.",
+        Some(P::VOICE_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::DEAFEN_MEMBERS,
+        "deafen_members",
+        "Deafen members",
+        "Server-deafen people ranked below them.",
+        Some(P::VOICE_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::DISCONNECT_MEMBERS,
+        "disconnect_members",
+        "Disconnect members",
+        "Take people ranked below them out of voice. They can join again.",
+        Some(P::VOICE_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::MEMBER_MANAGEMENT,
+        "member_management",
+        "Member management",
+        "Every member management permission below.",
+        None,
+        true,
+    ),
+    info(
+        P::KICK_MEMBERS,
+        "kick_members",
+        "Kick members",
+        "Disconnect people ranked below them. They can come back.",
+        Some(P::MEMBER_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::BAN_MEMBERS,
+        "ban_members",
+        "Ban members",
+        "Disconnect people ranked below them and refuse their identity.",
+        Some(P::MEMBER_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::PRUNE_MEMBERS,
+        "prune_members",
+        "Prune members",
+        "Remove people ranked below them who haven't been seen for a while, with their roles.",
+        Some(P::MEMBER_MANAGEMENT),
+        false,
+    ),
+    info(P::SEND_MESSAGES, "send_messages", "Send messages", "Post in text channels.", None, false),
+    info(P::CONNECT_VOICE, "connect_voice", "Connect to voice", "Join voice channels.", None, false),
+    info(P::SPEAK, "speak", "Speak", "Be heard in voice channels.", None, false),
+];
+
+/// The group bits, in display order.
+pub const GROUPS: &[PermissionInfo] = &[
+    PERMISSIONS[1],  // SERVER_MANAGEMENT
+    PERMISSIONS[6],  // CHANNEL_MANAGEMENT
+    PERMISSIONS[12], // TEXT_MANAGEMENT
+    PERMISSIONS[17], // VOICE_MANAGEMENT
+    PERMISSIONS[21], // MEMBER_MANAGEMENT
+];
+
+/// Looks up the metadata for a single permission bit.
+pub fn permission_info(perm: Permissions) -> Option<&'static PermissionInfo> {
+    PERMISSIONS.iter().find(|p| p.perm == perm)
+}
+
+/// An RGB colour, `0xRRGGBB`.
+pub type RoleColor = u32;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Role {
+    pub id: RoleId,
+    pub name: String,
+    /// Name colour for members whose highest coloured role this is. `None` leaves it default.
+    pub color: Option<RoleColor>,
+    /// Raw bits as granted. Expand with [`Permissions::expand`] before checking.
+    pub permissions: Permissions,
+    /// Rank: higher outranks lower. `@everyone` is 0; others are 1.. and unique.
+    pub position: i32,
+    /// List members with this role in their own section of the member list.
+    pub hoist: bool,
+    /// Anyone may ping it with `@Name`. Without this only `MENTION_EVERYONE` can. Never set on
+    /// `@everyone`, which `@everyone` itself covers.
+    pub mentionable: bool,
+}
+
+impl Role {
+    pub fn is_everyone(&self) -> bool {
+        self.id == EVERYONE_ROLE
+    }
+}
+
+/// The effective, expanded permissions of someone holding `member_roles` (plus `@everyone`).
+/// Role ids not in `roles` are ignored.
+pub fn effective_permissions(roles: &[Role], member_roles: &[RoleId]) -> Permissions {
+    roles
+        .iter()
+        .filter(|r| r.is_everyone() || member_roles.contains(&r.id))
+        .fold(Permissions::NONE, |acc, r| acc | r.permissions)
+        .expand()
+}
+
+/// Rank comparisons between members and roles. Build with [`Hierarchy::of`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hierarchy {
+    /// Position of the member's highest role (0 if they only have `@everyone`).
+    pub top: i32,
+    /// Their effective permissions.
+    pub perms: Permissions,
+}
+
+impl Hierarchy {
+    pub fn of(roles: &[Role], member_roles: &[RoleId]) -> Self {
+        let top = roles.iter().filter(|r| member_roles.contains(&r.id)).map(|r| r.position).max().unwrap_or(0);
+        Self { top, perms: effective_permissions(roles, member_roles) }
+    }
+
+    /// May they edit, delete, move, give or take `role`? Only if it's ranked strictly below
+    /// their top role, with no exception for administrators: nobody manages a role level with or
+    /// above their own, so the top role of a server can't be changed in the app at all (privilege
+    /// keys still grant it). `@everyone` (position 0) is below anyone holding any role; it's
+    /// never deleted, renamed, moved or assigned — callers enforce that.
+    pub fn outranks_role(&self, role: &Role) -> bool {
+        role.position < self.top
+    }
+
+    /// May they moderate (mute, deafen, kick, ban, change roles of) `other`? Only with a strictly
+    /// higher top role, administrators included.
+    pub fn outranks_member(&self, other: &Hierarchy) -> bool {
+        self.top > other.top
+    }
+
+    /// May they hand out `perms` on a role? Only permissions they hold themselves.
+    pub fn may_grant(&self, perms: Permissions) -> bool {
+        self.perms.contains(Permissions(perms.expand().0 & Permissions::ALL.0))
+    }
+}
+
+/// The role that decides someone's name colour: their highest-ranked role with a colour.
+pub fn display_color(roles: &[Role], member_roles: &[RoleId]) -> Option<RoleColor> {
+    roles
+        .iter()
+        .filter(|r| !r.is_everyone() && member_roles.contains(&r.id))
+        .filter(|r| r.color.is_some())
+        .max_by_key(|r| r.position)
+        .and_then(|r| r.color)
+}
+
+/// The hoisted role someone is listed under in the member list: their highest hoisted role.
+pub fn hoisted_role<'a>(roles: &'a [Role], member_roles: &[RoleId]) -> Option<&'a Role> {
+    roles.iter().filter(|r| !r.is_everyone() && r.hoist && member_roles.contains(&r.id)).max_by_key(|r| r.position)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn role(id: RoleId, position: i32, permissions: Permissions) -> Role {
+        Role { id, name: format!("r{id}"), color: None, permissions, position, hoist: false, mentionable: false }
+    }
+
+    #[test]
+    fn table_is_consistent() {
+        // Unique bits and keys.
+        for (i, a) in PERMISSIONS.iter().enumerate() {
+            assert_eq!(a.perm.0.count_ones(), 1, "{}", a.key);
+            for b in &PERMISSIONS[i + 1..] {
+                assert_ne!(a.perm, b.perm, "{} / {}", a.key, b.key);
+                assert_ne!(a.key, b.key);
+            }
+        }
+        // GROUPS indexes point at the group bits, and every parent is a group.
+        let groups = [
+            P::SERVER_MANAGEMENT,
+            P::CHANNEL_MANAGEMENT,
+            P::TEXT_MANAGEMENT,
+            P::VOICE_MANAGEMENT,
+            P::MEMBER_MANAGEMENT,
+        ];
+        assert_eq!(GROUPS.iter().map(|g| g.perm).collect::<Vec<_>>(), groups);
+        assert!(GROUPS.iter().all(|g| g.is_parent && g.parent.is_none()));
+        for p in PERMISSIONS {
+            if let Some(parent) = p.parent {
+                assert!(groups.contains(&parent), "{}", p.key);
+            }
+        }
+    }
+
+    #[test]
+    fn parents_expand() {
+        let all = P::ADMINISTRATOR.expand();
+        assert!(all.has(P::ALL));
+        let text = P::TEXT_MANAGEMENT.expand();
+        assert!(text.has(P::DELETE_MESSAGES) && text.has(P::SET_TOPICS) && text.has(P::MENTION_EVERYONE));
+        assert!(!P::DEFAULT_EVERYONE.expand().has(P::MENTION_EVERYONE));
+        assert!(!text.has(P::KICK_MEMBERS));
+        assert!(!text.has(P::ADMINISTRATOR));
+        assert_eq!(text.expand(), text);
+        assert!(!P::DELETE_MESSAGES.expand().has(P::TEXT_MANAGEMENT));
+    }
+
+    #[test]
+    fn effective_includes_everyone() {
+        let roles = [role(EVERYONE_ROLE, 0, P::DEFAULT_EVERYONE), role(1, 1, P::VOICE_MANAGEMENT)];
+        let plain = effective_permissions(&roles, &[]);
+        assert!(plain.has(P::SEND_MESSAGES) && !plain.has(P::MUTE_MEMBERS));
+        let modr = effective_permissions(&roles, &[1, 99]);
+        assert!(modr.has(P::MUTE_MEMBERS) && modr.has(P::DEAFEN_MEMBERS) && modr.has(P::SPEAK));
+    }
+
+    #[test]
+    fn hierarchy() {
+        let roles = [
+            role(EVERYONE_ROLE, 0, P::DEFAULT_EVERYONE),
+            role(1, 1, P::NONE),
+            role(2, 2, P::MANAGE_ROLES | P::KICK_MEMBERS),
+            role(3, 3, P::ADMINISTRATOR),
+        ];
+        let admin = Hierarchy::of(&roles, &[3]);
+        let modr = Hierarchy::of(&roles, &[2]);
+        let member = Hierarchy::of(&roles, &[1]);
+        let other_admin = Hierarchy::of(&roles, &[3]);
+
+        assert!(modr.outranks_role(&roles[1]) && !modr.outranks_role(&roles[2]));
+        // Nobody manages their own rank, administrators included.
+        assert!(!admin.outranks_role(&roles[3]) && admin.outranks_role(&roles[2]));
+        assert!(admin.outranks_role(&roles[0]) && !Hierarchy::of(&roles, &[]).outranks_role(&roles[0]));
+        assert!(modr.outranks_member(&member) && !member.outranks_member(&modr));
+        assert!(!admin.outranks_member(&other_admin));
+        // A lower-ranked administrator doesn't outrank a higher non-administrator.
+        let low_admin =
+            Hierarchy::of(&[role(EVERYONE_ROLE, 0, P::NONE), role(1, 1, P::ADMINISTRATOR), role(2, 2, P::NONE)], &[1]);
+        let high =
+            Hierarchy::of(&[role(EVERYONE_ROLE, 0, P::NONE), role(1, 1, P::ADMINISTRATOR), role(2, 2, P::NONE)], &[2]);
+        assert!(!low_admin.outranks_member(&high));
+        assert!(modr.may_grant(P::KICK_MEMBERS) && !modr.may_grant(P::BAN_MEMBERS));
+        assert!(!modr.may_grant(P::MEMBER_MANAGEMENT));
+        assert!(admin.may_grant(P::ADMINISTRATOR));
+    }
+
+    #[test]
+    fn colours_and_hoist_pick_the_top_role() {
+        let mut roles =
+            vec![role(EVERYONE_ROLE, 0, P::NONE), role(1, 1, P::NONE), role(2, 2, P::NONE), role(3, 3, P::NONE)];
+        roles[1].color = Some(0x112233);
+        roles[2].color = Some(0x445566);
+        roles[1].hoist = true;
+        assert_eq!(display_color(&roles, &[1, 2, 3]), Some(0x445566));
+        assert_eq!(display_color(&roles, &[]), None);
+        assert_eq!(hoisted_role(&roles, &[1, 2]).map(|r| r.id), Some(1));
+    }
+}

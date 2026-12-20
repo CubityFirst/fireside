@@ -11,8 +11,10 @@ pub mod emoji_picker;
 pub mod gif_picker;
 mod leave_dialog;
 mod markdown;
+mod members;
 mod profile_card;
 mod profile_edit;
+mod roles;
 mod screen_share;
 mod server;
 mod server_settings;
@@ -20,6 +22,8 @@ mod settings;
 mod settings_privacy;
 mod slow_mode;
 mod widgets;
+
+pub use widgets::date;
 
 use fireside_core::UpdateEvent;
 use fireside_core::update::CURRENT_VERSION;
@@ -78,7 +82,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(picker) = screen_share::picker(s, cx.window_size(), &p) {
         root = root.child(picker);
     }
-    root
+    root.on_window_focus(|s: &mut State, focused, _: &mut Tx| s.window_focus(focused))
 }
 
 fn status_color(status: &Status, p: &Palette) -> Color {
@@ -106,6 +110,17 @@ fn titlebar(s: &State, leading: f32, trailing: f32, p: &Palette) -> El {
         .window_drag()
         .child(el().size(10.0, 10.0).radius(5.0).fill(p.accent))
         .child(el().px(6.0).child(text("Fireside").font(theme::LABEL).color(p.muted).single_line()));
+    if let Some(label) = &s.label {
+        bar = bar.child(
+            el().h(20.0)
+                .px(8.0)
+                .center()
+                .radius(5.0)
+                .fill(p.hover)
+                .shrink()
+                .child(text(label.clone()).font(theme::LABEL).color(p.accent).single_line()),
+        );
+    }
     let crumbs = breadcrumbs(s);
     let last = crumbs.len().saturating_sub(1);
     for (i, (label, go)) in crumbs.into_iter().enumerate() {
@@ -188,8 +203,8 @@ impl Crumb {
             }
             Crumb::UserSettings => s.open_user_settings(UserTab::Profile),
             Crumb::ServerSettings => {
-                let admin = s.current().is_some_and(|sv| sv.is_admin());
-                s.open_server_settings(if admin { ServerTab::Overview } else { ServerTab::Local });
+                let tab = s.current().map_or(ServerTab::Local, |sv| sv.default_settings_tab());
+                s.open_server_settings(tab);
             }
             Crumb::Dms => s.open_dms(),
         }
@@ -234,6 +249,8 @@ fn breadcrumbs(s: &State) -> Vec<(String, Option<Crumb>)> {
                 ServerTab::Overview => "Overview",
                 ServerTab::Channels => "Channels",
                 ServerTab::Emoji => "Emoji",
+                ServerTab::Roles => "Roles",
+                ServerTab::Members => "Members",
                 ServerTab::Local => "This device",
             }));
             crumbs
@@ -292,11 +309,17 @@ fn rail(s: &State, p: &Palette) -> El {
     for (i, server) in s.servers.iter().enumerate() {
         let selected = s.selected == Some(i) && matches!(s.page, Page::Server | Page::ServerSettings(_));
         let radius = if selected { 16.0 } else { 24.0 };
+        let pings = server.ping_total();
+        let help = match pings {
+            0 => server.bookmark.name.clone(),
+            1 => format!("{} · 1 unread mention", server.bookmark.name),
+            n => format!("{} · {n} unread mentions", server.bookmark.name),
+        };
         let mut tile = el()
             .key(format!("rail/server-{}", server.bookmark.id))
             .role("button")
-            .label(server.bookmark.name.clone())
-            .help(server.bookmark.name.clone())
+            .label(help.clone())
+            .help(help)
             .size(48.0, 48.0)
             .radius(radius)
             .center();
@@ -313,12 +336,22 @@ fn rail(s: &State, p: &Palette) -> El {
         };
         // Selection pill on the left edge, like Discord.
         let pill = el().w(4.0).h(if selected { 36.0 } else { 0.0 }).radius(2.0).fill(p.text);
-        let dot = el()
-            .size(14.0, 14.0)
-            .radius(7.0)
-            .fill(p.chrome)
-            .center()
-            .child(el().size(10.0, 10.0).radius(5.0).fill(status_color(&server.status, p)));
+        // Unread mentions take the status dot's corner, like Discord's red count.
+        let corner = if pings > 0 {
+            el().h(22.0)
+                .padding(3.0)
+                .radius(11.0)
+                .fill(p.chrome)
+                .child(widgets::ping_badge(pings, p))
+                .absolute(if pings > 9 { 26.0 } else { 31.0 }, 31.0)
+        } else {
+            el().size(14.0, 14.0)
+                .radius(7.0)
+                .fill(p.chrome)
+                .center()
+                .child(el().size(10.0, 10.0).radius(5.0).fill(status_color(&server.status, p)))
+                .absolute(36.0, 36.0)
+        };
         rail = rail.child(
             row().w(72.0).h(48.0).center_y().child(pill).child(
                 el().size(48.0, 48.0)
@@ -330,7 +363,7 @@ fn rail(s: &State, p: &Palette) -> El {
                         })
                         .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| s.server_menu(i, at, tx)),
                     )
-                    .child(dot.absolute(36.0, 36.0)),
+                    .child(corner),
             ),
         );
     }

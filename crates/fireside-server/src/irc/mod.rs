@@ -11,8 +11,9 @@
 //! - everyone connected is in every channel, as Fireside has no per-channel membership; PART only
 //!   hides a channel for that IRC connection
 //! - nicknames are made IRC-safe and unique ([`names`]); the real one is the "real name"
-//! - the admin group shows as `@`; admins can KICK (from the whole server, as in Fireside), ban
-//!   with `MODE +b` and set topics
+//! - people with the Administrator permission show as `@`; KICK (from the whole server, as in
+//!   Fireside), banning with `MODE +b` and setting topics need the matching permissions
+//! - `nick:` and `@nick` ping people, and `@Role` pings roles, as from the app
 //! - markdown becomes IRC formatting and back ([`text`])
 //! - `draft/chathistory` serves channel history (every message has a stable `msgid`: its id); a
 //!   nickname's history is empty, as direct messages are end-to-end encrypted and only kept until

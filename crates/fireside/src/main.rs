@@ -5,12 +5,17 @@
 //! cargo run -p fireside -- --snap snaps/demo.png --scene demo  # render headless (debug builds)
 //! FIRESIDE_HOME=./alt cargo run -p fireside                    # second identity on one machine
 //! ```
+//!
+//! `FIRESIDE_LABEL` names the window (e.g. the branch a dev build came from) and
+//! `FIRESIDE_INVITE` joins a server, or redeems the invite's privilege key, at startup.
+//! `tools/fireside-launcher` sets both.
 
 #![forbid(unsafe_code)]
 // No console window behind the app in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod channel_admin;
+mod compose;
 mod dms;
 mod icons;
 mod keybinds;
@@ -27,10 +32,10 @@ use std::collections::HashMap;
 use fireside_core::store::{self, Bookmark, Settings};
 use fireside_core::{IdentitySummary, ImproveEvent, ServerEvent};
 use fireside_proto::{
-    Category, Channel, ChannelKind, ProfileLink, ServerInfo, ServerMsg, TextMessage, UserInfo, UserProfile, VoiceCodec,
-    VoiceSettings, VoiceState,
+    Category, Channel, ChannelKind, EVERYONE_NAME, EVERYONE_ROLE, Permissions, ProfileLink, Role, RoleId, ServerInfo,
+    ServerMsg, TextMessage, UserInfo, UserProfile, VoiceCodec, VoiceSettings, VoiceState,
 };
-use rune::{App, AppSpec, ImageCache, Titlebar};
+use rune::{App, AppSpec, ImageCache, Titlebar, WindowHandle};
 
 use crate::state::{Page, ServerTab, State, Status, UserTab};
 
@@ -91,6 +96,21 @@ const SCENES: &[Scene] = &[
     ("dms", dms),
     ("dms-queued", dms_queued),
     ("dms-empty", dms_empty),
+    ("roles", roles),
+    ("roles-edit", roles_edit),
+    ("roles-mod", roles_mod),
+    ("role-delete", role_delete),
+    ("members", members),
+    ("readonly", readonly),
+    ("members-tab", members_tab),
+    ("members-mod", members_mod),
+    ("members-bulk", members_bulk),
+    ("members-prune", members_prune),
+    ("message-delete", message_delete),
+    ("message-hover", message_hover),
+    ("mentions", mentions),
+    ("mention-suggest", mention_suggest),
+    ("mention-who", mention_who),
 ];
 
 fn main() {
@@ -113,19 +133,27 @@ fn main() {
     });
 
     rune::text::add_static_font(TWEMOJI);
+    let label = std::env::var("FIRESIDE_LABEL").ok().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty());
+    let startup_invite = std::env::var("FIRESIDE_INVITE").ok().filter(|l| !l.trim().is_empty());
+    let title = match &label {
+        Some(label) => format!("Fireside \u{b7} {label}"),
+        None => "Fireside".to_owned(),
+    };
+
     let app = App::new(AppSpec {
         scenes: SCENES,
         min_size: Some((940.0, 560.0)),
         setup: Some(|s: &mut State, waker| s.image_cache = Some(ImageCache::new(waker))),
         on_key: Some(|s: &mut State, event, tx| s.key(event, tx)),
         poll: Some(|s: &mut State, _, _| s.gif_poll()),
-        ..AppSpec::new("Fireside", (1240.0, 780.0), || unreachable!("state comes from App::init"), ui::view)
+        ..AppSpec::new(title, (1240.0, 780.0), || unreachable!("state comes from App::init"), ui::view)
     })
     .emoji_family("Twemoji")
     .titlebar(Titlebar::new(ui::TITLEBAR_HEIGHT));
     // Core events land on the UI thread through the app handle.
     let handle = app.handle();
     let shortcuts = app.handle();
+    let window_state = app.handle();
     let auto_update = settings.auto_update_check && fireside_core::update::auto_check_enabled();
     let config = fireside_core::CoreConfig {
         identity,
@@ -148,11 +176,19 @@ fn main() {
         // Global shortcuts register once the app is running.
         shortcuts.update(|s: &mut State, _| s.sync_keybinds());
         state.app = Some(shortcuts);
+        state.label = label;
+        if let Some(link) = startup_invite {
+            state.add_startup_invite(&link);
+        }
         state.connect_all();
         if auto_update {
             state.check_for_update();
         }
         state
+    })
+    .on_window(move |window: &WindowHandle| {
+        let window = window.clone();
+        window_state.update(move |s: &mut State, _| s.window = Some(window));
     })
     .run();
 }
@@ -227,12 +263,14 @@ fn demo(s: &mut State) {
     channels[2].topic = "Anything goes. Be kind.".into();
     let category = |id, name: &str, position| Category { id, name: name.into(), position };
     let categories = vec![category(10, "Info", 0), category(11, "Chat", 1), category(12, "Voice", 2)];
-    let user = |session, nick: &str, voice_channel, admin: bool, voice: VoiceState| UserInfo {
+    let user = |session, nick: &str, voice_channel, roles: &[RoleId], voice: VoiceState| UserInfo {
         session,
         uid: format!("{nick}-uid-0000000000000000000"),
         nickname: nick.into(),
         avatar: None,
-        groups: if admin { vec!["admin".into()] } else { vec![] },
+        roles: roles.to_vec(),
+        // Spread over the last year or so, so join dates differ.
+        first_seen: 1_735_689_600 + i64::from(session) * 41 * 86_400,
         voice_channel,
         voice,
         security_level: 8 + session as u8 * 3,
@@ -241,12 +279,13 @@ fn demo(s: &mut State) {
     };
     let quiet = VoiceState::default();
     let mut users = vec![
-        user(1, "ember", Some(3), true, quiet),
-        user(2, "Juniper", Some(3), false, quiet),
-        user(3, "kestrel", Some(3), false, VoiceState { self_mute: true, ..quiet }),
-        user(4, "Moss", Some(4), false, VoiceState { self_mute: true, self_deaf: true, ..quiet }),
-        user(6, "Bramble", Some(4), false, VoiceState { server_mute: true, ..quiet }),
-        user(5, "Wren", None, false, quiet),
+        user(1, "ember", Some(3), &[ADMIN, MEMBER], quiet),
+        user(2, "Juniper", Some(3), &[MODERATOR, MEMBER], quiet),
+        user(3, "kestrel", Some(3), &[MEMBER], VoiceState { self_mute: true, ..quiet }),
+        user(4, "Moss", Some(4), &[], VoiceState { self_mute: true, self_deaf: true, ..quiet }),
+        user(6, "Bramble", Some(4), &[MEMBER], VoiceState { server_mute: true, ..quiet }),
+        user(5, "Wren", None, &[MODERATOR], quiet),
+        user(7, "Fennel", None, &[MEMBER], quiet),
     ];
     users[1].profile = UserProfile {
         bio: "Night shift nurse, day shift gardener. Usually in Lounge after 10.\nAsk me about tomatoes.".into(),
@@ -264,6 +303,9 @@ fn demo(s: &mut State) {
         author_nickname: nick.into(),
         body: body.into(),
         sent_at: 0,
+        pings: Vec::new(),
+        mass: None,
+        role_pings: Vec::new(),
     };
     let event = ServerEvent::Connected {
         session: 1,
@@ -275,7 +317,7 @@ fn demo(s: &mut State) {
             emoji: Vec::new(),
             direct_messages: true,
         },
-        groups: vec!["admin".into()],
+        roles: demo_roles(),
         channels,
         users,
         categories,
@@ -309,6 +351,284 @@ fn ember_profile() -> UserProfile {
         banner: Some([0xE0, 0x7A, 0x3B]),
         links: vec![ProfileLink { label: "Fireside".into(), url: "https://github.com/CubityFirst/fireside".into() }],
     }
+}
+
+const ADMIN: RoleId = 1;
+const MODERATOR: RoleId = 2;
+const MEMBER: RoleId = 3;
+
+/// Admin (gold, listed separately), Moderator (blue, listed separately), Member (green) and
+/// @everyone.
+fn demo_roles() -> Vec<Role> {
+    let role = |id, name: &str, color, permissions, position, hoist| Role {
+        id,
+        name: name.into(),
+        color,
+        permissions,
+        position,
+        hoist,
+        // Members can ping Moderators for help.
+        mentionable: id == MODERATOR,
+    };
+    vec![
+        role(EVERYONE_ROLE, EVERYONE_NAME, None, Permissions::DEFAULT_EVERYONE, 0, false),
+        role(ADMIN, "Admin", Some(0xE8B04B), Permissions::ADMINISTRATOR, 3, true),
+        role(
+            MODERATOR,
+            "Moderator",
+            Some(0x4FA3E8),
+            Permissions::TEXT_MANAGEMENT | Permissions::VOICE_MANAGEMENT | Permissions::KICK_MEMBERS,
+            2,
+            true,
+        ),
+        role(MEMBER, "Member", Some(0x4CC38A), Permissions::NONE, 1, false),
+    ]
+}
+
+/// Swaps the roles and your own roles on the demo server, as the server would announce them.
+fn set_roles(s: &mut State, roles: Vec<Role>, mine: &[RoleId]) {
+    let server = &mut s.servers[0];
+    if let Some(me) = server.users.iter_mut().find(|u| u.session == 1) {
+        me.roles = mine.to_vec();
+    }
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::RolesUpdated(roles)),
+    });
+}
+
+/// Roles tab on Moderator: Text and Voice management on, so their children show as granted.
+fn roles(s: &mut State) {
+    demo(s);
+    s.open_server_settings(ServerTab::Roles);
+    s.select_role(MODERATOR);
+}
+
+/// Unsaved edits to Moderator: a new colour and Ban members, so the save bar shows.
+fn roles_edit(s: &mut State) {
+    roles(s);
+    s.toggle_role_permission(Permissions::BAN_MEMBERS);
+    s.set_role_color(Some(0x7C8CF0));
+}
+
+/// A moderator who may manage roles: Admin is locked, and permissions they lack can't be given.
+fn roles_mod(s: &mut State) {
+    demo(s);
+    let mut roles = demo_roles();
+    roles[2].permissions = roles[2].permissions | Permissions::MANAGE_ROLES | Permissions::ASSIGN_ROLES;
+    set_roles(s, roles, &[MODERATOR]);
+    s.open_server_settings(ServerTab::Roles);
+    s.select_role(MEMBER);
+}
+
+fn role_delete(s: &mut State) {
+    roles(s);
+    s.confirm_delete_role(MODERATOR);
+}
+
+/// The member list split into hoisted role sections, names in role colours.
+fn members(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+}
+
+/// A plain member on a server where @everyone may not post or join voice: no management
+/// controls, and the composer explains why it's off.
+fn readonly(s: &mut State) {
+    demo(s);
+    let mut roles = demo_roles();
+    roles[0].permissions = Permissions::SPEAK;
+    set_roles(s, roles, &[MEMBER]);
+    s.select_text_channel(1);
+}
+
+/// Server settings → Members as an admin: online people first, then the offline ones by rank.
+fn members_tab(s: &mut State) {
+    demo(s);
+    s.open_server_settings(ServerTab::Members);
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::Members(demo_members())),
+    });
+}
+
+/// Thirty members, six of them online (the demo's users), with mixed roles, join methods and
+/// security levels: enough for the Members table to page.
+fn demo_members() -> Vec<fireside_proto::Member> {
+    use fireside_proto::JoinMethod;
+    let now = state::unix_now();
+    let day = 86_400;
+    let key = |key: &str, group: &str| JoinMethod::PrivilegeKey { key: key.into(), group: group.into() };
+    let member =
+        |nick: &str, roles: &[RoleId], ago: i64, joined: i64, level: u8, how: JoinMethod| fireside_proto::Member {
+            uid: format!("{nick}-uid-0000000000000000000"),
+            nickname: nick.into(),
+            avatar: None,
+            roles: roles.to_vec(),
+            first_seen: joined,
+            last_seen: now - ago,
+            banned: false,
+            security_level: level,
+            joined_via: how,
+        };
+    let invite = || JoinMethod::Invite;
+    let unknown = || JoinMethod::Unknown;
+    vec![
+        member("ember", &[ADMIN, MEMBER], 0, 1_735_689_600 + 41 * day, 24, key("f3a9c1d0", "admin")),
+        member("Juniper", &[MODERATOR, MEMBER], 0, 1_735_689_600 + 82 * day, 16, key("7be2045a", "moderator")),
+        member("kestrel", &[MEMBER], 0, 1_735_689_600 + 123 * day, 12, invite()),
+        member("Moss", &[], 0, 1_735_689_600 + 164 * day, 8, invite()),
+        member("Bramble", &[MEMBER], 0, 1_735_689_600 + 246 * day, 10, invite()),
+        member("Wren", &[MODERATOR], 0, 1_735_689_600 + 205 * day, 14, key("c09d7e31", "moderator")),
+        member("Hazel", &[ADMIN], 26 * 3600, 1_704_067_200, 20, unknown()),
+        member("Thistle", &[MODERATOR, MEMBER], 3 * 3600, 1_717_200_000, 9, unknown()),
+        member("Rook", &[MEMBER], 2 * day, now - 40 * day, 8, invite()),
+        member("Sorrel", &[], 19 * day, now - 21 * day, 8, invite()),
+        member("Fennel", &[MEMBER], 5 * day, now - 9 * day, 11, invite()),
+        member("Alder", &[MEMBER], 12 * 3600, now - 300 * day, 15, invite()),
+        member("Briar", &[], 45 * day, now - 120 * day, 8, invite()),
+        member("Cedar", &[MEMBER], 3 * day, now - 200 * day, 13, key("5a11e0bb", "member")),
+        member("Dunlin", &[], 95 * day, now - 400 * day, 8, unknown()),
+        member("Elderberry Wintersong of the Northern Reaches", &[MEMBER], 7 * day, now - 60 * day, 9, invite()),
+        member("Finch", &[MEMBER], 20 * 60, now - 30 * day, 10, invite()),
+        member("Gorse", &[], 200 * day, now - 500 * day, 8, unknown()),
+        member("Heron", &[MODERATOR], 4 * 3600, now - 250 * day, 18, key("9e8d7c6b", "moderator")),
+        member("Ivy", &[MEMBER], 33 * day, now - 90 * day, 8, invite()),
+        member("Jay", &[], 380 * day, now - 700 * day, 8, unknown()),
+        member("Kite", &[MEMBER], 6 * day, now - 15 * day, 12, invite()),
+        member("Larch", &[], 14 * day, now - 16 * day, 8, invite()),
+        member("Merlin", &[MEMBER], 2 * 3600, now - 330 * day, 21, invite()),
+        member("Nettle", &[], 150 * day, now - 160 * day, 8, invite()),
+        member("Osprey", &[MEMBER], 9 * day, now - 45 * day, 10, key("3f2e1d0c", "member")),
+        member("Plover", &[], 60 * day, now - 61 * day, 8, invite()),
+        member("Quail", &[MEMBER], day + 3600, now - 75 * day, 9, invite()),
+        member("Rowan", &[], 240 * day, now - 260 * day, 8, unknown()),
+        member("Sedge", &[MEMBER], 11 * day, now - 100 * day, 11, invite()),
+    ]
+}
+
+/// The Members tab for a moderator who may assign roles: admins and fellow moderators are
+/// read-only, and only Member can be given. Sorted by last seen, on page two.
+fn members_mod(s: &mut State) {
+    members_tab(s);
+    let mut roles = demo_roles();
+    roles[2].permissions |= Permissions::ASSIGN_ROLES;
+    set_roles(s, roles, &[MODERATOR]);
+    let mut me = demo_members().remove(0);
+    me.roles = vec![MODERATOR];
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::MemberUpdated(me)),
+    });
+    s.sort_members_by(state::MemberColumn::LastSeen);
+    s.set_member_page(1);
+}
+
+/// A few members ticked, so the bulk bar shows, and a prune notice.
+fn members_bulk(s: &mut State) {
+    members_tab(s);
+    for nick in ["kestrel", "Moss", "Bramble", "Rook"] {
+        s.toggle_member_selected(&format!("{nick}-uid-0000000000000000000"));
+    }
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::PruneResult { count: 3, dry_run: false }),
+    });
+}
+
+/// The prune dialog with a count back for its options.
+fn members_prune(s: &mut State) {
+    members_tab(s);
+    s.open_prune();
+    s.set_prune_options(state::PruneOptions { days: 90, include_roles: false });
+    // Answers for the first (30 day) dry run and then the 90 day one, in order.
+    for count in [9, 5] {
+        s.apply(fireside_core::Event::Server {
+            server: 1,
+            event: ServerEvent::Message(fireside_proto::ServerMsg::PruneResult { count, dry_run: true }),
+        });
+    }
+}
+
+/// Deleting someone else's message asks first, with a preview.
+fn message_delete(s: &mut State) {
+    members(s);
+    s.request_delete_message(1, 1, false);
+}
+
+/// The pointer over your own message shows its delete action.
+fn message_hover(s: &mut State) {
+    members(s);
+    s.hovered_message = Some(4);
+}
+
+/// Someone pinged you: highlighted messages, mention chips, and unread badges on another
+/// channel and server.
+fn mentions(s: &mut State) {
+    members(s);
+    let message = |id, nick: &str, body: &str| TextMessage {
+        id,
+        channel: 1,
+        author_uid: format!("{nick}-uid-0000000000000000000"),
+        author_nickname: nick.into(),
+        body: body.into(),
+        sent_at: 0,
+        pings: Vec::new(),
+        mass: None,
+        role_pings: Vec::new(),
+    };
+    let uid = |nick: &str| format!("{nick}-uid-0000000000000000000");
+    let pinging = |mut m: TextMessage, who: &[&str]| {
+        m.pings = who.iter().map(|n| uid(n)).collect();
+        m
+    };
+    let server = &mut s.servers[0];
+    let list = server.messages.entry(1).or_default();
+    list.push(pinging(message(6, "Juniper", "ember: are you hosting tonight or should I?"), &["ember"]));
+    list.push(pinging(
+        message(7, "kestrel", "I can if @Juniper doesn't mind, but @ember has the better connection"),
+        &["Juniper", "ember"],
+    ));
+    list.push(pinging(message(8, "ember", "@kestrel go for it, I'll join late"), &["kestrel"]));
+    let mut here = message(9, "Juniper", "@here raid starts in 10, get in Lounge");
+    here.mass = Some(fireside_proto::MassMention::Here);
+    list.push(here);
+    // Without the permission it's plain text and pings nobody.
+    list.push(message(10, "Fennel", "@everyone look at this"));
+    // Role pings: a role you're in highlights, one you aren't in only gets the chip.
+    let mut mods = message(11, "Wren", "@Moderator can someone check the voice settings?");
+    mods.role_pings = vec![MODERATOR];
+    list.push(mods);
+    let mut members = message(12, "Juniper", "@Member vote on the new schedule before Friday");
+    members.role_pings = vec![MEMBER];
+    list.push(members);
+    server.here_live.insert(9);
+    server.pings.insert(2, 3);
+    s.servers[2].pings.insert(1, 1);
+}
+
+/// Two people online are called kestrel and the draft pings "kestrel": sending asks which.
+fn mention_who(s: &mut State) {
+    members(s);
+    let server = &mut s.servers[0];
+    let mut twin = server.users.iter().find(|u| u.nickname == "kestrel").cloned().unwrap();
+    twin.session = 40;
+    twin.uid = "Zt8kQe2NvR4mXw7bLc9fYa3pHs5".into();
+    twin.roles = Vec::new();
+    twin.voice_channel = None;
+    server.users.push(twin);
+    s.draft = rune::TextEdit::new("kestrel: can you host tonight?");
+    s.draft.set_caret(s.draft.text.len());
+    s.draft.focused = true;
+    s.send_draft();
+}
+
+/// Typing `@` in the message box.
+fn mention_suggest(s: &mut State) {
+    members(s);
+    s.draft = rune::TextEdit::new("thanks @");
+    s.draft.set_caret(s.draft.text.len());
+    s.draft.focused = true;
 }
 
 fn update_available(s: &mut State) {
@@ -352,6 +672,9 @@ fn rook_message(s: &mut State) -> String {
         author_nickname: "Rook".into(),
         body: "heading out for the night, save me a seat in Lounge tomorrow".into(),
         sent_at: 0,
+        pings: Vec::new(),
+        mass: None,
+        role_pings: Vec::new(),
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.insert(0, message);
@@ -369,7 +692,7 @@ fn profile_card_offline(s: &mut State) {
         uid: uid.clone(),
         nickname: "Rook".into(),
         avatar: None,
-        groups: Vec::new(),
+        roles: Vec::new(),
         security_level: 16,
         profile: UserProfile {
             bio: "Mostly here for Thursday raids.".into(),
@@ -551,6 +874,9 @@ fn chat_embeds(s: &mut State) {
         author_nickname: nick.into(),
         body,
         sent_at: 0,
+        pings: Vec::new(),
+        mass: None,
+        role_pings: Vec::new(),
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.push(message(6, "Juniper", format!("sunset from the campsite last night {photo}")));
@@ -612,6 +938,9 @@ fn chat_formatting(s: &mut State) {
         author_nickname: nick.into(),
         body: body.into(),
         sent_at: 0,
+        pings: Vec::new(),
+        mass: None,
+        role_pings: Vec::new(),
     };
     let history = vec![
         message(
@@ -651,6 +980,9 @@ fn message_stack(s: &mut State) {
         author_nickname: nick.into(),
         body: body.into(),
         sent_at,
+        pings: Vec::new(),
+        mass: None,
+        role_pings: Vec::new(),
     };
     let history = vec![
         message(1, "Juniper", 0, "anyone up for a round later?"),
@@ -680,7 +1012,7 @@ fn emoji_suggest(s: &mut State) {
 fn slow_mode(s: &mut State) {
     demo(s);
     let server = &mut s.servers[0];
-    server.users[0].groups.clear();
+    server.users[0].roles.clear();
     server.channels[2].slow_mode_secs = 30;
     let now = slow_mode::now_ms();
     s.slow_mode.sent((1, 1), "thanks!".into(), now - 17_500);
@@ -840,6 +1172,9 @@ fn custom_emoji_chat(s: &mut State) {
         author_nickname: nick.into(),
         body: body.into(),
         sent_at: 0,
+        pings: Vec::new(),
+        mass: None,
+        role_pings: Vec::new(),
     };
     let history = vec![
         message(1, "ember", "new emoji just dropped :ember_blob: :campfire: :gold_star: and the wide one :wide_logs:"),
@@ -1024,6 +1359,9 @@ fn gifs_sent(s: &mut State) {
         author_nickname: nick.into(),
         body: body.into(),
         sent_at: 0,
+        pings: Vec::new(),
+        mass: None,
+        role_pings: Vec::new(),
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.push(message(6, "Juniper", shown_url));

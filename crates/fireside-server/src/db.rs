@@ -6,17 +6,108 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fireside_proto::{
-    Category, CategoryId, Channel, ChannelId, ChannelKind, ImageHash, KnownUser, TextMessage, UserProfile, VoiceCodec,
-    VoiceSettings,
+    Category, CategoryId, Channel, ChannelId, ChannelKind, EVERYONE_ROLE, Hierarchy, ImageHash, JOIN_KEY_PREFIX,
+    JoinMethod, KnownUser, MassMention, Member, MessageId, Permissions, Role, RoleColor, RoleId, TextMessage,
+    UserProfile, VoiceCodec, VoiceSettings,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 /// How many recent messages `FetchHistory` returns.
 pub const HISTORY_LIMIT: i64 = 50;
-/// The group that privilege keys created on first run grant.
+/// The group that privilege keys created on first run grant. Redeeming it gives the
+/// highest-ranked role with `ADMINISTRATOR`.
 pub const ADMIN_GROUP: &str = fireside_proto::ADMIN_GROUP;
 
 type ChannelRow = (i64, String, String, i64, String, i64, String, Option<i64>, i64);
+type RoleRow = (i64, String, Option<i64>, i64, i64, i64, i64);
+/// id, author uid, author nickname, body, sent at, pings (space-separated UIDs), mass mention,
+/// role pings (space-separated ids).
+type MessageRow = (i64, String, String, String, i64, String, Option<String>, String);
+/// uid, nickname, avatar, first_seen, last_seen, banned, security_level, joined_via, join_key,
+/// join_group. Select it with [`MEMBER_COLUMNS`].
+type MemberRow = (String, String, Option<Vec<u8>>, i64, i64, bool, i64, Option<String>, Option<String>, Option<String>);
+
+/// The columns of a [`MemberRow`], to follow `SELECT`.
+macro_rules! member_columns {
+    () => {
+        "uid, nickname, avatar, first_seen, last_seen, ban_reason IS NOT NULL, security_level, joined_via, \
+         join_key, join_group"
+    };
+}
+
+fn member_from_row(row: MemberRow, roles: Vec<RoleId>) -> Member {
+    let (uid, nickname, avatar, first_seen, last_seen, banned, security_level, joined_via, join_key, join_group) = row;
+    let avatar = avatar.and_then(|a| ImageHash::try_from(a.as_slice()).ok());
+    let joined_via = match joined_via.as_deref() {
+        Some("invite") => JoinMethod::Invite,
+        Some("key") => {
+            JoinMethod::PrivilegeKey { key: join_key.unwrap_or_default(), group: join_group.unwrap_or_default() }
+        }
+        _ => JoinMethod::Unknown,
+    };
+    let security_level = security_level.clamp(0, u8::MAX as i64) as u8;
+    Member { uid, nickname, avatar, roles, first_seen, last_seen, banned, security_level, joined_via }
+}
+
+/// What [`Db::upsert_user`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connected {
+    /// The ban reason, if the identity is banned.
+    pub ban: Option<String>,
+    /// Their first ever connection (now, for a newcomer; never changed afterwards).
+    pub first_seen: i64,
+    /// True if this is their first connection, i.e. the row was just created.
+    pub is_new: bool,
+}
+
+/// Every role, lowest position first.
+const ROLES_QUERY: &str =
+    "SELECT id, name, color, permissions, position, hoist, mentionable FROM roles ORDER BY position, id";
+
+fn role_from_row((id, name, color, permissions, position, hoist, mentionable): RoleRow) -> Role {
+    Role {
+        id,
+        name,
+        color: color.map(|c| (c as u64 & 0xFF_FF_FF) as RoleColor),
+        permissions: Permissions(permissions as u64),
+        position: position as i32,
+        hoist: hoist != 0,
+        mentionable: mentionable != 0,
+    }
+}
+
+/// A change for [`Db::admin_count`] to imagine already made. The default is no change.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Without<'a> {
+    /// This role loses `ADMINISTRATOR` (or is deleted).
+    pub role: Option<RoleId>,
+    /// This (uid, role) grant is taken away.
+    pub grant: Option<(&'a str, RoleId)>,
+    /// This identity is banned.
+    pub member: Option<&'a str>,
+}
+
+/// What redeeming a privilege key did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Redeemed {
+    /// The group the key was minted for.
+    pub group: String,
+    /// The role it resolved to, if any. An unknown group grants nothing.
+    pub role: Option<Role>,
+}
+
+/// The role a privilege key group stands for: [`ADMIN_GROUP`] is the highest-ranked role with
+/// `ADMINISTRATOR`; otherwise a role with that name (case-insensitive, highest-ranked wins).
+/// `roles` must be sorted by position.
+fn resolve_group<'a>(roles: &'a [Role], group: &str) -> Option<&'a Role> {
+    let group = group.trim();
+    let others = || roles.iter().rev().filter(|r| !r.is_everyone());
+    group
+        .eq_ignore_ascii_case(ADMIN_GROUP)
+        .then(|| others().find(|r| r.permissions.contains(Permissions::ADMINISTRATOR)))
+        .flatten()
+        .or_else(|| others().find(|r| r.name.to_lowercase() == group.to_lowercase()))
+}
 
 fn kind_from_sql(kind: &str) -> ChannelKind {
     if kind == "voice" { ChannelKind::Voice } else { ChannelKind::Text }
@@ -56,6 +147,15 @@ fn channel_from_row((id, name, kind, position, codec, bitrate, topic, category, 
             0
         },
     }
+}
+
+/// Who a message pings, already checked against the sender's permissions.
+#[derive(Debug, Default)]
+pub struct Pings {
+    /// Identities named in the message.
+    pub people: Vec<String>,
+    pub mass: Option<MassMention>,
+    pub roles: Vec<RoleId>,
 }
 
 #[derive(Clone)]
@@ -400,7 +500,7 @@ impl Db {
             uid: uid.to_owned(),
             nickname,
             avatar: avatar.and_then(|a| ImageHash::try_from(a.as_slice()).ok()),
-            groups: self.groups(uid).await?,
+            roles: self.member_roles(uid).await?,
             security_level: security_level.clamp(0, 255) as u8,
             profile: UserProfile { bio, banner, links },
             last_seen,
@@ -419,56 +519,372 @@ impl Db {
         Ok(row.and_then(|(ban,)| ban))
     }
 
-    /// Records a connection and returns the ban reason, if the identity is banned.
-    pub async fn upsert_user(&self, uid: &str, public_key: &[u8], nickname: &str) -> anyhow::Result<Option<String>> {
+    /// Records a connection: nickname, last seen and security level. A newcomer's row starts
+    /// out as joined by invite; see [`Self::record_join_key`].
+    pub async fn upsert_user(
+        &self,
+        uid: &str,
+        public_key: &[u8],
+        nickname: &str,
+        security_level: u8,
+    ) -> anyhow::Result<Connected> {
         let t = now();
-        sqlx::query(
-            "INSERT INTO users (uid, public_key, nickname, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(uid) DO UPDATE SET nickname = excluded.nickname, last_seen = excluded.last_seen",
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT OR IGNORE INTO users (uid, public_key, nickname, first_seen, last_seen, security_level, joined_via)
+             VALUES (?, ?, ?, ?, ?, ?, 'invite')",
         )
         .bind(uid)
         .bind(public_key)
         .bind(nickname)
         .bind(t)
         .bind(t)
-        .execute(&self.pool)
-        .await?;
-        let (ban,): (Option<String>,) =
-            sqlx::query_as("SELECT ban_reason FROM users WHERE uid = ?").bind(uid).fetch_one(&self.pool).await?;
-        Ok(ban)
+        .bind(security_level as i64)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if inserted == 0 {
+            sqlx::query("UPDATE users SET nickname = ?, last_seen = ?, security_level = ? WHERE uid = ?")
+                .bind(nickname)
+                .bind(t)
+                .bind(security_level as i64)
+                .bind(uid)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let (ban, first_seen): (Option<String>, i64) =
+            sqlx::query_as("SELECT ban_reason, first_seen FROM users WHERE uid = ?")
+                .bind(uid)
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(Connected { ban, first_seen, is_new: inserted > 0 })
     }
 
-    pub async fn groups(&self, uid: &str) -> anyhow::Result<Vec<String>> {
-        let rows: Vec<(String,)> = sqlx::query_as("SELECT grp FROM user_groups WHERE uid = ? ORDER BY grp")
+    /// Records that `uid` first joined with privilege key `token` for `group`. Call only on
+    /// their first connection ([`Connected::is_new`]); only the key's first
+    /// [`JOIN_KEY_PREFIX`] characters are kept.
+    pub async fn record_join_key(&self, uid: &str, token: &str, group: &str) -> anyhow::Result<()> {
+        let key: String = token.trim().chars().take(JOIN_KEY_PREFIX).collect();
+        sqlx::query("UPDATE users SET joined_via = 'key', join_key = ?, join_group = ? WHERE uid = ?")
+            .bind(key)
+            .bind(group)
+            .bind(uid)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Who a prune of members unseen since `cutoff` (Unix seconds) would remove, for someone
+    /// ranked `me`: unbanned, not in `exclude` (the pruner and whoever is online), ranked
+    /// strictly below `me`, holding no roles unless `include_roles`, and never holding a role
+    /// with `ADMINISTRATOR`, so a prune can't leave the server without an administrator.
+    pub async fn prune_candidates(
+        &self,
+        cutoff: i64,
+        include_roles: bool,
+        me: &Hierarchy,
+        roles: &[Role],
+        exclude: &[String],
+    ) -> anyhow::Result<Vec<String>> {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT uid FROM users WHERE ban_reason IS NULL AND last_seen < ? ORDER BY uid")
+                .bind(cutoff)
+                .fetch_all(&self.pool)
+                .await?;
+        let mut out = Vec::new();
+        for (uid,) in rows {
+            if exclude.contains(&uid) {
+                continue;
+            }
+            let held = self.member_roles(&uid).await?;
+            let admin = roles.iter().any(|r| {
+                !r.is_everyone() && held.contains(&r.id) && r.permissions.contains(Permissions::ADMINISTRATOR)
+            });
+            if (held.is_empty() || include_roles) && !admin && me.outranks_member(&Hierarchy::of(roles, &held)) {
+                out.push(uid);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Deletes these members (their roles go with them; their messages stay), in one
+    /// transaction. Skips anyone banned or seen since `cutoff`, so someone who connected after
+    /// [`Self::prune_candidates`] stays. Keys they redeemed keep their `used_at` but lose
+    /// `used_by`, which references the deleted row. Returns who was removed.
+    pub async fn prune_members(&self, uids: &[String], cutoff: i64) -> anyhow::Result<Vec<String>> {
+        let mut tx = self.pool.begin().await?;
+        let mut removed = Vec::new();
+        for uid in uids {
+            let gone: Option<(String,)> =
+                sqlx::query_as("SELECT uid FROM users WHERE uid = ? AND ban_reason IS NULL AND last_seen < ?")
+                    .bind(uid)
+                    .bind(cutoff)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if gone.is_none() {
+                continue;
+            }
+            sqlx::query("UPDATE privilege_keys SET used_by = NULL WHERE used_by = ?")
+                .bind(uid)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM users WHERE uid = ?").bind(uid).execute(&mut *tx).await?;
+            removed.push(uid.clone());
+        }
+        tx.commit().await?;
+        Ok(removed)
+    }
+
+    /// Every role, `@everyone` included, lowest position first (so `@everyone` is first).
+    pub async fn roles(&self) -> anyhow::Result<Vec<Role>> {
+        let rows: Vec<RoleRow> = sqlx::query_as(ROLES_QUERY).fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(role_from_row).collect())
+    }
+
+    /// Adds a role at position 1, just above `@everyone`, shifting the others up.
+    pub async fn create_role(
+        &self,
+        name: &str,
+        color: Option<RoleColor>,
+        permissions: Permissions,
+        hoist: bool,
+        mentionable: bool,
+    ) -> anyhow::Result<RoleId> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE roles SET position = position + 1 WHERE id != ?")
+            .bind(EVERYONE_ROLE)
+            .execute(&mut *tx)
+            .await?;
+        let id = sqlx::query(
+            "INSERT INTO roles (name, color, permissions, position, hoist, mentionable) VALUES (?, ?, ?, 1, ?, ?)",
+        )
+        .bind(name)
+        .bind(color.map(i64::from))
+        .bind(permissions.0 as i64)
+        .bind(hoist)
+        .bind(mentionable)
+        .execute(&mut *tx)
+        .await?
+        .last_insert_rowid();
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Changes everything about a role but its position.
+    pub async fn update_role(
+        &self,
+        id: RoleId,
+        name: &str,
+        color: Option<RoleColor>,
+        permissions: Permissions,
+        hoist: bool,
+        mentionable: bool,
+    ) -> anyhow::Result<bool> {
+        let done = sqlx::query(
+            "UPDATE roles SET name = ?, color = ?, permissions = ?, hoist = ?, mentionable = ? WHERE id = ?",
+        )
+        .bind(name)
+        .bind(color.map(i64::from))
+        .bind(permissions.0 as i64)
+        .bind(hoist)
+        .bind(mentionable)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Deletes a role (never `@everyone`), takes it from everyone who had it, and closes the gap
+    /// in positions.
+    pub async fn delete_role(&self, id: RoleId) -> anyhow::Result<bool> {
+        if id == EVERYONE_ROLE {
+            return Ok(false);
+        }
+        let mut tx = self.pool.begin().await?;
+        let done = sqlx::query("DELETE FROM roles WHERE id = ?").bind(id).execute(&mut *tx).await?;
+        let order = Self::role_order(&mut tx).await?;
+        Self::renumber_roles(&mut tx, &order).await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Gives a role (never `@everyone`) `position`, clamped to 1..=n, and renumbers the others
+    /// so positions stay 1..=n, unique and in their old order.
+    pub async fn move_role(&self, id: RoleId, position: i32) -> anyhow::Result<bool> {
+        if id == EVERYONE_ROLE {
+            return Ok(false);
+        }
+        let mut tx = self.pool.begin().await?;
+        let mut order = Self::role_order(&mut tx).await?;
+        let Some(from) = order.iter().position(|r| *r == id) else { return Ok(false) };
+        order.remove(from);
+        let at = (position.max(1) as usize - 1).min(order.len());
+        order.insert(at, id);
+        Self::renumber_roles(&mut tx, &order).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Role ids other than `@everyone`, lowest first.
+    async fn role_order(tx: &mut sqlx::SqliteConnection) -> anyhow::Result<Vec<RoleId>> {
+        let rows: Vec<(i64,)> = sqlx::query_as("SELECT id FROM roles WHERE id != ? ORDER BY position, id")
+            .bind(EVERYONE_ROLE)
+            .fetch_all(&mut *tx)
+            .await?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    /// Sets positions 1..=n in `order`.
+    async fn renumber_roles(tx: &mut sqlx::SqliteConnection, order: &[RoleId]) -> anyhow::Result<()> {
+        for (i, role) in order.iter().enumerate() {
+            sqlx::query("UPDATE roles SET position = ? WHERE id = ?")
+                .bind(i as i64 + 1)
+                .bind(role)
+                .execute(&mut *tx)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Someone who has connected before, banned or not.
+    pub async fn member(&self, uid: &str) -> anyhow::Result<Option<Member>> {
+        let row: Option<MemberRow> = sqlx::query_as(concat!("SELECT ", member_columns!(), " FROM users WHERE uid = ?"))
+            .bind(uid)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else { return Ok(None) };
+        let roles = self.member_roles(uid).await?;
+        Ok(Some(member_from_row(row, roles)))
+    }
+
+    /// Up to `limit` unbanned members, most recently seen first.
+    pub async fn members(&self, limit: usize) -> anyhow::Result<Vec<Member>> {
+        let rows: Vec<MemberRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            member_columns!(),
+            " FROM users WHERE ban_reason IS NULL ORDER BY last_seen DESC, uid LIMIT ?"
+        ))
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let grants: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT m.uid, m.role_id FROM member_roles m JOIN users u ON u.uid = m.uid
+             WHERE u.ban_reason IS NULL ORDER BY m.role_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut roles: std::collections::HashMap<String, Vec<RoleId>> = std::collections::HashMap::new();
+        for (uid, role) in grants {
+            roles.entry(uid).or_default().push(role);
+        }
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let held = roles.remove(&row.0).unwrap_or_default();
+                member_from_row(row, held)
+            })
+            .collect())
+    }
+
+    /// Marks `uid` as seen now, e.g. as they disconnect.
+    pub async fn touch_user(&self, uid: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE users SET last_seen = ? WHERE uid = ?").bind(now()).bind(uid).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// The roles `uid` holds, not counting `@everyone`.
+    pub async fn member_roles(&self, uid: &str) -> anyhow::Result<Vec<RoleId>> {
+        let rows: Vec<(i64,)> = sqlx::query_as("SELECT role_id FROM member_roles WHERE uid = ? ORDER BY role_id")
             .bind(uid)
             .fetch_all(&self.pool)
             .await?;
-        Ok(rows.into_iter().map(|(g,)| g).collect())
+        Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 
-    /// Redeems a one-time privilege key for `uid`. Returns the granted group, or `None` if the
-    /// key doesn't exist or was already used.
-    pub async fn redeem_privilege_key(&self, token: &str, uid: &str) -> anyhow::Result<Option<String>> {
+    /// Gives or takes a role. Returns false if nothing changed (or the role is `@everyone`).
+    pub async fn set_member_role(&self, uid: &str, role: RoleId, granted: bool) -> anyhow::Result<bool> {
+        if role == EVERYONE_ROLE {
+            return Ok(false);
+        }
+        let query = if granted {
+            "INSERT OR IGNORE INTO member_roles (uid, role_id) VALUES (?, ?)"
+        } else {
+            "DELETE FROM member_roles WHERE uid = ? AND role_id = ?"
+        };
+        let done = sqlx::query(query).bind(uid).bind(role).execute(&self.pool).await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// How many unbanned identities would hold `ADMINISTRATOR` after the change in `without`.
+    /// With `@everyone` an administrator role, that's every unbanned identity.
+    pub async fn admin_count(&self, without: Without<'_>) -> anyhow::Result<i64> {
+        let admin = Permissions::ADMINISTRATOR.0 as i64;
+        if without.role != Some(EVERYONE_ROLE) {
+            let (everyone,): (i64,) = sqlx::query_as("SELECT permissions FROM roles WHERE id = ?")
+                .bind(EVERYONE_ROLE)
+                .fetch_one(&self.pool)
+                .await?;
+            if everyone & admin != 0 {
+                let (n,): (i64,) =
+                    sqlx::query_as("SELECT COUNT(*) FROM users WHERE ban_reason IS NULL AND uid IS NOT ?")
+                        .bind(without.member)
+                        .fetch_one(&self.pool)
+                        .await?;
+                return Ok(n);
+            }
+        }
+        let (n,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(DISTINCT m.uid) FROM member_roles m
+             JOIN roles r ON r.id = m.role_id
+             JOIN users u ON u.uid = m.uid
+             WHERE (r.permissions & ?) != 0 AND u.ban_reason IS NULL
+               AND r.id IS NOT ? AND NOT (m.uid IS ? AND m.role_id IS ?) AND m.uid IS NOT ?",
+        )
+        .bind(admin)
+        .bind(without.role)
+        .bind(without.grant.map(|(uid, _)| uid))
+        .bind(without.grant.map(|(_, role)| role))
+        .bind(without.member)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(n)
+    }
+
+    /// Redeems a one-time privilege key for `uid`, giving them the role its group stands for
+    /// (see [`resolve_group`]). `None` if the key doesn't exist or was already used. A key whose
+    /// group matches no role is still used up.
+    pub async fn redeem_privilege_key(&self, token: &str, uid: &str) -> anyhow::Result<Option<Redeemed>> {
         let mut tx = self.pool.begin().await?;
         let row: Option<(String,)> =
-            sqlx::query_as("SELECT grp FROM privilege_keys WHERE token = ? AND used_by IS NULL")
+            sqlx::query_as("SELECT grp FROM privilege_keys WHERE token = ? AND used_at IS NULL")
                 .bind(token.trim())
                 .fetch_optional(&mut *tx)
                 .await?;
-        let Some((grp,)) = row else { return Ok(None) };
+        let Some((group,)) = row else { return Ok(None) };
         sqlx::query("UPDATE privilege_keys SET used_by = ?, used_at = ? WHERE token = ?")
             .bind(uid)
             .bind(now())
             .bind(token.trim())
             .execute(&mut *tx)
             .await?;
-        sqlx::query("INSERT OR IGNORE INTO user_groups (uid, grp) VALUES (?, ?)")
-            .bind(uid)
-            .bind(&grp)
-            .execute(&mut *tx)
-            .await?;
+        let rows: Vec<RoleRow> = sqlx::query_as(ROLES_QUERY).fetch_all(&mut *tx).await?;
+        let roles: Vec<Role> = rows.into_iter().map(role_from_row).collect();
+        let role = resolve_group(&roles, &group).cloned();
+        if let Some(role) = &role {
+            sqlx::query("INSERT OR IGNORE INTO member_roles (uid, role_id) VALUES (?, ?)")
+                .bind(uid)
+                .bind(role.id)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
-        Ok(Some(grp))
+        Ok(Some(Redeemed { group, role }))
+    }
+
+    /// The role a privilege key for `group` would grant right now.
+    pub async fn role_for_group(&self, group: &str) -> anyhow::Result<Option<Role>> {
+        Ok(resolve_group(&self.roles().await?, group).cloned())
     }
 
     pub async fn create_privilege_key(&self, grp: &str) -> anyhow::Result<String> {
@@ -484,17 +900,15 @@ impl Db {
         Ok(token)
     }
 
-    /// True when nobody holds the admin group and no unused admin key exists, i.e. the server
-    /// has never been claimed.
+    /// True when nobody (unbanned) holds a role with `ADMINISTRATOR` and no unused admin key
+    /// exists, i.e. the server has never been claimed or its administrators are gone.
     pub async fn needs_admin_key(&self) -> anyhow::Result<bool> {
-        let (admins,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM user_groups WHERE grp = ?")
-            .bind(ADMIN_GROUP)
-            .fetch_one(&self.pool)
-            .await?;
-        let (keys,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM privilege_keys WHERE grp = ? AND used_by IS NULL")
-            .bind(ADMIN_GROUP)
-            .fetch_one(&self.pool)
-            .await?;
+        let admins = self.admin_count(Without::default()).await?;
+        let (keys,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM privilege_keys WHERE lower(trim(grp)) = ? AND used_at IS NULL")
+                .bind(ADMIN_GROUP)
+                .fetch_one(&self.pool)
+                .await?;
         Ok(admins == 0 && keys == 0)
     }
 
@@ -504,12 +918,15 @@ impl Db {
         uid: &str,
         nickname: &str,
         body: &str,
+        pings: Pings,
     ) -> anyhow::Result<TextMessage> {
+        let Pings { people: pings, mass, roles: role_pings } = pings;
         // `sent_ms` is unique and increasing per channel (see migration 0008); `sent_at` is its
         // second.
         let (id, sent_at): (i64, i64) = sqlx::query_as(
-            "INSERT INTO messages (channel_id, author_uid, author_nickname, body, sent_at, sent_ms)
-             SELECT ?1, ?2, ?3, ?4, t / 1000, t FROM (
+            "INSERT INTO messages
+                 (channel_id, author_uid, author_nickname, body, sent_at, sent_ms, pings, mass_mention, role_pings)
+             SELECT ?1, ?2, ?3, ?4, t / 1000, t, ?6, ?7, ?8 FROM (
                  SELECT MAX(?5, COALESCE((SELECT MAX(sent_ms) FROM messages WHERE channel_id = ?1), 0) + 1) AS t
              )
              RETURNING id, sent_at",
@@ -519,6 +936,9 @@ impl Db {
         .bind(nickname)
         .bind(body)
         .bind(now_ms())
+        .bind(pings.join(" "))
+        .bind(mass.map(MassMention::word))
+        .bind(role_pings.iter().map(i64::to_string).collect::<Vec<_>>().join(" "))
         .fetch_one(&self.pool)
         .await?;
         Ok(TextMessage {
@@ -528,13 +948,36 @@ impl Db {
             author_nickname: nickname.to_owned(),
             body: body.to_owned(),
             sent_at,
+            pings,
+            mass,
+            role_pings,
         })
+    }
+
+    /// Who wrote message `id`, if it exists and is in `channel`.
+    pub async fn message_author(&self, channel: ChannelId, id: MessageId) -> anyhow::Result<Option<String>> {
+        let row: Option<(String,)> = sqlx::query_as("SELECT author_uid FROM messages WHERE id = ? AND channel_id = ?")
+            .bind(id)
+            .bind(channel)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|(uid,)| uid))
+    }
+
+    /// Deletes message `id` if it's in `channel`.
+    pub async fn delete_message(&self, channel: ChannelId, id: MessageId) -> anyhow::Result<bool> {
+        let done = sqlx::query("DELETE FROM messages WHERE id = ? AND channel_id = ?")
+            .bind(id)
+            .bind(channel)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// The most recent messages in a channel, oldest first.
     pub async fn history(&self, channel: ChannelId) -> anyhow::Result<Vec<TextMessage>> {
-        let mut rows: Vec<(i64, String, String, String, i64)> = sqlx::query_as(
-            "SELECT id, author_uid, author_nickname, body, sent_at FROM messages
+        let mut rows: Vec<MessageRow> = sqlx::query_as(
+            "SELECT id, author_uid, author_nickname, body, sent_at, pings, mass_mention, role_pings FROM messages
              WHERE channel_id = ? ORDER BY id DESC LIMIT ?",
         )
         .bind(channel)
@@ -544,13 +987,16 @@ impl Db {
         rows.reverse();
         Ok(rows
             .into_iter()
-            .map(|(id, author_uid, author_nickname, body, sent_at)| TextMessage {
+            .map(|(id, author_uid, author_nickname, body, sent_at, pings, mass, role_pings)| TextMessage {
                 id,
                 channel,
                 author_uid,
                 author_nickname,
                 body,
                 sent_at,
+                pings: pings.split_whitespace().map(str::to_owned).collect(),
+                mass: mass.as_deref().and_then(MassMention::from_word),
+                role_pings: role_pings.split_whitespace().filter_map(|id| id.parse().ok()).collect(),
             })
             .collect())
     }
@@ -651,6 +1097,428 @@ mod tests {
         assert!(!db.move_category(voice, 0).await.unwrap());
     }
 
+    fn temp_path() -> std::path::PathBuf {
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).unwrap();
+        std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw)))
+    }
+
+    async fn add_user(db: &Db, uid: &str) {
+        assert_eq!(db.upsert_user(uid, &[0; 32], uid, 8).await.unwrap().ban, None);
+    }
+
+    /// (name, position) lowest first, `@everyone` included.
+    async fn ranks(db: &Db) -> Vec<(String, i32)> {
+        db.roles().await.unwrap().into_iter().map(|r| (r.name, r.position)).collect()
+    }
+
+    fn ranked(list: &[(&str, i32)]) -> Vec<(String, i32)> {
+        list.iter().map(|(n, p)| (n.to_string(), *p)).collect()
+    }
+
+    #[tokio::test]
+    async fn new_servers_get_everyone_and_admin_roles() {
+        let (db, _guard) = open().await;
+        let roles = db.roles().await.unwrap();
+        assert_eq!(roles.len(), 2);
+        assert!(roles[0].is_everyone() && roles[0].position == 0);
+        assert_eq!(roles[0].name, fireside_proto::EVERYONE_NAME);
+        assert_eq!(roles[0].permissions, Permissions::DEFAULT_EVERYONE);
+        assert_eq!((roles[1].name.as_str(), roles[1].position, roles[1].hoist), ("Admin", 1, true));
+        assert_eq!(roles[1].permissions, Permissions::ADMINISTRATOR);
+        assert!(roles[1].color.is_some());
+        assert!(db.needs_admin_key().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn old_admin_group_becomes_admin_role() {
+        let path = temp_path();
+        let _guard = TempDb(path.clone());
+        {
+            let options = SqliteConnectOptions::new().filename(&path).create_if_missing(true).foreign_keys(true);
+            let pool = SqlitePool::connect_with(options).await.unwrap();
+            sqlx::migrate!("./migrations").run_to(3, &pool).await.unwrap();
+            for uid in ["alice", "bob"] {
+                sqlx::query(
+                    "INSERT INTO users (uid, public_key, nickname, first_seen, last_seen) VALUES (?, x'00', ?, 0, 0)",
+                )
+                .bind(uid)
+                .bind(uid)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            sqlx::query("INSERT INTO user_groups (uid, grp) VALUES ('alice', 'admin'), ('bob', 'friends')")
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+        let db = Db::open(&path).await.unwrap();
+        assert_eq!(db.member_roles("alice").await.unwrap(), vec![1]);
+        assert!(db.member_roles("bob").await.unwrap().is_empty());
+        assert!(!db.needs_admin_key().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn roles_keep_contiguous_positions() {
+        let (db, _guard) = open().await;
+        // Each new role goes in at 1, pushing the rest up.
+        let a = db.create_role("A", None, Permissions::NONE, false, false).await.unwrap();
+        let b = db.create_role("B", Some(0x123456), Permissions::KICK_MEMBERS, true, false).await.unwrap();
+        let c = db.create_role("C", None, Permissions::NONE, false, false).await.unwrap();
+        assert_eq!(ranks(&db).await, ranked(&[("@everyone", 0), ("C", 1), ("B", 2), ("A", 3), ("Admin", 4)]));
+
+        // Moves clamp to 1..=n.
+        assert!(db.move_role(c, 99).await.unwrap());
+        assert_eq!(ranks(&db).await, ranked(&[("@everyone", 0), ("B", 1), ("A", 2), ("Admin", 3), ("C", 4)]));
+        assert!(db.move_role(c, -5).await.unwrap());
+        assert!(db.move_role(a, 3).await.unwrap());
+        assert_eq!(ranks(&db).await, ranked(&[("@everyone", 0), ("C", 1), ("B", 2), ("A", 3), ("Admin", 4)]));
+        assert!(!db.move_role(EVERYONE_ROLE, 3).await.unwrap());
+        assert!(!db.move_role(9999, 1).await.unwrap());
+
+        // Deleting closes the gap; @everyone can't go.
+        assert!(db.delete_role(b).await.unwrap());
+        assert_eq!(ranks(&db).await, ranked(&[("@everyone", 0), ("C", 1), ("A", 2), ("Admin", 3)]));
+        assert!(!db.delete_role(EVERYONE_ROLE).await.unwrap());
+        assert!(!db.delete_role(b).await.unwrap());
+
+        // Updates keep the position.
+        assert!(db.update_role(a, "A2", Some(0xABCDEF), Permissions::BAN_MEMBERS, true, true).await.unwrap());
+        let a2 = db.roles().await.unwrap().into_iter().find(|r| r.id == a).unwrap();
+        assert_eq!(
+            (a2.name.as_str(), a2.color, a2.permissions, a2.position, a2.hoist, a2.mentionable),
+            ("A2", Some(0xABCDEF), Permissions::BAN_MEMBERS, 2, true, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_role_takes_it_from_members() {
+        let (db, _guard) = open().await;
+        add_user(&db, "alice").await;
+        let mods = db.create_role("Mods", None, Permissions::KICK_MEMBERS, false, false).await.unwrap();
+        assert!(db.set_member_role("alice", mods, true).await.unwrap());
+        assert!(!db.set_member_role("alice", mods, true).await.unwrap());
+        assert!(db.set_member_role("alice", 1, true).await.unwrap());
+        assert!(!db.set_member_role("alice", EVERYONE_ROLE, true).await.unwrap());
+        assert_eq!(db.member_roles("alice").await.unwrap(), vec![1, mods]);
+        db.delete_role(mods).await.unwrap();
+        assert_eq!(db.member_roles("alice").await.unwrap(), vec![1]);
+        assert!(db.set_member_role("alice", 1, false).await.unwrap());
+        assert!(db.member_roles("alice").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn admin_count_sees_what_a_change_would_leave() {
+        let (db, _guard) = open().await;
+        add_user(&db, "alice").await;
+        add_user(&db, "bob").await;
+        let owners = db.create_role("Owners", None, Permissions::ADMINISTRATOR, false, false).await.unwrap();
+        db.set_member_role("alice", 1, true).await.unwrap();
+        db.set_member_role("alice", owners, true).await.unwrap();
+        let db = &db;
+        let count = |without| async move { db.admin_count(without).await.unwrap() };
+        let role = |role| Without { role: Some(role), ..Default::default() };
+        assert_eq!(count(Without::default()).await, 1);
+        assert_eq!(count(role(1)).await, 1);
+        assert_eq!(count(Without { role: Some(owners), grant: Some(("alice", 1)), member: None }).await, 0);
+        assert_eq!(count(Without { member: Some("alice"), ..Default::default() }).await, 0);
+        db.set_member_role("bob", 1, true).await.unwrap();
+        assert_eq!(count(Without { grant: Some(("alice", 1)), ..Default::default() }).await, 2);
+        assert_eq!(count(Without { member: Some("alice"), ..Default::default() }).await, 1);
+        assert_eq!(count(role(1)).await, 1);
+        // Banned identities don't count.
+        db.ban("alice", "x").await.unwrap();
+        assert_eq!(count(role(1)).await, 0);
+        // An administrator @everyone makes everyone unbanned an administrator.
+        db.update_role(EVERYONE_ROLE, "@everyone", None, Permissions::ADMINISTRATOR, false, false).await.unwrap();
+        assert_eq!(count(Without { role: Some(1), grant: Some(("bob", 1)), member: None }).await, 1);
+        assert_eq!(count(Without { member: Some("bob"), ..Default::default() }).await, 0);
+        assert_eq!(count(role(EVERYONE_ROLE)).await, 1);
+    }
+
+    #[tokio::test]
+    async fn privilege_keys_grant_roles() {
+        let (db, _guard) = open().await;
+        for uid in ["alice", "bob", "carol"] {
+            add_user(&db, uid).await;
+        }
+        let admin_key = db.create_privilege_key(ADMIN_GROUP).await.unwrap();
+        assert!(!db.needs_admin_key().await.unwrap());
+        let redeemed = db.redeem_privilege_key(&admin_key, "alice").await.unwrap().unwrap();
+        assert_eq!((redeemed.group.as_str(), redeemed.role.map(|r| r.id)), (ADMIN_GROUP, Some(1)));
+        assert_eq!(db.member_roles("alice").await.unwrap(), vec![1]);
+        assert!(db.redeem_privilege_key(&admin_key, "bob").await.unwrap().is_none());
+        assert!(!db.needs_admin_key().await.unwrap());
+
+        // A higher administrator role wins for "admin"; other groups match role names.
+        let owners = db.create_role("Owners", None, Permissions::ADMINISTRATOR, false, false).await.unwrap();
+        db.move_role(owners, 99).await.unwrap();
+        let vip = db.create_role("VIP", None, Permissions::NONE, false, false).await.unwrap();
+        assert_eq!(db.role_for_group("admin").await.unwrap().map(|r| r.id), Some(owners));
+        let key = db.create_privilege_key("vip").await.unwrap();
+        assert_eq!(db.redeem_privilege_key(&key, "bob").await.unwrap().unwrap().role.map(|r| r.id), Some(vip));
+        assert_eq!(db.member_roles("bob").await.unwrap(), vec![vip]);
+
+        // Unknown groups use up the key and grant nothing.
+        let key = db.create_privilege_key("nobody").await.unwrap();
+        assert_eq!(db.redeem_privilege_key(&key, "carol").await.unwrap().unwrap().role, None);
+        assert!(db.member_roles("carol").await.unwrap().is_empty());
+        assert!(db.redeem_privilege_key(&key, "carol").await.unwrap().is_none());
+    }
+
+    async fn set_last_seen(db: &Db, uid: &str, at: i64) {
+        sqlx::query("UPDATE users SET last_seen = ? WHERE uid = ?").bind(at).bind(uid).execute(&db.pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn members_are_listed_most_recent_first_without_the_banned() {
+        let (db, _guard) = open().await;
+        for (uid, at) in [("alice", 100), ("bob", 300), ("carol", 200), ("dave", 400)] {
+            add_user(&db, uid).await;
+            set_last_seen(&db, uid, at).await;
+        }
+        let mods = db.create_role("Mods", None, Permissions::KICK_MEMBERS, false, false).await.unwrap();
+        db.set_member_role("carol", mods, true).await.unwrap();
+        db.set_member_role("carol", 1, true).await.unwrap();
+        db.ban("dave", "spam").await.unwrap();
+        let avatar = [7u8; 32];
+        db.set_avatar("bob", "Bobby", Some(&avatar)).await.unwrap();
+
+        let members = db.members(10).await.unwrap();
+        let uids: Vec<&str> = members.iter().map(|m| m.uid.as_str()).collect();
+        assert_eq!(uids, ["bob", "carol", "alice"]);
+        assert_eq!(
+            (members[0].nickname.as_str(), members[0].avatar, members[0].last_seen),
+            ("Bobby", Some(avatar), 300)
+        );
+        assert_eq!(members[1].roles, vec![1, mods]);
+        assert!(members.iter().all(|m| !m.banned));
+        assert_eq!(db.members(2).await.unwrap().len(), 2);
+
+        // A single lookup still finds the banned, flagged.
+        assert!(db.member("dave").await.unwrap().unwrap().banned);
+        assert!(db.member("nobody").await.unwrap().is_none());
+        db.touch_user("alice").await.unwrap();
+        assert_eq!(db.members(1).await.unwrap()[0].uid, "alice");
+    }
+
+    #[tokio::test]
+    async fn join_method_is_recorded_on_the_first_connection_only() {
+        let (db, _guard) = open().await;
+        let first = db.upsert_user("alice", &[0; 32], "alice", 8).await.unwrap();
+        assert!(first.is_new);
+        assert_eq!(db.member("alice").await.unwrap().unwrap().joined_via, JoinMethod::Invite);
+
+        // Bob joins with a key; only its prefix is kept.
+        let token = db.create_privilege_key(ADMIN_GROUP).await.unwrap();
+        assert!(db.upsert_user("bob", &[0; 32], "bob", 8).await.unwrap().is_new);
+        let redeemed = db.redeem_privilege_key(&token, "bob").await.unwrap().unwrap();
+        db.record_join_key("bob", &format!(" {token} "), &redeemed.group).await.unwrap();
+        let key: String = token.chars().take(JOIN_KEY_PREFIX).collect();
+        let via_key = JoinMethod::PrivilegeKey { key, group: ADMIN_GROUP.into() };
+        assert_eq!(db.member("bob").await.unwrap().unwrap().joined_via, via_key);
+
+        // Reconnecting isn't new and leaves both alone.
+        assert!(!db.upsert_user("alice", &[0; 32], "alice", 8).await.unwrap().is_new);
+        assert!(!db.upsert_user("bob", &[0; 32], "bob", 8).await.unwrap().is_new);
+        assert_eq!(db.member("alice").await.unwrap().unwrap().joined_via, JoinMethod::Invite);
+        assert_eq!(db.member("bob").await.unwrap().unwrap().joined_via, via_key);
+        assert_eq!(db.members(10).await.unwrap().iter().find(|m| m.uid == "bob").unwrap().joined_via, via_key);
+    }
+
+    #[tokio::test]
+    async fn security_level_follows_the_latest_connection() {
+        let (db, _guard) = open().await;
+        db.upsert_user("alice", &[0; 32], "alice", 8).await.unwrap();
+        assert_eq!(db.member("alice").await.unwrap().unwrap().security_level, 8);
+        db.upsert_user("alice", &[0; 32], "alice", 24).await.unwrap();
+        assert_eq!(db.member("alice").await.unwrap().unwrap().security_level, 24);
+        assert_eq!(db.members(1).await.unwrap()[0].security_level, 24);
+    }
+
+    #[tokio::test]
+    async fn members_from_before_0006_joined_unknown() {
+        let path = temp_path();
+        let _guard = TempDb(path.clone());
+        {
+            let options = SqliteConnectOptions::new().filename(&path).create_if_missing(true).foreign_keys(true);
+            let pool = SqlitePool::connect_with(options).await.unwrap();
+            sqlx::migrate!("./migrations").run_to(5, &pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO users (uid, public_key, nickname, first_seen, last_seen) VALUES ('old', x'00', 'old', 0, 0)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        }
+        let db = Db::open(&path).await.unwrap();
+        let old = db.member("old").await.unwrap().unwrap();
+        assert_eq!((old.joined_via, old.security_level), (JoinMethod::Unknown, 0));
+        // Their next connection doesn't make them a newcomer either.
+        assert!(!db.upsert_user("old", &[0; 32], "old", 9).await.unwrap().is_new);
+        assert_eq!(db.member("old").await.unwrap().unwrap().joined_via, JoinMethod::Unknown);
+    }
+
+    #[tokio::test]
+    async fn prune_picks_only_stale_outranked_members() {
+        let (db, _guard) = open().await;
+        let mods = db.create_role("Mods", None, Permissions::PRUNE_MEMBERS, false, false).await.unwrap();
+        let helpers = db.create_role("Helpers", None, Permissions::NONE, false, false).await.unwrap();
+        let elders = db.create_role("Elders", None, Permissions::NONE, false, false).await.unwrap();
+        // Now Elders 1, Helpers 2, Mods 3, Admin 4; this makes it Helpers 1, Mods 2, Admin 3, Elders 4.
+        db.move_role(elders, 4).await.unwrap();
+        let roles = db.roles().await.unwrap();
+        for (uid, at) in [
+            ("me", 0),
+            ("stale", 100),
+            ("fresh", 5_000),
+            ("helper", 100),
+            ("elder", 100),
+            ("admin", 100),
+            ("banned", 100),
+            ("online", 100),
+        ] {
+            add_user(&db, uid).await;
+            set_last_seen(&db, uid, at).await;
+        }
+        db.set_member_role("me", mods, true).await.unwrap();
+        db.set_member_role("helper", helpers, true).await.unwrap();
+        db.set_member_role("elder", elders, true).await.unwrap();
+        db.set_member_role("admin", 1, true).await.unwrap();
+        db.ban("banned", "x").await.unwrap();
+        let me = Hierarchy::of(&roles, &db.member_roles("me").await.unwrap());
+        let exclude = ["me".to_string(), "online".to_string()];
+
+        let pick = |include_roles| {
+            let (db, roles, exclude) = (&db, &roles, &exclude);
+            async move { db.prune_candidates(1_000, include_roles, &me, roles, exclude).await.unwrap() }
+        };
+        assert_eq!(pick(false).await, ["stale"]);
+        // With roles: the helper (below me) goes; the elder (above me) and the admin stay.
+        assert_eq!(pick(true).await, ["helper", "stale"]);
+        // A newer cutoff reaches fresh too.
+        let all = db.prune_candidates(10_000, false, &me, &roles, &exclude).await.unwrap();
+        assert_eq!(all, ["fresh", "stale"]);
+        // Someone with only @everyone outranks nobody.
+        let nobody = Hierarchy::of(&roles, &[]);
+        assert!(db.prune_candidates(10_000, true, &nobody, &roles, &exclude).await.unwrap().is_empty());
+        // Even the top of the server never prunes administrators.
+        let top = Hierarchy::of(&roles, &[elders, 1]);
+        assert!(!db.prune_candidates(1_000, true, &top, &roles, &[]).await.unwrap().contains(&"admin".to_string()));
+    }
+
+    #[tokio::test]
+    async fn pruning_removes_members_but_keeps_keys_and_messages() {
+        let (db, _guard) = open().await;
+        let helpers = db.create_role("Helpers", None, Permissions::NONE, false, false).await.unwrap();
+        for uid in ["stale", "back", "banned"] {
+            add_user(&db, uid).await;
+        }
+        let key = db.create_privilege_key("helpers").await.unwrap();
+        db.redeem_privilege_key(&key, "stale").await.unwrap().unwrap();
+        assert_eq!(db.member_roles("stale").await.unwrap(), vec![helpers]);
+        let general = db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap().id;
+        db.insert_message(general, "stale", "Stale", "bye", Pings::default()).await.unwrap();
+        for uid in ["stale", "back", "banned"] {
+            set_last_seen(&db, uid, 100).await;
+        }
+        db.ban("banned", "x").await.unwrap();
+        // "back" reconnects between choosing and pruning, so it stays.
+        db.upsert_user("back", &[0; 32], "back", 8).await.unwrap();
+
+        let uids: Vec<String> = ["stale", "back", "banned"].map(String::from).into();
+        let cutoff = now() - 60;
+        assert_eq!(db.prune_members(&uids, cutoff).await.unwrap(), ["stale"]);
+        assert!(db.member("stale").await.unwrap().is_none());
+        assert!(db.member("back").await.unwrap().is_some() && db.member("banned").await.unwrap().is_some());
+        // Their roles went with them; the key stays used; their message stays.
+        let (grants,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM member_roles WHERE uid = 'stale'").fetch_one(&db.pool).await.unwrap();
+        assert_eq!(grants, 0);
+        assert!(db.redeem_privilege_key(&key, "back").await.unwrap().is_none());
+        assert_eq!(db.history(general).await.unwrap().len(), 1);
+        // They can come back as a newcomer.
+        assert!(db.upsert_user("stale", &[0; 32], "stale", 8).await.unwrap().is_new);
+        assert!(db.member_roles("stale").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn first_seen_survives_reconnects() {
+        let (db, _guard) = open().await;
+        let first = db.upsert_user("alice", &[0; 32], "alice", 8).await.unwrap().first_seen;
+        sqlx::query("UPDATE users SET first_seen = first_seen - 1000 WHERE uid = 'alice'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let again = db.upsert_user("alice", &[0; 32], "Alice", 8).await.unwrap();
+        assert_eq!((again.ban, again.first_seen, again.is_new), (None, first - 1000, false));
+        let member = db.member("alice").await.unwrap().unwrap();
+        assert_eq!((member.first_seen, member.nickname.as_str()), (first - 1000, "Alice"));
+        assert!(member.last_seen >= first);
+    }
+
+    #[tokio::test]
+    async fn offline_members_can_change_roles() {
+        let (db, _guard) = open().await;
+        add_user(&db, "alice").await;
+        add_user(&db, "bob").await;
+        db.set_member_role("alice", 1, true).await.unwrap();
+        let mods = db.create_role("Mods", None, Permissions::KICK_MEMBERS, false, false).await.unwrap();
+        // Bob has never been online since; his roles still change, and he gets them on connect.
+        assert!(db.set_member_role("bob", mods, true).await.unwrap());
+        assert_eq!(db.member("bob").await.unwrap().unwrap().roles, vec![mods]);
+        assert_eq!(db.member_roles("bob").await.unwrap(), vec![mods]);
+        // The lockout check counts offline administrators too.
+        let without_alice = Without { grant: Some(("alice", 1)), ..Default::default() };
+        assert_eq!(db.admin_count(without_alice).await.unwrap(), 0);
+        db.set_member_role("bob", 1, true).await.unwrap();
+        assert_eq!(db.admin_count(without_alice).await.unwrap(), 1);
+        assert!(db.set_member_role("bob", mods, false).await.unwrap());
+        assert_eq!(db.member("bob").await.unwrap().unwrap().roles, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn messages_are_deleted_only_from_their_channel() {
+        let (db, _guard) = open().await;
+        let channels = db.channels().await.unwrap();
+        let general = channels.iter().find(|c| c.name == "general").unwrap().id;
+        let other = db.create_channel("other", ChannelKind::Text, None).await.unwrap();
+        let msg = db.insert_message(general, "alice", "Alice", "hi", Pings::default()).await.unwrap();
+        assert_eq!(db.message_author(general, msg.id).await.unwrap().as_deref(), Some("alice"));
+        assert_eq!(db.message_author(other, msg.id).await.unwrap(), None);
+        assert!(!db.delete_message(other, msg.id).await.unwrap());
+        assert!(db.delete_message(general, msg.id).await.unwrap());
+        assert!(!db.delete_message(general, msg.id).await.unwrap());
+        assert!(db.history(general).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pings_and_mass_mentions_are_stored() {
+        let (db, _guard) = open().await;
+        let general = db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap().id;
+        let pings = vec!["bob-uid".to_owned(), "carol-uid".to_owned()];
+        let sent = db
+            .insert_message(
+                general,
+                "alice",
+                "Alice",
+                "@here @Bob @Carol @Admin",
+                Pings { people: pings.clone(), mass: Some(MassMention::Here), roles: vec![1] },
+            )
+            .await
+            .unwrap();
+        db.insert_message(general, "alice", "Alice", "plain", Pings::default()).await.unwrap();
+        let history = db.history(general).await.unwrap();
+        assert_eq!(history[0], sent);
+        assert_eq!(history[0].pings, pings);
+        assert_eq!(history[0].mass, Some(MassMention::Here));
+        assert_eq!(history[0].role_pings, [1]);
+        assert!(history[1].pings.is_empty() && history[1].mass.is_none() && history[1].role_pings.is_empty());
+    }
+
     #[tokio::test]
     async fn topics_are_stored() {
         let (db, _guard) = open().await;
@@ -680,8 +1548,8 @@ mod tests {
         let (db, _guard) = open().await;
         let general = db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap().id;
         assert_eq!(db.last_message_at(general, "alice").await.unwrap(), None);
-        let sent = db.insert_message(general, "alice", "alice", "hi").await.unwrap();
-        db.insert_message(general, "bob", "bob", "hey").await.unwrap();
+        let sent = db.insert_message(general, "alice", "alice", "hi", Pings::default()).await.unwrap();
+        db.insert_message(general, "bob", "bob", "hey", Pings::default()).await.unwrap();
         assert_eq!(db.last_message_at(general, "alice").await.unwrap(), Some(sent.sent_at));
         assert_eq!(db.last_message_at(general + 1, "alice").await.unwrap(), None);
     }
@@ -731,7 +1599,7 @@ mod tests {
         assert!(busy.windows(2).all(|w| w[0] < w[1]), "unique and increasing");
         assert_eq!((busy[999], busy[1000], busy[1001]), (200_999, 201_000, 201_001));
         // New messages come after, whatever the clock says.
-        let next = db.insert_message(1, "x", "x", "").await.unwrap();
+        let next = db.insert_message(1, "x", "x", "", crate::db::Pings::default()).await.unwrap();
         assert!(next.sent_at >= 101);
     }
 
@@ -740,7 +1608,7 @@ mod tests {
         use fireside_proto::ProfileLink;
         let (db, _guard) = open().await;
         assert_eq!(db.known_user("uid1").await.unwrap(), None);
-        db.upsert_user("uid1", &[0u8; 32], "ash").await.unwrap();
+        db.upsert_user("uid1", &[0u8; 32], "ash", 8).await.unwrap();
         let known = db.known_user("uid1").await.unwrap().unwrap();
         assert_eq!((known.nickname.as_str(), known.profile.clone()), ("ash", UserProfile::default()));
         assert!(known.last_seen > 0);

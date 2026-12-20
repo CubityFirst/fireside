@@ -8,16 +8,20 @@ use fireside_core::store::{self, Bookmark, LocalUser, Settings, VoiceMode};
 use fireside_core::{
     Command, CoreHandle, Event, IdentitySummary, ImproveEvent, ServerEvent, UpdateEvent, VoiceStats, invite,
 };
+use fireside_proto::mention;
+use fireside_proto::perms::{self, Hierarchy};
 use fireside_proto::{
-    AdminAction, Category, CategoryId, Channel, ChannelId, ChannelKind, ClientMsg, ImageHash, ServerInfo, ServerMsg,
-    SessionId, TextMessage, UserInfo, VoiceSettings,
+    AdminAction, Category, CategoryId, Channel, ChannelId, ChannelKind, ClientMsg, EVERYONE_ROLE, ImageHash,
+    JoinMethod, MassMention, Member, MessageId, Permissions, Role, RoleColor, RoleId, ServerInfo, ServerMsg, SessionId,
+    TextMessage, UserInfo, VoiceSettings,
 };
 use rune::{
-    AppHandle, FileDialogOptions, GlobalShortcutEvent, ImageCache, Key, KeyEvent, PointerPress, PopupItem, PopupMenu,
-    Shortcut, ShortcutId, ShortcutPhase, TextEdit, Tx,
+    AppHandle, Color, FileDialogOptions, GlobalShortcutEvent, ImageCache, Key, KeyEvent, PointerPress, PopupItem,
+    PopupMenu, Shortcut, ShortcutId, ShortcutPhase, Taskbar, TextEdit, Tx, WindowHandle,
 };
 
 use crate::channel_admin::{ChannelDialog, Dragged, DropSlot};
+use crate::compose::{self, TabCycle, Target};
 use crate::keybinds::{self, Action, key_label};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +62,9 @@ pub enum ServerTab {
     Channels,
     /// The server's own emoji.
     Emoji,
+    Roles,
+    /// Everyone who has connected, online or not, and their roles.
+    Members,
     /// Per-server options that only affect this client.
     Local,
 }
@@ -77,6 +84,8 @@ pub struct Server {
     /// Every session, one per device: someone connected from their phone and their PC is here
     /// twice. Lists of people use [`Server::people`].
     pub users: Vec<UserInfo>,
+    /// Every role on the server, `@everyone` included, in no particular order.
+    pub roles: Vec<Role>,
     pub messages: HashMap<ChannelId, Vec<TextMessage>>,
     pub text_channel: Option<ChannelId>,
     /// Sessions transmitting voice right now.
@@ -85,6 +94,28 @@ pub struct Server {
     pub notice: Option<String>,
     /// Who's typing in which channel.
     pub typing: crate::typing::Typers,
+    /// Everyone who has connected, online or not, once fetched for the Members tab.
+    pub members: Option<Vec<Member>>,
+    /// Option sets of dry-run prunes sent and not yet answered, oldest first. Answers come back
+    /// in order, so each `PruneResult` belongs to the front one.
+    pub prune_queue: VecDeque<PruneOptions>,
+    /// The latest dry-run count and the options it was for.
+    pub prune_count: Option<(PruneOptions, u32)>,
+    /// Outcome of the last real prune, shown on the Members tab.
+    pub members_notice: Option<String>,
+    /// Mentions of you since you last looked at each channel (see [`mention`]). Only counts
+    /// messages that arrive while connected.
+    pub pings: HashMap<ChannelId, u32>,
+    /// `@here` messages that arrived while you were connected. Only those ping you: `@here`
+    /// means whoever is online when it's sent, so it doesn't flag history for latecomers.
+    pub here_live: HashSet<MessageId>,
+}
+
+/// What a prune would cover: members unseen for `days`, and whether those holding roles count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PruneOptions {
+    pub days: u32,
+    pub include_roles: bool,
 }
 
 impl Server {
@@ -99,11 +130,18 @@ impl Server {
             categories: Vec::new(),
             collapsed: HashSet::new(),
             users: Vec::new(),
+            roles: Vec::new(),
             messages: HashMap::new(),
             text_channel: None,
             speaking: HashSet::new(),
             notice: None,
             typing: Default::default(),
+            members: None,
+            prune_queue: VecDeque::new(),
+            prune_count: None,
+            members_notice: None,
+            pings: HashMap::new(),
+            here_live: HashSet::new(),
         }
     }
 
@@ -112,8 +150,236 @@ impl Server {
         self.users.iter().find(|u| u.session == session)
     }
 
-    pub fn is_admin(&self) -> bool {
-        self.me().is_some_and(|u| u.is_admin())
+    /// Your effective permissions here. Nothing while offline.
+    pub fn perms(&self) -> Permissions {
+        self.me().map_or(Permissions::NONE, |u| u.permissions(&self.roles))
+    }
+
+    /// May you do `p` here? The server decides for real; this only picks which controls to show.
+    pub fn can(&self, p: Permissions) -> bool {
+        self.perms().has(p)
+    }
+
+    /// Your rank here, for comparing against roles and other members.
+    pub fn hierarchy(&self) -> Hierarchy {
+        match self.me() {
+            Some(u) => u.hierarchy(&self.roles),
+            None => Hierarchy { top: 0, perms: Permissions::NONE },
+        }
+    }
+
+    /// May you moderate `user` (mute, deafen, kick, ban, change their roles)?
+    pub fn outranks(&self, user: &UserInfo) -> bool {
+        self.me().is_some_and(|me| me.uid != user.uid) && self.hierarchy().outranks_member(&user.hierarchy(&self.roles))
+    }
+
+    /// Name colour from someone's highest coloured role, or `None` for the default.
+    pub fn user_color(&self, user: &UserInfo) -> Option<Color> {
+        perms::display_color(&self.roles, &user.roles).map(Color::srgb)
+    }
+
+    pub fn role(&self, id: RoleId) -> Option<&Role> {
+        self.roles.iter().find(|r| r.id == id)
+    }
+
+    /// Roles from highest to lowest, `@everyone` last.
+    pub fn sorted_roles(&self) -> Vec<&Role> {
+        let mut list: Vec<&Role> = self.roles.iter().collect();
+        list.sort_by_key(|r| (r.is_everyone(), std::cmp::Reverse(r.position), r.id));
+        list
+    }
+
+    /// The first server settings tab you can use.
+    pub fn default_settings_tab(&self) -> ServerTab {
+        [ServerTab::Overview, ServerTab::Channels, ServerTab::Roles, ServerTab::Members, ServerTab::Local]
+            .into_iter()
+            .find(|t| self.can_open_tab(*t))
+            .unwrap_or(ServerTab::Local)
+    }
+
+    /// Whether a server settings tab has anything you're allowed to do.
+    pub fn can_open_tab(&self, tab: ServerTab) -> bool {
+        match tab {
+            ServerTab::Overview => self.can(Permissions::EDIT_SERVER),
+            ServerTab::Channels => {
+                self.can(Permissions::CREATE_CHANNELS)
+                    || self.can(Permissions::EDIT_CHANNELS)
+                    || self.can(Permissions::DELETE_CHANNELS)
+            }
+            ServerTab::Emoji => self.can(Permissions::MANAGE_EMOJI),
+            ServerTab::Roles => self.can(Permissions::MANAGE_ROLES),
+            ServerTab::Members => self.can(Permissions::ASSIGN_ROLES),
+            ServerTab::Local => true,
+        }
+    }
+
+    pub fn message(&self, channel: ChannelId, id: MessageId) -> Option<&TextMessage> {
+        self.messages.get(&channel).and_then(|l| l.iter().find(|m| m.id == id))
+    }
+
+    /// Is `uid` you?
+    pub fn is_my_uid(&self, uid: &str) -> bool {
+        self.me().is_some_and(|me| me.uid == uid)
+    }
+
+    /// Does someone else's message ping you: by name (the sender picked you), through a role you
+    /// hold, `@everyone`, or an `@here` sent while you were online?
+    pub fn mentions_me(&self, message: &TextMessage) -> bool {
+        let Some(me) = self.me() else { return false };
+        me.uid != message.author_uid
+            && (message.pings.contains(&me.uid)
+                || message.role_pings.iter().any(|r| me.roles.contains(r))
+                || match message.mass {
+                    Some(MassMention::Everyone) => true,
+                    Some(MassMention::Here) => self.here_live.contains(&message.id),
+                    None => false,
+                })
+    }
+
+    /// Roles you may ping with `@Role`: mentionable ones, or all of them with `MENTION_EVERYONE`.
+    /// Never `@everyone`.
+    pub fn mentionable_roles(&self) -> Vec<&Role> {
+        let any = self.can(Permissions::MENTION_EVERYONE);
+        self.sorted_roles().into_iter().filter(|r| !r.is_everyone() && (any || r.mentionable)).collect()
+    }
+
+    /// The online user with this identity.
+    pub fn user_by_uid(&self, uid: &str) -> Option<&UserInfo> {
+        self.users.iter().find(|u| u.uid == uid)
+    }
+
+    /// The name of someone's highest role, if they have any besides `@everyone`.
+    pub fn top_role_name(&self, user: &UserInfo) -> Option<&str> {
+        self.sorted_roles().into_iter().find(|r| user.roles.contains(&r.id)).map(|r| r.name.as_str())
+    }
+
+    /// Does anyone else online share `user`'s nickname? (Their own other devices don't count.)
+    pub fn name_is_shared(&self, user: &UserInfo) -> bool {
+        self.users.iter().any(|u| u.uid != user.uid && mention::same_name(&u.nickname, &user.nickname))
+    }
+
+    /// Unread mentions of you across its channels.
+    pub fn ping_total(&self) -> u32 {
+        self.pings.values().sum()
+    }
+
+    /// May you change the roles of whoever holds `their_roles`? Needs `ASSIGN_ROLES`, and to
+    /// outrank them unless it's you.
+    pub fn can_assign_to(&self, uid: &str, their_roles: &[RoleId]) -> bool {
+        self.can(Permissions::ASSIGN_ROLES)
+            && (self.is_my_uid(uid) || self.hierarchy().outranks_member(&Hierarchy::of(&self.roles, their_roles)))
+    }
+
+    /// Roles you could give to or take from that person, highest first: those ranked below
+    /// yours (never `@everyone`). Empty when you can't change their roles at all.
+    pub fn assignable_roles(&self, uid: &str, their_roles: &[RoleId]) -> Vec<&Role> {
+        if !self.can_assign_to(uid, their_roles) {
+            return Vec::new();
+        }
+        let hierarchy = self.hierarchy();
+        self.sorted_roles().into_iter().filter(|r| !r.is_everyone() && hierarchy.outranks_role(r)).collect()
+    }
+
+    /// Position of someone's highest role (0 with only `@everyone`).
+    pub fn rank_of(&self, roles: &[RoleId]) -> i32 {
+        self.roles.iter().filter(|r| roles.contains(&r.id)).map(|r| r.position).max().unwrap_or(0)
+    }
+
+    /// The members list in `sort` order. Ties fall back to name.
+    pub fn sorted_members(&self, sort: MemberSort) -> Vec<&Member> {
+        use std::cmp::Reverse;
+        let Some(members) = &self.members else { return Vec::new() };
+        let mut list: Vec<&Member> = members.iter().collect();
+        let name = |m: &Member| m.nickname.to_lowercase();
+        // Online counts as seen right now.
+        let seen = |m: &Member| if self.online(&m.uid) { i64::MAX } else { m.last_seen };
+        match sort.column {
+            MemberColumn::Activity => {
+                list.sort_by_cached_key(|m| (!self.online(&m.uid), Reverse(self.rank_of(&m.roles)), name(m)))
+            }
+            MemberColumn::Name => list.sort_by_cached_key(|m| (name(m), m.uid.clone())),
+            MemberColumn::Since => list.sort_by_cached_key(|m| (m.first_seen, name(m))),
+            MemberColumn::LastSeen => list.sort_by_cached_key(|m| (seen(m), name(m))),
+            MemberColumn::Join => list.sort_by_cached_key(|m| (join_order(&m.joined_via), name(m))),
+            MemberColumn::Security => list.sort_by_cached_key(|m| (m.security_level, name(m))),
+            MemberColumn::Roles => list.sort_by_cached_key(|m| (self.rank_of(&m.roles), m.roles.len(), name(m))),
+        }
+        if sort.descending {
+            list.reverse();
+        }
+        list
+    }
+
+    /// The Members tab's search, sort and paging applied: who matches, and which page shows.
+    pub fn member_page(&self, form: &ServerForm) -> MemberPage<'_> {
+        let query = form.member_filter.text.trim().to_lowercase();
+        let matches: Vec<&Member> =
+            self.sorted_members(form.member_sort).into_iter().filter(|m| self.member_matches(m, &query)).collect();
+        let size = form.member_page_size.max(1);
+        let pages = matches.len().div_ceil(size).max(1);
+        // A page number only holds for the search and sort it was picked under.
+        let page = if form.member_page_for == (query.clone(), form.member_sort) { form.member_page } else { 0 };
+        let page = page.min(pages - 1);
+        let start = (page * size).min(matches.len());
+        let end = (start + size).min(matches.len());
+        MemberPage { matches, page, pages, start, end }
+    }
+
+    /// Case-insensitive match on nickname, UID or any role name they hold.
+    pub fn member_matches(&self, m: &Member, query: &str) -> bool {
+        query.is_empty()
+            || m.nickname.to_lowercase().contains(query)
+            || m.uid.to_lowercase().contains(query)
+            || self.roles.iter().any(|r| m.roles.contains(&r.id) && r.name.to_lowercase().contains(query))
+    }
+
+    /// Is someone with this identity connected right now?
+    pub fn online(&self, uid: &str) -> bool {
+        self.users.iter().any(|u| u.uid == uid)
+    }
+
+    /// Drops people from the members list.
+    fn remove_members(&mut self, uids: &[String]) {
+        if let Some(list) = &mut self.members {
+            list.retain(|m| !uids.contains(&m.uid));
+        }
+    }
+
+    /// Brings the fetched members list up to date with a member's latest roles and profile.
+    fn merge_member(
+        &mut self,
+        uid: &str,
+        nickname: &str,
+        avatar: Option<ImageHash>,
+        roles: &[RoleId],
+        first_seen: i64,
+    ) {
+        let Some(members) = &mut self.members else { return };
+        match members.iter_mut().find(|m| m.uid == uid) {
+            Some(m) => {
+                m.nickname = nickname.to_owned();
+                m.avatar = avatar;
+                m.roles = roles.to_vec();
+                m.first_seen = first_seen;
+            }
+            None => members.push(Member {
+                uid: uid.to_owned(),
+                nickname: nickname.to_owned(),
+                avatar,
+                roles: roles.to_vec(),
+                first_seen,
+                last_seen: unix_now(),
+                banned: false,
+                // Filled in properly by the next fetch.
+                security_level: 0,
+                joined_via: JoinMethod::Unknown,
+            }),
+        }
+    }
+
+    /// May you delete this message? Your own always; others' with `DELETE_MESSAGES`.
+    pub fn can_delete(&self, message: &TextMessage) -> bool {
+        self.me().is_some_and(|me| me.uid == message.author_uid) || self.can(Permissions::DELETE_MESSAGES)
     }
 
     pub fn my_voice_channel(&self) -> Option<ChannelId> {
@@ -195,6 +461,162 @@ pub struct ServerForm {
     pub channel_voice: VoiceSettings,
     pub new_channel: TextEdit,
     pub new_channel_kind: ChannelKind,
+    /// The role open in the Roles tab.
+    pub role: Option<RoleEditor>,
+    /// Role ids known when "Create role" was pressed, so the new one can be selected when it
+    /// arrives.
+    pub creating_role: Option<Vec<RoleId>>,
+    /// The Members tab's search box.
+    pub member_filter: TextEdit,
+    pub member_sort: MemberSort,
+    /// Page (from 0) of the Members table, and the search and sort it was picked under: a new
+    /// search or sort starts again from page one.
+    pub member_page: usize,
+    pub member_page_for: (String, MemberSort),
+    pub member_page_size: usize,
+    /// Members ticked for bulk role changes, by UID.
+    pub member_selection: HashSet<String>,
+}
+
+/// Rows per page offered on the Members tab.
+pub const MEMBER_PAGE_SIZES: [usize; 4] = [12, 25, 50, 100];
+
+/// A column the Members table can sort by. `Activity` is the default order, with no column
+/// header of its own: online first, then by rank, then by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum MemberColumn {
+    #[default]
+    Activity,
+    Name,
+    Since,
+    LastSeen,
+    Join,
+    Security,
+    Roles,
+}
+
+impl MemberColumn {
+    /// The direction a first click sorts in: names A to Z, everything else biggest or newest
+    /// first.
+    fn first_descending(self) -> bool {
+        !matches!(self, MemberColumn::Name | MemberColumn::Join | MemberColumn::Activity)
+    }
+}
+
+/// How the Members tab orders people.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct MemberSort {
+    pub column: MemberColumn,
+    /// Largest, newest or Z first.
+    pub descending: bool,
+}
+
+impl MemberSort {
+    pub const ACTIVITY: Self = Self { column: MemberColumn::Activity, descending: false };
+
+    /// A header click: sort by `column`, then flip it, then go back to the default order.
+    pub fn clicked(self, column: MemberColumn) -> Self {
+        let first = column.first_descending();
+        if self.column != column {
+            Self { column, descending: first }
+        } else if self.descending == first {
+            Self { column, descending: !first }
+        } else {
+            Self::ACTIVITY
+        }
+    }
+}
+
+/// One page of the Members table.
+pub struct MemberPage<'a> {
+    /// Everyone matching the search, in order.
+    pub matches: Vec<&'a Member>,
+    pub page: usize,
+    pub pages: usize,
+    /// `matches[start..end]` is this page.
+    pub start: usize,
+    pub end: usize,
+}
+
+impl MemberPage<'_> {
+    pub fn rows(&self) -> &[&Member] {
+        &self.matches[self.start..self.end]
+    }
+}
+
+/// Groups join methods: invites, then privilege keys (by group and key), then unknown.
+fn join_order(how: &JoinMethod) -> (u8, String) {
+    match how {
+        JoinMethod::Invite => (0, String::new()),
+        JoinMethod::PrivilegeKey { key, group } => (1, format!("{group} {key}")),
+        JoinMethod::Unknown => (2, String::new()),
+    }
+}
+
+/// The Roles tab's editor for one role. `base` is what the server last said, for Reset and
+/// for telling whether anything changed.
+pub struct RoleEditor {
+    pub id: RoleId,
+    pub name: TextEdit,
+    /// `#RRGGBB`, or empty for no colour. The swatches write here too.
+    pub color: TextEdit,
+    pub permissions: Permissions,
+    pub hoist: bool,
+    pub mentionable: bool,
+    pub base: Role,
+}
+
+impl RoleEditor {
+    pub fn of(role: &Role) -> Self {
+        Self {
+            id: role.id,
+            name: TextEdit::new(&role.name),
+            color: TextEdit::new(role.color.map(color_hex).unwrap_or_default()),
+            permissions: role.permissions,
+            hoist: role.hoist,
+            mentionable: role.mentionable,
+            base: role.clone(),
+        }
+    }
+
+    /// The colour field, read: `Some(None)` for no colour, `None` when it isn't a colour.
+    pub fn parsed_color(&self) -> Option<Option<RoleColor>> {
+        parse_color(&self.color.text)
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.name.text != self.base.name
+            || self.parsed_color() != Some(self.base.color)
+            || self.permissions != self.base.permissions
+            || self.hoist != self.base.hoist
+            || self.mentionable != self.base.mentionable
+    }
+}
+
+/// `0xRRGGBB` as `#RRGGBB`.
+pub fn color_hex(color: RoleColor) -> String {
+    format!("#{:06X}", color & 0xFF_FF_FF)
+}
+
+/// `#RRGGBB` or `RRGGBB` (or `#RGB`) to a colour; blank is no colour; anything else `None`.
+pub fn parse_color(text: &str) -> Option<Option<RoleColor>> {
+    let hex = text.trim();
+    let hex = hex.strip_prefix('#').unwrap_or(hex);
+    if hex.is_empty() {
+        return Some(None);
+    }
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        6 => u32::from_str_radix(hex, 16).ok().map(Some),
+        3 => {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            let (r, g, b) = ((v >> 8) & 0xF, (v >> 4) & 0xF, v & 0xF);
+            Some(Some(((r * 17) << 16) | ((g * 17) << 8) | (b * 17)))
+        }
+        _ => None,
+    }
 }
 
 impl ServerForm {
@@ -210,6 +632,14 @@ impl ServerForm {
             channel_voice: VoiceSettings::default(),
             new_channel: TextEdit::new(""),
             new_channel_kind: ChannelKind::Voice,
+            role: None,
+            creating_role: None,
+            member_filter: TextEdit::new(""),
+            member_sort: MemberSort::default(),
+            member_page: 0,
+            member_page_for: (String::new(), MemberSort::default()),
+            member_page_size: MEMBER_PAGE_SIZES[0],
+            member_selection: HashSet::new(),
         }
     }
 }
@@ -232,6 +662,8 @@ pub struct State {
     pub image_cache: Option<ImageCache>,
     pub images: HashMap<ImageHash, rune::Image>,
     pub improve: Option<ImproveStatus>,
+    /// Shown next to the app name in the title bar (`FIRESIDE_LABEL`), to tell dev clients apart.
+    pub label: Option<String>,
     /// The local user is transmitting.
     pub local_speaking: bool,
     /// Last app-level error, shown as a dismissible bar.
@@ -288,6 +720,67 @@ pub struct State {
     last_server_id: u64,
     /// The last typing notice sent: to which server and channel, and when (Unix milliseconds).
     pub typing_sent: Option<((u64, ChannelId), i64)>,
+    /// The chat message under the pointer, which shows its hover actions.
+    pub hovered_message: Option<MessageId>,
+    /// The main window, for taskbar flashes and badges. `None` in headless scenes.
+    pub window: Option<WindowHandle>,
+    /// The window is in the foreground. Mentions in the channel you're looking at only count
+    /// while it is.
+    pub window_focused: bool,
+    /// Highlighted row in the `@` suggestion list, for the `@` and query it was picked under.
+    pub mention_pick: Option<(usize, String, usize)>,
+    /// Escape closed the `@` list for the `@` at this byte.
+    pub mention_dismissed: Option<usize>,
+    /// Tab completion in progress.
+    pub tab_cycle: Option<TabCycle>,
+    /// `(name, target)` for each person or role picked in the `@` list or the "who did you mean"
+    /// list while writing this draft. Settles names that could mean more than one thing.
+    pub chosen_pings: Vec<(String, Target)>,
+    /// Asking which person or role a name in the draft meant, before sending it.
+    pub who: Option<WhoPicker>,
+}
+
+/// One row of the `@` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pick {
+    Person { uid: String, nickname: String },
+    Role { id: RoleId, name: String },
+    Mass(MassMention),
+}
+
+impl Pick {
+    /// What goes after the `@`.
+    pub fn word(&self) -> &str {
+        match self {
+            Pick::Person { nickname, .. } => nickname,
+            Pick::Role { name, .. } => name,
+            Pick::Mass(m) => m.word(),
+        }
+    }
+}
+
+/// What the `@` list above the message box shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestions {
+    /// Byte of the `@` being completed.
+    pub at: usize,
+    pub query: String,
+    pub items: Vec<Pick>,
+    /// Index into `items` that Tab or Enter would pick.
+    pub picked: usize,
+}
+
+/// "Who did you mean by @name?": shown when a name in the draft fits several people online, or a
+/// person and a role. Sending waits until you pick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhoPicker {
+    pub name: String,
+    /// The people and roles it could mean.
+    pub options: Vec<Target>,
+    /// Index into `options`, or `options.len()` for all of them.
+    pub picked: usize,
+    /// The draft it was asked about. Editing the draft closes it.
+    pub text: String,
 }
 
 /// Seconds of history the call stats graphs show.
@@ -393,6 +886,7 @@ impl State {
             image_cache: None,
             images: HashMap::new(),
             improve: None,
+            label: None,
             local_speaking: false,
             error: None,
             server_form: None,
@@ -422,6 +916,14 @@ impl State {
             dms: Default::default(),
             last_server_id: 0,
             typing_sent: None,
+            hovered_message: None,
+            window: None,
+            window_focused: true,
+            mention_pick: None,
+            mention_dismissed: None,
+            chosen_pings: Vec::new(),
+            who: None,
+            tab_cycle: None,
         }
     }
 
@@ -472,6 +974,7 @@ impl State {
         self.page = Page::Server;
         self.request_history();
         self.restore_refused();
+        self.mark_read();
     }
 
     pub fn open_add(&mut self) {
@@ -516,7 +1019,30 @@ impl State {
                 channel_voice: VoiceSettings::default(),
                 new_channel: TextEdit::new(""),
                 new_channel_kind: ChannelKind::Voice,
+                role: None,
+                creating_role: None,
+                member_filter: TextEdit::new(""),
+                member_sort: MemberSort::default(),
+                member_page: 0,
+                member_page_for: (String::new(), MemberSort::default()),
+                member_page_size: MEMBER_PAGE_SIZES[0],
+                member_selection: HashSet::new(),
             });
+        }
+        if tab == ServerTab::Members {
+            // Fresh every time: offline members change while you're away.
+            self.send(ClientMsg::FetchMembers);
+        }
+        if tab == ServerTab::Roles
+            && let Some(server) = self.selected.and_then(|i| self.servers.get(i))
+            && let Some(form) = &mut self.server_form
+            && form.role.as_ref().is_none_or(|r| server.role(r.id).is_none())
+        {
+            // Start on the highest role you can edit, else the top one.
+            let hierarchy = server.hierarchy();
+            let roles = server.sorted_roles();
+            let pick = roles.iter().find(|r| !r.is_everyone() && hierarchy.outranks_role(r)).or(roles.first());
+            form.role = pick.map(|r| RoleEditor::of(r));
         }
         self.page = Page::ServerSettings(tab);
     }
@@ -529,6 +1055,7 @@ impl State {
     pub fn close_settings(&mut self) {
         self.leave_voice_page();
         self.page = if self.current().is_some() { Page::Server } else { Page::Add };
+        self.mark_read();
     }
 
     // -----------------------------------------------------------------------------------------
@@ -555,6 +1082,40 @@ impl State {
     pub fn reconnect_current(&mut self) {
         if let Some(i) = self.selected {
             self.connect(i);
+        }
+    }
+
+    /// Takes an invite given at startup (`FIRESIDE_INVITE`): saves the server if it's new and
+    /// queues its privilege key for the first connect. Call before [`Self::connect_all`].
+    pub fn add_startup_invite(&mut self, link: &str) {
+        let invite = match invite::parse(link) {
+            Ok(invite) => invite,
+            Err(e) => {
+                tracing::warn!("ignoring FIRESIDE_INVITE: {e}");
+                return;
+            }
+        };
+        let i = match self.servers.iter().position(|s| s.bookmark.address.eq_ignore_ascii_case(&invite.address)) {
+            Some(i) => i,
+            None => {
+                let id = self.servers.iter().map(|s| s.bookmark.id).max().unwrap_or(0) + 1;
+                let name = invite.address.rsplit_once(':').map_or(invite.address.as_str(), |(h, _)| h).to_owned();
+                self.servers.push(Server::new(Bookmark {
+                    id,
+                    name,
+                    address: invite.address,
+                    fingerprint: invite.fingerprint,
+                }));
+                self.save_bookmarks();
+                self.servers.len() - 1
+            }
+        };
+        if invite.privilege_key.is_some() {
+            self.servers[i].pending_key = invite.privilege_key;
+        }
+        if self.selected.is_none() {
+            self.selected = Some(i);
+            self.page = Page::Server;
         }
     }
 
@@ -630,6 +1191,8 @@ impl State {
                 self.selected = Some(i.min(self.servers.len() - 1));
             }
         }
+        self.mark_read();
+        self.sync_taskbar();
     }
 
     /// Right-click on a server in the rail.
@@ -653,7 +1216,7 @@ impl State {
                         return;
                     }
                     s.select(i);
-                    let tab = if s.servers[i].is_admin() { ServerTab::Overview } else { ServerTab::Local };
+                    let tab = s.servers[i].default_settings_tab();
                     s.open_server_settings(tab);
                 }
                 Some("reconnect") => s.connect(i),
@@ -669,6 +1232,222 @@ impl State {
         server.text_channel = Some(channel);
         self.request_history();
         self.restore_refused();
+        self.mark_read();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Mentions
+
+    /// Clears unread mentions in the channel on screen, if it's really in view.
+    fn mark_read(&mut self) {
+        if self.page != Page::Server || !self.window_focused {
+            return;
+        }
+        let Some(server) = self.current_mut() else { return };
+        if let Some(channel) = server.text_channel
+            && server.pings.remove(&channel).is_some()
+        {
+            self.sync_taskbar();
+        }
+    }
+
+    /// The window came to the foreground or went to the background.
+    pub fn window_focus(&mut self, focused: bool) {
+        self.window_focused = focused;
+        if focused {
+            self.mark_read();
+        }
+    }
+
+    /// Someone mentioned you somewhere you aren't looking.
+    fn pinged(&mut self) {
+        if self.settings.mention_sound && !self.settings.self_deaf && !self.held_deaf {
+            self.command(Command::PlayMentionCue);
+        }
+        if self.settings.mention_flash
+            && !self.window_focused
+            && let Some(window) = &self.window
+        {
+            window.flash(true);
+        }
+        self.sync_taskbar();
+    }
+
+    /// Shows the unread mention count on the taskbar button.
+    fn sync_taskbar(&self) {
+        let Some(window) = &self.window else { return };
+        let total: u32 = self.servers.iter().map(Server::ping_total).sum();
+        let what = if total == 1 { "1 unread mention".to_owned() } else { format!("{total} unread mentions") };
+        window.set_taskbar(Taskbar::new().badge(total, what));
+    }
+
+    pub fn set_mention_sound(&mut self, on: bool) {
+        self.settings.mention_sound = on;
+        self.save_settings();
+    }
+
+    pub fn set_mention_flash(&mut self, on: bool) {
+        self.settings.mention_flash = on;
+        self.save_settings();
+    }
+
+    /// The `@` list for the draft: people online here (not you) whose nickname starts with what
+    /// follows the `@` before the caret, each listed even when names repeat, then roles you may
+    /// ping, then `@everyone` and `@here` if you may use them. `None` when it shouldn't show.
+    pub fn suggestions(&self) -> Option<Suggestions> {
+        let server = self.current().filter(|s| s.status == Status::Online && s.text_channel.is_some())?;
+        if !self.draft.focused || self.who_picker().is_some() {
+            return None;
+        }
+        let (at, query) = compose::at_query(&self.draft.text, self.draft.focus)?;
+        if self.mention_dismissed == Some(at) {
+            return None;
+        }
+        let starts = |name: &str| mention::strip_prefix_ignore_case(name, query).is_some();
+        let mut people: Vec<&UserInfo> =
+            server.people().into_iter().filter(|u| !server.is_me(u) && starts(&u.nickname)).collect();
+        // Exact matches first, then alphabetical; people sharing a name stay together.
+        people.sort_by_cached_key(|u| {
+            (!mention::same_name(&u.nickname, query), u.nickname.to_lowercase(), u.uid.clone())
+        });
+        let mut items: Vec<Pick> =
+            people.into_iter().map(|u| Pick::Person { uid: u.uid.clone(), nickname: u.nickname.clone() }).collect();
+        items.extend(
+            server
+                .mentionable_roles()
+                .into_iter()
+                .filter(|r| starts(&r.name))
+                .map(|r| Pick::Role { id: r.id, name: r.name.clone() }),
+        );
+        items.truncate(compose::MAX_SUGGESTIONS);
+        if server.can(Permissions::MENTION_EVERYONE) {
+            items.extend(MassMention::ALL.into_iter().filter(|m| starts(m.word())).map(Pick::Mass));
+        }
+        if items.is_empty() {
+            return None;
+        }
+        let picked = match &self.mention_pick {
+            Some((a, q, i)) if *a == at && q == query => (*i).min(items.len() - 1),
+            _ => 0,
+        };
+        Some(Suggestions { at, query: query.to_owned(), items, picked })
+    }
+
+    /// The "who did you mean" list, while it still applies to the draft.
+    pub fn who_picker(&self) -> Option<&WhoPicker> {
+        self.who.as_ref().filter(|w| w.text == self.draft.text)
+    }
+
+    /// Keys in the message box before it sees them: moving through and picking from the `@`
+    /// list or the "who did you mean" list, and Tab completion. True when the key was used.
+    pub fn mention_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        let m = event.mods;
+        let plain = !(m.ctrl || m.alt || m.logo || m.cmd);
+        if let Some(who) = self.who_picker() {
+            let n = who.options.len() + 1;
+            let picked = who.picked;
+            let mut go = |s: &mut Self, index: usize| {
+                if let Some(w) = &mut s.who {
+                    w.picked = index;
+                }
+                tx.scroll_into_view(format!("chat/who-{index}"));
+            };
+            match event.key {
+                Key::Up if plain => go(self, (picked + n - 1) % n),
+                Key::Down if plain => go(self, (picked + 1) % n),
+                Key::Tab | Key::Enter if plain && !m.shift => self.choose_who(picked),
+                Key::Escape => self.who = None,
+                _ => return false,
+            }
+            return true;
+        }
+        if let Some(list) = self.suggestions() {
+            let n = list.items.len();
+            let mut go = |s: &mut Self, index: usize| {
+                s.mention_pick = Some((list.at, list.query.clone(), index));
+                tx.scroll_into_view(format!("chat/suggestion-{index}"));
+            };
+            match event.key {
+                Key::Up if plain => go(self, (list.picked + n - 1) % n),
+                Key::Down if plain => go(self, (list.picked + 1) % n),
+                Key::Tab | Key::Enter if plain && !m.shift => self.accept_mention(list.at, &list.items[list.picked]),
+                Key::Escape => self.mention_dismissed = Some(list.at),
+                _ => return false,
+            }
+            return true;
+        }
+        if event.key == Key::Tab && plain {
+            return self.tab_complete(m.shift);
+        }
+        false
+    }
+
+    /// Swaps the `@query` before the caret for `@name `, remembering who was picked.
+    pub fn accept_mention(&mut self, at: usize, pick: &Pick) {
+        let caret = self.draft.focus;
+        self.draft.set_selection(at, caret);
+        self.draft.insert(&format!("@{} ", pick.word()));
+        match pick {
+            Pick::Person { uid, nickname } => self.chosen_pings.push((nickname.clone(), Target::Person(uid.clone()))),
+            Pick::Role { id, name } => self.chosen_pings.push((name.clone(), Target::Role(*id))),
+            Pick::Mass(_) => {}
+        }
+        self.mention_pick = None;
+        self.tab_cycle = None;
+    }
+
+    /// Answers "who did you mean": `index` into its options, or past the end for all of them.
+    /// Then tries sending again, which may ask about another name.
+    pub fn choose_who(&mut self, index: usize) {
+        let Some(who) = self.who.take() else { return };
+        let chosen = match who.options.get(index) {
+            Some(target) => vec![target.clone()],
+            None => who.options.clone(),
+        };
+        self.chosen_pings.extend(chosen.into_iter().map(|target| (who.name.clone(), target)));
+        self.send_draft();
+    }
+
+    /// IRC-style Tab: completes the word before the caret to a nickname (`nick: ` at the start of
+    /// the message), and further presses cycle through the other matches (Shift+Tab goes back).
+    fn tab_complete(&mut self, back: bool) -> bool {
+        let caret = self.draft.focus;
+        let continuing =
+            self.tab_cycle.take().filter(|c| c.text == self.draft.text && c.caret == caret && !c.names.is_empty());
+        let mut cycle = match continuing {
+            Some(mut c) => {
+                let n = c.names.len();
+                c.index = if back { (c.index + n - 1) % n } else { (c.index + 1) % n };
+                c
+            }
+            None => {
+                let Some(server) = self.current() else { return false };
+                let Some((start, word)) = compose::word_before(&self.draft.text, caret) else { return false };
+                if word.is_empty() {
+                    return false;
+                }
+                let (at, prefix) = match word.strip_prefix('@') {
+                    Some(rest) => (true, rest),
+                    None => (false, word),
+                };
+                let people = server.people();
+                let others = people.iter().filter(|u| !server.is_me(u));
+                let names = compose::complete(prefix, others.map(|u| u.nickname.as_str()));
+                if names.is_empty() {
+                    // Nothing to complete; keep focus in the box rather than tabbing away.
+                    return true;
+                }
+                let index = if back { names.len() - 1 } else { 0 };
+                TabCycle { start, at, names, index, text: String::new(), caret: 0 }
+            }
+        };
+        // A continuing cycle replaces its last completion, which ends at the caret.
+        self.draft.set_selection(cycle.start, caret);
+        self.draft.insert(&cycle.replacement());
+        cycle.text = self.draft.text.clone();
+        cycle.caret = self.draft.focus;
+        self.tab_cycle = Some(cycle);
+        true
     }
 
     fn request_history(&self) {
@@ -693,6 +1472,12 @@ impl State {
         let Some(server) = self.current() else { return };
         if server.my_voice_channel() == Some(channel) {
             self.send(ClientMsg::LeaveVoice);
+            return;
+        }
+        if !server.can(Permissions::CONNECT_VOICE) {
+            if let Some(server) = self.current_mut() {
+                server.notice = Some("You don't have permission to join voice channels here.".into());
+            }
             return;
         }
         let here = server.bookmark.id;
@@ -732,12 +1517,30 @@ impl State {
             }
             return;
         }
+        let Some(server) = self.current() else { return };
+        let people: Vec<compose::Person> =
+            server.people().into_iter().map(|u| compose::Person { uid: &u.uid, nickname: &u.nickname }).collect();
+        let roles: Vec<compose::RoleName> =
+            server.mentionable_roles().into_iter().map(|r| compose::RoleName { id: r.id, name: &r.name }).collect();
+        let me = server.me().map(|u| u.uid.as_str());
+        let pings = match compose::resolve(&body, &people, &roles, me, &self.chosen_pings) {
+            compose::Resolved::Pings(pings) => pings,
+            compose::Resolved::Ambiguous { name, options } => {
+                self.who = Some(WhoPicker { name, options, picked: 0, text: self.draft.text.clone() });
+                return;
+            }
+        };
         self.slow_mode_sent(&body);
-        self.send(ClientMsg::SendText { channel, body });
+        self.send(ClientMsg::SendText { channel, body, pings: pings.uids, role_pings: pings.roles });
         // Your message ends the indicator others see, so typing again announces itself at once.
         self.typing_sent = None;
         self.draft.clear();
         self.restore_refused();
+        self.mention_pick = None;
+        self.mention_dismissed = None;
+        self.tab_cycle = None;
+        self.chosen_pings.clear();
+        self.who = None;
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1310,15 +2113,19 @@ impl State {
         self.admin(AdminAction::CreateChannel { name, kind, category: None });
     }
 
-    /// Right-click menu on a person: local mute and volume for everyone, moderation for admins.
+    /// Right-click menu on a person: local mute and volume for everyone, then whatever
+    /// moderation and roles your permissions and rank allow.
     pub fn user_menu(&mut self, session: SessionId, at: PointerPress, tx: &mut Tx) {
         let Some(server) = self.current() else { return };
         let Some(user) = server.person_of(session) else { return };
         // Any of your devices: you can't message, mute or kick yourself.
         let is_me = server.is_me(user);
         let session = user.session;
+        let outranks = server.outranks(user);
         let local = self.local_user(&user.uid);
-        let mut menu = PopupMenu::new();
+        let mut menu = PopupMenu::new()
+            .item(PopupItem::new("joined", format!("Member since {}", crate::ui::date(user.first_seen))).enabled(false))
+            .separator();
         if !is_me {
             menu = menu.item(PopupItem::new("message", "Message")).separator();
             menu = menu.item(PopupItem::new("local-mute", "Mute for me").checked(local.muted));
@@ -1328,18 +2135,36 @@ impl State {
             });
             menu = menu.submenu("Volume", PopupMenu::new().items(volumes));
         }
-        if server.is_admin() && !is_me {
-            menu = menu
-                .separator()
-                .item(PopupItem::new("server-mute", "Server mute").checked(user.voice.server_mute))
-                .item(PopupItem::new("server-deaf", "Server deafen").checked(user.voice.server_deaf));
-            if user.voice_channel.is_some() {
+        if let Some(roles) = role_menu(server, &user.uid, &user.roles) {
+            menu = menu.separator().submenu("Roles", roles);
+        }
+        if outranks {
+            let mute = server.can(Permissions::MUTE_MEMBERS);
+            let deaf = server.can(Permissions::DEAFEN_MEMBERS);
+            let disconnect = server.can(Permissions::DISCONNECT_MEMBERS) && user.voice_channel.is_some();
+            if mute || deaf || disconnect {
+                menu = menu.separator();
+            }
+            if mute {
+                menu = menu.item(PopupItem::new("server-mute", "Server mute").checked(user.voice.server_mute));
+            }
+            if deaf {
+                menu = menu.item(PopupItem::new("server-deaf", "Server deafen").checked(user.voice.server_deaf));
+            }
+            if disconnect {
                 menu = menu.item(PopupItem::new("disconnect-voice", "Disconnect from voice"));
             }
-            menu = menu
-                .separator()
-                .item(PopupItem::new("kick", format!("Kick {}", user.nickname)).destructive(true))
-                .item(PopupItem::new("ban", format!("Ban {}", user.nickname)).destructive(true));
+            let kick = server.can(Permissions::KICK_MEMBERS);
+            let ban = server.can(Permissions::BAN_MEMBERS);
+            if kick || ban {
+                menu = menu.separator();
+            }
+            if kick {
+                menu = menu.item(PopupItem::new("kick", format!("Kick {}", user.nickname)).destructive(true));
+            }
+            if ban {
+                menu = menu.item(PopupItem::new("ban", format!("Ban {}", user.nickname)).destructive(true));
+            }
         }
         menu = menu.separator().item(PopupItem::new("copy-uid", "Copy identity UID"));
         let uid = user.uid.clone();
@@ -1369,13 +2194,392 @@ impl State {
                 "copy-uid" => tx.copy(uid.clone()),
                 "message" => s.message_user(server_id, uid.clone()),
                 other => {
-                    if let Some(pct) = other.strip_prefix("volume-").and_then(|p| p.parse::<f32>().ok()) {
+                    if let Some((id, granted)) = parse_role_pick(other) {
+                        s.set_member_role(&uid, id, granted);
+                    } else if let Some(pct) = other.strip_prefix("volume-").and_then(|p| p.parse::<f32>().ok()) {
                         local.volume = pct / 100.0;
                         s.set_local_user(&uid, local);
                     }
                 }
             }
         });
+    }
+
+    /// Gives or takes a role, online or not. The server answers with `MemberUpdated`.
+    pub fn set_member_role(&mut self, uid: &str, role: RoleId, granted: bool) {
+        if role != EVERYONE_ROLE {
+            self.admin(AdminAction::SetMemberRole { uid: uid.to_owned(), role, granted });
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Members tab
+
+    /// A column header was clicked: sort by it, flip it, or go back to the default order.
+    pub fn sort_members_by(&mut self, column: MemberColumn) {
+        let form = self.form_mut();
+        form.member_sort = form.member_sort.clicked(column);
+        form.member_page = 0;
+    }
+
+    /// Shows page `page` (from 0) for the current search and sort.
+    pub fn set_member_page(&mut self, page: usize) {
+        let form = self.form_mut();
+        form.member_page = page;
+        form.member_page_for = (form.member_filter.text.trim().to_lowercase(), form.member_sort);
+    }
+
+    /// Rows-per-page menu under its dropdown.
+    pub fn member_page_size_menu(&mut self, anchor: &str, tx: &mut Tx) {
+        let current = self.form_mut().member_page_size;
+        let items = MEMBER_PAGE_SIZES.map(|n| PopupItem::new(n.to_string(), n.to_string()).checked(n == current));
+        tx.popup_menu(PopupMenu::new().items(items), anchor.to_owned(), |s: &mut State, pick, _| {
+            if let Some(n) = pick.and_then(|p| p.parse::<usize>().ok()) {
+                s.form_mut().member_page_size = n;
+                s.set_member_page(0);
+            }
+        });
+    }
+
+    pub fn toggle_member_selected(&mut self, uid: &str) {
+        let selection = &mut self.form_mut().member_selection;
+        if !selection.remove(uid) {
+            selection.insert(uid.to_owned());
+        }
+    }
+
+    /// The header checkbox: selects everyone selectable on the current page, or clears them if
+    /// they're all selected already.
+    pub fn toggle_member_page_selected(&mut self) {
+        let Some(index) = self.selected else { return };
+        let Some(form) = self.server_form.as_ref() else { return };
+        let server = &self.servers[index];
+        let page = server.member_page(form);
+        let selectable: Vec<String> =
+            page.rows().iter().filter(|m| server.can_assign_to(&m.uid, &m.roles)).map(|m| m.uid.clone()).collect();
+        let selection = &mut self.form_mut().member_selection;
+        if selectable.iter().all(|uid| selection.contains(uid)) {
+            for uid in &selectable {
+                selection.remove(uid);
+            }
+        } else {
+            selection.extend(selectable);
+        }
+    }
+
+    pub fn clear_member_selection(&mut self) {
+        self.form_mut().member_selection.clear();
+    }
+
+    /// The selected members you may still change, with their current roles.
+    fn selected_members(&self) -> Vec<(String, Vec<RoleId>)> {
+        let (Some(server), Some(form)) = (self.current(), self.server_form.as_ref()) else { return Vec::new() };
+        server
+            .members
+            .iter()
+            .flatten()
+            .filter(|m| form.member_selection.contains(&m.uid) && server.can_assign_to(&m.uid, &m.roles))
+            .map(|m| (m.uid.clone(), m.roles.clone()))
+            .collect()
+    }
+
+    /// Bulk "Add role" (`granted`) or "Remove role" menu: roles you outrank that would change
+    /// someone in the selection.
+    pub fn bulk_role_menu(&mut self, granted: bool, anchor: &str, tx: &mut Tx) {
+        let Some(server) = self.current() else { return };
+        let selected = self.selected_members();
+        let hierarchy = server.hierarchy();
+        let items: Vec<PopupItem> = server
+            .sorted_roles()
+            .into_iter()
+            .filter(|r| !r.is_everyone() && hierarchy.outranks_role(r))
+            .filter_map(|r| {
+                let changes = selected.iter().filter(|(_, roles)| roles.contains(&r.id) != granted).count();
+                (changes > 0).then(|| PopupItem::new(r.id.to_string(), format!("{} ({changes})", r.name)))
+            })
+            .collect();
+        let menu = if items.is_empty() {
+            let why = if granted { "Everyone selected has every role" } else { "Nobody selected has a role" };
+            PopupMenu::new().item(PopupItem::new("none", why).enabled(false))
+        } else {
+            PopupMenu::new().items(items)
+        };
+        tx.popup_menu(menu, anchor.to_owned(), move |s: &mut State, pick, _| {
+            if let Some(role) = pick.and_then(|p| p.parse::<RoleId>().ok()) {
+                s.bulk_set_role(role, granted);
+            }
+        });
+    }
+
+    /// Gives (or takes) `role` to everyone selected, one `SetMemberRole` each, skipping those
+    /// who already have (or lack) it.
+    pub fn bulk_set_role(&mut self, role: RoleId, granted: bool) {
+        for (uid, roles) in self.selected_members() {
+            if roles.contains(&role) != granted {
+                self.set_member_role(&uid, role, granted);
+            }
+        }
+    }
+
+    /// A member row's ⋮ menu: their roles, copy UID, and kick or ban while they're online.
+    pub fn member_menu(&mut self, uid: String, anchor: &str, tx: &mut Tx) {
+        let Some(server) = self.current() else { return };
+        let Some(member) = server.members.iter().flatten().find(|m| m.uid == uid) else { return };
+        let mut menu = PopupMenu::new().item(
+            PopupItem::new("since", format!("Member since {}", crate::ui::date(member.first_seen))).enabled(false),
+        );
+        if let Some(roles) = role_menu(server, &uid, &member.roles) {
+            menu = menu.separator().submenu("Roles", roles);
+        }
+        menu = menu.separator().item(PopupItem::new("copy-uid", "Copy identity UID"));
+        let online = server.users.iter().find(|u| u.uid == uid);
+        let session = online.map(|u| u.session);
+        if let Some(user) = online.filter(|u| server.outranks(u)) {
+            let kick = server.can(Permissions::KICK_MEMBERS);
+            let ban = server.can(Permissions::BAN_MEMBERS);
+            if kick || ban {
+                menu = menu.separator();
+            }
+            if kick {
+                menu = menu.item(PopupItem::new("kick", format!("Kick {}", user.nickname)).destructive(true));
+            }
+            if ban {
+                menu = menu.item(PopupItem::new("ban", format!("Ban {}", user.nickname)).destructive(true));
+            }
+        }
+        tx.popup_menu(menu, anchor.to_owned(), move |s: &mut State, pick, tx| match (pick, session) {
+            (Some("copy-uid"), _) => tx.copy(uid.clone()),
+            (Some("kick"), Some(session)) => s.admin(AdminAction::Kick { session, reason: String::new() }),
+            (Some("ban"), Some(session)) => s.admin(AdminAction::Ban { session, reason: String::new() }),
+            (Some(other), _) => {
+                if let Some((id, granted)) = parse_role_pick(other) {
+                    s.set_member_role(&uid, id, granted);
+                }
+            }
+            _ => {}
+        });
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Prune
+
+    /// Opens the prune dialog with its defaults and asks how many it would remove.
+    pub fn open_prune(&mut self) {
+        self.open_channel_dialog(crate::channel_admin::DialogKind::Prune);
+        self.channel_dialog.prune = PruneOptions { days: 30, include_roles: false };
+        self.request_prune_count();
+    }
+
+    pub fn set_prune_options(&mut self, options: PruneOptions) {
+        if self.channel_dialog.prune != options {
+            self.channel_dialog.prune = options;
+            self.request_prune_count();
+        }
+    }
+
+    /// A dry run for the dialog's current options. Its answer is matched up in order.
+    fn request_prune_count(&mut self) {
+        let options = self.channel_dialog.prune;
+        let Some(server) = self.current_mut() else { return };
+        server.prune_queue.push_back(options);
+        let PruneOptions { days, include_roles } = options;
+        self.admin(AdminAction::PruneMembers { days, include_roles, dry_run: true });
+    }
+
+    pub fn dismiss_members_notice(&mut self) {
+        if let Some(server) = self.current_mut() {
+            server.members_notice = None;
+        }
+    }
+
+    /// The count for the dialog's current options, if it's arrived.
+    pub fn prune_count(&self) -> Option<u32> {
+        let server = self.current()?;
+        server.prune_count.filter(|(o, _)| *o == self.channel_dialog.prune).map(|(_, n)| n)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Messages
+
+    pub fn delete_message(&mut self, channel: ChannelId, message: MessageId) {
+        self.send(ClientMsg::DeleteMessage { channel, message });
+    }
+
+    /// Right-click on a chat message: copy it, and delete it if it's yours or you may.
+    pub fn message_menu(&mut self, channel: ChannelId, message: MessageId, at: PointerPress, tx: &mut Tx) {
+        let Some(server) = self.current() else { return };
+        let Some(m) = server.messages.get(&channel).and_then(|l| l.iter().find(|m| m.id == message)) else { return };
+        let body = m.body.clone();
+        let uid = m.author_uid.clone();
+        let mut menu = PopupMenu::new()
+            .item(PopupItem::new("copy", "Copy text"))
+            .item(PopupItem::new("copy-uid", "Copy author UID"));
+        if server.can_delete(m) {
+            menu = menu.separator().item(PopupItem::new("delete", "Delete message").destructive(true));
+        }
+        tx.popup_menu(menu, at, move |s: &mut State, pick, tx| match pick {
+            Some("copy") => tx.copy(body.clone()),
+            Some("copy-uid") => tx.copy(uid.clone()),
+            // Rune doesn't promise modifier state for a native menu pick; when it has Shift, use it.
+            Some("delete") => s.request_delete_message(channel, message, tx.mods().shift),
+            _ => {}
+        });
+    }
+
+    /// The delete control on a message: asks first, unless Shift is held.
+    pub fn request_delete_message(&mut self, channel: ChannelId, message: MessageId, skip_confirm: bool) {
+        if skip_confirm {
+            self.delete_message(channel, message);
+        } else {
+            self.open_channel_dialog(crate::channel_admin::DialogKind::DeleteMessage(channel, message));
+        }
+    }
+
+    /// The pointer moved onto (`inside`) or off a message row, for its hover actions.
+    pub fn hover_message(&mut self, message: MessageId, inside: bool) {
+        if inside {
+            self.hovered_message = Some(message);
+        } else if self.hovered_message == Some(message) {
+            self.hovered_message = None;
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Roles
+
+    fn role_form(&mut self) -> Option<&mut RoleEditor> {
+        self.server_form.as_mut().and_then(|f| f.role.as_mut())
+    }
+
+    /// The role editor, for text field bindings. Always present while the Roles tab shows it.
+    pub fn role_mut(&mut self) -> &mut RoleEditor {
+        self.form_mut().role.get_or_insert_with(|| {
+            RoleEditor::of(&Role {
+                id: EVERYONE_ROLE,
+                name: fireside_proto::EVERYONE_NAME.into(),
+                color: None,
+                permissions: Permissions::NONE,
+                position: 0,
+                hoist: false,
+                mentionable: false,
+            })
+        })
+    }
+
+    pub fn select_role(&mut self, id: RoleId) {
+        let Some(role) = self.current().and_then(|s| s.role(id)).cloned() else { return };
+        if let Some(form) = &mut self.server_form {
+            form.role = Some(RoleEditor::of(&role));
+        }
+    }
+
+    pub fn create_role(&mut self) {
+        let Some(server) = self.current() else { return };
+        let known = server.roles.iter().map(|r| r.id).collect();
+        if let Some(form) = &mut self.server_form {
+            form.creating_role = Some(known);
+        }
+        self.admin(AdminAction::CreateRole {
+            name: "new role".into(),
+            color: None,
+            permissions: Permissions::NONE,
+            hoist: false,
+            mentionable: false,
+        });
+    }
+
+    /// Flips one permission on the role being edited.
+    pub fn toggle_role_permission(&mut self, p: Permissions) {
+        if let Some(r) = self.role_form() {
+            r.permissions = if r.permissions.has(p) { r.permissions.difference(p) } else { r.permissions | p };
+        }
+    }
+
+    pub fn toggle_role_mentionable(&mut self) {
+        if let Some(r) = self.role_form() {
+            r.mentionable = !r.mentionable;
+        }
+    }
+
+    pub fn toggle_role_hoist(&mut self) {
+        if let Some(r) = self.role_form() {
+            r.hoist = !r.hoist;
+        }
+    }
+
+    pub fn set_role_color(&mut self, color: Option<RoleColor>) {
+        if let Some(r) = self.role_form() {
+            r.color = TextEdit::new(color.map(color_hex).unwrap_or_default());
+        }
+    }
+
+    pub fn reset_role(&mut self) {
+        if let Some(r) = self.role_form() {
+            *r = RoleEditor::of(&r.base.clone());
+        }
+    }
+
+    pub fn save_role(&mut self) {
+        let Some(r) = self.server_form.as_ref().and_then(|f| f.role.as_ref()) else { return };
+        let Some(color) = r.parsed_color() else {
+            self.error = Some("Role colours look like #E8B04B. Leave it blank for none.".into());
+            return;
+        };
+        let name = if r.base.is_everyone() {
+            r.base.name.clone()
+        } else {
+            match fireside_proto::clean_name(&r.name.text, fireside_proto::MAX_ROLE_NAME_CHARS) {
+                Some(name) => name,
+                None => {
+                    self.error =
+                        Some(format!("Role names are 1 to {} characters.", fireside_proto::MAX_ROLE_NAME_CHARS));
+                    return;
+                }
+            }
+        };
+        let action = AdminAction::UpdateRole {
+            role: r.id,
+            name,
+            color,
+            permissions: r.permissions,
+            hoist: r.hoist,
+            mentionable: r.mentionable,
+        };
+        // What we sent becomes the baseline, so the server's echo refreshes the form. If the
+        // server refuses, its error resets the baseline (see `refresh_role_form`).
+        if let (Some(form), AdminAction::UpdateRole { name, color, permissions, hoist, mentionable, .. }) =
+            (self.role_form(), &action)
+        {
+            form.base = Role {
+                name: name.clone(),
+                color: *color,
+                permissions: *permissions,
+                hoist: *hoist,
+                mentionable: *mentionable,
+                ..form.base.clone()
+            };
+            form.name = TextEdit::new(name);
+            form.color = TextEdit::new(color.map(color_hex).unwrap_or_default());
+        }
+        self.admin(action);
+    }
+
+    /// Asks before deleting, in the same dialog as channel deletes.
+    pub fn confirm_delete_role(&mut self, id: RoleId) {
+        if id != EVERYONE_ROLE {
+            self.open_channel_dialog(crate::channel_admin::DialogKind::DeleteRole(id));
+        }
+    }
+
+    /// Swaps a role with its neighbour above (`up`) or below. Never past `@everyone`.
+    pub fn move_role(&mut self, id: RoleId, up: bool) {
+        let Some(server) = self.current() else { return };
+        let roles: Vec<&Role> = server.sorted_roles().into_iter().filter(|r| !r.is_everyone()).collect();
+        let Some(i) = roles.iter().position(|r| r.id == id) else { return };
+        let neighbour = if up { i.checked_sub(1).and_then(|i| roles.get(i)) } else { roles.get(i + 1) };
+        if let Some(n) = neighbour {
+            self.admin(AdminAction::MoveRole { role: id, position: n.position });
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1451,11 +2655,20 @@ impl State {
         }
         let mut save = false;
         let mut fetch = false;
+        let mut roles_changed = false;
+        // Members gone from the list (pruned or banned), to drop from the selection too.
+        let mut removed: Vec<String> = Vec::new();
+        let mut pinged = false;
+        let mut pings_dropped = false;
+        // The channel in front of you, where mentions don't need to wait for you.
+        let watching = (self.selected == Some(index) && self.page == Page::Server && self.window_focused)
+            .then(|| self.servers[index].text_channel)
+            .flatten();
         {
             let s = &mut self.servers[index];
             match event {
                 ServerEvent::Connecting => s.status = Status::Connecting,
-                ServerEvent::Connected { session, info, channels, users, categories, .. } => {
+                ServerEvent::Connected { session, info, roles, channels, users, categories } => {
                     if s.bookmark.name != info.name {
                         s.bookmark.name = info.name.clone();
                         save = true;
@@ -1464,6 +2677,7 @@ impl State {
                     s.session = Some(session);
                     s.info = Some(info);
                     s.users = users;
+                    s.roles = roles;
                     s.messages.clear();
                     s.speaking.clear();
                     s.typing.clear();
@@ -1486,10 +2700,17 @@ impl State {
                 }
                 ServerEvent::Message(msg) => match msg {
                     ServerMsg::UserJoined(user) => {
+                        s.merge_member(&user.uid, &user.nickname, user.avatar, &user.roles, user.first_seen);
                         s.users.retain(|u| u.session != user.session);
                         s.users.push(user);
                     }
                     ServerMsg::UserLeft { session } => {
+                        // Leaving is when they were last seen.
+                        if let Some(uid) = s.user(session).map(|u| u.uid.clone())
+                            && let Some(m) = s.members.iter_mut().flatten().find(|m| m.uid == uid)
+                        {
+                            m.last_seen = unix_now();
+                        }
                         s.users.retain(|u| u.session != session);
                         s.speaking.remove(&session);
                         s.typing.left(session);
@@ -1505,6 +2726,7 @@ impl State {
                         {
                             s.notice = None;
                         }
+                        s.merge_member(&user.uid, &user.nickname, user.avatar, &user.roles, user.first_seen);
                         if let Some(u) = s.users.iter_mut().find(|u| u.session == user.session) {
                             *u = user;
                         }
@@ -1525,17 +2747,83 @@ impl State {
                         s.channels = channels;
                         let channels = &s.channels;
                         s.messages.retain(|id, _| channels.iter().any(|c| c.id == *id));
+                        let before = s.pings.len();
+                        s.pings.retain(|id, _| channels.iter().any(|c| c.id == *id));
+                        pings_dropped = s.pings.len() != before;
                         s.fix_text_channel();
                         fetch = true;
                     }
                     ServerMsg::Text(message) => {
                         s.typing.posted(message.channel, &message.author_uid, &s.users);
+                        if message.mass == Some(MassMention::Here) {
+                            s.here_live.insert(message.id);
+                        }
+                        // Counted even for channels whose history isn't loaded yet.
+                        if watching != Some(message.channel) && s.mentions_me(&message) {
+                            *s.pings.entry(message.channel).or_default() += 1;
+                            pinged = true;
+                        }
                         if let Some(list) = s.messages.get_mut(&message.channel) {
                             list.push(message);
                         }
                     }
                     ServerMsg::History { channel, messages } => {
                         s.messages.insert(channel, messages);
+                    }
+                    ServerMsg::MessageDeleted { channel, message } => {
+                        if let Some(list) = s.messages.get_mut(&channel) {
+                            list.retain(|m| m.id != message);
+                        }
+                    }
+                    ServerMsg::Members(list) => s.members = Some(list),
+                    ServerMsg::MembersRemoved { uids } => {
+                        s.remove_members(&uids);
+                        removed.extend(uids);
+                    }
+                    ServerMsg::PruneResult { count, dry_run: true } => {
+                        if let Some(options) = s.prune_queue.pop_front() {
+                            s.prune_count = Some((options, count));
+                        }
+                    }
+                    ServerMsg::PruneResult { count, dry_run: false } => {
+                        s.prune_count = None;
+                        s.members_notice =
+                            Some(format!("Pruned {count} {}.", if count == 1 { "member" } else { "members" }));
+                    }
+                    ServerMsg::MemberUpdated(member) => {
+                        if member.banned {
+                            s.remove_members(std::slice::from_ref(&member.uid));
+                            removed.push(member.uid);
+                        } else {
+                            s.merge_member(
+                                &member.uid,
+                                &member.nickname,
+                                member.avatar,
+                                &member.roles,
+                                member.first_seen,
+                            );
+                            if let Some(m) = s.members.iter_mut().flatten().find(|m| m.uid == member.uid) {
+                                m.last_seen = member.last_seen;
+                                m.security_level = member.security_level;
+                                m.joined_via = member.joined_via.clone();
+                            }
+                            // Online copies follow too, in case `UserUpdated` is still on its way.
+                            for u in s.users.iter_mut().filter(|u| u.uid == member.uid) {
+                                u.roles = member.roles.clone();
+                            }
+                        }
+                    }
+                    ServerMsg::RolesUpdated(roles) => {
+                        // A deleted role leaves members without a separate update.
+                        let known = |id: &RoleId| roles.iter().any(|r| r.id == *id);
+                        for u in &mut s.users {
+                            u.roles.retain(known);
+                        }
+                        for m in s.members.iter_mut().flatten() {
+                            m.roles.retain(known);
+                        }
+                        s.roles = roles;
+                        roles_changed = true;
                     }
                     ServerMsg::Kicked { reason, banned } => {
                         let what = if banned { "Banned" } else { "Kicked" };
@@ -1545,7 +2833,11 @@ impl State {
                     ServerMsg::VoiceMovedElsewhere { .. } => {
                         s.notice = Some(VOICE_MOVED_NOTICE.to_owned());
                     }
-                    ServerMsg::Error { message } => s.notice = Some(message),
+                    ServerMsg::Error { message } => {
+                        s.notice = Some(message);
+                        // A refused role save leaves the editor showing it as unsaved again.
+                        roles_changed = true;
+                    }
                     // Not your own typing, from this device or another.
                     ServerMsg::Typing { channel, session }
                         if s.session != Some(session) && !s.user(session).is_some_and(|u| s.is_me(u)) =>
@@ -1563,6 +2855,9 @@ impl State {
                     s.users.clear();
                     s.speaking.clear();
                     s.typing.clear();
+                    s.members = None;
+                    s.prune_queue.clear();
+                    s.prune_count = None;
                 }
             }
         }
@@ -1571,8 +2866,85 @@ impl State {
         }
         if fetch && self.selected == Some(index) {
             self.request_history();
+            // The channel on screen may have changed under you.
+            self.mark_read();
+        }
+        if roles_changed {
+            self.refresh_role_form(index);
+        }
+        if !removed.is_empty()
+            && let Some(form) = self.server_form.as_mut().filter(|f| f.server == self.servers[index].bookmark.id)
+        {
+            form.member_selection.retain(|uid| !removed.contains(uid));
+        }
+        if pinged {
+            self.pinged();
+        } else if pings_dropped {
+            self.sync_taskbar();
         }
     }
+
+    /// After a role list update: select a role we just created, follow the edited role's new
+    /// values unless there are unsaved edits, and drop it if it was deleted.
+    fn refresh_role_form(&mut self, index: usize) {
+        let server = &self.servers[index];
+        let Some(form) = self.server_form.as_mut().filter(|f| f.server == server.bookmark.id) else { return };
+        if let Some(known) = &form.creating_role
+            && let Some(new) = server.sorted_roles().into_iter().find(|r| !known.contains(&r.id))
+        {
+            form.role = Some(RoleEditor::of(new));
+            form.creating_role = None;
+            return;
+        }
+        let Some(editor) = &form.role else { return };
+        match server.role(editor.id) {
+            Some(role) if !editor.dirty() => form.role = Some(RoleEditor::of(role)),
+            Some(role) => {
+                // Keep the edits against what the server really has, so a refused save shows as
+                // unsaved and a late echo of an accepted one doesn't.
+                if let Some(r) = &mut form.role {
+                    r.base = role.clone();
+                }
+            }
+            None => {
+                let hierarchy = server.hierarchy();
+                let roles = server.sorted_roles();
+                let pick = roles.iter().find(|r| !r.is_everyone() && hierarchy.outranks_role(r)).or(roles.first());
+                form.role = pick.map(|r| RoleEditor::of(r));
+            }
+        }
+    }
+}
+
+/// The "Roles" submenu of a person's menu: roles below yours, checked where they have it.
+/// `None` when you can't change their roles.
+fn role_menu(server: &Server, uid: &str, their_roles: &[RoleId]) -> Option<PopupMenu> {
+    let items: Vec<PopupItem> = server
+        .assignable_roles(uid, their_roles)
+        .into_iter()
+        .map(|r| {
+            let has = their_roles.contains(&r.id);
+            PopupItem::new(format!("role-{}-{}", r.id, if has { "take" } else { "give" }), r.name.clone()).checked(has)
+        })
+        .collect();
+    (!items.is_empty()).then(|| PopupMenu::new().items(items))
+}
+
+/// Seconds since the Unix epoch, as `Member::last_seen` counts.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Reads a `role-<id>-give` / `role-<id>-take` menu pick.
+fn parse_role_pick(pick: &str) -> Option<(RoleId, bool)> {
+    let rest = pick.strip_prefix("role-")?;
+    let (id, what) = rest.rsplit_once('-')?;
+    let granted = match what {
+        "give" => true,
+        "take" => false,
+        _ => return None,
+    };
+    Some((id.parse().ok()?, granted))
 }
 
 fn image_dialog(title: &str) -> FileDialogOptions {
@@ -1609,5 +2981,272 @@ mod tests {
         assert_eq!(s.settings.target_security_level, 47);
         s.nudge_target_level(-1);
         assert_eq!(s.settings.target_security_level, 46);
+    }
+
+    #[test]
+    fn colours_parse() {
+        assert_eq!(parse_color(""), Some(None));
+        assert_eq!(parse_color("  "), Some(None));
+        assert_eq!(parse_color("#E8B04B"), Some(Some(0xE8B04B)));
+        assert_eq!(parse_color("4fa3e8"), Some(Some(0x4FA3E8)));
+        assert_eq!(parse_color("#fa0"), Some(Some(0xFFAA00)));
+        assert_eq!(parse_color("#12345"), None);
+        assert_eq!(parse_color("#GGGGGG"), None);
+        assert_eq!(color_hex(0x4FA3E8), "#4FA3E8");
+    }
+
+    #[test]
+    fn role_picks_parse() {
+        assert_eq!(parse_role_pick("role-12-give"), Some((12, true)));
+        assert_eq!(parse_role_pick("role-3-take"), Some((3, false)));
+        assert_eq!(parse_role_pick("role-3-keep"), None);
+        assert_eq!(parse_role_pick("kick"), None);
+    }
+
+    fn role(id: RoleId, position: i32, permissions: Permissions) -> Role {
+        Role { id, name: format!("r{id}"), color: None, permissions, position, hoist: false, mentionable: false }
+    }
+
+    fn user(session: SessionId, roles: &[RoleId]) -> UserInfo {
+        UserInfo {
+            session,
+            uid: format!("uid{session}"),
+            nickname: format!("u{session}"),
+            avatar: None,
+            roles: roles.to_vec(),
+            first_seen: 0,
+            voice_channel: None,
+            voice: Default::default(),
+            security_level: 8,
+            profile: Default::default(),
+            public_key: [0; 32],
+        }
+    }
+
+    fn online(roles: Vec<Role>, users: Vec<UserInfo>) -> State {
+        let me = IdentitySummary {
+            uid: "uid1".into(),
+            nickname: "u1".into(),
+            security_level: 8,
+            avatar: None,
+            profile: Default::default(),
+        };
+        let bookmark = Bookmark { id: 1, name: "s".into(), address: "a".into(), fingerprint: None };
+        let mut s = State::new(me, vec![bookmark], Settings::default(), None, None, None);
+        let info = ServerInfo {
+            name: "s".into(),
+            motd: String::new(),
+            min_security_level: 0,
+            icon: None,
+            emoji: Vec::new(),
+            direct_messages: false,
+        };
+        let event = ServerEvent::Connected { session: 1, info, roles, channels: vec![], users, categories: vec![] };
+        s.apply(Event::Server { server: 1, event });
+        s
+    }
+
+    #[test]
+    fn permissions_and_rank_gate_moderation() {
+        let roles = vec![
+            role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE),
+            role(1, 1, Permissions::NONE),
+            role(2, 2, Permissions::VOICE_MANAGEMENT | Permissions::KICK_MEMBERS),
+            role(3, 3, Permissions::ADMINISTRATOR),
+        ];
+        let s = online(roles, vec![user(1, &[2]), user(2, &[1]), user(3, &[3])]);
+        let server = s.current().unwrap();
+        assert!(server.can(Permissions::MUTE_MEMBERS) && server.can(Permissions::KICK_MEMBERS));
+        assert!(!server.can(Permissions::BAN_MEMBERS) && !server.can(Permissions::EDIT_SERVER));
+        assert!(server.outranks(server.user(2).unwrap()));
+        assert!(!server.outranks(server.user(3).unwrap()));
+        assert!(!server.outranks(server.user(1).unwrap()), "never yourself");
+        assert_eq!(server.default_settings_tab(), ServerTab::Local);
+    }
+
+    #[test]
+    fn roles_updated_strips_deleted_roles_and_deletes_remove_messages() {
+        let roles = vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE), role(5, 1, Permissions::ADMINISTRATOR)];
+        let mut s = online(roles, vec![user(1, &[5])]);
+        assert_eq!(s.current().unwrap().default_settings_tab(), ServerTab::Overview);
+        let msg = |id| TextMessage {
+            id,
+            channel: 9,
+            author_uid: "uid1".into(),
+            author_nickname: "u1".into(),
+            body: "hi".into(),
+            sent_at: 0,
+            pings: Vec::new(),
+            mass: None,
+            role_pings: Vec::new(),
+        };
+        s.servers[0].messages.insert(9, vec![msg(1), msg(2)]);
+        let server_msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
+        s.apply(server_msg(ServerMsg::MessageDeleted { channel: 9, message: 1 }));
+        assert_eq!(s.servers[0].messages[&9].iter().map(|m| m.id).collect::<Vec<_>>(), vec![2]);
+
+        s.apply(server_msg(ServerMsg::RolesUpdated(vec![role(EVERYONE_ROLE, 0, Permissions::NONE)])));
+        let server = s.current().unwrap();
+        assert!(server.me().unwrap().roles.is_empty());
+        assert!(!server.can(Permissions::SEND_MESSAGES));
+        // Your own messages stay deletable without DELETE_MESSAGES.
+        assert!(server.can_delete(&msg(2)));
+    }
+
+    #[test]
+    fn strict_ranks_decide_assignable_roles() {
+        let roles = vec![
+            role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE),
+            role(1, 1, Permissions::NONE),
+            role(2, 2, Permissions::ASSIGN_ROLES),
+            role(3, 3, Permissions::ADMINISTRATOR),
+        ];
+        // An administrator on the top role: it's locked even to them.
+        let s = online(roles.clone(), vec![user(1, &[3]), user(2, &[2]), user(3, &[3])]);
+        let server = s.current().unwrap();
+        let ids = |list: Vec<&Role>| list.iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(server.assignable_roles("uid2", &[2])), vec![2, 1]);
+        assert_eq!(ids(server.assignable_roles("uid1", &[3])), vec![2, 1], "yourself, below your top");
+        assert!(server.assignable_roles("uid3", &[3]).is_empty(), "an equal can't be changed");
+        assert!(!server.hierarchy().outranks_role(server.role(3).unwrap()));
+
+        // Someone with only @everyone (here holding ASSIGN_ROLES through it) outranks nothing.
+        let mut roles = roles;
+        roles[0].permissions = Permissions::ASSIGN_ROLES;
+        let s = online(roles, vec![user(1, &[]), user(2, &[])]);
+        let server = s.current().unwrap();
+        assert!(server.assignable_roles("uid2", &[]).is_empty());
+        assert!(!server.hierarchy().outranks_role(server.role(EVERYONE_ROLE).unwrap()));
+    }
+
+    #[test]
+    fn members_list_follows_live_updates() {
+        let roles = vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE), role(7, 1, Permissions::NONE)];
+        let mut s = online(roles, vec![user(1, &[])]);
+        let member = |uid: &str, roles: &[RoleId], banned| Member {
+            uid: uid.into(),
+            nickname: uid.into(),
+            avatar: None,
+            roles: roles.to_vec(),
+            first_seen: 1,
+            last_seen: 5,
+            banned,
+            security_level: 8,
+            joined_via: JoinMethod::Invite,
+        };
+        let server_msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
+        s.apply(server_msg(ServerMsg::Members(vec![member("uid1", &[], false), member("away", &[], false)])));
+        s.apply(server_msg(ServerMsg::MemberUpdated(member("away", &[7], false))));
+        s.apply(server_msg(ServerMsg::UserUpdated(user(1, &[7]))));
+        let roles_of = |s: &State, uid: &str| {
+            s.servers[0].members.as_ref().unwrap().iter().find(|m| m.uid == uid).map(|m| m.roles.clone())
+        };
+        assert_eq!(roles_of(&s, "away"), Some(vec![7]));
+        assert_eq!(roles_of(&s, "uid1"), Some(vec![7]));
+        // Online members sort first.
+        assert_eq!(s.servers[0].sorted_members(MemberSort::ACTIVITY)[0].uid, "uid1");
+
+        s.apply(server_msg(ServerMsg::RolesUpdated(vec![role(EVERYONE_ROLE, 0, Permissions::NONE)])));
+        assert_eq!(roles_of(&s, "away"), Some(vec![]));
+        s.apply(server_msg(ServerMsg::MemberUpdated(member("away", &[], true))));
+        assert_eq!(roles_of(&s, "away"), None, "banned members drop out");
+    }
+
+    #[test]
+    fn member_table_sorts_pages_and_selects() {
+        let roles = vec![
+            role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE),
+            role(1, 1, Permissions::NONE),
+            role(2, 2, Permissions::ASSIGN_ROLES),
+        ];
+        let mut s = online(roles, vec![user(1, &[2])]);
+        s.open_server_settings(ServerTab::Members);
+        let member = |i: i64, roles: &[RoleId]| Member {
+            uid: format!("m{i:02}"),
+            nickname: format!("n{i:02}"),
+            avatar: None,
+            roles: roles.to_vec(),
+            first_seen: i,
+            last_seen: i,
+            banned: false,
+            security_level: (i % 5) as u8,
+            joined_via: JoinMethod::Unknown,
+        };
+        // 30 members; the last one outranks nobody but holds your rank, so isn't selectable.
+        let mut list: Vec<Member> = (0..29).map(|i| member(i, &[])).collect();
+        list.push(member(29, &[2]));
+        let server_msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
+        s.apply(server_msg(ServerMsg::Members(list)));
+
+        let uids = |s: &State| -> Vec<String> {
+            let page = s.servers[0].member_page(s.server_form.as_ref().unwrap());
+            page.rows().iter().map(|m| m.uid.clone()).collect()
+        };
+        // Name: A to Z, then Z to A, then back to the default order.
+        s.sort_members_by(MemberColumn::Name);
+        assert_eq!(uids(&s)[0], "m00");
+        s.sort_members_by(MemberColumn::Name);
+        assert_eq!(uids(&s)[0], "m29");
+        s.sort_members_by(MemberColumn::Name);
+        assert_eq!(s.form_mut().member_sort, MemberSort::ACTIVITY);
+        // Newest first on a first click.
+        s.sort_members_by(MemberColumn::Since);
+        assert_eq!(uids(&s)[0], "m29");
+
+        // 12 a page: three pages, the last one partial. A new search starts again from page one.
+        s.set_member_page(2);
+        assert_eq!(uids(&s).len(), 6);
+        s.set_member_page(9);
+        assert_eq!(s.servers[0].member_page(s.server_form.as_ref().unwrap()).page, 2, "clamped");
+        s.form_mut().member_filter = TextEdit::new("n2");
+        assert_eq!(uids(&s), ["m29", "m28", "m27", "m26", "m25", "m24", "m23", "m22", "m21", "m20"]);
+        s.form_mut().member_filter = TextEdit::new("");
+        s.sort_members_by(MemberColumn::Since);
+        s.sort_members_by(MemberColumn::Since);
+        assert_eq!(uids(&s)[0], "m29", "a sort change goes back to page one");
+
+        // The header box takes everyone selectable on the page, then clears them.
+        s.toggle_member_page_selected();
+        assert_eq!(s.form_mut().member_selection.len(), 11);
+        assert!(!s.form_mut().member_selection.contains("m29"));
+        s.toggle_member_page_selected();
+        assert!(s.form_mut().member_selection.is_empty());
+
+        // Pruned members leave the list and the selection.
+        s.toggle_member_selected("m05");
+        s.toggle_member_selected("m06");
+        s.apply(server_msg(ServerMsg::MembersRemoved { uids: vec!["m05".into()] }));
+        assert_eq!(s.servers[0].members.as_ref().unwrap().len(), 29);
+        assert_eq!(s.form_mut().member_selection.iter().collect::<Vec<_>>(), ["m06"]);
+    }
+
+    #[test]
+    fn prune_counts_match_their_options() {
+        let mut s = online(vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE)], vec![user(1, &[])]);
+        let server_msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
+        s.open_prune();
+        s.set_prune_options(PruneOptions { days: 90, include_roles: false });
+        assert_eq!(s.prune_count(), None, "still counting");
+        // The answer to the first (30 day) dry run arrives after the options changed.
+        s.apply(server_msg(ServerMsg::PruneResult { count: 9, dry_run: true }));
+        assert_eq!(s.prune_count(), None, "stale count isn't shown");
+        s.apply(server_msg(ServerMsg::PruneResult { count: 5, dry_run: true }));
+        assert_eq!(s.prune_count(), Some(5));
+        s.set_prune_options(PruneOptions { days: 90, include_roles: true });
+        assert_eq!(s.prune_count(), None);
+        s.apply(server_msg(ServerMsg::PruneResult { count: 1, dry_run: false }));
+        assert_eq!(s.servers[0].members_notice.as_deref(), Some("Pruned 1 member."));
+    }
+
+    #[test]
+    fn role_editor_tracks_unsaved_changes() {
+        let mut r = role(4, 1, Permissions::NONE);
+        r.color = Some(0x112233);
+        let mut editor = RoleEditor::of(&r);
+        assert!(!editor.dirty());
+        editor.color = TextEdit::new("#112233");
+        assert!(!editor.dirty());
+        editor.permissions = Permissions::SET_TOPICS;
+        assert!(editor.dirty());
     }
 }

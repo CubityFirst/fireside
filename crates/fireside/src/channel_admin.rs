@@ -1,10 +1,12 @@
 //! Channels and categories from the sidebar: right-click menus, the channel dialog, and dragging
 //! to reorder.
 
-use fireside_proto::{AdminAction, Category, CategoryId, Channel, ChannelId, ChannelKind, VoiceSettings};
+use fireside_proto::{
+    AdminAction, Category, CategoryId, Channel, ChannelId, ChannelKind, MessageId, Permissions, RoleId, VoiceSettings,
+};
 use rune::{PayloadHover, PayloadHoverPhase, PointerEvent, PointerPress, PopupItem, PopupMenu, TextEdit, Tx};
 
-use crate::state::{Server, State};
+use crate::state::{PruneOptions, Server, State};
 
 /// What the channel dialog is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +17,12 @@ pub enum DialogKind {
     NewCategory,
     RenameCategory(CategoryId),
     DeleteChannel(ChannelId),
+    /// Confirm deleting a role (from the Roles settings tab).
+    DeleteRole(RoleId),
+    /// Confirm deleting a chat message (Shift skips this).
+    DeleteMessage(ChannelId, MessageId),
+    /// Remove long-unseen members (from the Members settings tab).
+    Prune,
 }
 
 /// The modal dialog for channel and category changes. One at a time.
@@ -28,6 +36,8 @@ pub struct ChannelDialog {
     pub kind: ChannelKind,
     /// Text channels: seconds between messages, `0` for off.
     pub slow_mode_secs: u32,
+    /// For pruning members.
+    pub prune: PruneOptions,
 }
 
 impl Default for ChannelDialog {
@@ -39,6 +49,7 @@ impl Default for ChannelDialog {
             voice: VoiceSettings::default(),
             kind: ChannelKind::Text,
             slow_mode_secs: 0,
+            prune: PruneOptions { days: 30, include_roles: false },
         }
     }
 }
@@ -100,6 +111,12 @@ impl Server {
         out
     }
 
+    /// May you open the edit dialog on `channel`? Its name and voice settings need
+    /// `EDIT_CHANNELS`; a text channel's topic needs `SET_TOPICS`.
+    pub fn can_edit_channel(&self, channel: &Channel) -> bool {
+        self.can(Permissions::EDIT_CHANNELS) || (channel.kind == ChannelKind::Text && self.can(Permissions::SET_TOPICS))
+    }
+
     /// Channel ids of `category` in order, without `skip` (the one being dragged).
     fn order_without(&self, category: Option<CategoryId>, skip: Option<ChannelId>) -> Vec<ChannelId> {
         self.channels_in(category).into_iter().map(|c| c.id).filter(|id| Some(*id) != skip).collect()
@@ -119,27 +136,42 @@ impl State {
     // -----------------------------------------------------------------------------------------
     // Right-click menus
 
-    /// Right-click on a channel: join or leave for voice, and editing for admins.
+    /// Right-click on a channel: join or leave for voice, then whatever channel management your
+    /// permissions allow.
     pub fn channel_menu(&mut self, channel: ChannelId, at: PointerPress, tx: &mut Tx) {
         let Some(server) = self.current() else { return };
         let Some(c) = server.channel(channel) else { return };
-        let admin = server.is_admin();
+        let edit = server.can_edit_channel(c);
+        let create = server.can(Permissions::CREATE_CHANNELS);
+        let delete = server.can(Permissions::DELETE_CHANNELS);
         let mut menu = PopupMenu::new();
+        let mut any = false;
         if c.kind == ChannelKind::Voice {
             let here = server.my_voice_channel() == Some(channel);
-            menu = menu.item(PopupItem::new("voice", if here { "Leave voice" } else { "Join voice" }));
+            let allowed = here || server.can(Permissions::CONNECT_VOICE);
+            menu = menu.item(PopupItem::new("voice", if here { "Leave voice" } else { "Join voice" }).enabled(allowed));
+            any = true;
         }
-        if admin {
-            if c.kind == ChannelKind::Voice {
+        if edit || create {
+            if any {
                 menu = menu.separator();
             }
-            menu = menu
-                .item(PopupItem::new("edit", "Edit channel…"))
-                .item(PopupItem::new("new", "Create channel…"))
-                .separator()
-                .item(PopupItem::new("delete", "Delete channel").destructive(true));
+            if edit {
+                menu = menu.item(PopupItem::new("edit", "Edit channel…"));
+            }
+            if create {
+                menu = menu.item(PopupItem::new("new", "Create channel…"));
+            }
+            any = true;
         }
-        if c.kind == ChannelKind::Text && !admin {
+        if delete {
+            if any {
+                menu = menu.separator();
+            }
+            menu = menu.item(PopupItem::new("delete", "Delete channel").destructive(true));
+            any = true;
+        }
+        if !any {
             return;
         }
         let category = c.category;
@@ -157,10 +189,16 @@ impl State {
         let Some(server) = self.current() else { return };
         let collapsed = server.collapsed.contains(&category);
         let mut menu = PopupMenu::new().item(PopupItem::new("collapse", if collapsed { "Expand" } else { "Collapse" }));
-        if server.is_admin() {
+        let create = server.can(Permissions::CREATE_CHANNELS);
+        let categories = server.can(Permissions::MANAGE_CATEGORIES);
+        if create || categories {
+            menu = menu.separator();
+        }
+        if create {
+            menu = menu.item(PopupItem::new("new", "Create channel…"));
+        }
+        if categories {
             menu = menu
-                .separator()
-                .item(PopupItem::new("new", "Create channel…"))
                 .item(PopupItem::new("rename", "Rename category…"))
                 .item(PopupItem::new("new-category", "Create category…"))
                 .separator()
@@ -176,14 +214,19 @@ impl State {
         });
     }
 
-    /// Right-click on empty space in the channel list (admins only).
+    /// Right-click on empty space in the channel list, for those who can create things.
     pub fn sidebar_menu(&mut self, at: PointerPress, tx: &mut Tx) {
-        if !self.current().is_some_and(|s| s.is_admin()) {
+        let Some(server) = self.current() else { return };
+        let mut menu = PopupMenu::new();
+        if server.can(Permissions::CREATE_CHANNELS) {
+            menu = menu.item(PopupItem::new("channel", "Create channel…"));
+        }
+        if server.can(Permissions::MANAGE_CATEGORIES) {
+            menu = menu.item(PopupItem::new("category", "Create category…"));
+        }
+        if menu.entries().is_empty() {
             return;
         }
-        let menu = PopupMenu::new()
-            .item(PopupItem::new("channel", "Create channel…"))
-            .item(PopupItem::new("category", "Create category…"));
         tx.popup_menu(menu, at, |s: &mut State, pick, _| match pick {
             Some("channel") => s.open_channel_dialog(DialogKind::NewChannel(None)),
             Some("category") => s.open_channel_dialog(DialogKind::NewCategory),
@@ -216,6 +259,8 @@ impl State {
                 Some(c) => Some(c.name.clone()),
                 None => return,
             },
+            DialogKind::DeleteRole(r) if server.role(r).is_none() => return,
+            DialogKind::DeleteMessage(c, m) if server.message(c, m).is_none() => return,
             _ => None,
         };
         let d = &mut self.channel_dialog;
@@ -247,18 +292,36 @@ impl State {
         }
         let d = &self.channel_dialog;
         let name = d.name.text.trim().to_owned();
+        if let DialogKind::DeleteMessage(channel, message) = kind {
+            self.delete_message(channel, message);
+            self.close_channel_dialog();
+            return;
+        }
         let action = match kind {
+            DialogKind::DeleteMessage(..) => return,
+            DialogKind::Prune => {
+                // Nothing to prune, or the count isn't back yet for these options.
+                if self.prune_count().is_none_or(|n| n == 0) {
+                    return;
+                }
+                let PruneOptions { days, include_roles } = d.prune;
+                AdminAction::PruneMembers { days, include_roles, dry_run: false }
+            }
             DialogKind::EditChannel(channel) => {
                 if name.is_empty() {
                     return;
                 }
-                AdminAction::UpdateChannel {
-                    channel,
-                    name,
-                    voice: d.voice,
-                    topic: d.topic.text.trim().to_owned(),
-                    slow_mode_secs: d.slow_mode_secs,
-                }
+                // Fields you can't change go back as they were, so the server sees no change.
+                let Some(server) = self.current() else { return };
+                let Some(c) = server.channel(channel) else { return };
+                let (name, voice, slow_mode_secs) = if server.can(Permissions::EDIT_CHANNELS) {
+                    (name, d.voice, d.slow_mode_secs)
+                } else {
+                    (c.name.clone(), c.voice, c.slow_mode_secs)
+                };
+                let topic =
+                    if server.can(Permissions::SET_TOPICS) { d.topic.text.trim().to_owned() } else { c.topic.clone() };
+                AdminAction::UpdateChannel { channel, name, voice, topic, slow_mode_secs }
             }
             DialogKind::NewChannel(category) => {
                 if name.is_empty() {
@@ -279,6 +342,7 @@ impl State {
                 AdminAction::RenameCategory { category, name }
             }
             DialogKind::DeleteChannel(channel) => AdminAction::DeleteChannel { channel },
+            DialogKind::DeleteRole(role) => AdminAction::DeleteRole { role },
         };
         self.admin(action);
         self.close_channel_dialog();

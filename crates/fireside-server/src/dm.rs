@@ -288,7 +288,7 @@ mod tests {
     async fn user(db: &Db, name: &str) -> (String, [u8; 32]) {
         let id = fireside_identity::Identity::generate(name).unwrap();
         let uid = id.uid().to_string();
-        assert_eq!(db.upsert_user(&uid, &id.public_key(), name).await.unwrap(), None);
+        assert_eq!(db.upsert_user(&uid, &id.public_key(), name, 8).await.unwrap().ban, None);
         (uid, id.public_key())
     }
 

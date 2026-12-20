@@ -2,17 +2,22 @@
 
 use std::f32::consts::FRAC_PI_2;
 
-use fireside_proto::{Category, CategoryId, Channel, ChannelKind, TextMessage, UserInfo};
+use fireside_proto::perms::hoisted_role;
+use fireside_proto::{
+    Category, CategoryId, Channel, ChannelId, ChannelKind, MassMention, MessageId, Permissions, RoleId, TextMessage,
+    UserInfo,
+};
 use rune::{
-    Color, DragPayload, El, PayloadHover, PointerPress, ScrollSpec, Side, Tx, col, el, icon, row, spacer, text,
+    Align, Color, DragPayload, El, PayloadHover, PointerPress, ScrollSpec, Side, Tx, col, el, icon, row, spacer, text,
     text_input,
 };
 
-use super::widgets::{self, Kind, button, icon_button, section, separator, user_picture, voice_badges};
+use super::widgets::{self, Kind, button, icon_button, ping_badge, section, separator, user_picture, voice_badges};
 use super::{emoji, emoji_picker, gif_picker, markdown};
 use crate::channel_admin::{CategoryDrag, ChannelDrag, DialogKind, Dragged, DropSlot};
+use crate::compose::{self, Target};
 use crate::icons;
-use crate::state::{Server, ServerTab, State, Status, UserTab};
+use crate::state::{Pick, Server, ServerTab, State, Status, UserTab, WhoPicker};
 use crate::theme::{self, Palette};
 
 pub fn page(s: &State, p: &Palette) -> El {
@@ -81,8 +86,7 @@ fn sidebar(s: &State, server: &Server, p: &Palette) -> El {
         .child(icon_button("sidebar/settings", &icons::GEAR, "Server settings", p.muted, p).on_press(
             |s: &mut State, tx: &mut Tx| {
                 tx.instant();
-                let tab =
-                    if s.current().is_some_and(|sv| sv.is_admin()) { ServerTab::Overview } else { ServerTab::Local };
+                let tab = s.current().map_or(ServerTab::Local, |sv| sv.default_settings_tab());
                 s.open_server_settings(tab)
             },
         ));
@@ -125,8 +129,17 @@ fn sidebar(s: &State, server: &Server, p: &Palette) -> El {
         .child(user_panel(s, p))
 }
 
-fn channel_row(key: String, glyph: &'static rune::Icon, name: &str, active: bool, selected: bool, p: &Palette) -> El {
-    row()
+/// `pings`: unread mentions of you there, shown as a badge.
+fn channel_row(
+    key: String,
+    glyph: &'static rune::Icon,
+    name: &str,
+    active: bool,
+    selected: bool,
+    pings: u32,
+    p: &Palette,
+) -> El {
+    let mut r = row()
         .key(key)
         .role("button")
         .w_full()
@@ -141,13 +154,20 @@ fn channel_row(key: String, glyph: &'static rune::Icon, name: &str, active: bool
         .child(
             text(name.to_owned())
                 .font(theme::BODY)
-                .color(if selected || active { p.text } else { p.muted })
-                .single_line(),
-        )
+                .color(if selected || active || pings > 0 { p.text } else { p.muted })
+                .single_line()
+                .grow(1.0)
+                .shrink(),
+        );
+    if pings > 0 {
+        r = r.child(ping_badge(pings, p));
+    }
+    r
 }
 
 fn channel_list(s: &State, mut list: El, server: &Server, p: &Palette) -> El {
-    let admin = server.is_admin();
+    let arrange = server.can(Permissions::ARRANGE_CHANNELS);
+    let create = server.can(Permissions::CREATE_CHANNELS);
     let dragged_channel = match s.dragging {
         Some(Dragged::Channel(id)) => Some(id),
         _ => None,
@@ -176,7 +196,7 @@ fn channel_list(s: &State, mut list: El, server: &Server, p: &Palette) -> El {
         if let Some(c) = section.category {
             // Dropping on the header of an empty (or folded) category puts the channel in it.
             let into = channel_line(0) && (others == 0 || collapsed);
-            block = block.child(category_header(c, collapsed, admin, into, p));
+            block = block.child(category_header(c, collapsed, arrange, create, into, p));
         }
 
         let mut index = 0;
@@ -187,7 +207,7 @@ fn channel_list(s: &State, mut list: El, server: &Server, p: &Palette) -> El {
                 if !is_dragged && channel_line(index) {
                     block = block.child(drop_line(p));
                 }
-                let mut item = channel_item(s, server, c, admin, p);
+                let mut item = channel_item(s, server, c, arrange, p);
                 if is_dragged {
                     item = item.dim(0.4);
                 }
@@ -212,7 +232,7 @@ fn channel_list(s: &State, mut list: El, server: &Server, p: &Palette) -> El {
                     .on_payload_drop(|s: &mut State, _: &DragPayload, _, _: &mut Tx| s.drop_dragged()),
             );
         }
-        if admin && let Some(id) = category {
+        if arrange && let Some(id) = category {
             block = block
                 .accepts_payload(|_: &State, d: &DragPayload| d.is::<CategoryDrag>())
                 .on_payload_hover(move |s: &mut State, h: &PayloadHover, _: &mut Tx| {
@@ -236,8 +256,9 @@ fn drop_line(p: &Palette) -> El {
     el().w_full().h(2.0).my(1.0).radius(1.0).fill(p.accent)
 }
 
-/// A category's header: fold it, right-click for options, drag it (admins).
-fn category_header(c: &Category, collapsed: bool, admin: bool, highlight: bool, p: &Palette) -> El {
+/// A category's header: fold it, right-click for options, drag it (`arrange`), add a channel
+/// to it (`create`).
+fn category_header(c: &Category, collapsed: bool, arrange: bool, create: bool, highlight: bool, p: &Palette) -> El {
     let id = c.id;
     let mut header = row()
         .key(format!("category-{id}"))
@@ -254,13 +275,15 @@ fn category_header(c: &Category, collapsed: bool, admin: bool, highlight: bool, 
         .child(text(c.name.to_uppercase()).font(theme::SECTION).color(p.faint).single_line().grow(1.0).shrink())
         .on_press(move |s: &mut State| s.toggle_category(id))
         .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| s.category_menu(id, at, tx));
-    if admin {
+    if create {
+        header = header.child(
+            icon_button(&format!("category-{id}/new"), &icons::PLUS, "Create channel", p.faint, p)
+                .size(22.0, 22.0)
+                .on_press(move |s: &mut State| s.open_channel_dialog(DialogKind::NewChannel(Some(id)))),
+        );
+    }
+    if arrange {
         header = header
-            .child(
-                icon_button(&format!("category-{id}/new"), &icons::PLUS, "Create channel", p.faint, p)
-                    .size(22.0, 22.0)
-                    .on_press(move |s: &mut State| s.open_channel_dialog(DialogKind::NewChannel(Some(id)))),
-            )
             .drag_payload(CategoryDrag(id))
             .on_payload_drag_start(move |s: &mut State, _: &DragPayload, _: &mut Tx| {
                 s.drag_started(Dragged::Category(id))
@@ -276,30 +299,45 @@ fn category_header(c: &Category, collapsed: bool, admin: bool, highlight: bool, 
     header
 }
 
-/// A channel row, plus who's in it for voice channels. Right-click for options; admins drag it.
-fn channel_item(s: &State, server: &Server, c: &Channel, admin: bool, p: &Palette) -> El {
+/// A channel row, plus who's in it for voice channels. Right-click for options; drag it with
+/// `arrange`.
+fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Palette) -> El {
     let id = c.id;
     let mut row_el = match c.kind {
         ChannelKind::Text => {
-            channel_row(format!("channel-{id}"), &icons::HASH, &c.name, false, server.text_channel == Some(id), p)
-                .label(format!("{} text channel", c.name))
-                .on_press(move |s: &mut State| s.select_text_channel(id))
+            let pings = server.pings.get(&id).copied().unwrap_or(0);
+            let label = match pings {
+                0 => format!("{} text channel", c.name),
+                1 => format!("{} text channel, 1 unread mention", c.name),
+                n => format!("{} text channel, {n} unread mentions", c.name),
+            };
+            channel_row(
+                format!("channel-{id}"),
+                &icons::HASH,
+                &c.name,
+                false,
+                server.text_channel == Some(id),
+                pings,
+                p,
+            )
+            .label(label)
+            .on_press(move |s: &mut State| s.select_text_channel(id))
         }
         ChannelKind::Voice => {
             let here = server.my_voice_channel() == Some(id);
-            channel_row(format!("channel-{id}"), &icons::SPEAKER, &c.name, here, false, p)
+            let action = match (here, server.can(Permissions::CONNECT_VOICE)) {
+                (true, _) => "Press to leave",
+                (false, true) => "Press to join",
+                (false, false) => "You don't have permission to join",
+            };
+            channel_row(format!("channel-{id}"), &icons::SPEAKER, &c.name, here, false, 0, p)
                 .label(format!("{} voice channel", c.name))
-                .help(format!(
-                    "{} · {} kbps. {}",
-                    c.voice.codec.label(),
-                    c.voice.bitrate / 1000,
-                    if here { "Press to leave" } else { "Press to join" }
-                ))
+                .help(format!("{} · {} kbps. {action}", c.voice.codec.label(), c.voice.bitrate / 1000))
                 .on_press(move |s: &mut State| s.toggle_voice(id))
         }
     };
     row_el = row_el.on_secondary_press(move |s: &mut State, at, tx: &mut Tx| s.channel_menu(id, at, tx));
-    if admin {
+    if arrange {
         row_el = row_el
             .drag_payload(ChannelDrag(id))
             .on_payload_drag_start(move |s: &mut State, _: &DragPayload, _: &mut Tx| {
@@ -323,7 +361,14 @@ fn channel_item(s: &State, server: &Server, c: &Channel, admin: bool, p: &Palett
                 .radius(6.0)
                 .hover_fill(p.hover)
                 .child(user_picture(s, u, 22.0, speaking(s, server, u), p))
-                .child(text(u.nickname.clone()).font(theme::LABEL).color(p.muted).single_line().grow(1.0).shrink());
+                .child(
+                    text(u.nickname.clone())
+                        .font(theme::LABEL)
+                        .color(server.user_color(u).unwrap_or(p.muted))
+                        .single_line()
+                        .grow(1.0)
+                        .shrink(),
+                );
             r = super::screen_share::voice_user(s, server, u.session, r, p);
             if let Some(badges) = voice_badges(u.voice, p) {
                 r = r.child(badges);
@@ -339,7 +384,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, admin: bool, p: &Palett
             );
         }
     }
-    if admin {
+    if arrange {
         item = item
             .accepts_payload(|_: &State, d: &DragPayload| d.is::<ChannelDrag>())
             .on_payload_hover(move |s: &mut State, h: &PayloadHover, _: &mut Tx| s.hover_channel(id, h))
@@ -493,7 +538,9 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
     }
 
     // No bottom padding: the typing indicator's row sits under the last message.
-    let mut messages = col().w_full().gap(16.0).px(16.0).pt(16.0);
+    let mut messages = col().w_full().gap(12.0).px(8.0).pt(12.0);
+    // Everyone a mention could name: whoever's online, you included.
+    let nicknames: Vec<&str> = server.users.iter().map(|u| u.nickname.as_str()).collect();
     match channel.and_then(|c| server.messages.get(&c.id)) {
         Some(list) if !list.is_empty() => {
             // Runs of messages from one author stack under a single avatar and name: each run
@@ -515,7 +562,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                     };
                     let mut name = text(author.map_or(m.author_nickname.clone(), |u| u.nickname.clone()))
                         .font(theme::TITLE)
-                        .color(p.text);
+                        .color(author.and_then(|u| server.user_color(u)).unwrap_or(p.text));
                     // Authors open their card; offline ones show what the server remembers.
                     let session = author.map(|u| u.session);
                     let (pic_key, name_key) = (format!("msg-{}/avatar", m.id), format!("msg-{}/author", m.id));
@@ -526,9 +573,19 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 // Markdown, or big emoji when that's all the message is.
                 let custom = super::custom_emoji::of(s, server.bookmark.id);
                 let is_custom = |name: &str| super::custom_emoji::find(custom, name).is_some();
+                let chips = markdown::Chips {
+                    people: &nicknames,
+                    mass: m.mass.is_some(),
+                    roles: m
+                        .role_pings
+                        .iter()
+                        .filter_map(|id| server.role(*id))
+                        .map(|r| (r.name.as_str(), r.color.map(Color::srgb)))
+                        .collect(),
+                };
                 let body = match emoji::emoji_only_count(&m.body, is_custom) {
                     Some(1..=3) => markdown::jumbo(s, server.bookmark.id, &m.body),
-                    _ => markdown::message(s, (server.bookmark.id, m.id), &m.body, p),
+                    _ => markdown::message(s, (server.bookmark.id, m.id), &m.body, &chips, p),
                 };
                 if !super::embeds::image_only(s, &m.body) {
                     content = content.child(body);
@@ -536,12 +593,31 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 if let Some(embeds) = super::embeds::under_message(s, m.id, &m.body, p) {
                     content = content.child(embeds);
                 }
-                let msg = row().key(format!("msg-{}", m.id)).w_full().gap(12.0).child(pic).child(content);
+                let (channel, id) = (m.channel, m.id);
+                let pings_me = server.mentions_me(m);
+                let mut msg = row()
+                    .key(format!("msg-{}", m.id))
+                    .w_full()
+                    .gap(12.0)
+                    .px(8.0)
+                    .py(2.0)
+                    .radius(6.0)
+                    .hover_fill(if pings_me { p.mention_row_hover } else { p.hover })
+                    .child(pic)
+                    .child(content)
+                    .on_hover_change(move |s: &mut State, inside, _: &mut Tx| s.hover_message(id, inside))
+                    .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| s.message_menu(channel, id, at, tx));
+                if pings_me {
+                    msg = msg.fill(p.mention_row).border_sides([0.0, 0.0, 0.0, 2.0], p.accent);
+                }
+                if s.hovered_message == Some(id) && server.can_delete(m) {
+                    msg = msg.child(message_actions(channel, id, p).pin(None, Some(-14.0), Some(12.0), None));
+                }
                 if !continues {
                     if let Some(done) = group.take() {
                         messages = messages.child(done);
                     }
-                    group = Some(col().key(format!("msg-group-{}", m.id)).w_full().gap(4.0));
+                    group = Some(col().key(format!("msg-group-{}", m.id)).w_full().gap(2.0));
                 }
                 group = group.map(|g| g.child(msg));
             }
@@ -557,7 +633,12 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
     }
 
     let online = server.status == Status::Online && channel.is_some();
-    let placeholder = channel.map_or("Not connected".to_owned(), |c| format!("Message #{}", c.name));
+    let may_send = server.can(Permissions::SEND_MESSAGES);
+    let placeholder = match channel {
+        None => "Not connected".to_owned(),
+        Some(_) if online && !may_send => "You don't have permission to send messages here".to_owned(),
+        Some(c) => format!("Message #{}", c.name),
+    };
     let field = text_input(&s.draft, theme::BODY)
         .key(emoji_picker::COMPOSER)
         .label("Message")
@@ -565,12 +646,12 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         .color(p.text)
         .w_full()
         .padding(12.0)
-        .disabled(!online)
+        .disabled(!online || !may_send)
         .on_edit(|s: &mut State| &mut s.draft)
         .pill_inline_image(super::custom_emoji::pill_images(s))
         .on_input_key(|s: &mut State, event, tx| {
             s.typed(event);
-            s.composer_key(event, tx)
+            s.composer_key(event, tx) || s.mention_key(event, tx)
         })
         .on_submit(|s: &mut State, _| s.send_draft());
     // Shift+Return adds lines (for code blocks and quotes); the field grows up to 10 of them.
@@ -582,12 +663,16 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         .radius(10.0)
         .fill(p.surface)
         .child(col().grow(1.0).shrink().child(rune::auto_grow(field, 1, 10)))
-        .children(gif_picker::button(s, online, p).map(|b| col().h_full().pt(5.0).child(b)))
-        .child(col().h_full().pt(5.0).child(emoji_picker::button(s, online, p)));
+        .children(gif_picker::button(s, online && may_send, p).map(|b| col().h_full().pt(5.0).child(b)))
+        .child(col().h_full().pt(5.0).child(emoji_picker::button(s, online && may_send, p)));
 
     let mut body = col().key("chat").grow(1.0).shrink().h_full().fill(p.bg).child(header).child(separator(p));
     if let Some(notice) = &server.notice {
         body = body.child(text(notice.clone()).font(theme::LABEL).color(p.warn).px(16.0).py(6.0));
+    }
+    let mut composer_row = row().key("chat/compose").w_full().px(16.0).pb(16.0).gap(8.0).child(composer);
+    if let Some(badge) = super::slow_mode::composer_badge(s, server, p) {
+        composer_row = composer_row.child(badge);
     }
     body = body
         .child(
@@ -601,17 +686,279 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 .child(messages),
         )
         .child(crate::typing::indicator(server, p))
-        .child({
-            let composer_row = row().w_full().px(16.0).pb(16.0).gap(8.0).child(composer);
-            match super::slow_mode::composer_badge(s, server, p) {
-                Some(badge) => composer_row.child(badge),
-                None => composer_row,
-            }
-        });
+        .child(composer_row);
     if let Some(popup) = emoji_picker::autocomplete(s, p) {
         body = body.child(popup);
     }
+    // Who an `@` could mean, or which of several a name in the draft meant, above the message box.
+    let mentions = if !(online && may_send) {
+        None
+    } else if let Some(who) = s.who_picker() {
+        Some(who_list(s, server, who, p))
+    } else {
+        s.suggestions().map(|list| suggestion_list(s, server, &list, p))
+    };
+    if let Some(popup) = mentions {
+        body = body.child(popup.w(440.0).anchored(emoji_picker::COMPOSER, Side::Top, Align::Start, 8.0));
+    }
     body.children(emoji_picker::picker(s, p)).children(gif_picker::picker(s, p))
+}
+
+/// Height of one row in the `@` and "who did you mean" lists.
+const POPUP_ROW: f32 = 40.0;
+
+/// The floating card both lists sit in: a heading, then rows that scroll past
+/// [`compose::VISIBLE_SUGGESTIONS`].
+fn popup_card(key: &str, label: &str, heading: El, rows: Vec<El>, p: &Palette) -> El {
+    let shown = rows.len().min(compose::VISIBLE_SUGGESTIONS) as f32;
+    let mut list = col().w_full().gap(1.0);
+    for r in rows {
+        list = list.child(r);
+    }
+    col()
+        .key(key.to_owned())
+        .role("listbox")
+        .label(label.to_owned())
+        .padding(6.0)
+        .gap(2.0)
+        .radius(10.0)
+        .fill(p.surface)
+        .border(1.0, p.separator)
+        .shadow(4.0, 16.0, Color::BLACK.alpha(0.35))
+        .child(heading)
+        .child(
+            col()
+                .key(format!("{key}/scroll"))
+                .w_full()
+                .h(shown * (POPUP_ROW + 1.0))
+                .scroll(ScrollSpec::default())
+                .child(list),
+        )
+}
+
+/// A row in either list with an `@` badge instead of a picture, for `@everyone`, `@here` and
+/// "everyone called …".
+fn group_row(key: String, label: String, aside: String, picked: bool, p: &Palette) -> El {
+    row()
+        .key(key)
+        .role("option")
+        .label(label.clone())
+        .w_full()
+        .h(POPUP_ROW)
+        .px(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if picked { p.selected } else { Color::TRANSPARENT })
+        .hover_fill(if picked { p.selected } else { p.hover })
+        .child(
+            el().size(26.0, 26.0)
+                .radius(13.0)
+                .fill(p.raised)
+                .center()
+                .child(text("@").font(theme::TITLE).color(p.muted)),
+        )
+        .child(text(label).font(theme::BODY).color(p.text).single_line().grow(1.0).shrink())
+        .child(text(aside).font(theme::LABEL).color(p.faint).single_line().shrink())
+}
+
+/// A person in either list: picture, name in their role colour, and what tells them apart.
+#[allow(clippy::too_many_arguments)]
+fn person_row(
+    s: &State,
+    server: &Server,
+    key: String,
+    user: Option<&UserInfo>,
+    name: &str,
+    aside: String,
+    picked: bool,
+    p: &Palette,
+) -> El {
+    let mut item = row()
+        .key(key)
+        .role("option")
+        .label(name.to_owned())
+        .w_full()
+        .h(POPUP_ROW)
+        .px(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if picked { p.selected } else { Color::TRANSPARENT })
+        .hover_fill(if picked { p.selected } else { p.hover });
+    if let Some(u) = user {
+        item = item.child(user_picture(s, u, 26.0, false, p));
+    }
+    item.child(
+        text(name.to_owned())
+            .font(theme::BODY)
+            .color(user.and_then(|u| server.user_color(u)).unwrap_or(p.text))
+            .single_line()
+            .grow(1.0)
+            .shrink(),
+    )
+    .child(text(aside).font(theme::LABEL).color(p.faint).single_line().shrink())
+}
+
+/// A role in either list: a dot in its colour, `@Role`, and how many hold it online.
+fn role_row(server: &Server, key: String, id: RoleId, picked: bool, p: &Palette) -> El {
+    let role = server.role(id);
+    let name = role.map_or("deleted role", |r| r.name.as_str());
+    let color = role.and_then(|r| r.color).map(Color::srgb);
+    let online = server.people().iter().filter(|u| u.roles.contains(&id)).count();
+    row()
+        .key(key)
+        .role("option")
+        .label(format!("@{name} role"))
+        .w_full()
+        .h(POPUP_ROW)
+        .px(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if picked { p.selected } else { Color::TRANSPARENT })
+        .hover_fill(if picked { p.selected } else { p.hover })
+        .child(
+            el().size(26.0, 26.0)
+                .radius(13.0)
+                .fill(color.map_or(p.raised, |c| c.alpha(0.22)))
+                .center()
+                .child(text("@").font(theme::TITLE).color(color.unwrap_or(p.muted))),
+        )
+        .child(
+            text(format!("@{name}")).font(theme::BODY).color(color.unwrap_or(p.text)).single_line().grow(1.0).shrink(),
+        )
+        .child(
+            text(if online == 1 { "Role · 1 online".to_owned() } else { format!("Role · {online} online") })
+                .font(theme::LABEL)
+                .color(p.faint)
+                .single_line()
+                .shrink(),
+        )
+}
+
+/// What sets someone apart from others with their name: their top role and the start of their
+/// UID. Just `@name` when the name is theirs alone (unless `always`).
+fn tell_apart(server: &Server, u: &UserInfo, always: bool) -> String {
+    if !always && !server.name_is_shared(u) {
+        return format!("@{}", u.nickname);
+    }
+    let uid: String = u.uid.chars().take(8).collect();
+    match server.top_role_name(u) {
+        Some(role) => format!("{role} · {uid}…"),
+        None => format!("{uid}…"),
+    }
+}
+
+/// Who an `@` in the message box could mean, each person listed even when names repeat. Up and
+/// Down move, Tab or Enter picks, Escape closes, or click one.
+fn suggestion_list(s: &State, server: &Server, list: &crate::state::Suggestions, p: &Palette) -> El {
+    let heading = text(if list.query.is_empty() { "Mention".to_owned() } else { format!("Matching @{}", list.query) })
+        .font(theme::SECTION)
+        .color(p.faint)
+        .px(8.0)
+        .py(4.0);
+    let mut rows = Vec::new();
+    for (i, item) in list.items.iter().enumerate() {
+        let key = format!("chat/suggestion-{i}");
+        let picked = i == list.picked;
+        let row_el = match item {
+            Pick::Person { uid, nickname } => {
+                let user = server.user_by_uid(uid);
+                let aside = user.map_or(format!("@{nickname}"), |u| tell_apart(server, u, false));
+                person_row(s, server, key, user, nickname, aside, picked, p)
+            }
+            Pick::Role { id, .. } => role_row(server, key, *id, picked, p),
+            Pick::Mass(m) => {
+                let what = match m {
+                    MassMention::Everyone => "Notify everyone on the server",
+                    MassMention::Here => "Notify everyone online now",
+                };
+                group_row(key, format!("@{}", m.word()), what.to_owned(), picked, p)
+            }
+        };
+        let (at, pick) = (list.at, item.clone());
+        rows.push(row_el.on_press(move |s: &mut State, tx: &mut Tx| {
+            s.accept_mention(at, &pick);
+            tx.focus("chat/composer", false);
+        }));
+    }
+    popup_card("chat/suggestions", "People and roles to mention", heading, rows, p)
+}
+
+/// "Who did you mean by @name?": a name in the draft fits several people online, or a person and
+/// a role, so sending waits for a pick. Up and Down move, Enter picks, Escape goes back to
+/// editing.
+fn who_list(s: &State, server: &Server, who: &WhoPicker, p: &Palette) -> El {
+    let people = who.options.iter().filter(|t| matches!(t, Target::Person(_))).count();
+    let explain = if people == who.options.len() {
+        format!("{people} people online are called {}. Pick one, or ping them all.", who.name)
+    } else {
+        format!("{} is a role as well as a name. Pick one, or ping them all.", who.name)
+    };
+    let heading = col()
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .gap(2.0)
+        .child(text(format!("Who did you mean by @{}?", who.name)).font(theme::TITLE).color(p.text))
+        .child(text(explain).font(theme::LABEL).color(p.faint).w_full().wrap());
+    let mut rows = Vec::new();
+    for (i, target) in who.options.iter().enumerate() {
+        let key = format!("chat/who-{i}");
+        let picked = i == who.picked;
+        let row_el = match target {
+            Target::Person(uid) => {
+                let user = server.user_by_uid(uid);
+                let name = user.map_or(who.name.as_str(), |u| u.nickname.as_str());
+                let aside = user.map_or_else(
+                    || format!("{}…", uid.chars().take(8).collect::<String>()),
+                    |u| tell_apart(server, u, true),
+                );
+                person_row(s, server, key, user, name, aside, picked, p)
+            }
+            Target::Role(id) => role_row(server, key, *id, picked, p),
+        };
+        rows.push(row_el.on_press(move |s: &mut State, tx: &mut Tx| {
+            s.choose_who(i);
+            tx.focus("chat/composer", false);
+        }));
+    }
+    let all = who.options.len();
+    let (label, aside) = if people == all {
+        (format!("Everyone called {}", who.name), format!("{all} people"))
+    } else {
+        ("All of them".to_owned(), format!("{all} pings"))
+    };
+    rows.push(group_row(format!("chat/who-{all}"), label, aside, who.picked == all, p).on_press(
+        move |s: &mut State, tx: &mut Tx| {
+            s.choose_who(all);
+            tx.focus("chat/composer", false);
+        },
+    ));
+    popup_card("chat/who", "Who did you mean", heading, rows, p)
+}
+
+/// The hover toolbar on a message, Discord-style: delete asks first; Shift+click deletes now.
+fn message_actions(channel: ChannelId, id: MessageId, p: &Palette) -> El {
+    row()
+        .key(format!("msg-{id}/actions"))
+        .padding(2.0)
+        .radius(8.0)
+        .fill(p.surface)
+        .border(1.0, p.separator)
+        .shadow(2.0, 8.0, Color::BLACK.alpha(0.3))
+        .child(
+            icon_button(
+                &format!("msg-{id}/delete"),
+                &icons::TRASH,
+                "Delete message (Shift+click: no confirmation)",
+                p.danger,
+                p,
+            )
+            .size(28.0, 28.0)
+            .on_press(move |s: &mut State, tx: &mut Tx| s.request_delete_message(channel, id, tx.mods().shift)),
+        )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -619,56 +966,62 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
 
 /// One row per person, however many devices they're on (see [`Server::people`]).
 fn members(s: &State, server: &Server, p: &Palette) -> El {
-    let people = server.people();
-    let mut list = col()
-        .key("members")
-        .w(232.0)
-        .h_full()
-        .fill(p.sidebar)
-        .px(8.0)
-        .py(8.0)
-        .gap(1.0)
-        .scroll(ScrollSpec::default())
-        .child(section(&format!("Online — {}", people.len()), p));
-    for u in people {
-        let mut name = row()
-            .gap(6.0)
-            .center_y()
-            .grow(1.0)
-            .shrink()
-            .child(text(u.nickname.clone()).font(theme::BODY).color(p.text).single_line().shrink());
-        if u.is_admin() {
-            name = name.child(
-                el().px(5.0)
-                    .h(16.0)
-                    .radius(4.0)
-                    .center()
-                    .fill(p.surface)
-                    .child(text("ADMIN").font(theme::SECTION).color(p.accent)),
-            );
+    let mut list =
+        col().key("members").w(232.0).h_full().fill(p.sidebar).px(8.0).py(8.0).gap(1.0).scroll(ScrollSpec::default());
+    // Discord-style: a section per hoisted role, highest first, then everyone else.
+    let mut sections: Vec<(Option<RoleId>, String, Vec<&UserInfo>)> = server
+        .sorted_roles()
+        .into_iter()
+        .filter(|r| r.hoist && !r.is_everyone())
+        .map(|r| (Some(r.id), r.name.clone(), Vec::new()))
+        .collect();
+    sections.push((None, "Online".to_owned(), Vec::new()));
+    // One row per person, however many devices they use.
+    for u in server.people() {
+        let under = hoisted_role(&server.roles, &u.roles).map(|r| r.id);
+        if let Some(section) = sections.iter_mut().find(|(id, ..)| *id == under) {
+            section.2.push(u);
         }
-        let mut r = row()
-            .key(format!("member-{}", u.session))
-            .w_full()
-            .h(42.0)
-            .px(8.0)
-            .gap(10.0)
-            .center_y()
-            .radius(6.0)
-            .hover_fill(p.hover)
-            .help(format!("UID {}", u.uid))
-            // No speaking ring here: the voice tree in the sidebar already shows who's talking.
-            .child(user_picture(s, u, 32.0, false, p))
-            .child(name);
-        if let Some(badges) = voice_badges(u.voice, p) {
-            r = r.child(badges);
+    }
+    for (id, title, mut users) in sections {
+        if users.is_empty() {
+            continue;
         }
-        let anchor = format!("member-{}", u.session);
+        users.sort_by_cached_key(|u| (u.nickname.to_lowercase(), u.session));
         list = list.child(
-            r.role("button")
-                .on_press(on_profile(u.session, anchor, Side::Left))
-                .on_secondary_press(on_user_menu(u.session)),
+            section(&format!("{title} — {}", users.len()), p)
+                .key(format!("members/section-{}", id.map_or("online".into(), |id| id.to_string()))),
         );
+        for u in users {
+            list = list.child(member_row(s, server, u, p));
+        }
     }
     list.child(spacer())
+}
+
+fn member_row(s: &State, server: &Server, u: &UserInfo, p: &Palette) -> El {
+    let name = text(u.nickname.clone())
+        .font(theme::BODY)
+        .color(server.user_color(u).unwrap_or(p.text))
+        .single_line()
+        .grow(1.0)
+        .shrink();
+    let mut r = row()
+        .key(format!("member-{}", u.session))
+        .w_full()
+        .h(42.0)
+        .px(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(6.0)
+        .hover_fill(p.hover)
+        .help(format!("UID {}", u.uid))
+        // No speaking ring here: the voice tree in the sidebar already shows who's talking.
+        .child(user_picture(s, u, 32.0, false, p))
+        .child(name);
+    if let Some(badges) = voice_badges(u.voice, p) {
+        r = r.child(badges);
+    }
+    let anchor = format!("member-{}", u.session);
+    r.role("button").on_press(on_profile(u.session, anchor, Side::Left)).on_secondary_press(on_user_menu(u.session))
 }

@@ -98,11 +98,6 @@ impl Db {
         Ok(Some(Profile { known, ban_reason }))
     }
 
-    pub async fn touch_user(&self, uid: &str) -> anyhow::Result<()> {
-        sqlx::query("UPDATE users SET last_seen = ? WHERE uid = ?").bind(now()).bind(uid).execute(&self.pool).await?;
-        Ok(())
-    }
-
     /// Identities that have connected before, matched by exact UID or by nickname (ignoring
     /// case), as `(uid, nickname)`.
     pub async fn find_users(&self, query: &str) -> anyhow::Result<Vec<(String, String)>> {
@@ -179,7 +174,18 @@ impl Db {
         Ok(rows
             .into_iter()
             .map(|(id, author_uid, author_nickname, body, sent_at, ms)| Stored {
-                message: TextMessage { id, channel, author_uid, author_nickname, body, sent_at },
+                // IRC shows the text; who it pinged only matters to the app.
+                message: TextMessage {
+                    id,
+                    channel,
+                    author_uid,
+                    author_nickname,
+                    body,
+                    sent_at,
+                    pings: Vec::new(),
+                    mass: None,
+                    role_pings: Vec::new(),
+                },
                 ms,
             })
             .collect())
@@ -261,13 +267,13 @@ mod tests {
         let other = db.create_channel("other", ChannelKind::Text, None).await.unwrap();
         let mut last = 0;
         for i in 0..20 {
-            let m = db.insert_message(general, "a", "a", &format!("m{i}")).await.unwrap();
+            let m = db.insert_message(general, "a", "a", &format!("m{i}"), crate::db::Pings::default()).await.unwrap();
             let ms = db.message_ms(general, m.id).await.unwrap().unwrap();
             assert!(ms > last, "{ms} after {last}");
             assert_eq!(m.sent_at, ms / 1000);
             last = ms;
         }
-        let m = db.insert_message(other, "a", "a", "x").await.unwrap();
+        let m = db.insert_message(other, "a", "a", "x", crate::db::Pings::default()).await.unwrap();
         // Not in that channel.
         assert_eq!(db.message_ms(general, m.id).await.unwrap(), None);
         let all = db.history_between(general, (i64::MIN, i64::MIN), (i64::MAX, i64::MAX), 100, false).await.unwrap();
@@ -281,7 +287,7 @@ mod tests {
     #[tokio::test]
     async fn read_markers_only_move_forward() {
         let (db, path) = open().await;
-        db.upsert_user("ash", &[0; 32], "ash").await.unwrap();
+        db.upsert_user("ash", &[0; 32], "ash", 8).await.unwrap();
         assert_eq!(db.read_marker("ash", "c:1").await.unwrap(), None);
         assert_eq!(db.set_read_marker("ash", "c:1", 1000).await.unwrap(), (1000, true));
         assert_eq!(db.set_read_marker("ash", "c:1", 500).await.unwrap(), (1000, false));

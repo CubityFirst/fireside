@@ -1,6 +1,7 @@
 //! A server's own emoji. Messages carry them as `:name:` text; the server's list (in its
 //! `ServerInfo`) says which names are emoji and which image each one draws, fetched by hash like
-//! avatars. Admins add, rename and remove them in server settings.
+//! avatars. People with the Manage emoji permission add, rename and
+//! remove them in server settings.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -170,7 +171,7 @@ impl State {
 
 const RENAME: &str = "server/emoji-rename";
 
-/// Server settings → Emoji (admins only).
+/// Server settings → Emoji (needs Manage emoji).
 pub fn settings(s: &State, p: &Palette) -> El {
     let list = current(s);
     let full = list.len() >= limits::MAX_EMOJI;

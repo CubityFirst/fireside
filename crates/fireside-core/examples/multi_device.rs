@@ -252,7 +252,12 @@ fn main() -> anyhow::Result<()> {
     let text = pc.channel(ChannelKind::Text)?;
     // Unique per run, so the history IRC replays from an earlier run can't pass for it.
     let phone_text = format!("hello from my phone {}", std::process::id());
-    phone.send(ClientMsg::SendText { channel: text, body: phone_text.clone() });
+    phone.send(ClientMsg::SendText {
+        channel: text,
+        body: phone_text.clone(),
+        pings: Vec::new(),
+        role_pings: Vec::new(),
+    });
     let ash_uid = pc.uid.clone();
     pc.wait("gets the phone's message as its own", |_, e| {
         msg_is(e, |m| matches!(m, ServerMsg::Text(t) if t.body == phone_text && t.author_uid == ash_uid))

@@ -10,9 +10,11 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{El, Link, Span, TextDecoration, Tx, col, el, rich, row, text};
+use fireside_proto::mention;
+use rune::{Color, El, Link, Span, TextDecoration, Tx, col, el, rich, row, text};
 
 use super::{custom_emoji, widgets};
 use crate::state::State;
@@ -417,18 +419,31 @@ fn parsed(body: &str) -> Rc<Vec<Block>> {
 /// independently.
 pub type MessageKey = (u64, i64);
 
+/// Mentions to pick out in a message's text as chips.
+#[derive(Default)]
+pub struct Chips<'a> {
+    /// Names of people online. Any `@name` of theirs (or IRC-style `name:` opening the message)
+    /// gets a chip, pinged or not.
+    pub people: &'a [&'a str],
+    /// `@everyone` and `@here` get chips: they really pinged (the author had the permission).
+    pub mass: bool,
+    /// Roles the message pinged, with their colours. Their `@Role` chips replace any person's.
+    pub roles: Vec<(&'a str, Option<Color>)>,
+}
+
 /// A message body: styled text, quotes, code blocks. `id` keys which spoilers are revealed.
-pub fn message(s: &State, id: MessageKey, body: &str, p: &Palette) -> El {
+pub fn message(s: &State, id: MessageKey, body: &str, chips: &Chips, p: &Palette) -> El {
     let blocks = parsed(body);
     let mut out = col().w_full().gap(4.0);
-    for block in blocks.iter() {
+    for (i, block) in blocks.iter().enumerate() {
         out = out.child(match block {
-            Block::Text(runs) => styled_text(s, id, runs, p),
+            // An IRC-style `name:` only counts where the message starts.
+            Block::Text(runs) => styled_text(s, id, runs, chips, i == 0, p),
             Block::Quote(runs) => row()
                 .w_full()
                 .gap(10.0)
                 .child(el().w(4.0).h_full().radius(2.0).fill(p.faint))
-                .child(col().grow(1.0).shrink().child(styled_text(s, id, runs, p))),
+                .child(col().grow(1.0).shrink().child(styled_text(s, id, runs, chips, false, p))),
             Block::Code(code) => el().w_full().padding(10.0).radius(6.0).fill(p.chrome).border(1.0, p.separator).child(
                 rich(code.clone(), vec![Span::new(0, code.len()).mono().size(13.0)])
                     .font(theme::BODY)
@@ -441,8 +456,48 @@ pub fn message(s: &State, id: MessageKey, body: &str, p: &Palette) -> El {
     out
 }
 
-/// One text element for `runs`, with spans, strikethrough, links and spoilers.
-fn styled_text(s: &State, id: MessageKey, runs: &[Run], p: &Palette) -> El {
+/// Where mention chips fall in one run of text, as (range, text colour, background), in order.
+/// `at_start` is true when the run opens the message, where an IRC-style `name:` counts.
+fn chip_ranges(text: &str, at_start: bool, chips: &Chips, p: &Palette) -> Vec<(Range<usize>, Color, Color)> {
+    let at = |r: &Range<usize>| text[r.start..].starts_with('@');
+    let mut out: Vec<(Range<usize>, Color, Color)> = mention::find(text, chips.people)
+        .into_iter()
+        .map(|m| m.range)
+        .filter(|r| at_start || at(r))
+        .map(|r| (r, p.mention_text, p.mention))
+        .collect();
+    if chips.mass {
+        out.extend(mention::find_mass(text).into_iter().map(|(r, _)| (r, p.mention_text, p.mention)));
+    }
+    if !chips.roles.is_empty() {
+        let names: Vec<&str> = chips.roles.iter().map(|(name, _)| *name).collect();
+        for found in mention::find(text, &names).into_iter().filter(|m| at(&m.range)) {
+            let r = found.range;
+            // The role is what pinged: drop a person's chip under it.
+            out.retain(|(o, ..)| o.end <= r.start || o.start >= r.end);
+            let (fg, bg) = match chips.roles[found.who].1 {
+                Some(c) => (c, c.alpha(0.18)),
+                None => (p.mention_text, p.mention),
+            };
+            out.push((r, fg, bg));
+        }
+    }
+    out.sort_by_key(|(r, ..)| r.start);
+    // Overlaps (an `@here` inside a name, say) keep the first.
+    let mut end = 0;
+    out.retain(|(r, ..)| {
+        let keep = r.start >= end;
+        if keep {
+            end = r.end;
+        }
+        keep
+    });
+    out
+}
+
+/// One text element for `runs`, with spans, strikethrough, links, spoilers and mention chips.
+/// `at_start` is true for the message's first block.
+fn styled_text(s: &State, id: MessageKey, runs: &[Run], chips: &Chips, at_start: bool, p: &Palette) -> El {
     let mut content = String::new();
     let mut spans = Vec::new();
     let mut strikes = Vec::new();
@@ -454,37 +509,64 @@ fn styled_text(s: &State, id: MessageKey, runs: &[Run], p: &Palette) -> El {
         content.push_str(&run.text);
         let end = content.len();
         let st = run.style;
-        let mut span = Span::new(start, end);
-        if st.bold {
-            span = span.weight(700.0);
-        }
-        if st.italic {
-            span = span.italic();
-        }
-        if st.underline {
-            span = span.underline(p.text);
-        }
-        if st.code {
-            span = span.mono().bg(p.chrome, 3.0);
-        }
+        let hidden = st.spoiler.is_some_and(|n| !s.chat.revealed.contains(&(id.0, id.1, n)));
+        // The run's style over `a..b`, before any mention chip.
+        let styled = |a: usize, b: usize| {
+            let mut span = Span::new(a, b);
+            if st.bold {
+                span = span.weight(700.0);
+            }
+            if st.italic {
+                span = span.italic();
+            }
+            if st.underline {
+                span = span.underline(p.text);
+            }
+            if st.code {
+                span = span.mono().bg(p.chrome, 3.0);
+            }
+            if st.spoiler.is_some() {
+                // A closed spoiler is the same colour as its box until pressed.
+                span = if hidden { span.color(p.raised).bg(p.raised, 2.0) } else { span.bg(p.surface, 2.0) };
+            }
+            if run.link.is_some() && !hidden {
+                span = span.color(p.link);
+            }
+            span
+        };
         if st.strike {
             strikes.push(TextDecoration::strikethrough(start..end).color(p.muted));
         }
-        let hidden = st.spoiler.is_some_and(|n| !s.chat.revealed.contains(&(id.0, id.1, n)));
-        if let Some(n) = st.spoiler {
-            if hidden {
-                // Same colour as its box until pressed.
-                span = span.color(p.raised).bg(p.raised, 2.0);
-                links.push(Link::new(start..end, format!("spoiler:{n}")).label("Spoiler"));
-            } else {
-                span = span.bg(p.surface, 2.0);
-            }
+        if let (Some(n), true) = (st.spoiler, hidden) {
+            links.push(Link::new(start..end, format!("spoiler:{n}")).label("Spoiler"));
         }
         if let Some(url) = &run.link
             && !hidden
         {
-            span = span.color(p.link);
             links.push(Link::new(start..end, url.clone()).help(url.clone()));
+        }
+        // Mentions in plain text (not code, links or closed spoilers) show as chips.
+        let found = if st.code || hidden || run.link.is_some() {
+            Vec::new()
+        } else {
+            chip_ranges(&run.text, at_start && start == 0, chips, p)
+        };
+        let mut push = |span: Span, a: usize, b: usize| {
+            if span != Span::new(a, b) {
+                spans.push(span);
+            }
+        };
+        let mut from = start;
+        for (r, fg, bg) in found {
+            let (a, b) = (start + r.start, start + r.end);
+            if a > from {
+                push(styled(from, a), from, a);
+            }
+            push(styled(a, b).color(fg).bg(bg, 2.0).weight(700.0), a, b);
+            from = b;
+        }
+        if from < end {
+            push(styled(from, end), from, end);
         }
         // The server's own emoji, in plain text (not code, links or closed spoilers).
         if !st.code && !hidden && run.link.is_none() {
@@ -493,9 +575,6 @@ fn styled_text(s: &State, id: MessageKey, runs: &[Run], p: &Palette) -> El {
                     custom_emoji::inline(s, e, INLINE_EMOJI).map(|i| (start + range.start..start + range.end, i)),
                 );
             }
-        }
-        if span != Span::new(start, end) {
-            spans.push(span);
         }
     }
     let mut t = rich(content, spans).font(theme::BODY).color(p.text).w_full().selectable(true);

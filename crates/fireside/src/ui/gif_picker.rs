@@ -309,7 +309,10 @@ impl State {
             return;
         }
         self.slow_mode_sent(&gif.full.url);
-        self.command(Command::Send { server, msg: ClientMsg::SendText { channel, body: gif.full.url.clone() } });
+        self.command(Command::Send {
+            server,
+            msg: ClientMsg::SendText { channel, body: gif.full.url.clone(), pings: Vec::new(), role_pings: Vec::new() },
+        });
         // Like a typed message, it ends the indicator others see.
         self.typing_sent = None;
         if let Some(search) = self.gifs.offers.get(&server).cloned() {
@@ -678,7 +681,7 @@ mod tests {
             s.settings.show_link_images = true;
             if slow {
                 // Not an admin, posted 5 seconds into a 30 second slow mode.
-                s.servers[0].users[0].groups.clear();
+                s.servers[0].users[0].roles.clear();
                 s.servers[0].channels[2].slow_mode_secs = 30;
                 let now = crate::slow_mode::now_ms();
                 s.slow_mode.sent((1, 1), "hi".into(), now - 5_000);

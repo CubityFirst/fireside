@@ -1,6 +1,6 @@
 //! The profile card: a popover anchored to whoever was clicked, like Discord's.
 
-use fireside_proto::{ImageHash, SessionId, UserInfo, UserProfile, VoiceState};
+use fireside_proto::{ImageHash, Permissions, Role, RoleId, SessionId, UserInfo, UserProfile, VoiceState};
 use rune::{Align, Color, Drag, El, Icon, Phase, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 
 use super::widgets::{self, Kind, button, toggle};
@@ -32,7 +32,8 @@ pub struct CardData<'a> {
     /// `None` until the server says, for someone offline.
     pub security_level: Option<u8>,
     pub profile: &'a UserProfile,
-    pub groups: &'a [String],
+    /// Roles they hold on the current server (`@everyone` aside).
+    pub roles: &'a [RoleId],
     /// Voice channel name and state, while in voice.
     pub voice: Option<(String, VoiceState)>,
     pub speaking: bool,
@@ -50,7 +51,7 @@ impl<'a> CardData<'a> {
             avatar: u.avatar,
             security_level: Some(u.security_level),
             profile: &u.profile,
-            groups: &u.groups,
+            roles: &u.roles,
             voice: u.voice_channel.and_then(|id| server.channel(id)).map(|c| (c.name.clone(), u.voice)),
             speaking,
             status: None,
@@ -64,7 +65,7 @@ impl<'a> CardData<'a> {
             avatar: s.me.avatar,
             security_level: Some(s.me.security_level),
             profile: &s.me.profile,
-            groups: &[],
+            roles: &[],
             voice: None,
             speaking: s.local_speaking,
             status: None,
@@ -81,7 +82,7 @@ impl<'a> CardData<'a> {
             avatar: None,
             security_level: None,
             profile: &EMPTY,
-            groups: &[],
+            roles: &[],
             voice: None,
             speaking: false,
             status: None,
@@ -92,7 +93,7 @@ impl<'a> CardData<'a> {
                 avatar: k.avatar,
                 security_level: Some(k.security_level),
                 profile: &k.profile,
-                groups: &k.groups,
+                roles: &k.roles,
                 status: Some(format!("Offline · last seen {}", ago(now - k.last_seen))),
                 ..base
             },
@@ -214,9 +215,13 @@ pub fn card_body(s: &State, data: &CardData, copied: bool, p: &Palette) -> El {
         .gap(6.0)
         .center_y()
         .child(text(data.nickname.to_owned()).font(theme::HEADING).color(p.text).single_line().shrink());
-    for group in data.groups {
-        let color = if group == fireside_proto::ADMIN_GROUP { p.accent } else { p.muted };
-        name = name.child(badge(group, color, p));
+    // Their highest roles, in each role's colour.
+    if let Some(server) = s.current() {
+        let mut held: Vec<&Role> = data.roles.iter().filter_map(|id| server.role(*id)).collect();
+        held.sort_by_key(|r| std::cmp::Reverse(r.position));
+        for role in held.into_iter().take(3) {
+            name = name.child(badge(&role.name, role.color.map_or(p.muted, Color::srgb), p));
+        }
     }
 
     let uid = data.uid.to_owned();
@@ -340,8 +345,9 @@ pub fn card_body(s: &State, data: &CardData, copied: bool, p: &Palette) -> El {
     col().w_full().child(top).child(content)
 }
 
-/// Local mute and volume for everyone; server mute, deafen, kick and ban for admins while
-/// they're `online`. The same things the right-click menu offers.
+/// Local mute and volume for everyone; server mute, deafen, disconnect, kick and ban while
+/// they're `online`, for people ranked below you, each with its permission. The same things the
+/// right-click menu offers.
 fn actions(
     s: &State,
     server: &Server,
@@ -358,11 +364,18 @@ fn actions(
             .on_press(move |s: &mut State| s.toggle_local_mute(&uid)),
     );
     list = list.child(slider);
-    if let Some(u) = online.filter(|_| server.is_admin()) {
+    // Moderation, for people ranked below you: each control needs its own permission.
+    if let Some(u) = online.filter(|u| server.outranks(u)) {
         let (session, voice) = (u.session, u.voice);
-        list = list
-            .child(el().w_full().h(1.0).fill(p.separator).my(8.0))
-            .child(toggle("profile-card/server-mute", "Server mute", voice.server_mute, p).on_press(
+        let (mute, deaf) = (server.can(Permissions::MUTE_MEMBERS), server.can(Permissions::DEAFEN_MEMBERS));
+        let disconnect = server.can(Permissions::DISCONNECT_MEMBERS) && u.voice_channel.is_some();
+        let (kick, ban) = (server.can(Permissions::KICK_MEMBERS), server.can(Permissions::BAN_MEMBERS));
+        if !(mute || deaf || disconnect || kick || ban) {
+            return list;
+        }
+        list = list.child(el().w_full().h(1.0).fill(p.separator).my(8.0));
+        if mute {
+            list = list.child(toggle("profile-card/server-mute", "Server mute", voice.server_mute, p).on_press(
                 move |s: &mut State| {
                     s.admin(fireside_proto::AdminAction::SetUserVoice {
                         session,
@@ -370,8 +383,10 @@ fn actions(
                         server_deaf: voice.server_deaf,
                     })
                 },
-            ))
-            .child(toggle("profile-card/server-deaf", "Server deafen", voice.server_deaf, p).on_press(
+            ));
+        }
+        if deaf {
+            list = list.child(toggle("profile-card/server-deaf", "Server deafen", voice.server_deaf, p).on_press(
                 move |s: &mut State| {
                     s.admin(fireside_proto::AdminAction::SetUserVoice {
                         session,
@@ -380,7 +395,8 @@ fn actions(
                     })
                 },
             ));
-        if u.voice_channel.is_some() {
+        }
+        if disconnect {
             list = list.child(
                 button("profile-card/disconnect-voice", "Disconnect from voice", Kind::Secondary, p)
                     .w_full()
@@ -388,14 +404,16 @@ fn actions(
                     .on_press(move |s: &mut State| s.admin(fireside_proto::AdminAction::DisconnectVoice { session })),
             );
         }
-        list = list.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .pt(8.0)
-                .child(moderate_button(session, Confirm::Kick, confirm, p))
-                .child(moderate_button(session, Confirm::Ban, confirm, p)),
-        );
+        if kick || ban {
+            let mut buttons = row().w_full().gap(8.0).pt(8.0);
+            if kick {
+                buttons = buttons.child(moderate_button(session, Confirm::Kick, confirm, p));
+            }
+            if ban {
+                buttons = buttons.child(moderate_button(session, Confirm::Ban, confirm, p));
+            }
+            list = list.child(buttons);
+        }
     }
     list
 }
