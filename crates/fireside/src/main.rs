@@ -387,6 +387,7 @@ fn channel_drag(s: &mut State) {
 /// the "Show images from links" setting.
 fn chat_embeds(s: &mut State) {
     demo(s);
+    s.select_text_channel(1);
     let photo = "https://images.example.com/campfire.png";
     let message = |id, nick: &str, body: String| TextMessage {
         id,
