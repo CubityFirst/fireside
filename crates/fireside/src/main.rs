@@ -18,6 +18,7 @@ mod channel_admin;
 mod compose;
 mod dms;
 mod icons;
+mod identities;
 mod keybinds;
 mod profile;
 mod screen_share;
@@ -54,6 +55,8 @@ const SCENES: &[Scene] = &[
     ("profile", profile_settings),
     ("identity", identity_settings),
     ("identity-high", identity_settings_high),
+    ("identities", identities),
+    ("identity-delete", identity_delete),
     ("voice-settings", voice_settings),
     ("mic-test", mic_test),
     ("voice-ptt", voice_ptt),
@@ -173,6 +176,7 @@ fn main() {
     });
     app.init(move || {
         let mut state = State::new(me, bookmarks, settings, Some(core), Some(paths.servers()), Some(paths.settings()));
+        state.identities.paths = Some(paths);
         // Global shortcuts register once the app is running.
         shortcuts.update(|s: &mut State, _| s.sync_keybinds());
         state.app = Some(shortcuts);
@@ -737,6 +741,34 @@ fn identity_settings_high(s: &mut State) {
     demo(s);
     s.me.security_level = 45;
     s.open_user_settings(UserTab::Identity);
+}
+
+/// The identity list scrolled into view: two saved identities and the paste box open.
+fn identities(s: &mut State) {
+    demo(s);
+    s.open_user_settings(UserTab::Identity);
+    let saved = |uid: &str, nickname: &str, security_level| IdentitySummary {
+        uid: uid.into(),
+        nickname: nickname.into(),
+        security_level,
+        avatar: None,
+        profile: Default::default(),
+    };
+    s.apply(fireside_core::Event::SavedIdentities(vec![
+        saved("Zp4kQe8Wm1Xc7Ld2Ry5Tn0Bv3Hu", "ember (raid alt)", 26),
+        saved("b9Fh2Kd7Ls4Qw0Ex8Ct6Ya1Mz5N", "Night Owls bot", 8),
+    ]));
+    s.open_identity_import();
+    if let Some(edit) = &mut s.identities.import {
+        *edit = rune::TextEdit::new("fireside-identity:v1:not-a-real-key");
+    }
+    s.submit_identity_import();
+}
+
+fn identity_delete(s: &mut State) {
+    identities(s);
+    s.cancel_identity_import();
+    s.ask_delete_identity("b9Fh2Kd7Ls4Qw0Ex8Ct6Ya1Mz5N");
 }
 
 fn voice_settings(s: &mut State) {
