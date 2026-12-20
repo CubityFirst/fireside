@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,46 @@ pub struct Config {
     pub emoji: BTreeMap<String, String>,
     /// GIF search. Off until `klipy_app_key` is set.
     pub gifs: crate::gifs::GifsConfig,
+    /// The IRC gateway. Off unless `enabled = true`.
+    pub irc: IrcConfig,
+}
+
+/// `[irc]` in `config.toml`: lets ordinary IRC clients read and write the text channels.
+///
+/// People sign in with an IRC password made by `fireside-server irc password <user>`, so every IRC
+/// user is a real identity: bans, admin rights and the minimum security level all apply.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
+pub struct IrcConfig {
+    pub enabled: bool,
+    /// TCP address for IRC over TLS (the usual port is 6697).
+    pub tls_bind: SocketAddr,
+    /// TCP address for plaintext IRC (usually 6667). Off unless set. Passwords are only accepted
+    /// on it from the same machine, e.g. a bouncer or a TLS proxy in front of it.
+    pub plain_bind: Option<SocketAddr>,
+    /// PEM certificate chain and private key, e.g. from Let's Encrypt. Without them the server
+    /// makes a self-signed certificate (`irc-cert.pem`) and logs its fingerprint for pinning.
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    /// Recent messages replayed when an IRC client joins a channel (to clients that understand
+    /// message timestamps). 0 turns it off.
+    pub history_on_join: usize,
+    /// Most IRC connections from one IP address, signed in or not.
+    pub max_connections_per_ip: usize,
+}
+
+impl Default for IrcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tls_bind: SocketAddr::from(([0, 0, 0, 0], 6697)),
+            plain_bind: None,
+            tls_cert: None,
+            tls_key: None,
+            history_on_join: 20,
+            max_connections_per_ip: 5,
+        }
+    }
 }
 
 impl Default for Config {
@@ -42,6 +82,7 @@ impl Default for Config {
             icon: None,
             emoji: BTreeMap::new(),
             gifs: Default::default(),
+            irc: IrcConfig::default(),
         }
     }
 }
@@ -86,6 +127,22 @@ impl Config {
                     Some(fireside_proto::CustomEmoji { name: name.clone(), image })
                 })
                 .collect(),
+        }
+    }
+
+    /// The host part of `public_address`, if one is set.
+    pub fn public_host(&self) -> Option<String> {
+        let address = self.public_address.trim();
+        if address.is_empty() {
+            return None;
+        }
+        if let Some(rest) = address.strip_prefix('[') {
+            return rest.split(']').next().map(str::to_owned);
+        }
+        match address.rsplit_once(':') {
+            // A bare IPv6 address has more than one colon and no port.
+            Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => Some(host.to_owned()),
+            _ => Some(address.to_owned()),
         }
     }
 

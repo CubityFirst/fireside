@@ -60,7 +60,7 @@ fn channel_from_row((id, name, kind, position, codec, bitrate, topic, category, 
 
 #[derive(Clone)]
 pub struct Db {
-    pool: SqlitePool,
+    pub(crate) pool: SqlitePool,
 }
 
 pub fn now() -> i64 {
