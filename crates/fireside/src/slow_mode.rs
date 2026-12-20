@@ -269,6 +269,48 @@ mod tests {
     }
 
     #[test]
+    fn a_message_the_server_would_refuse_is_kept_and_not_counted() {
+        use fireside_core::IdentitySummary;
+        use fireside_core::store::{Bookmark, Settings};
+        use fireside_proto::{Channel, ChannelKind, MAX_TEXT_LEN, VoiceSettings};
+
+        let me = IdentitySummary {
+            uid: "me".into(),
+            nickname: "me".into(),
+            security_level: 8,
+            avatar: None,
+            profile: Default::default(),
+        };
+        let bookmark = Bookmark { id: 1, name: "test".into(), address: String::new(), fingerprint: None };
+        let mut s = State::new(me, vec![bookmark], Settings::default(), None, None, None);
+        s.select(0);
+        let server = &mut s.servers[0];
+        server.status = Status::Online;
+        server.text_channel = Some(7);
+        server.channels.push(Channel {
+            id: 7,
+            name: "general".into(),
+            kind: ChannelKind::Text,
+            position: 0,
+            voice: VoiceSettings::default(),
+            topic: String::new(),
+            category: None,
+            slow_mode_secs: 21_600,
+        });
+        let long = "x".repeat(MAX_TEXT_LEN + 1);
+        s.draft = TextEdit::new(&long);
+        s.send_draft();
+        assert_eq!(s.draft.text, long);
+        assert!(s.servers[0].notice.is_some());
+        assert_eq!(s.slow_mode_wait(now_ms()), None);
+        // One that fits is sent and starts the countdown.
+        s.draft = TextEdit::new("hi");
+        s.send_draft();
+        assert_eq!(s.draft.text, "");
+        assert!(s.slow_mode_wait(now_ms()).is_some());
+    }
+
+    #[test]
     fn flood_waits_apply_to_admins_too() {
         let mut c = Cooldowns::default();
         c.refused(K, 1_000, TextLimit::Flood, T);

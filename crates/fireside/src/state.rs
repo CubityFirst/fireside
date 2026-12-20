@@ -601,6 +601,14 @@ impl State {
         if self.slow_mode_wait(crate::slow_mode::now_ms()).is_some() {
             return;
         }
+        // The server would refuse it with an error; keep the draft and say why instead.
+        if body.len() > fireside_proto::MAX_TEXT_LEN {
+            if let Some(server) = self.current_mut() {
+                server.notice =
+                    Some(format!("That message is too long (over {} bytes).", fireside_proto::MAX_TEXT_LEN));
+            }
+            return;
+        }
         self.slow_mode_sent(&body);
         self.send(ClientMsg::SendText { channel, body });
         self.draft.clear();
