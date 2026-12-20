@@ -93,7 +93,32 @@ cargo run -p fireside -- --snap snaps/demo.png --scene demo
 cargo run -p fireside -- --tree snaps/demo.json --scene demo
 ```
 
-Scenes: `demo`, `add`, `failed`.
+Scenes: `demo`, `add`, `failed`, `update`.
+
+## Releases and updates
+
+Releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml) for
+Windows (x64), Linux (x64 and arm64) and macOS (Apple silicon). Each release has:
+
+- `fireside-<version>-<target>.zip` / `.tar.gz`: the client, the server, README and licence
+- `fireside-<target>[.exe]` and `fireside-server-<target>[.exe]`: bare binaries
+- `SHA256SUMS`
+
+**Cutting a release:** go to *Actions → Release → Run workflow* and enter the new version
+(e.g. `0.2.0`). The workflow bumps `Cargo.toml`, commits `Release v0.2.0`, tags it, builds every
+platform and publishes the release with generated notes. Alternatively, bump the version
+yourself, commit, and push a `v0.2.0` tag. Versions with a suffix (`0.2.0-beta.1`) become
+prereleases.
+
+**Updating:** release builds of the client check GitHub for a newer release on startup. You can
+also press the version label at the bottom of the server rail to check. When one is available,
+a banner offers **Update**: the client downloads the binary for its platform, verifies it against
+`SHA256SUMS`, replaces itself, and offers **Restart now**. Set `FIRESIDE_NO_UPDATE_CHECK=1` to
+turn the automatic check off; debug builds only check with `FIRESIDE_UPDATE_CHECK=1`.
+
+The checksum catches corrupt downloads but isn't a signature: anyone who could publish a release
+on this repository could ship an update. Signed releases are on the roadmap. macOS builds aren't
+notarised yet, so the first launch needs right-click → Open.
 
 ## Roadmap
 
@@ -105,6 +130,8 @@ Scenes: `demo`, `add`, `failed`.
 - [ ] WebTransport so a browser build of the client can connect
 - [ ] Post-quantum TLS key exchange (switch rustls from ring to aws-lc-rs)
 - [ ] End-to-end encrypted voice (SFrame/MLS)
+- [ ] Signed releases (minisign) verified by the updater
+- [ ] Installers (MSI, .app/.dmg, AppImage) and a packaged server (deb, Docker image)
 
 ## License
 

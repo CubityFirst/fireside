@@ -1,7 +1,9 @@
 //! The window: server rail | channel sidebar | chat | member list.
 
+use fireside_core::UpdateEvent;
+use fireside_core::update::CURRENT_VERSION;
 use fireside_proto::{ChannelKind, UserInfo};
-use rune::{Cx, El, ScrollSpec, col, el, row, text, text_input};
+use rune::{Cx, El, ScrollSpec, Tx, col, el, row, spacer, text, text_input};
 
 use crate::state::{Server, State, Status};
 use crate::theme::{self, Palette, palette};
@@ -76,6 +78,73 @@ fn rail(s: &State, p: &Palette) -> El {
             .child(text("+").font(theme::HERO).color(if s.adding { p.on_accent } else { p.live }))
             .on_press(|s: &mut State| s.open_add()),
     )
+    .child(spacer())
+    .child(version_button(s, p))
+}
+
+/// Bottom of the rail: the running version; press to check for updates.
+fn version_button(s: &State, p: &Palette) -> El {
+    let (label, color) = match &s.update {
+        Some(UpdateEvent::Checking) => ("Checking…".to_owned(), p.muted),
+        Some(UpdateEvent::UpToDate) => ("Latest".to_owned(), p.live),
+        Some(UpdateEvent::Available { .. } | UpdateEvent::Installed { .. }) => ("Update".to_owned(), p.accent),
+        _ => (format!("v{CURRENT_VERSION}"), p.faint),
+    };
+    el().key("rail/version")
+        .role("button")
+        .label(format!("Fireside {CURRENT_VERSION}. Check for updates"))
+        .help("Check for updates")
+        .w(64.0)
+        .h(28.0)
+        .mb(10.0)
+        .center()
+        .radius(6.0)
+        .hover_fill(p.hover)
+        .child(text(label).font(theme::SECTION).color(color).single_line())
+        .on_press(|s: &mut State| s.check_for_update())
+}
+
+/// Shown at the top of the sidebar while an update needs attention.
+fn update_banner(s: &State, p: &Palette) -> Option<El> {
+    let banner = |title: String| {
+        col()
+            .key("update")
+            .w_full()
+            .padding(12.0)
+            .gap(8.0)
+            .fill(p.surface)
+            .child(text(title).font(theme::LABEL).color(p.text).w_full().wrap())
+    };
+    let el = match s.update.as_ref()? {
+        UpdateEvent::Available { version, page_url } => {
+            let url = page_url.clone();
+            banner(format!("Fireside {version} is available")).child(
+                row()
+                    .gap(6.0)
+                    .child(
+                        button("update/install", "Update", p.accent, p.on_accent, p)
+                            .on_press(|s: &mut State| s.install_update()),
+                    )
+                    .child(button("update/notes", "What's new", p.bg, p.muted, p).on_press(
+                        move |_: &mut State, tx: &mut Tx| {
+                            if let Err(e) = tx.open_url(&url) {
+                                tracing::warn!("couldn't open release notes: {e:?}");
+                            }
+                        },
+                    )),
+            )
+        }
+        UpdateEvent::Installing { version } => banner(format!("Downloading Fireside {version}…")),
+        UpdateEvent::Installed { version } => banner(format!("Fireside {version} is installed. Restart to use it."))
+            .child(
+                button("update/restart", "Restart now", p.accent, p.on_accent, p)
+                    .on_press(|s: &mut State| s.restart_for_update()),
+            ),
+        UpdateEvent::Failed(reason) => banner(format!("Update check failed: {reason}"))
+            .child(button("update/dismiss", "Dismiss", p.bg, p.muted, p).on_press(|s: &mut State| s.update = None)),
+        UpdateEvent::Checking | UpdateEvent::UpToDate => return None,
+    };
+    Some(el)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -88,6 +157,9 @@ fn sidebar(s: &State, p: &Palette) -> El {
         row().h(52.0).w_full().px(16.0).center_y().child(text(title).font(theme::TITLE).color(p.text).single_line()),
     );
     side = side.child(el().w_full().h(1.0).fill(p.separator));
+    if let Some(banner) = update_banner(s, p) {
+        side = side.child(banner).child(el().w_full().h(1.0).fill(p.separator));
+    }
 
     let mut list = col().key("channels").w_full().grow(1.0).shrink().py(8.0).px(8.0).gap(2.0);
     match s.current() {

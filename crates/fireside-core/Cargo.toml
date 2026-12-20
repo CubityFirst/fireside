@@ -21,3 +21,6 @@ directories = { workspace = true }
 url = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
+ureq = { workspace = true }
+self-replace = { workspace = true }
+semver = { workspace = true }

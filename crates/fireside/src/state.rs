@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use fireside_core::store::{self, Bookmark};
-use fireside_core::{Command, CoreHandle, Event, IdentitySummary, ServerEvent, invite};
+use fireside_core::{Command, CoreHandle, Event, IdentitySummary, ServerEvent, UpdateEvent, invite};
 use fireside_proto::{
     Channel, ChannelId, ChannelKind, ClientMsg, ServerInfo, ServerMsg, SessionId, TextMessage, UserInfo,
 };
@@ -77,6 +77,8 @@ pub struct State {
     /// `None` in headless scenes, where nothing touches the network or disk.
     pub core: Option<CoreHandle>,
     pub servers_path: Option<PathBuf>,
+    /// Latest self-update status; `None` until a check runs.
+    pub update: Option<UpdateEvent>,
 }
 
 impl State {
@@ -98,6 +100,26 @@ impl State {
             draft: TextEdit::new(""),
             core,
             servers_path,
+            update: None,
+        }
+    }
+
+    pub fn check_for_update(&mut self) {
+        if !matches!(self.update, Some(UpdateEvent::Checking | UpdateEvent::Installing { .. })) {
+            self.command(Command::CheckForUpdate);
+        }
+    }
+
+    pub fn install_update(&mut self) {
+        if matches!(self.update, Some(UpdateEvent::Available { .. })) {
+            self.command(Command::InstallUpdate);
+        }
+    }
+
+    /// Relaunches into the freshly installed version. Does nothing in headless scenes.
+    pub fn restart_for_update(&mut self) {
+        if self.core.is_some() && matches!(self.update, Some(UpdateEvent::Installed { .. })) {
+            fireside_core::update::restart();
         }
     }
 
@@ -255,6 +277,7 @@ impl State {
                 let Some(index) = self.servers.iter().position(|s| s.bookmark.id == server) else { return };
                 self.apply_server(index, event);
             }
+            Event::Update(event) => self.update = Some(event),
         }
     }
 

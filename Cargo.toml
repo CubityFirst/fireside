@@ -47,12 +47,21 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 directories = "6"
 url = "2"
 
+# Self-update.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+self-replace = "1"
+semver = "1"
+
 # Misc.
 anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive", "env"] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
 
 [profile.dev.package."*"]
 # Rune and the crypto crates are slow when unoptimised; keep our own code debuggable.

@@ -9,6 +9,7 @@ mod conn;
 pub mod invite;
 pub mod store;
 mod tls;
+pub mod update;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -63,12 +64,35 @@ pub enum Command {
         target: u8,
     },
     SetNickname(String),
+    /// Looks for a newer release on GitHub.
+    CheckForUpdate,
+    /// Downloads and installs the release found by the last check.
+    InstallUpdate,
 }
 
 #[derive(Debug, Clone)]
 pub enum Event {
     Identity(IdentitySummary),
     Server { server: ServerId, event: ServerEvent },
+    Update(UpdateEvent),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateEvent {
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+        page_url: String,
+    },
+    Installing {
+        version: String,
+    },
+    /// Installed; takes effect after [`update::restart`].
+    Installed {
+        version: String,
+    },
+    Failed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +151,7 @@ pub fn start(identity: Identity, identity_path: PathBuf, sink: impl Fn(Event) + 
 async fn run(identity: Identity, identity_path: PathBuf, sink: Sink, mut rx: mpsc::UnboundedReceiver<Command>) {
     let identity = Arc::new(RwLock::new(identity));
     let mut connections: HashMap<ServerId, conn::Handle> = HashMap::new();
+    let available: Arc<std::sync::Mutex<Option<update::Release>>> = Arc::default();
     while let Some(command) = rx.recv().await {
         match command {
             Command::Connect { server, address, fingerprint, privilege_key } => {
@@ -161,6 +186,37 @@ async fn run(identity: Identity, identity_path: PathBuf, sink: Sink, mut rx: mps
                         }
                     }
                     sink(Event::Identity(IdentitySummary::of(&current)));
+                });
+            }
+            Command::CheckForUpdate => {
+                let (sink, available) = (sink.clone(), available.clone());
+                sink(Event::Update(UpdateEvent::Checking));
+                tokio::task::spawn_blocking(move || {
+                    let event = match update::check() {
+                        Ok(Some(release)) => {
+                            let event = UpdateEvent::Available {
+                                version: release.version.clone(),
+                                page_url: release.page_url.clone(),
+                            };
+                            *available.lock().unwrap() = Some(release);
+                            event
+                        }
+                        Ok(None) => UpdateEvent::UpToDate,
+                        Err(e) => UpdateEvent::Failed(format!("{e:#}")),
+                    };
+                    sink(Event::Update(event));
+                });
+            }
+            Command::InstallUpdate => {
+                let Some(release) = available.lock().unwrap().clone() else { continue };
+                let sink = sink.clone();
+                sink(Event::Update(UpdateEvent::Installing { version: release.version.clone() }));
+                tokio::task::spawn_blocking(move || {
+                    let event = match update::install(&release) {
+                        Ok(()) => UpdateEvent::Installed { version: release.version.clone() },
+                        Err(e) => UpdateEvent::Failed(format!("{e:#}")),
+                    };
+                    sink(Event::Update(event));
                 });
             }
             Command::SetNickname(nickname) => {

@@ -7,6 +7,8 @@
 //! ```
 
 #![forbid(unsafe_code)]
+// No console window behind the app in release builds on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod state;
 mod theme;
@@ -23,7 +25,7 @@ use crate::state::{State, Status};
 
 /// Headless scenes (`--scene <name>`): fixed data, no network, no disk.
 type Scene = (&'static str, fn(&mut State));
-const SCENES: &[Scene] = &[("demo", demo), ("add", add_page), ("failed", failed)];
+const SCENES: &[Scene] = &[("demo", demo), ("add", add_page), ("failed", failed), ("update", update_available)];
 
 fn main() {
     tracing_subscriber::fmt()
@@ -53,6 +55,9 @@ fn main() {
     app.init(move || {
         let mut state = State::new(me, bookmarks, Some(core), Some(servers_path));
         state.connect_all();
+        if fireside_core::update::auto_check_enabled() {
+            state.check_for_update();
+        }
         state
     })
     .run();
@@ -151,4 +156,12 @@ fn demo(s: &mut State) {
     );
     s.servers[0].messages = history;
     s.select(0);
+}
+
+fn update_available(s: &mut State) {
+    demo(s);
+    s.update = Some(fireside_core::UpdateEvent::Available {
+        version: "0.2.0".into(),
+        page_url: "https://github.com/CubityFirst/fireside/releases".into(),
+    });
 }
