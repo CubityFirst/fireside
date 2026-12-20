@@ -14,6 +14,7 @@ mod channel_admin;
 mod icons;
 mod keybinds;
 mod profile;
+mod screen_share;
 mod slow_mode;
 mod state;
 mod theme;
@@ -75,6 +76,9 @@ const SCENES: &[Scene] = &[
     ("gifs-error", gifs_error),
     ("gifs-privacy", gifs_privacy),
     ("gifs-sent", gifs_sent),
+    ("share-picker", share_picker),
+    ("watching", watching),
+    ("watching-full", watching_full),
 ];
 
 fn main() {
@@ -918,4 +922,122 @@ fn gifs_sent(s: &mut State) {
     if let Some(ui::embeds::LinkImage::Ready(image)) = s.embeds.images.get(shown_url) {
         let _ = image.wait();
     }
+}
+
+// Screen sharing scenes: generated pictures, never a real screen.
+
+/// The generated test picture at `w` x `h`, `t_ms` into its animation, scaled into a
+/// `max_w` x `max_h` box, as RGBA.
+fn test_picture(w: u32, h: u32, t_ms: u64, max_w: u32, max_h: u32) -> (u32, u32, Vec<u8>) {
+    use fireside_video::{convert, synthetic::TestPattern};
+    let bgra = TestPattern::new(w, h).render(t_ms);
+    let (tw, th) = fireside_proto::video::fit_within(w, h, max_w, max_h);
+    let mut rgba = Vec::new();
+    convert::scale(&bgra, w, h, tw, th, &mut rgba);
+    convert::bgra_to_rgba(&mut rgba);
+    (tw, th, rgba)
+}
+
+fn screen_share_limits(s: &mut State) {
+    use fireside_proto::{ServerMsg, video::VideoLimits};
+    let limits = VideoLimits { max_width: 1920, max_height: 1080, max_fps: 60, max_bitrate: 8_000_000 };
+    let event = ServerEvent::Message(ServerMsg::ScreenShareLimits(limits));
+    s.apply(fireside_core::Event::Server { server: 1, event });
+}
+
+fn share_picker(s: &mut State) {
+    use fireside_core::video::{CaptureSource, SourceId, Thumbnail};
+    demo(s);
+    screen_share_limits(s);
+    s.open_share_picker();
+    let source = |id, name: &str, detail: &str, width, height| CaptureSource {
+        id,
+        name: name.into(),
+        detail: detail.into(),
+        width,
+        height,
+    };
+    let sources = vec![
+        source(SourceId::Monitor(1), "Screen 1", "DELL U2723QE", 2560, 1440),
+        source(SourceId::Monitor(2), "Screen 2", "LG HDR WFHD", 2560, 1080),
+        source(SourceId::Window(11), "fireside — Visual Studio Code", "Code.exe", 1720, 1080),
+        source(SourceId::Window(12), "Patch notes - Mozilla Firefox", "firefox.exe", 1440, 1000),
+        source(SourceId::Window(13), "Blender 4.2", "blender.exe", 1920, 1080),
+        source(SourceId::Window(14), "Terminal", "WindowsTerminal.exe", 1100, 640),
+    ];
+    s.apply(fireside_core::Event::ScreenSources(Ok(sources.clone())));
+    // Every source but the last gets a preview; the last shows the loading placeholder.
+    for (i, src) in sources.iter().take(sources.len() - 1).enumerate() {
+        let (width, height, rgba) = test_picture(src.width, src.height, i as u64 * 700, 320, 180);
+        let thumbnail = Thumbnail { width, height, rgba };
+        s.apply(fireside_core::Event::ScreenThumbnail { id: src.id, thumbnail });
+    }
+    s.pick_source(SourceId::Window(11));
+}
+
+fn watching(s: &mut State) {
+    use fireside_core::video::{ShareStats, SharingStatus, WatchStats};
+    use fireside_proto::ServerMsg;
+    use fireside_proto::video::{ScreenShare, ShareSource};
+    demo(s);
+    screen_share_limits(s);
+    // Juniper shares a screen and you watch it; you share a window that kestrel watches.
+    let shares = vec![
+        ScreenShare {
+            session: 2,
+            channel: 3,
+            source: ShareSource::Screen,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            viewers: vec![1],
+        },
+        ScreenShare {
+            session: 1,
+            channel: 3,
+            source: ShareSource::Window,
+            width: 1720,
+            height: 1080,
+            fps: 30,
+            viewers: vec![3],
+        },
+    ];
+    let event = ServerEvent::Message(ServerMsg::ScreenShares(shares));
+    s.apply(fireside_core::Event::Server { server: 1, event });
+    s.screen.sharing =
+        Some(screen_share::MyShare { server: 1, name: "fireside — Visual Studio Code".into(), status: None });
+    let stats = ShareStats {
+        width: 1720,
+        height: 1080,
+        source_width: 1720,
+        source_height: 1080,
+        fps: 29.8,
+        bitrate: 1_420_000,
+        target_bitrate: 3_900_000,
+        frames: 1_788,
+        keyframes: 4,
+        skipped: 0,
+        encode_ms: 9.0,
+    };
+    s.apply(fireside_core::Event::Sharing(SharingStatus { server: 1, stats, accepted: None, viewers: 1 }));
+    s.watch_share(2);
+    let (w, h, rgba) = test_picture(1920, 1080, 4_200, 1920, 1080);
+    if let Some(watch) = &s.screen.watching {
+        watch.pixels.set(w, h, rgba);
+    }
+    let stats = WatchStats {
+        width: 1920,
+        height: 1080,
+        fps: 30.0,
+        bitrate: 2_350_000,
+        latency_ms: Some(34.0),
+        frames: 1_204,
+        keyframe_requests: 1,
+    };
+    s.apply(fireside_core::Event::WatchStats { server: 1, session: 2, stats });
+}
+
+fn watching_full(s: &mut State) {
+    watching(s);
+    s.screen.theater = true;
 }

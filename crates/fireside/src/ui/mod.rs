@@ -11,6 +11,7 @@ pub mod gif_picker;
 mod markdown;
 mod profile_card;
 mod profile_edit;
+mod screen_share;
 mod server;
 mod server_settings;
 mod settings;
@@ -35,7 +36,11 @@ pub const TITLEBAR_HEIGHT: f32 = 36.0;
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = palette();
     cx.caption_color(p.muted);
+    // A stream watched full screen takes the whole window.
     let insets = cx.chrome_insets();
+    if let Some(stage) = screen_share::theater(s, insets.trailing, &p) {
+        return stage;
+    }
     let page = match s.page {
         Page::Server if s.current().is_some() => {
             slow_mode::wake(s, cx);
@@ -62,6 +67,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(dialog) = channel_dialog::overlay(s, &p) {
         root = root.child(dialog);
+    }
+    if let Some(picker) = screen_share::picker(s, cx.window_size(), &p) {
+        root = root.child(picker);
     }
     root
 }

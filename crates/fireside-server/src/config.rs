@@ -30,6 +30,8 @@ pub struct Config {
     pub gifs: crate::gifs::GifsConfig,
     /// The IRC gateway. Off unless `enabled = true`.
     pub irc: IrcConfig,
+    /// Largest size, frame rate and bitrate a screen share may use (the `[screen_share]` table).
+    pub screen_share: crate::video::ScreenShareConfig,
 }
 
 /// `[irc]` in `config.toml`: lets ordinary IRC clients read and write the text channels.
@@ -83,6 +85,7 @@ impl Default for Config {
             emoji: BTreeMap::new(),
             gifs: Default::default(),
             irc: IrcConfig::default(),
+            screen_share: Default::default(),
         }
     }
 }

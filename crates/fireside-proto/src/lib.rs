@@ -7,6 +7,7 @@
 //!   [`read_frame`] / [`write_frame`]). Reliable and ordered.
 //! - **Voice**: unreliable QUIC datagrams (see [`voice`]). A late voice packet is useless, so
 //!   nothing is retransmitted.
+//! - **Screen sharing**: one QUIC unidirectional stream per encoded video frame (see [`video`]).
 //!
 //! The handshake is one round trip: the client's [`ClientMsg::Hello`] carries a signature over
 //! TLS exported keying material (label [`AUTH_EXPORTER_LABEL`]), and the server answers with
@@ -20,10 +21,11 @@ pub mod gifs;
 pub mod image;
 pub mod profile;
 pub mod slow_mode;
+pub mod video;
 pub mod voice;
 
 /// Bumped on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 /// QUIC ALPN identifier. Stays put across protocol versions so an old client still gets a
 /// readable [`RejectReason::VersionMismatch`] instead of a TLS failure.
 pub const ALPN: &[u8] = b"fireside/1";
@@ -327,6 +329,23 @@ pub enum ClientMsg {
     FetchUser {
         uid: String,
     },
+    /// Start sharing your screen in your voice channel, or change the size and frame rate of a
+    /// share already running. Answered with [`ServerMsg::ScreenShareAccepted`] (or
+    /// [`ServerMsg::Error`]); then send frames as described in [`video`].
+    StartScreenShare(video::ShareRequest),
+    StopScreenShare,
+    /// Start receiving someone's share. They must be sharing in your voice channel.
+    WatchScreenShare {
+        session: SessionId,
+    },
+    UnwatchScreenShare {
+        session: SessionId,
+    },
+    /// You're watching `session` and can't decode until the next keyframe (you just started
+    /// watching, or frames went missing). The server passes it on, rate-limited.
+    RequestKeyframe {
+        session: SessionId,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -521,6 +540,24 @@ pub enum ServerMsg {
     /// Sent once after the welcome by servers that offer GIF search (see [`gifs`]). Servers
     /// without it never send this.
     GifSearch(gifs::GifSearch),
+    /// Every live screen share on the server, after any started, stopped, changed or gained or
+    /// lost a viewer. Also sent right after [`ServerMsg::Welcome`].
+    ScreenShares(Vec<video::ScreenShare>),
+    /// Answer to [`ClientMsg::StartScreenShare`]: the share is live with this (possibly clamped)
+    /// size and frame rate. Keep frames within `limits`.
+    ScreenShareAccepted {
+        request: video::ShareRequest,
+        limits: video::VideoLimits,
+    },
+    /// Your share ended without you asking (you left the voice channel, say).
+    ScreenShareStopped {
+        reason: String,
+    },
+    /// A viewer needs a keyframe from your share. Send one soon.
+    KeyframeRequested,
+    /// This server's screen share limits, sent right after [`ServerMsg::Welcome`] so a client can
+    /// offer only sizes and frame rates the server allows.
+    ScreenShareLimits(video::VideoLimits),
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -771,7 +771,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::CategoriesUpdated(_)
             | ServerMsg::KnownUser(_)
             | ServerMsg::UserUnknown { .. }
-            | ServerMsg::GifSearch(_) => {}
+            | ServerMsg::GifSearch(_)
+            | ServerMsg::ScreenShares(_)
+            | ServerMsg::ScreenShareAccepted { .. }
+            | ServerMsg::ScreenShareStopped { .. }
+            | ServerMsg::KeyframeRequested
+            | ServerMsg::ScreenShareLimits(_) => {}
         }
         Ok(Flow::Continue)
     }

@@ -209,8 +209,10 @@ async fn serve(
     };
     write_frame(&mut send, &hello).await?;
     let mut fetches = Vec::new();
+    let my_session;
     match read_frame::<_, ServerMsg>(&mut recv).await? {
         ServerMsg::Welcome { session, server: info, groups, channels, users, categories } => {
+            my_session = session;
             let hashes = server_images(&info).chain(users.iter().filter_map(|u| u.avatar));
             fetches.extend(hashes.filter_map(|h| shared.images.want(h)));
             shared.audio.connected(server, conn.clone(), session, &channels, &users, shared.self_voice());
@@ -238,6 +240,9 @@ async fn serve(
     // Replies the reader generates itself (image fetches and uploads). A separate channel from
     // `rx`, because the UI dropping its sender is what closes the connection.
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<ClientMsg>();
+    // Screen sharing: registered for this connection's life, frames on their own task.
+    let _video = shared.video.connected(server, conn.clone(), my_session, internal_tx.clone());
+    let video_rx = tokio::spawn(crate::video::receive(conn.clone(), shared.video.clone(), server));
     // Control messages from the server, on their own task so reads are never cancelled midway.
     let mut reader = tokio::spawn({
         let shared = shared.clone();
@@ -246,6 +251,7 @@ async fn serve(
                 match read_frame::<_, ServerMsg>(&mut recv).await {
                     Ok(msg) => {
                         shared.audio.message(server, &msg, shared.self_voice());
+                        shared.video.message(server, &msg);
                         if let Some(msg) = handle_images(&shared, msg, &internal_tx) {
                             (shared.sink)(Event::Server { server, event: ServerEvent::Message(msg) });
                         }
@@ -273,6 +279,7 @@ async fn serve(
         }
     };
     voice_rx.abort();
+    video_rx.abort();
     reader.abort();
     endpoint.wait_idle().await;
     Ok(reason)

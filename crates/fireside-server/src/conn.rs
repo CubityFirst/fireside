@@ -128,6 +128,8 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     if let Some(message) = profile_error {
         let _ = tx.send(ServerMsg::Error { message });
     }
+    let _ = tx.send(ServerMsg::ScreenShareLimits(ctx.config().screen_share.limits()));
+    let _ = tx.send(ServerMsg::ScreenShares(ctx.video.list()));
     ctx.hub.broadcast(&ServerMsg::UserJoined(me), Some(session));
     ctx.db.set_avatar(&uid, &nickname, avatar.as_ref().filter(|_| avatar_known)).await?;
     tracing::info!(%remote, %uid, session, "{nickname} connected (security level {level})");
@@ -161,6 +163,9 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         }
     });
 
+    // Screen share frames: one unidirectional stream each.
+    let video_task = tokio::spawn(crate::video::receive(conn.clone(), session, ctx.clone()));
+
     let mut client = Client::new(session, uid.clone(), tx.clone(), ctx.clone());
     if let (Some(hash), false) = (avatar, avatar_known) {
         let msg = ClientMsg::SetProfile { nickname: nickname.clone(), avatar: Some(hash), profile };
@@ -169,6 +174,8 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let result = client.run(&mut recv).await;
 
     voice_task.abort();
+    video_task.abort();
+    ctx.video.moved(&ctx.hub, session, None);
     drop(client);
     drop(tx);
     if ctx.hub.remove(session).is_some() {
@@ -224,7 +231,8 @@ impl Client {
 
     fn update_me(&self, change: impl FnOnce(&mut UserInfo)) {
         if let Some(info) = self.ctx.hub.update(self.session, change) {
-            self.ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None);
+            self.ctx.hub.broadcast(&ServerMsg::UserUpdated(info.clone()), None);
+            self.ctx.video.moved(&self.ctx.hub, self.session, info.voice_channel);
         }
     }
 
@@ -334,6 +342,20 @@ impl Client {
                     None => ServerMsg::UserUnknown { uid },
                 });
             }
+            ClientMsg::StartScreenShare(request) => {
+                let limits = ctx.config().screen_share.limits();
+                if let Err(e) = ctx.video.start(&ctx.hub, self.session, request, limits) {
+                    self.send(ServerMsg::ScreenShareStopped { reason: e.to_string() });
+                }
+            }
+            ClientMsg::StopScreenShare => ctx.video.stop(&ctx.hub, self.session, None),
+            ClientMsg::WatchScreenShare { session } => {
+                if let Err(e) = ctx.video.watch(&ctx, self.session, session) {
+                    self.error(e.to_string());
+                }
+            }
+            ClientMsg::UnwatchScreenShare { session } => ctx.video.unwatch(&ctx.hub, self.session, session),
+            ClientMsg::RequestKeyframe { session } => ctx.video.viewer_wants_keyframe(&ctx.hub, self.session, session),
             ClientMsg::Admin(ref action) => {
                 if !self.me().is_some_and(|u| u.is_admin()) {
                     self.error("you need to be an admin to do that");
@@ -414,6 +436,7 @@ impl Client {
                 }
                 ctx.db.delete_channel(channel).await?;
                 for info in ctx.hub.evict_channel(channel) {
+                    ctx.video.moved(&ctx.hub, info.session, None);
                     ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None);
                 }
                 self.broadcast_channels().await?;
@@ -479,7 +502,10 @@ impl Client {
                 }
             }
             AdminAction::DisconnectVoice { session } => match ctx.hub.update(session, |u| u.voice_channel = None) {
-                Some(info) => ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None),
+                Some(info) => {
+                    ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None);
+                    ctx.video.moved(&ctx.hub, session, None);
+                }
                 None if ctx.hub.user(session).is_none() => self.error("that user has left"),
                 None => {} // Already out of voice.
             },

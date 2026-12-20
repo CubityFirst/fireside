@@ -1,0 +1,190 @@
+//! H.264 through OpenH264 (Cisco's BSD-licensed codec, compiled from source by the `openh264`
+//! crate with just a C/C++ compiler, so every platform builds it without cmake or system
+//! libraries). Low-latency settings: real-time mode, no B-frames (OpenH264 never makes them),
+//! bitrate rate control, threaded slices, and keyframes on demand.
+
+use openh264::encoder::{
+    BitRate, Complexity, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, RateControlMode, UsageType,
+};
+use openh264::formats::{YUVSlices, YUVSource};
+use openh264::{OpenH264API, Timestamp};
+
+/// Largest slice the encoder makes. Several slices per frame is what lets it use threads.
+const SLICE_BYTES: u32 = 16_000;
+
+/// Encoder threads: a quarter of the cores, 1 to 4, leaving room for capture and the app.
+fn encoder_threads() -> u16 {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (cores / 4).clamp(1, 4) as u16
+}
+
+/// One encoded access unit (Annex B NAL units).
+#[derive(Debug, Clone)]
+pub struct Encoded {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+}
+
+/// An H.264 encoder for one size, frame rate and bitrate. Make a new one to change any of them.
+pub struct Encoder {
+    inner: openh264::encoder::Encoder,
+    width: u32,
+    height: u32,
+}
+
+impl Encoder {
+    pub fn new(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self, String> {
+        let config = EncoderConfig::new()
+            // Screen-content mode compresses text better but encodes 3-6x slower without
+            // OpenH264's assembly, too slow for 1080p at 30+ fps. Camera mode keeps up.
+            .usage_type(UsageType::CameraVideoRealTime)
+            .rate_control_mode(RateControlMode::Bitrate)
+            .bitrate(BitRate::from_bps(bitrate))
+            .max_frame_rate(FrameRate::from_hz(fps as f32))
+            .complexity(Complexity::Low)
+            // A safety-net keyframe every 10 seconds; viewers that lose data ask for one sooner.
+            .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1) * 10))
+            // Skipping frames to stay within the bitrate is fine for screens.
+            .skip_frames(true)
+            .scene_change_detect(true)
+            // Size-limited slices let OpenH264 encode on several threads: about 3x faster.
+            .num_threads(encoder_threads())
+            .max_slice_len(SLICE_BYTES);
+
+        let inner = openh264::encoder::Encoder::with_api_config(OpenH264API::from_source(), config)
+            .map_err(|e| format!("couldn't start the H.264 encoder: {e}"))?;
+        Ok(Self { inner, width, height })
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Encodes one I420 frame (`width * height * 3 / 2` bytes). `None` when the encoder skipped
+    /// it to stay within the bitrate.
+    pub fn encode(&mut self, i420: &[u8], keyframe: bool, at_ms: u64) -> Result<Option<Encoded>, String> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        if i420.len() != w * h * 3 / 2 {
+            return Err(format!("frame is {} bytes, expected {}", i420.len(), w * h * 3 / 2));
+        }
+        let (y, uv) = i420.split_at(w * h);
+        let (u, v) = uv.split_at(w * h / 4);
+        let source = YUVSlices::new((y, u, v), (w, h), (w, w / 2, w / 2));
+        if keyframe {
+            self.inner.force_intra_frame();
+        }
+        let stream = self
+            .inner
+            .encode_at(&source, Timestamp::from_millis(at_ms))
+            .map_err(|e| format!("H.264 encode failed: {e}"))?;
+        let frame_type = stream.frame_type();
+        if matches!(frame_type, FrameType::Skip | FrameType::Invalid) {
+            return Ok(None);
+        }
+        let data = stream.to_vec();
+        if data.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Encoded { data, keyframe: matches!(frame_type, FrameType::IDR | FrameType::I) }))
+    }
+}
+
+/// An H.264 decoder producing RGBA.
+pub struct Decoder {
+    inner: openh264::decoder::Decoder,
+}
+
+impl Decoder {
+    pub fn new() -> Result<Self, String> {
+        let inner = openh264::decoder::Decoder::new().map_err(|e| format!("couldn't start the H.264 decoder: {e}"))?;
+        Ok(Self { inner })
+    }
+
+    /// Decodes one access unit. With `rgba`, also converts the picture into it (resized to
+    /// `w * h * 4`); skip that for frames nobody will see. Returns the picture size, or `None`
+    /// if the decoder has no picture yet.
+    pub fn decode(&mut self, data: &[u8], rgba: Option<&mut Vec<u8>>) -> Result<Option<(u32, u32)>, String> {
+        let Some(picture) = self.inner.decode(data).map_err(|e| format!("H.264 decode failed: {e}"))? else {
+            return Ok(None);
+        };
+        let (w, h) = picture.dimensions();
+        if let Some(rgba) = rgba {
+            rgba.resize(w * h * 4, 0);
+            picture.write_rgba8(rgba);
+        }
+        Ok(Some((w as u32, h as u32)))
+    }
+}
+
+/// A sensible bitrate for screen content at this size and frame rate, capped at `max`.
+pub fn bitrate_for(width: u32, height: u32, fps: u32, max: u32) -> u32 {
+    // About 0.07 bits per pixel per frame: crisp text at 30 fps, a little soft in fast motion.
+    let ideal = (width as f64 * height as f64 * fps.max(1) as f64 * 0.07) as u32;
+    // Stay a little under the server's cap so its bucket never has to drop frames.
+    ideal.clamp(300_000, 50_000_000).min(max / 10 * 9).max(100_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::convert;
+    use crate::synthetic::TestPattern;
+
+    #[test]
+    fn encodes_and_decodes_a_moving_pattern() {
+        let (w, h) = (320u32, 192u32);
+        let mut pattern = TestPattern::new(w, h);
+        let mut enc = Encoder::new(w, h, 30, 1_000_000).unwrap();
+        let mut dec = Decoder::new().unwrap();
+        let mut i420 = Vec::new();
+        let mut rgba = Vec::new();
+        let mut keyframes = 0;
+        for i in 0..20u64 {
+            let frame = pattern.render(i * 33);
+            convert::bgra_to_i420(&frame, w, h, w as usize * 4, &mut i420);
+            let Some(out) = enc.encode(&i420, i == 10, i * 33).unwrap() else { continue };
+            keyframes += out.keyframe as u32;
+            if i == 0 || i == 10 {
+                assert!(out.keyframe, "frame {i} should be a keyframe");
+            }
+            let size = dec.decode(&out.data, Some(&mut rgba)).unwrap();
+            assert_eq!(size, Some((w, h)));
+        }
+        assert!(keyframes >= 2);
+        // The decoded picture looks like the source (lossy, so roughly).
+        let mut src = pattern.render(19 * 33);
+        convert::bgra_to_rgba(&mut src);
+        let err: u64 = src.iter().zip(&rgba).map(|(a, b)| (*a as i64 - *b as i64).unsigned_abs()).sum();
+        let mean = err as f64 / src.len() as f64;
+        assert!(mean < 12.0, "mean error {mean}");
+    }
+
+    #[test]
+    fn a_new_decoder_starts_at_a_keyframe() {
+        let (w, h) = (160u32, 96u32);
+        let mut pattern = TestPattern::new(w, h);
+        let mut enc = Encoder::new(w, h, 30, 500_000).unwrap();
+        let mut i420 = Vec::new();
+        let mut frames = Vec::new();
+        for i in 0..6u64 {
+            convert::bgra_to_i420(&pattern.render(i * 33), w, h, w as usize * 4, &mut i420);
+            if let Some(out) = enc.encode(&i420, i == 4, i * 33).unwrap() {
+                frames.push(out);
+            }
+        }
+        // Joining late: start from the forced keyframe and everything decodes.
+        let start = frames.iter().rposition(|f| f.keyframe).unwrap();
+        assert!(start > 0);
+        let mut dec = Decoder::new().unwrap();
+        for f in &frames[start..] {
+            assert_eq!(dec.decode(&f.data, None).unwrap(), Some((w, h)));
+        }
+    }
+
+    #[test]
+    fn bitrate_scales_with_size_and_respects_the_cap() {
+        assert!(bitrate_for(1920, 1080, 60, 50_000_000) > bitrate_for(1280, 720, 30, 50_000_000));
+        assert_eq!(bitrate_for(3840, 2160, 60, 8_000_000), 7_200_000);
+        assert!(bitrate_for(16, 16, 1, 8_000_000) >= 100_000);
+    }
+}
