@@ -617,7 +617,8 @@ fn members(s: &State, server: &Server, p: &Palette) -> El {
             .radius(6.0)
             .hover_fill(p.hover)
             .help(format!("UID {}", u.uid))
-            .child(user_picture(s, u, 32.0, speaking(s, server, u), p))
+            // No speaking ring here: the voice tree in the sidebar already shows who's talking.
+            .child(user_picture(s, u, 32.0, false, p))
             .child(name);
         if let Some(badges) = voice_badges(u.voice, p) {
             r = r.child(badges);
