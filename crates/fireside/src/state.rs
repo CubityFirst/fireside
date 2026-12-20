@@ -600,6 +600,10 @@ impl State {
             let Some(i) = s.servers.iter().position(|sv| sv.bookmark.id == id) else { return };
             match pick {
                 Some("settings") => {
+                    // Already open for this server: keep its unsaved edits.
+                    if s.selected == Some(i) && matches!(s.page, Page::ServerSettings(_)) {
+                        return;
+                    }
                     s.select(i);
                     let tab = if s.servers[i].is_admin() { ServerTab::Overview } else { ServerTab::Local };
                     s.open_server_settings(tab);
