@@ -1122,8 +1122,8 @@ impl State {
     pub fn nudge_target_level(&mut self, delta: i32) {
         let max = fireside_core::MAX_SECURITY_LEVEL as i32;
         let min = (self.me.security_level as i32 + 1).min(max);
-        self.settings.target_security_level =
-            (self.settings.target_security_level as i32 + delta).clamp(min, max) as u8;
+        let shown = (self.settings.target_security_level as i32).clamp(min, max);
+        self.settings.target_security_level = (shown + delta).clamp(min, max) as u8;
         self.save_settings();
     }
 
@@ -1549,9 +1549,9 @@ mod tests {
             profile: Default::default(),
         };
         let mut s = State::new(me, Vec::new(), Settings::default(), None, None, None);
-        s.nudge_target_level(-1);
-        assert_eq!(s.settings.target_security_level, 46);
         s.nudge_target_level(1);
         assert_eq!(s.settings.target_security_level, 47);
+        s.nudge_target_level(-1);
+        assert_eq!(s.settings.target_security_level, 46);
     }
 }
