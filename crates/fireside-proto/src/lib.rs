@@ -322,6 +322,10 @@ pub enum AdminAction {
         category: CategoryId,
         index: u32,
     },
+    /// Take someone out of their voice channel. They stay connected and can join again.
+    DisconnectVoice {
+        session: SessionId,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
