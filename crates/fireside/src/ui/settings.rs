@@ -85,6 +85,7 @@ pub fn page(s: &State, tab: UserTab, window_width: f32, p: &Palette) -> El {
         (UserTab::Identity, "Identity"),
         (UserTab::Voice, "Voice"),
         (UserTab::Keybinds, "Keybinds"),
+        (UserTab::Privacy, "Privacy"),
         (UserTab::Updates, "Updates"),
     ];
     let mut nav = col().w_full().gap(2.0).child(nav_heading("User settings", p));
@@ -102,6 +103,7 @@ pub fn page(s: &State, tab: UserTab, window_width: f32, p: &Palette) -> El {
         UserTab::Voice => ("Voice", voice(s, window_width, p)),
         UserTab::Keybinds => ("Keybinds", keybinds(s, p)),
         UserTab::Updates => ("Updates", updates(s, p)),
+        UserTab::Privacy => ("Privacy", super::settings_privacy::page(s, p)),
     };
     layout(nav, title, content, p)
 }

@@ -47,6 +47,7 @@ pub enum UserTab {
     Voice,
     Keybinds,
     Updates,
+    Privacy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +229,8 @@ pub struct State {
     /// Sidebar drag in progress, and where dropping it would put it.
     pub dragging: Option<Dragged>,
     pub drop_slot: Option<DropSlot>,
+    /// Images linked in chat, by URL.
+    pub embeds: crate::ui::embeds::Embeds,
 }
 
 /// Seconds of history the call stats graphs show.
@@ -346,6 +349,7 @@ impl State {
             channel_dialog: ChannelDialog::default(),
             dragging: None,
             drop_slot: None,
+            embeds: Default::default(),
         }
     }
 
@@ -1203,7 +1207,11 @@ impl State {
             }
             Event::Server { server, event } => {
                 let Some(index) = self.servers.iter().position(|s| s.bookmark.id == server) else { return };
+                let new_text = matches!(&event, ServerEvent::Message(ServerMsg::Text(_) | ServerMsg::History { .. }));
                 self.apply_server(index, event);
+                if new_text {
+                    self.want_link_images();
+                }
             }
             Event::Update(event) => self.update = Some(event),
             Event::Improve(ImproveEvent::Progress { target, tried, rate, expected_secs, .. }) => {
@@ -1238,6 +1246,7 @@ impl State {
                     self.call_stats.push(stats);
                 }
             }
+            Event::LinkImage { url, result } => self.link_image_ready(url, result),
         }
     }
 

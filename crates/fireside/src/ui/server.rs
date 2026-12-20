@@ -452,12 +452,17 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                     None => widgets::picture(s, None, &m.author_nickname, &m.author_uid, 38.0, false, p),
                 };
                 let name = author.map_or(m.author_nickname.clone(), |u| u.nickname.clone());
+                let mut content = col()
+                    .grow(1.0)
+                    .shrink()
+                    .gap(3.0)
+                    .child(text(name).font(theme::TITLE).color(p.text))
+                    .child(text(m.body.clone()).font(theme::BODY).color(p.text).w_full().wrap().selectable(true));
+                if let Some(embeds) = super::embeds::under_message(s, m.id, &m.body, p) {
+                    content = content.child(embeds);
+                }
                 messages =
-                    messages.child(row().key(format!("msg-{}", m.id)).w_full().gap(12.0).child(pic).child(
-                        col().grow(1.0).shrink().gap(3.0).child(text(name).font(theme::TITLE).color(p.text)).child(
-                            text(m.body.clone()).font(theme::BODY).color(p.text).w_full().wrap().selectable(true),
-                        ),
-                    ));
+                    messages.child(row().key(format!("msg-{}", m.id)).w_full().gap(12.0).child(pic).child(content));
             }
         }
         Some(_) => messages = messages.child(text("No messages yet. Say hello.").font(theme::BODY).color(p.faint)),

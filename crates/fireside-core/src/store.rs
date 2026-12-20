@@ -149,6 +149,9 @@ pub struct Settings {
     /// Speaker volume, 0.0 to 2.0.
     pub output_volume: f32,
     pub local_users: std::collections::BTreeMap<String, LocalUser>,
+    /// Load images linked in chat automatically. Off by default: fetching a link shows its host
+    /// your IP address. When off, each image is a placeholder that loads on click.
+    pub show_link_images: bool,
 }
 
 impl Default for Settings {
@@ -170,6 +173,7 @@ impl Default for Settings {
             input_volume: 1.0,
             output_volume: 1.0,
             local_users: Default::default(),
+            show_link_images: false,
         }
     }
 }
