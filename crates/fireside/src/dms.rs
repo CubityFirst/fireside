@@ -156,3 +156,32 @@ impl State {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use fireside_core::store::Settings;
+    use fireside_core::{IdentitySummary, store::Bookmark};
+
+    use crate::state::State;
+
+    #[test]
+    fn a_removed_servers_id_is_never_reused() {
+        let me = IdentitySummary {
+            uid: "me".into(),
+            nickname: "me".into(),
+            security_level: 8,
+            avatar: None,
+            profile: Default::default(),
+        };
+        let bookmark = Bookmark { id: 1, name: "a".into(), address: "a.example:7710".into(), fingerprint: None };
+        let mut s = State::new(me, vec![bookmark], Settings::default(), None, None, None);
+        s.add_input = rune::TextEdit::new("b.example:7710");
+        s.submit_add();
+        let removed = s.servers[1].bookmark.id;
+        s.remove_server(removed);
+        s.add_input = rune::TextEdit::new("c.example:7710");
+        s.submit_add();
+        assert_eq!(s.servers.len(), 2);
+        assert!(s.servers[1].bookmark.id > removed, "contacts' servers would point at the new one");
+    }
+}

@@ -95,9 +95,6 @@ pub enum DmCommand {
     Send { peer: String, body: String },
     /// You've read the conversation.
     MarkRead { peer: String },
-    /// The server's bookmark was removed: stop routing messages through it. Its id may be
-    /// reused for a different server.
-    Forget { server: ServerId },
 }
 
 #[derive(Debug, Clone)]
@@ -720,13 +717,6 @@ impl Dms {
                         self.commit(&conv.data, &mut out);
                     }
                 }
-                DmCommand::Forget { server } => {
-                    for conv in inner.conversations.values_mut() {
-                        if conv.data.contact.seen_on.remove(&server) {
-                            self.commit(&conv.data, &mut out);
-                        }
-                    }
-                }
             }
             inner.update_reachable(&mut out);
         }
@@ -985,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn remembers_every_shared_server_and_forgets_removed_ones() {
+    fn remembers_every_shared_server() {
         let alice = side("alice");
         let bob = side("bob");
         let users = [info(&alice.identity, 1), info(&bob.identity, 2)];
@@ -997,9 +987,6 @@ mod tests {
         // Opened from server 1, but Bob is on both, so both are offline routes to him.
         alice.dms.command(DmCommand::Open { server: 1, uid: bob_uid.clone() }, &alice.identity);
         assert_eq!(conversation(&alice, &bob.identity).contact.seen_on, BTreeSet::from([1, 2]));
-        // Removing server 2's bookmark drops it (its id may go to another server later).
-        alice.dms.command(DmCommand::Forget { server: 2 }, &alice.identity);
-        assert_eq!(conversation(&alice, &bob.identity).contact.seen_on, BTreeSet::from([1]));
     }
 
     #[test]

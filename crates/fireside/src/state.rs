@@ -255,6 +255,8 @@ pub struct State {
     pub screen: crate::screen_share::ScreenState,
     /// Direct message conversations.
     pub dms: crate::dms::Dms,
+    /// The highest server id handed out, so a removed server's id isn't reused.
+    last_server_id: u64,
 }
 
 /// Seconds of history the call stats graphs show.
@@ -384,6 +386,7 @@ impl State {
             gifs: Default::default(),
             screen: Default::default(),
             dms: Default::default(),
+            last_server_id: 0,
         }
     }
 
@@ -539,7 +542,12 @@ impl State {
             self.select(i);
             return;
         }
-        let id = self.servers.iter().map(|s| s.bookmark.id).max().unwrap_or(0) + 1;
+        // Never reuse a removed server's id: direct messages remember servers by id.
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let highest = self.servers.iter().map(|s| s.bookmark.id).max().unwrap_or(0).max(self.last_server_id);
+        let id = (highest + 1).max(now);
+        self.last_server_id = id;
         let name = invite.address.rsplit_once(':').map_or(invite.address.as_str(), |(h, _)| h).to_owned();
         let mut server = Server::new(Bookmark { id, name, address: invite.address, fingerprint: invite.fingerprint });
         server.pending_key = invite.privilege_key;
