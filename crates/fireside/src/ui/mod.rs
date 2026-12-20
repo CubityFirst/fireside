@@ -9,6 +9,7 @@ mod widgets;
 
 use fireside_core::UpdateEvent;
 use fireside_core::update::CURRENT_VERSION;
+use fireside_proto::ChannelId;
 use rune::{Color, Cx, El, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 
 use crate::icons;
@@ -63,18 +64,37 @@ fn titlebar(s: &State, leading: f32, trailing: f32, p: &Palette) -> El {
         .h(TITLEBAR_HEIGHT)
         .pl(leading.max(14.0))
         .pr(trailing + 8.0)
-        .gap(10.0)
+        .gap(4.0)
         .center_y()
         .fill(p.chrome)
         .window_drag()
         .child(el().size(10.0, 10.0).radius(5.0).fill(p.accent))
-        .child(text("Fireside").font(theme::LABEL).color(p.muted).single_line());
+        .child(el().px(6.0).child(text("Fireside").font(theme::LABEL).color(p.muted).single_line()));
     let crumbs = breadcrumbs(s);
     let last = crumbs.len().saturating_sub(1);
-    for (i, crumb) in crumbs.into_iter().enumerate() {
-        bar = bar.child(text("/").font(theme::LABEL).color(p.faint)).child(
-            text(crumb).font(theme::LABEL).color(if i == last { p.text } else { p.muted }).single_line().shrink(),
-        );
+    for (i, (label, go)) in crumbs.into_iter().enumerate() {
+        let current = i == last;
+        let label = text(label).font(theme::LABEL).color(if current { p.text } else { p.muted }).single_line();
+        // Everything but the page you're on takes you there.
+        let crumb = match go {
+            Some(go) if !current => el()
+                .key(format!("titlebar/crumb-{i}"))
+                .role("link")
+                .h(24.0)
+                .px(6.0)
+                .center()
+                .radius(6.0)
+                .hover_fill(p.hover)
+                .no_window_drag()
+                .shrink()
+                .child(label)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    go.open(s);
+                }),
+            _ => el().h(24.0).px(6.0).center().shrink().child(label),
+        };
+        bar = bar.child(text("/").font(theme::LABEL).color(p.faint)).child(crumb);
     }
     bar = bar.child(spacer());
     if s.update_ready() {
@@ -111,57 +131,84 @@ fn titlebar(s: &State, leading: f32, trailing: f32, p: &Palette) -> El {
     bar
 }
 
-/// Where you are, after "Fireside": server / channel / page.
-fn breadcrumbs(s: &State) -> Vec<String> {
+/// Where a breadcrumb leads.
+#[derive(Clone, Copy)]
+enum Crumb {
+    /// A server's page (by index), optionally on one of its text channels.
+    Server(usize, Option<ChannelId>),
+    UserSettings,
+    ServerSettings,
+}
+
+impl Crumb {
+    fn open(self, s: &mut State) {
+        match self {
+            Crumb::Server(index, channel) => {
+                s.select(index);
+                if let Some(channel) = channel {
+                    s.select_text_channel(channel);
+                }
+            }
+            Crumb::UserSettings => s.open_user_settings(UserTab::Profile),
+            Crumb::ServerSettings => {
+                let admin = s.current().is_some_and(|sv| sv.is_admin());
+                s.open_server_settings(if admin { ServerTab::Overview } else { ServerTab::Local });
+            }
+        }
+    }
+}
+
+/// Where you are, after "Fireside": server / channel / page, each with where clicking it goes.
+fn breadcrumbs(s: &State) -> Vec<(String, Option<Crumb>)> {
     // The server and text channel you're looking at.
-    let here = |s: &State| -> Vec<String> {
-        let Some(server) = s.current() else { return Vec::new() };
-        let mut crumbs = vec![server.bookmark.name.clone()];
+    let here = |s: &State| -> Vec<(String, Option<Crumb>)> {
+        let (Some(index), Some(server)) = (s.selected, s.current()) else { return Vec::new() };
+        let mut crumbs = vec![(server.bookmark.name.clone(), Some(Crumb::Server(index, None)))];
         if let Some(channel) = server.text_channel.and_then(|id| server.channel(id)) {
-            crumbs.push(format!("#{}", channel.name));
+            crumbs.push((format!("#{}", channel.name), Some(Crumb::Server(index, Some(channel.id)))));
         }
         crumbs
     };
+    let page = |label: &str| (label.to_owned(), None);
     match s.page {
         Page::Server => here(s),
-        Page::Add => vec!["Join a server".to_owned()],
+        Page::Add => vec![page("Join a server")],
         Page::UserSettings(tab) => {
             let mut crumbs = here(s);
-            crumbs.push("Settings".to_owned());
-            crumbs.push(
-                match tab {
-                    UserTab::Profile => "Profile",
-                    UserTab::Identity => "Identity",
-                    UserTab::Voice => "Voice",
-                    UserTab::Updates => "Updates",
-                }
-                .to_owned(),
-            );
+            crumbs.push(("Settings".to_owned(), Some(Crumb::UserSettings)));
+            crumbs.push(page(match tab {
+                UserTab::Profile => "Profile",
+                UserTab::Identity => "Identity",
+                UserTab::Voice => "Voice",
+                UserTab::Updates => "Updates",
+            }));
             crumbs
         }
         Page::ServerSettings(tab) => {
-            let mut crumbs: Vec<String> = s.current().map(|sv| sv.bookmark.name.clone()).into_iter().collect();
-            crumbs.push("Server settings".to_owned());
-            crumbs.push(
-                match tab {
-                    ServerTab::Overview => "Overview",
-                    ServerTab::Channels => "Channels",
-                    ServerTab::Local => "This device",
-                }
-                .to_owned(),
-            );
+            let mut crumbs = Vec::new();
+            if let (Some(index), Some(server)) = (s.selected, s.current()) {
+                crumbs.push((server.bookmark.name.clone(), Some(Crumb::Server(index, None))));
+            }
+            crumbs.push(("Server settings".to_owned(), Some(Crumb::ServerSettings)));
+            crumbs.push(page(match tab {
+                ServerTab::Overview => "Overview",
+                ServerTab::Channels => "Channels",
+                ServerTab::Local => "This device",
+            }));
             crumbs
         }
         // Stats are about the voice call, so name its server and channel.
         Page::CallStats => {
             let mut crumbs = Vec::new();
-            if let Some(server) = s.voice_server() {
-                crumbs.push(server.bookmark.name.clone());
+            if let Some(server) = s.voice_server()
+                && let Some(index) = s.servers.iter().position(|sv| sv.bookmark.id == server.bookmark.id)
+            {
+                crumbs.push((server.bookmark.name.clone(), Some(Crumb::Server(index, None))));
                 if let Some(channel) = server.my_voice_channel().and_then(|id| server.channel(id)) {
-                    crumbs.push(channel.name.clone());
+                    crumbs.push((channel.name.clone(), Some(Crumb::Server(index, None))));
                 }
             }
-            crumbs.push("Call stats".to_owned());
+            crumbs.push(page("Call stats"));
             crumbs
         }
     }
