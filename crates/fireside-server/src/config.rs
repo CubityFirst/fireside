@@ -26,6 +26,8 @@ pub struct Config {
     /// Custom emoji: name to SHA-256 (hex) of the image in the database. Admins add them from a
     /// client's server settings.
     pub emoji: BTreeMap<String, String>,
+    /// GIF search. Off until `klipy_app_key` is set.
+    pub gifs: crate::gifs::GifsConfig,
 }
 
 impl Default for Config {
@@ -39,6 +41,7 @@ impl Default for Config {
             max_clients: 64,
             icon: None,
             emoji: BTreeMap::new(),
+            gifs: Default::default(),
         }
     }
 }

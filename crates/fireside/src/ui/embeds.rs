@@ -24,7 +24,7 @@ const RADIUS: f32 = 8.0;
 
 /// Decode budget for linked images: big enough for any photo worth embedding, small enough that a
 /// tiny file claiming huge dimensions (or thousands of animation frames) can't eat the machine.
-const DECODE_LIMITS: ImageLimits =
+pub(crate) const DECODE_LIMITS: ImageLimits =
     ImageLimits::new().with_max_side(8192).with_max_pixels(40_000_000).with_max_alloc(192 * 1024 * 1024);
 
 static IMAGE: Icon = Icon {
@@ -115,6 +115,7 @@ impl State {
 
     /// The core's answer to [`Command::FetchLinkImage`].
     pub fn link_image_ready(&mut self, url: String, result: Result<Arc<[u8]>, String>) {
+        self.gif_preview_ready(&url, &result);
         // Not waiting for it any more (automatic loading was turned off, or its message is gone).
         if !matches!(self.embeds.images.get(&url), Some(LinkImage::Loading)) {
             return;
@@ -183,6 +184,16 @@ pub fn scan_for(event: &ServerEvent) -> Scan {
         | ServerEvent::Connected { .. } => Scan::All,
         _ => Scan::Nothing,
     }
+}
+
+/// Whether a message is nothing but one image link whose image is showing (a sent GIF, say),
+/// so the link text can give way to the picture.
+pub fn image_only(s: &State, body: &str) -> bool {
+    let body = body.trim();
+    let links = image_links(body);
+    let [link] = links.as_slice() else { return false };
+    link.url == body
+        && matches!(s.embeds.images.get(&link.url), Some(LinkImage::Ready(image)) if image.error().is_none() && image.size().is_some())
 }
 
 /// The embeds for a message's image links, or `None` if it has none.

@@ -245,6 +245,8 @@ pub struct State {
     pub slow_mode: crate::slow_mode::Cooldowns,
     /// Server settings → Emoji.
     pub emoji_admin: crate::ui::custom_emoji::EmojiAdmin,
+    /// GIF search: what each server offers, and the open picker.
+    pub gifs: crate::ui::gif_picker::GifUi,
 }
 
 /// Seconds of history the call stats graphs show.
@@ -370,6 +372,7 @@ impl State {
             chat: Default::default(),
             slow_mode: Default::default(),
             emoji_admin: Default::default(),
+            gifs: Default::default(),
         }
     }
 
@@ -1270,6 +1273,7 @@ impl State {
             }
             Event::Server { server, event } => {
                 self.note_known_user(server, &event);
+                self.note_gif_offer(server, &event);
                 let Some(index) = self.servers.iter().position(|s| s.bookmark.id == server) else { return };
                 let scan = crate::ui::embeds::scan_for(&event);
                 self.slow_mode_event(index, &event);
@@ -1310,6 +1314,7 @@ impl State {
                 }
             }
             Event::LinkImage { url, result } => self.link_image_ready(url, result),
+            Event::Gifs { seq, result, .. } => self.gifs_ready(seq, result),
         }
     }
 

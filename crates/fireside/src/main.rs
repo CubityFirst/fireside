@@ -69,6 +69,12 @@ const SCENES: &[Scene] = &[
     ("slow-mode-dialog", slow_mode_dialog),
     ("custom-emoji", custom_emoji_chat),
     ("server-emoji", server_emoji_settings),
+    ("gifs", gifs_trending),
+    ("gifs-search", gifs_search),
+    ("gifs-empty", gifs_empty),
+    ("gifs-error", gifs_error),
+    ("gifs-privacy", gifs_privacy),
+    ("gifs-sent", gifs_sent),
 ];
 
 fn main() {
@@ -96,6 +102,7 @@ fn main() {
         min_size: Some((940.0, 560.0)),
         setup: Some(|s: &mut State, waker| s.image_cache = Some(ImageCache::new(waker))),
         on_key: Some(|s: &mut State, event, tx| s.key(event, tx)),
+        poll: Some(|s: &mut State, _, _| s.gif_poll()),
         ..AppSpec::new("Fireside", (1240.0, 780.0), || unreachable!("state comes from App::init"), ui::view)
     })
     .emoji_family("Twemoji")
@@ -743,4 +750,172 @@ fn server_emoji_settings(s: &mut State) {
     let mut edit = rune::TextEdit::new("campfire");
     edit.set_caret(edit.text.len());
     s.emoji_admin.renaming = Some(("campfire".into(), edit));
+}
+
+// ---------------------------------------------------------------------------------------------
+// GIF scenes (made-up previews; nothing is fetched)
+
+/// A server offering GIF search with the picker open, showing `gifs` for `query`.
+fn gif_picker_with(s: &mut State, query: &str, results: ui::gif_picker::Results) {
+    use ui::gif_picker::GifPicker;
+    demo(s);
+    s.select_text_channel(1);
+    s.settings.show_link_images = true;
+    if s.image_cache.is_none() {
+        s.image_cache = Some(ImageCache::new(std::sync::Arc::new(|| {})));
+    }
+    let id = s.servers[0].bookmark.id;
+    let offer =
+        fireside_proto::gifs::GifSearch { app_key: fireside_proto::gifs::AppKey("0".repeat(64)), content_filter: None };
+    s.gifs.offers.insert(id, offer);
+    s.gifs.picker = Some(GifPicker {
+        server: id,
+        search: rune::TextEdit::new(query),
+        asked: Some(query.to_owned()),
+        seq: 1,
+        results,
+    });
+}
+
+/// Made-up results: coloured tiles of assorted shapes.
+fn demo_gifs(s: &mut State, titles: &[&str]) -> Vec<fireside_core::gifs::Gif> {
+    use fireside_core::gifs::{Gif, Media};
+    use ui::gif_picker::Preview;
+    let shapes = [(220, 124), (220, 220), (220, 165), (220, 290), (220, 140), (220, 180), (220, 124), (220, 240)];
+    let mut gifs = Vec::new();
+    for (i, title) in titles.iter().enumerate() {
+        let (w, h) = shapes[i % shapes.len()];
+        let media = |size: &str| Media {
+            url: format!("https://static.klipy.com/ii/demo{i}/{size}.gif"),
+            width: w,
+            height: h,
+            size: 1,
+        };
+        let gif = Gif {
+            slug: format!("demo-{i}"),
+            title: (*title).into(),
+            preview: media("sm"),
+            full: media("md"),
+            placeholder: None,
+        };
+        if let Some(cache) = &s.image_cache {
+            let image = cache.load(demo_tile_png(w, h, i));
+            let _ = image.wait();
+            s.gifs.previews.insert(gif.preview.url.clone(), Preview::Ready(image));
+        }
+        gifs.push(gif);
+    }
+    gifs
+}
+
+/// A soft two-colour gradient with a glowing ball, as PNG bytes.
+fn demo_tile_png(w: u32, h: u32, seed: usize) -> Vec<u8> {
+    let palettes = [
+        ([255.0, 140.0, 60.0], [120.0, 30.0, 90.0]),
+        ([70.0, 170.0, 255.0], [30.0, 40.0, 110.0]),
+        ([120.0, 220.0, 140.0], [20.0, 80.0, 70.0]),
+        ([250.0, 210.0, 90.0], [180.0, 70.0, 40.0]),
+        ([200.0, 120.0, 255.0], [50.0, 30.0, 100.0]),
+        ([255.0, 110.0, 150.0], [90.0, 30.0, 60.0]),
+    ];
+    let (top, bottom) = palettes[seed % palettes.len()];
+    let (bx, by, br) = (w as f32 * (0.3 + 0.1 * (seed % 5) as f32), h as f32 * 0.55, h.min(w) as f32 * 0.22);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let t = y as f32 / h as f32;
+            let mut c = [0.0f32; 3];
+            for k in 0..3 {
+                c[k] = top[k] + (bottom[k] - top[k]) * t;
+            }
+            let d = ((x as f32 - bx).powi(2) + (y as f32 - by).powi(2)).sqrt();
+            let glow = (1.0 - d / (br * 1.8)).clamp(0.0, 1.0);
+            for v in &mut c {
+                *v += (255.0 - *v) * glow * 0.8;
+            }
+            rgba.extend([c[0] as u8, c[1] as u8, c[2] as u8, 255]);
+        }
+    }
+    rune::encode_png_rgba8(w, h, &rgba).expect("encoding a demo tile")
+}
+
+fn shown(query: &str, gifs: Vec<fireside_core::gifs::Gif>, has_next: bool) -> ui::gif_picker::Results {
+    ui::gif_picker::Results::Shown(ui::gif_picker::Shown {
+        query: query.into(),
+        gifs,
+        page: 1,
+        has_next,
+        loading_more: false,
+    })
+}
+
+/// The GIF picker showing trending GIFs.
+fn gifs_trending(s: &mut State) {
+    gif_picker_with(s, "", ui::gif_picker::Results::Idle);
+    let titles = [
+        "Campfire Dance",
+        "Marshmallow Fail",
+        "Cosy Cat",
+        "Night Sky",
+        "Thumbs Up",
+        "Wave Hello",
+        "Big Mood",
+        "Applause",
+    ];
+    let gifs = demo_gifs(s, &titles);
+    if let Some(p) = &mut s.gifs.picker {
+        p.results = shown("", gifs, true);
+    }
+}
+
+/// The GIF picker showing search results.
+fn gifs_search(s: &mut State) {
+    gif_picker_with(s, "fire", ui::gif_picker::Results::Idle);
+    let gifs = demo_gifs(s, &["Fire Breathing", "This Is Fine", "Fireworks", "Hot Hot Hot", "Fire Emoji"]);
+    if let Some(p) = &mut s.gifs.picker {
+        p.results = shown("fire", gifs, false);
+    }
+}
+
+/// A search with no results.
+fn gifs_empty(s: &mut State) {
+    gif_picker_with(s, "qzxjv", shown("qzxjv", Vec::new(), false));
+}
+
+/// KLIPY couldn't be reached.
+fn gifs_error(s: &mut State) {
+    gif_picker_with(s, "", ui::gif_picker::Results::Failed("couldn't find KLIPY (are you offline?)".into()));
+}
+
+/// "Show images from links" is off: the picker asks before contacting KLIPY.
+fn gifs_privacy(s: &mut State) {
+    gif_picker_with(s, "", ui::gif_picker::Results::Idle);
+    s.settings.show_link_images = false;
+}
+
+/// Sent GIFs in chat: one shown (the link gives way to it), one waiting for a click because
+/// "Show images from links" is off.
+fn gifs_sent(s: &mut State) {
+    gif_picker_with(s, "", ui::gif_picker::Results::Idle);
+    s.gifs.picker = None;
+    let shown_url = "https://static.klipy.com/ii/demo0/md.gif";
+    let waiting_url = "https://static.klipy.com/ii/demo1/md.gif";
+    let message = |id, nick: &str, body: &str| TextMessage {
+        id,
+        channel: 1,
+        author_uid: format!("{nick}-uid-0000000000000000000"),
+        author_nickname: nick.into(),
+        body: body.into(),
+        sent_at: 0,
+    };
+    if let Some(list) = s.servers[0].messages.get_mut(&1) {
+        list.push(message(6, "Juniper", shown_url));
+        list.push(message(7, "kestrel", waiting_url));
+    }
+    s.settings.show_link_images = false;
+    s.load_link_image(shown_url);
+    s.link_image_ready(shown_url.into(), Ok(demo_tile_png(320, 180, 0).into()));
+    if let Some(ui::embeds::LinkImage::Ready(image)) = s.embeds.images.get(shown_url) {
+        let _ = image.wait();
+    }
 }
