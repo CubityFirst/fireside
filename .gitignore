@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+
+# Local server data (certificate, private key, database, config).
+/fireside-data
+*.db
+*.db-shm
+*.db-wal
+
+# Headless snapshots and scratch output.
+/snaps
+*.png
+!docs/**/*.png
+
+.env
+.vscode/
+.idea/

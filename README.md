@@ -1,0 +1,112 @@
+# Fireside
+
+Self-hosted voice and text chat. Anyone can run a server; nobody owns the network.
+
+Fireside works like Discord (servers with text and voice channels) but has no central service.
+It takes its identity model from TeamSpeak: your identity is a keypair made on your own device.
+You add servers by invite link, and each server decides who gets in.
+
+> **Status:** early scaffold. Identity, the handshake, channels, text chat and voice-packet
+> forwarding work end to end. Audio capture and playback aren't implemented yet.
+
+## How it fits together
+
+```
+crates/
+  fireside-identity   TeamSpeak-style identities: ed25519 keypair, UID, proof-of-work security level
+  fireside-proto      wire protocol: control messages, framing, voice datagram layout
+  fireside-core       client engine: identity + server list on disk, QUIC connections (no UI)
+  fireside-server     the self-hosted server binary (tokio + quinn + SQLite)
+  fireside            the desktop client (Rune UI)
+```
+
+- **Transport:** one QUIC connection per server. Control messages (join, channels, text) go over
+  a reliable stream. Voice goes over unreliable datagrams, since a late audio packet is useless.
+- **Voice routing:** the server forwards Opus packets to everyone else in the channel without
+  decoding them (an SFU, like Mumble). Server CPU stays tiny.
+- **Storage:** each server keeps a single SQLite file. There's no database to set up.
+- **UI:** [Rune](https://github.com/anomalyco/rune), a GPU-rendered Rust UI framework. Rune is
+  pre-release, so it's pinned to a `dev` revision in the root `Cargo.toml`.
+
+## Identities (the TeamSpeak model)
+
+- **On first launch** the client generates an ed25519 keypair and stores it in your config
+  directory (`identity.toml`).
+- **Your UID** is derived from the public key, so it's the same on every server. Servers attach
+  groups, bans and nicknames to it.
+- **Security level:** the number of leading zero bits in `SHA-256(domain ‖ public key ‖ counter)`.
+  Raising it means searching for a better counter, and each level doubles the work. A server can
+  require a minimum (`min_security_level`, default 8) so that throwaway identities for spam or
+  ban evasion cost real CPU time. Use **Improve** in the client to raise yours.
+- **Proving ownership:** when connecting, the client signs TLS exported keying material. The
+  signature is tied to that one connection, so it can't be replayed elsewhere.
+- **Privilege keys:** one-time tokens that grant a server group, like TeamSpeak's. On first start
+  the server prints an admin key; paste an invite with `&key=<token>` to claim the server.
+- **Backups:** your identity *is* your account, so back up `identity.toml` and keep it secret.
+
+## Running a server
+
+```sh
+cargo run --release -p fireside-server            # creates ./fireside-data on first run
+cargo run --release -p fireside-server -- --data /srv/fireside
+cargo run --release -p fireside-server -- token --group admin   # mint another privilege key
+```
+
+On first run it writes `fireside-data/config.toml`, generates a self-signed certificate, and logs
+an invite link with the certificate's fingerprint:
+
+```
+invite link: fireside://localhost:7710?fp=3f9a…
+nobody has claimed this server yet. Admin privilege key (use it once): Xk2…
+```
+
+Set `public_address` in `config.toml` (for example `voice.example.com:7710`) so the printed link
+works for other people, and open **UDP** port 7710 in your firewall.
+
+## Running the client
+
+```sh
+cargo run -p fireside
+```
+
+Click **+**, paste the invite link (append `&key=<admin key>` the first time to claim admin), and
+press **Join**. To try two users on one machine, give the second client its own identity
+directory:
+
+```sh
+FIRESIDE_HOME=./alt-identity cargo run -p fireside
+```
+
+There's also a headless test client:
+
+```sh
+cargo run -p fireside-core --example probe -- "fireside://localhost:7710?fp=…"
+```
+
+### Headless UI checks
+
+Debug builds include Rune's headless tooling, which renders the UI with fixed demo data and
+touches neither the network nor your identity's server list:
+
+```sh
+cargo run -p fireside -- --snap snaps/demo.png --scene demo
+cargo run -p fireside -- --tree snaps/demo.json --scene demo
+```
+
+Scenes: `demo`, `add`, `failed`.
+
+## Roadmap
+
+- [ ] Audio: `cpal` capture/playback, Opus encode/decode, jitter buffer, voice activity and push-to-talk
+- [ ] Noise suppression (`nnnoiseless`) and echo cancellation
+- [ ] Speaking indicators, per-user volume
+- [ ] Channel management, roles and per-channel permissions for admins
+- [ ] Identity export/import screen, nickname editing
+- [ ] WebTransport so a browser build of the client can connect
+- [ ] Post-quantum TLS key exchange (switch rustls from ring to aws-lc-rs)
+- [ ] End-to-end encrypted voice (SFrame/MLS)
+
+## License
+
+[PolyForm Noncommercial 1.0.0](LICENSE). Free for personal, hobby, community, research and other
+noncommercial use. Commercial use needs separate permission from the author.

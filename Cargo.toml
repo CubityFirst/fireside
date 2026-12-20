@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/fireside-identity",
+    "crates/fireside-proto",
+    "crates/fireside-core",
+    "crates/fireside-server",
+    "crates/fireside",
+]
+default-members = ["crates/fireside", "crates/fireside-server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "PolyForm-Noncommercial-1.0.0"
+repository = "https://github.com/CubityFirst/fireside"
+publish = false
+
+[workspace.dependencies]
+# Internal crates.
+fireside-identity = { path = "crates/fireside-identity" }
+fireside-proto = { path = "crates/fireside-proto" }
+fireside-core = { path = "crates/fireside-core" }
+
+# UI. Rune is pre-release: pin a `dev` revision and bump it deliberately
+# (see "Bumping Rune" in the Rune README).
+rune = { git = "https://github.com/anomalyco/rune", rev = "8236dd0da3d4025face24ed8e1ec17d58fe5ab10" }
+
+# Networking and async.
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rcgen = "0.14"
+
+# Identity and crypto.
+ed25519-dalek = "3"
+sha2 = "0.11"
+getrandom = "0.4"
+base64 = "0.23"
+hex = "0.4"
+
+# Data.
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+toml = "1"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+directories = "6"
+url = "2"
+
+# Misc.
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive", "env"] }
+
+[profile.dev.package."*"]
+# Rune and the crypto crates are slow when unoptimised; keep our own code debuggable.
+opt-level = 2
+# Full debug info for all of Rune overflows MSVC's PDB size limit (LNK1140).
+debug = false

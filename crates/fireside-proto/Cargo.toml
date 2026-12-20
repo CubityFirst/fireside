@@ -1,0 +1,17 @@
+[package]
+name = "fireside-proto"
+description = "Fireside wire protocol: control messages, framing and voice datagram layout."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+postcard = { workspace = true }
+tokio = { workspace = true, features = ["io-util"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

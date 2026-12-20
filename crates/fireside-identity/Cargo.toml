@@ -1,0 +1,17 @@
+[package]
+name = "fireside-identity"
+description = "TeamSpeak-style self-sovereign identities for Fireside: keypair, UID, proof-of-work security level."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }
+getrandom = { workspace = true }
+base64 = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,15 @@
+[package]
+name = "fireside"
+description = "Fireside desktop client (Rune UI)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+fireside-core = { workspace = true }
+fireside-proto = { workspace = true }
+rune = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
