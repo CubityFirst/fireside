@@ -13,6 +13,7 @@ fireside-proto = { workspace = true }
 fireside-audio = { workspace = true }
 tokio = { workspace = true }
 quinn = { workspace = true }
+hickory-resolver = { workspace = true }
 rustls = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }

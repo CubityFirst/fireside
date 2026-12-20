@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use fireside_proto::{
-    AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, ClientMsg, FrameError, PROTOCOL_VERSION, ServerMsg, SessionId,
-    TLS_SERVER_NAME, read_frame, voice, write_frame,
+    AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, ClientMsg, DEFAULT_PORT, FrameError, PROTOCOL_VERSION, ServerMsg,
+    SessionId, TLS_SERVER_NAME, read_frame, voice, write_frame,
 };
+use hickory_resolver::proto::rr::{RData, rdata::SRV};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -50,6 +51,74 @@ impl Handle {
     }
 }
 
+/// Resolves `host:port` directly. A bare domain name (an invite without a port) uses its
+/// `_fireside._udp.<host>` SRV records if it has any, and `<host>:DEFAULT_PORT` otherwise.
+async fn resolve(address: &str) -> anyhow::Result<Vec<SocketAddr>> {
+    let direct = if address.contains(':') {
+        address.to_owned()
+    } else {
+        if let Some(addrs) = resolve_srv(address.trim_end_matches('.')).await? {
+            return Ok(addrs);
+        }
+        format!("{address}:{DEFAULT_PORT}")
+    };
+    let addrs: Vec<SocketAddr> =
+        tokio::net::lookup_host(&direct).await.with_context(|| format!("couldn't resolve {direct}"))?.collect();
+    if addrs.is_empty() {
+        bail!("{direct} has no addresses");
+    }
+    Ok(addrs)
+}
+
+/// `None` when `host` has no Fireside SRV records (or the lookup failed), so the caller falls
+/// back to the default port.
+async fn resolve_srv(host: &str) -> anyhow::Result<Option<Vec<SocketAddr>>> {
+    let resolver = match hickory_resolver::TokioResolver::builder_tokio().and_then(|b| b.build()) {
+        Ok(resolver) => resolver,
+        Err(e) => {
+            tracing::debug!("can't read the system DNS config, skipping SRV: {e}");
+            return Ok(None);
+        }
+    };
+    let mut records: Vec<SRV> = match resolver.srv_lookup(format!("_fireside._udp.{host}.")).await {
+        Ok(lookup) => lookup
+            .answers()
+            .iter()
+            .filter_map(|r| match &r.data {
+                RData::SRV(srv) => Some(srv.clone()),
+                _ => None,
+            })
+            .collect(),
+        Err(e) => {
+            tracing::debug!("no SRV record for {host}: {e}");
+            return Ok(None);
+        }
+    };
+    if records.is_empty() {
+        return Ok(None);
+    }
+    // RFC 2782: a lone "." target means the service is deliberately not offered here.
+    if records.iter().all(|srv| srv.target.is_root()) {
+        bail!("{host} doesn't offer a Fireside server");
+    }
+    // Lowest priority first, then heavier weights first. RFC 2782 asks for a weighted random
+    // pick within a priority; a fixed order is predictable and fine at this scale.
+    records.sort_by_key(|srv| (srv.priority, std::cmp::Reverse(srv.weight)));
+    let mut addrs = Vec::new();
+    for srv in records.iter().filter(|srv| !srv.target.is_root()) {
+        // Keep the trailing dot: the target is absolute, so DNS search suffixes mustn't apply.
+        let target = srv.target.to_ascii();
+        match tokio::net::lookup_host((target.as_str(), srv.port)).await {
+            Ok(found) => addrs.extend(found),
+            Err(e) => tracing::debug!("SRV target {target} for {host} didn't resolve: {e}"),
+        }
+    }
+    if addrs.is_empty() {
+        bail!("none of {host}'s SRV targets resolved");
+    }
+    Ok(Some(addrs))
+}
+
 pub fn spawn(params: Params, shared: Arc<Shared>) -> Handle {
     let (tx, rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
@@ -76,13 +145,7 @@ async fn serve(
     let sink = &shared.sink;
     let emit = |event| sink(Event::Server { server, event });
 
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&params.address)
-        .await
-        .with_context(|| format!("couldn't resolve {}", params.address))?
-        .collect();
-    if addrs.is_empty() {
-        bail!("{} has no addresses", params.address);
-    }
+    let addrs = resolve(&params.address).await?;
 
     let pinned = params.fingerprint.is_some();
     let (config, seen) = crate::tls::client_config(params.fingerprint)?;
@@ -92,9 +155,17 @@ async fn serve(
     let mut established = None;
     for addr in addrs {
         let bind: SocketAddr = if addr.is_ipv6() { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
-        let endpoint = quinn::Endpoint::client(bind)?;
-        match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect_with(config.clone(), addr, TLS_SERVER_NAME)?).await
-        {
+        let connecting = quinn::Endpoint::client(bind)
+            .map_err(anyhow::Error::from)
+            .and_then(|endpoint| Ok((endpoint.connect_with(config.clone(), addr, TLS_SERVER_NAME)?, endpoint)));
+        let (connecting, endpoint) = match connecting {
+            Ok(pair) => pair,
+            Err(e) => {
+                last_error = e.context(format!("couldn't reach {addr}"));
+                continue;
+            }
+        };
+        match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
             Ok(Ok(conn)) => {
                 established = Some((endpoint, conn));
                 break;
