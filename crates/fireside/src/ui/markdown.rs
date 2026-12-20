@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use rune::{El, Link, Span, TextDecoration, Tx, col, el, rich, row, text};
 
-use super::widgets;
+use super::{custom_emoji, widgets};
 use crate::state::State;
 use crate::theme::{self, Palette};
 
@@ -168,6 +168,14 @@ fn merge(runs: Vec<Run>) -> Vec<Run> {
     out
 }
 
+/// Byte length of a `:name:` at the start of `s` whose name has an underscore (otherwise markdown
+/// can't touch it).
+fn emoji_name_len(s: &str) -> Option<usize> {
+    let name = &s[1..];
+    let len = name.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(name.len());
+    (len > 0 && name[len..].starts_with(':') && name[..len].contains('_')).then_some(len + 2)
+}
+
 fn inline(s: &str, style: Style, depth: u8, spoilers: &mut u16, out: &mut Vec<Run>) {
     let b = s.as_bytes();
     let mut buf = String::new();
@@ -228,6 +236,13 @@ fn inline(s: &str, style: Style, depth: u8, spoilers: &mut u16, out: &mut Vec<Ru
                     continue;
                 }
             }
+            // An emoji name like `:_wave_:` stays whole, so the server's emoji can be drawn over it;
+            // its underscores aren't italics.
+            b':' if let Some(len) = emoji_name_len(rest) => {
+                buf.push_str(&rest[..len]);
+                i += len;
+                continue;
+            }
             b'|' if nest && rest.starts_with("||") => {
                 if let Some(close) = find_close(s, i + 2, "||", false) {
                     let n = *spoilers;
@@ -285,6 +300,12 @@ fn find_close(s: &str, from: usize, delim: &str, greedy: bool) -> Option<usize> 
             j += 2;
             continue;
         }
+        if b[j] == b':'
+            && let Some(len) = emoji_name_len(&s[j..])
+        {
+            j += len;
+            continue;
+        }
         // Bytes, not `&s[j..]`: `j` steps through multi-byte characters.
         if b[j..].starts_with(delim.as_bytes()) && j > from {
             let followed = greedy && b.get(j + delim.len()) == Some(&delim.as_bytes()[0]);
@@ -316,6 +337,7 @@ fn find_emphasis(s: &str, open: usize) -> Option<usize> {
     while j < b.len() {
         match b[j] {
             b'\\' => j += 2,
+            b':' if let Some(len) = emoji_name_len(&s[j..]) => j += len,
             c if c == m && b.get(j + 1) == Some(&m) => j += 2,
             c if c == m => {
                 let before_close = s[..j].chars().next_back()?;
@@ -425,6 +447,8 @@ fn styled_text(s: &State, id: MessageKey, runs: &[Run], p: &Palette) -> El {
     let mut spans = Vec::new();
     let mut strikes = Vec::new();
     let mut links = Vec::new();
+    let mut images = Vec::new();
+    let custom = custom_emoji::of(s, id.0);
     for run in runs {
         let start = content.len();
         content.push_str(&run.text);
@@ -462,11 +486,22 @@ fn styled_text(s: &State, id: MessageKey, runs: &[Run], p: &Palette) -> El {
             span = span.color(p.link);
             links.push(Link::new(start..end, url.clone()).help(url.clone()));
         }
+        // The server's own emoji, in plain text (not code, links or closed spoilers).
+        if !st.code && !hidden && run.link.is_none() {
+            for (range, e) in custom_emoji::ranges(&run.text, custom) {
+                images.extend(
+                    custom_emoji::inline(s, e, INLINE_EMOJI).map(|i| (start + range.start..start + range.end, i)),
+                );
+            }
+        }
         if span != Span::new(start, end) {
             spans.push(span);
         }
     }
     let mut t = rich(content, spans).font(theme::BODY).color(p.text).w_full().selectable(true);
+    for (range, image) in images {
+        t = t.inline_image(range, image);
+    }
     if !strikes.is_empty() {
         t = t.text_decorations(strikes);
     }
@@ -486,10 +521,22 @@ fn styled_text(s: &State, id: MessageKey, runs: &[Run], p: &Palette) -> El {
     })
 }
 
-/// A message of only 1–3 emoji, drawn large.
-pub fn jumbo(body: &str) -> El {
-    text(body.trim().to_owned()).font(rune::TextStyle::new(44.0, 400.0)).selectable(true)
+/// A message of only 1–3 emoji, drawn large. `server` is its server's bookmark id, for its own
+/// emoji.
+pub fn jumbo(s: &State, server: u64, body: &str) -> El {
+    let body = body.trim();
+    let mut t = text(body.to_owned()).font(rune::TextStyle::new(44.0, 400.0)).selectable(true);
+    for (range, e) in custom_emoji::ranges(body, custom_emoji::of(s, server)) {
+        if let Some(image) = custom_emoji::inline(s, e, JUMBO_EMOJI) {
+            t = t.inline_image(range, image);
+        }
+    }
+    t
 }
+
+/// Heights of the server's own emoji, in points: in a line of text, and in jumbo messages.
+const INLINE_EMOJI: f32 = 19.0;
+const JUMBO_EMOJI: f32 = 48.0;
 
 #[cfg(test)]
 mod tests {
@@ -536,6 +583,19 @@ mod tests {
         assert_eq!(inl("snake_case_name"), vec![plain("snake_case_name")]);
         assert_eq!(inl("a ~~ b"), vec![plain("a ~~ b")]);
         assert_eq!(inl("****"), vec![plain("****")]);
+    }
+
+    #[test]
+    fn emoji_names_stay_whole() {
+        assert_eq!(inl("hello :_wave_: and :a__b__c:"), vec![plain("hello :_wave_: and :a__b__c:")]);
+        assert_eq!(inl("*hi :_wave_:*"), vec![run("hi :_wave_:", I)], "styles around one still apply");
+        assert_eq!(inl("at 12:30 _x_"), vec![plain("at 12:30 "), run("x", I)]);
+        assert_eq!(inl("_hi :_wave_:_"), vec![run("hi :_wave_:", I)], "a name can't close emphasis");
+        assert_eq!(
+            inl("__hi :a__b:__"),
+            vec![run("hi :a__b:", Style { underline: true, ..B_OFF })],
+            "or a doubled marker"
+        );
     }
 
     #[test]

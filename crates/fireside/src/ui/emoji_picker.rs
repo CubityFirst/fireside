@@ -5,8 +5,8 @@ use std::collections::HashSet;
 
 use rune::{Align, El, Key, KeyEvent, ScrollSpec, Side, TextEdit, TextStyle, Tx, col, el, row, text};
 
-use super::emoji::{self, GROUPS};
-use super::widgets;
+use super::emoji::{self, Choice, GROUPS};
+use super::{custom_emoji, widgets};
 use crate::state::State;
 use crate::theme::{self, Palette};
 
@@ -34,7 +34,7 @@ pub struct ChatUi {
 
 pub struct Picker {
     pub search: TextEdit,
-    /// Index into [`GROUPS`].
+    /// The tab open: the server's own emoji first if it has any, then [`GROUPS`].
     pub group: usize,
 }
 
@@ -46,7 +46,7 @@ struct Suggestions {
     key: String,
     query: String,
     /// Matches and the shortcode each matched by.
-    found: Vec<(&'static emojis::Emoji, &'static str)>,
+    found: Vec<(Choice, String)>,
 }
 
 fn suggestions(s: &State) -> Option<Suggestions> {
@@ -59,7 +59,7 @@ fn suggestions(s: &State) -> Option<Suggestions> {
     if s.chat.dismissed.as_deref() == Some(key.as_str()) {
         return None;
     }
-    let found = emoji::suggest(query, SUGGESTIONS);
+    let found = emoji::suggest(query, custom_emoji::current(s), SUGGESTIONS);
     (!found.is_empty()).then(|| Suggestions { colon, key, query: query.to_owned(), found })
 }
 
@@ -82,10 +82,42 @@ impl State {
         tx.focus(COMPOSER, false);
     }
 
-    /// Puts `emoji` at the composer's caret (over any selection).
-    pub fn insert_emoji(&mut self, emoji: &str, tx: &mut Tx) {
-        self.draft.insert(emoji);
+    /// Puts `choice` at the composer's caret (over any selection) and closes the picker.
+    pub fn insert_emoji(&mut self, choice: &Choice, tx: &mut Tx) {
+        self.put_emoji(choice);
         self.close_emoji_picker(tx);
+    }
+
+    /// Puts `choice` over the composer's selection: the emoji itself, or for the server's own a
+    /// pill that shows its image, steps and deletes as one, and is `:name:` in the text.
+    fn put_emoji(&mut self, choice: &Choice) {
+        match choice {
+            Choice::Unicode(e) => self.draft.insert(e.as_str()),
+            Choice::Custom(e) => self.draft.insert_pill(e.name.clone(), &choice.text()),
+        }
+    }
+
+    /// Typing the `:` that closes a known shortcode turns it into its emoji there and then, the
+    /// way Discord does. `false` when the text before the caret isn't one.
+    fn finish_shortcode(&mut self) -> bool {
+        let caret = self.draft.focus;
+        if self.draft.anchor != caret {
+            return false;
+        }
+        let Some((colon, query)) = emoji::closing_shortcode(&self.draft.text, caret) else { return false };
+        // Like sending, which turns `:Fire:` into 🔥 too.
+        let name = query.to_ascii_lowercase();
+        let choice = match custom_emoji::find(custom_emoji::current(self), &name) {
+            Some(e) => Choice::Custom(e.clone()),
+            None => match emojis::get_by_shortcode(&name) {
+                Some(e) => Choice::Unicode(e),
+                None => return false,
+            },
+        };
+        self.draft.set_selection(colon, caret);
+        self.put_emoji(&choice);
+        self.chat.suggest = Default::default();
+        true
     }
 
     /// Keys the composer sees before editing: autocomplete navigation, and Escape for the picker.
@@ -97,6 +129,9 @@ impl State {
         let m = event.mods;
         if m.ctrl || m.alt || m.logo {
             return false;
+        }
+        if matches!(&event.key, Key::Text(t) if t == ":") && self.finish_shortcode() {
+            return true;
         }
         let Some(Suggestions { colon, key, found, .. }) = suggestions(self) else {
             if event.key == Key::Escape && self.chat.picker.is_some() {
@@ -112,18 +147,19 @@ impl State {
                 let next = if event.key == Key::Up { (current + n - 1) % n } else { (current + 1) % n };
                 self.chat.suggest = (key, next);
             }
-            Key::Tab | Key::Enter if !m.shift => self.accept_suggestion(colon, found[current].0.as_str()),
+            Key::Tab | Key::Enter if !m.shift => self.accept_suggestion(colon, &found[current].0),
             Key::Escape => self.chat.dismissed = Some(key),
             _ => return false,
         }
         true
     }
 
-    /// Replaces the `:query` before the caret with `emoji` and a space.
-    fn accept_suggestion(&mut self, colon: usize, emoji: &str) {
+    /// Replaces the `:query` before the caret with `choice` and a space.
+    fn accept_suggestion(&mut self, colon: usize, choice: &Choice) {
         let caret = self.draft.focus;
         self.draft.set_selection(colon, caret);
-        self.draft.insert(&format!("{emoji} "));
+        self.put_emoji(choice);
+        self.draft.insert(" ");
         self.chat.suggest = Default::default();
     }
 }
@@ -149,11 +185,15 @@ pub fn autocomplete(s: &State, p: &Palette) -> Option<El> {
                 .pb(4.0)
                 .single_line(),
         );
-    for (i, (e, code)) in found.into_iter().enumerate() {
-        let glyph = e.as_str();
+    for (i, (choice, code)) in found.into_iter().enumerate() {
+        // A server's emoji can share a name with a standard one (its `:parrot:` and 🦜).
+        let row_key = match choice {
+            Choice::Unicode(_) => format!("emoji-suggest/{code}"),
+            Choice::Custom(_) => format!("emoji-suggest/server/{code}"),
+        };
         list = list.child(
             row()
-                .key(format!("emoji-suggest/{code}"))
+                .key(row_key)
                 .role("option")
                 .label(format!(":{code}:"))
                 .w_full()
@@ -164,15 +204,23 @@ pub fn autocomplete(s: &State, p: &Palette) -> Option<El> {
                 .radius(6.0)
                 .fill(if i == current { p.selected } else { rune::Color::TRANSPARENT })
                 .hover_fill(p.hover)
-                .child(text(glyph.to_owned()).font(TextStyle::new(20.0, 400.0)))
+                .child(el().size(24.0, 24.0).center().child(glyph(s, &choice, 20.0, p)))
                 .child(text(format!(":{code}:")).font(theme::BODY).color(p.text).single_line().grow(1.0).shrink())
                 .on_press(move |s: &mut State, tx: &mut Tx| {
-                    s.accept_suggestion(colon, glyph);
+                    s.accept_suggestion(colon, &choice);
                     tx.focus(COMPOSER, false);
                 }),
         );
     }
     Some(list.anchored(COMPOSER, Side::Top, Align::Start, 8.0))
+}
+
+/// How `choice` looks in the popup and picker: its glyph, or the server's image for it.
+fn glyph(s: &State, choice: &Choice, size: f32, p: &Palette) -> El {
+    match choice {
+        Choice::Unicode(e) => text(e.as_str()).font(TextStyle::new(size, 400.0)),
+        Choice::Custom(e) => custom_emoji::picture(s, e, size * 1.15, p),
+    }
 }
 
 /// The smiley button at the composer's right end.
@@ -197,32 +245,38 @@ pub fn button(s: &State, enabled: bool, p: &Palette) -> El {
 pub fn picker(s: &State, p: &Palette) -> Vec<El> {
     let Some(picker) = &s.chat.picker else { return Vec::new() };
     let query = picker.search.text.trim();
+    let custom = custom_emoji::current(s);
+    // The server's own emoji get the first tab, when it has some.
+    let own = usize::from(!custom.is_empty());
+    let group = picker.group.min(GROUPS.len() - 1 + own);
 
     let search = widgets::input(&picker.search, SEARCH, "Search emoji", "Find the perfect emoji", p)
         .single_line()
         .on_edit(|s: &mut State| &mut s.chat.picker.as_mut().expect("picker open").search)
         .on_submit(|s: &mut State, tx: &mut Tx| {
             let query = s.chat.picker.as_ref().map(|p| p.search.text.clone()).unwrap_or_default();
-            if let Some(first) = emoji::search(&query, 1).first() {
-                s.insert_emoji(first.as_str(), tx);
+            if let Some(first) = emoji::search(&query, custom_emoji::current(s), 1).first() {
+                s.insert_emoji(first, tx);
             }
         });
 
     let mut tabs = row().w_full().gap(2.0).px(8.0);
-    for (i, (_, label, icon)) in GROUPS.iter().enumerate() {
-        let selected = query.is_empty() && picker.group == i;
+    let server_tab = custom.first().map(|e| ("This server's emoji", custom_emoji::picture(s, e, 20.0, p)));
+    let unicode_tabs = GROUPS.iter().map(|(_, label, icon)| (*label, text(*icon).font(TextStyle::new(18.0, 400.0))));
+    for (i, (label, icon)) in server_tab.into_iter().chain(unicode_tabs).enumerate() {
+        let selected = query.is_empty() && group == i;
         tabs = tabs.child(
             el().key(format!("emoji-picker/group-{i}"))
                 .role("tab")
-                .label(*label)
-                .help(*label)
+                .label(label)
+                .help(label)
                 .size(36.0, 32.0)
                 .center()
                 .radius(6.0)
                 .fill(if selected { p.selected } else { rune::Color::TRANSPARENT })
                 .hover_fill(p.hover)
                 .layer_opacity(if selected { 1.0 } else { 0.6 })
-                .child(text(*icon).font(TextStyle::new(18.0, 400.0)))
+                .child(icon)
                 .on_press(move |s: &mut State| {
                     if let Some(picker) = &mut s.chat.picker {
                         picker.group = i;
@@ -232,11 +286,14 @@ pub fn picker(s: &State, p: &Palette) -> Vec<El> {
         );
     }
 
-    let (title, list): (String, Vec<&'static emojis::Emoji>) = if query.is_empty() {
-        let (group, label, _) = GROUPS[picker.group.min(GROUPS.len() - 1)];
-        (label.to_uppercase(), emoji::in_group(group).collect())
+    let (title, list): (String, Vec<Choice>) = if query.is_empty() && group < own {
+        let name = s.current().map_or("this server", |sv| sv.bookmark.name.as_str());
+        (name.to_uppercase(), custom.iter().cloned().map(Choice::Custom).collect())
+    } else if query.is_empty() {
+        let (g, label, _) = GROUPS[group - own];
+        (label.to_uppercase(), emoji::in_group(g).map(Choice::Unicode).collect())
     } else {
-        let found = emoji::search(query, 270);
+        let found = emoji::search(query, custom, 270);
         (format!("RESULTS FOR \u{201c}{query}\u{201d}"), found)
     };
     let mut grid = col()
@@ -250,19 +307,26 @@ pub fn picker(s: &State, p: &Palette) -> Vec<El> {
     }
     for chunk in list.chunks(COLUMNS) {
         let mut line = row().gap(2.0);
-        for e in chunk {
-            let glyph = e.as_str();
+        for choice in chunk {
+            let picked = choice.text();
+            let chosen = choice.clone();
+            let (label, help) = match choice {
+                Choice::Unicode(e) => {
+                    (e.name().to_owned(), e.shortcode().map_or_else(|| e.name().to_owned(), |c| format!(":{c}:")))
+                }
+                Choice::Custom(_) => (picked.clone(), picked.clone()),
+            };
             line = line.child(
-                el().key(format!("emoji-picker/{glyph}"))
+                el().key(format!("emoji-picker/{picked}"))
                     .role("button")
-                    .label(e.name())
-                    .help(e.shortcode().map_or_else(|| e.name().to_owned(), |c| format!(":{c}:")))
+                    .label(label)
+                    .help(help)
                     .size(38.0, 38.0)
                     .center()
                     .radius(6.0)
                     .hover_fill(p.hover)
-                    .child(text(glyph).font(TextStyle::new(24.0, 400.0)))
-                    .on_press(move |s: &mut State, tx: &mut Tx| s.insert_emoji(glyph, tx)),
+                    .child(glyph(s, choice, 24.0, p))
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.insert_emoji(&chosen, tx)),
             );
         }
         grid = grid.child(line);
@@ -361,5 +425,70 @@ mod tests {
         rt.click("emoji-picker/scrim");
         rt.frame(0.0);
         assert!(rt.state.chat.picker.is_none());
+    }
+
+    /// The server's own emoji: on the picker's first tab, offered first while typing, and sent
+    /// as `:name:` while standard shortcodes still become emoji.
+    #[test]
+    fn server_emoji_go_in_as_names() {
+        let mut s = crate::offline_state();
+        crate::custom_emoji_chat(&mut s);
+        s.chat.picker = None;
+        s.draft = TextEdit::new("");
+        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click(BUTTON);
+        rt.frame(0.0);
+        rt.click("emoji-picker/:campfire:");
+        rt.frame(0.0);
+        assert_eq!(rt.state.draft.text, ":campfire:");
+
+        rt.click(COMPOSER);
+        rt.frame(0.0);
+        for c in [" ", ":", "g", "o"] {
+            press(&mut rt, Key::Text(c.into()));
+        }
+        assert!(rt.find("emoji-suggest/server/gold_star").is_some(), "the server's :gold_star: is offered");
+        assert!(rt.find("emoji-suggest/gold_star").is_none(), "no standard emoji is called that");
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.draft.text, ":campfire: :gold_star: ");
+        let pills: Vec<_> = rt.state.draft.pills().map(|(r, id)| (r, id.to_owned())).collect();
+        assert_eq!(pills, [(0..10, "campfire".to_owned()), (11..22, "gold_star".to_owned())], "both show as images");
+        for c in [":", "t", "a", "d", "a", ":"] {
+            press(&mut rt, Key::Text(c.into()));
+        }
+        assert_eq!(rt.state.draft.text, ":campfire: :gold_star: 🎉", "the closing colon turns it into the emoji");
+
+        // Typed out in full, the server's own becomes an image too, and Backspace takes it whole.
+        for c in [" ", ":", "C", "a", "m", "p", "f", "i", "r", "e", ":"] {
+            press(&mut rt, Key::Text(c.into()));
+        }
+        assert_eq!(rt.state.draft.text, ":campfire: :gold_star: 🎉 :campfire:");
+        assert_eq!(rt.state.draft.pills().count(), 3);
+        press(&mut rt, Key::Backspace);
+        assert_eq!(rt.state.draft.text, ":campfire: :gold_star: 🎉 ");
+        // One straight after another converts too.
+        for c in ":campfire::campfire:".split_inclusive(|_| true) {
+            press(&mut rt, Key::Text(c.into()));
+        }
+        assert_eq!(rt.state.draft.pills().count(), 4);
+        press(&mut rt, Key::Backspace);
+        assert_eq!(rt.state.draft.text, ":campfire: :gold_star: 🎉 :campfire:");
+        press(&mut rt, Key::Backspace);
+        // Inside code it stays as typed, as sending leaves it.
+        for c in "`x :tada:` ".split_inclusive(|_| true) {
+            press(&mut rt, Key::Text(c.into()));
+        }
+        assert_eq!(rt.state.draft.text, ":campfire: :gold_star: 🎉 `x :tada:` ");
+        // Unknown names stay as typed.
+        for c in [":", "n", "o", "p", "e", ":"] {
+            press(&mut rt, Key::Text(c.into()));
+        }
+        assert_eq!(rt.state.draft.text, ":campfire: :gold_star: 🎉 `x :tada:` :nope:");
+        let custom = crate::ui::custom_emoji::current(&rt.state);
+        let sent = crate::ui::emoji::replace_shortcodes(rt.state.draft.text.trim(), |name| {
+            crate::ui::custom_emoji::find(custom, name).is_some()
+        });
+        assert_eq!(sent, ":campfire: :gold_star: 🎉 `x :tada:` :nope:");
     }
 }

@@ -54,6 +54,8 @@ pub enum UserTab {
 pub enum ServerTab {
     Overview,
     Channels,
+    /// The server's own emoji.
+    Emoji,
     /// Per-server options that only affect this client.
     Local,
 }
@@ -241,6 +243,8 @@ pub struct State {
     pub chat: crate::ui::emoji_picker::ChatUi,
     /// Slow mode countdowns, by server and channel.
     pub slow_mode: crate::slow_mode::Cooldowns,
+    /// Server settings → Emoji.
+    pub emoji_admin: crate::ui::custom_emoji::EmojiAdmin,
 }
 
 /// Seconds of history the call stats graphs show.
@@ -365,6 +369,7 @@ impl State {
             known_users: HashMap::new(),
             chat: Default::default(),
             slow_mode: Default::default(),
+            emoji_admin: Default::default(),
         }
     }
 
@@ -592,8 +597,12 @@ impl State {
     }
 
     pub fn send_draft(&mut self) {
-        // `:fire:` → 🔥 as it's sent; the body stays plain text on the wire.
-        let body = crate::ui::emoji::replace_shortcodes(self.draft.text.trim());
+        // `:fire:` → 🔥 as it's sent (the server's own emoji stay `:name:`); the body stays plain
+        // text on the wire.
+        let custom = crate::ui::custom_emoji::current(self);
+        let body = crate::ui::emoji::replace_shortcodes(self.draft.text.trim(), |name| {
+            crate::ui::custom_emoji::find(custom, name).is_some()
+        });
         if body.is_empty() {
             return;
         }
@@ -1007,7 +1016,7 @@ impl State {
     }
 
     /// Reads and checks a picked image file, reporting problems in the error bar.
-    fn read_picked_image(&mut self, result: rune::FileDialogResult) -> Option<Vec<u8>> {
+    pub(crate) fn read_picked_image(&mut self, result: rune::FileDialogResult) -> Option<Vec<u8>> {
         let path = match result {
             Ok(Some(path)) => path,
             Ok(None) => return None,
