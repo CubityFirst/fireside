@@ -950,7 +950,8 @@ impl State {
             Ok(Some(path)) => path,
             Ok(None) => return None,
             Err(e) => {
-                self.error = Some(format!("Couldn't open the file picker: {e:?}"));
+                tracing::error!("file dialog failed: {e}");
+                self.error = Some("Couldn't open the file picker. Try again, or restart Fireside.".into());
                 return None;
             }
         };
