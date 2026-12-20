@@ -922,10 +922,17 @@ impl State {
         self.sync_keybinds();
     }
 
-    /// The app's key handler: while recording, the next chord becomes that keybind.
+    /// The app's key handler: while recording, the next chord becomes that keybind; otherwise
+    /// Ctrl+R (Cmd+R on macOS) reloads the client.
     pub fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        let Some(action) = self.recording else { return false };
         let m = event.mods;
+        let Some(action) = self.recording else {
+            if event.is_command('r') && !m.alt {
+                self.reload();
+                return true;
+            }
+            return false;
+        };
         if event.key == Key::Escape && !(m.ctrl || m.alt || m.shift || m.logo) {
             self.cancel_keybind_recording();
             return true;
@@ -1061,6 +1068,14 @@ impl State {
     /// Relaunches into the freshly installed version. Does nothing in headless scenes.
     pub fn restart_for_update(&mut self) {
         if self.core.is_some() && matches!(self.update, Some(UpdateEvent::Installed { .. })) {
+            fireside_core::update::restart();
+        }
+    }
+
+    /// Relaunches the client, as a browser reload would: a fresh process that reconnects to
+    /// every server. Does nothing in headless scenes.
+    pub fn reload(&mut self) {
+        if self.core.is_some() {
             fireside_core::update::restart();
         }
     }
