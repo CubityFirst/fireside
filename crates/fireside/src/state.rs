@@ -550,6 +550,7 @@ impl State {
         let Some(server) = self.current_mut() else { return };
         server.text_channel = Some(channel);
         self.request_history();
+        self.restore_refused();
     }
 
     fn request_history(&self) {
@@ -612,6 +613,7 @@ impl State {
         self.slow_mode_sent(&body);
         self.send(ClientMsg::SendText { channel, body });
         self.draft.clear();
+        self.restore_refused();
     }
 
     // -----------------------------------------------------------------------------------------

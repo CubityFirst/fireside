@@ -38,6 +38,9 @@ pub struct Cooldowns {
     pending: HashMap<Key, VecDeque<(i64, String)>>,
     /// Waits the server asked for: until when (Unix milliseconds), and why.
     server: HashMap<Key, (i64, TextLimit)>,
+    /// Refused texts waiting to go back in the composer, oldest first, for when it's empty and
+    /// showing their channel.
+    refused_texts: HashMap<Key, VecDeque<String>>,
 }
 
 impl Cooldowns {
@@ -109,10 +112,10 @@ impl Cooldowns {
         self.pending.retain(|(s, _), _| *s != server);
     }
 
-    /// The server's channel settings changed: drop the waits it gave, which may no longer apply.
-    /// Any new one comes with the next refusal.
+    /// The server's channel settings changed: drop the slow mode waits it gave, which may no
+    /// longer apply. Any new one comes with the next refusal. Flood waits stay.
     pub fn channels_changed(&mut self, server: u64) {
-        self.server.retain(|(s, _), _| *s != server);
+        self.server.retain(|(s, _), (_, reason)| *s != server || *reason == TextLimit::Flood);
     }
 }
 
@@ -154,17 +157,31 @@ impl State {
                 }
             }
             ServerMsg::TextTooSoon { channel, retry_after_ms, reason } => {
-                let body = self.slow_mode.refused((server, *channel), *retry_after_ms, *reason, now);
-                let s = &self.servers[index];
-                let here =
-                    self.selected == Some(index) && s.status == Status::Online && s.text_channel == Some(*channel);
-                // Put it back rather than losing it, unless you've started typing something else.
-                if let Some(body) = body.filter(|_| here && self.draft.text.trim().is_empty()) {
-                    self.draft = TextEdit::new(&body);
+                let key = (server, *channel);
+                if let Some(body) = self.slow_mode.refused(key, *retry_after_ms, *reason, now) {
+                    self.slow_mode.refused_texts.entry(key).or_default().push_back(body);
                 }
+                self.restore_refused();
             }
             ServerMsg::ChannelsUpdated(_) => self.slow_mode.channels_changed(server),
             _ => {}
+        }
+    }
+
+    /// Puts a refused message back in the composer, never over something you're typing. Runs
+    /// when a refusal arrives, when you switch channels, and after you send.
+    pub fn restore_refused(&mut self) {
+        if !self.draft.text.trim().is_empty() {
+            return;
+        }
+        let Some(s) = self.current().filter(|s| s.status == Status::Online) else { return };
+        let Some(key) = s.text_channel.map(|c| (s.bookmark.id, c)) else { return };
+        let Some(queue) = self.slow_mode.refused_texts.get_mut(&key) else { return };
+        if let Some(body) = queue.pop_front() {
+            self.draft = TextEdit::new(&body);
+        }
+        if queue.is_empty() {
+            self.slow_mode.refused_texts.remove(&key);
         }
     }
 
@@ -268,11 +285,11 @@ mod tests {
         assert_eq!(c.wait(K, 10, false, T + 2_000).unwrap().remaining_ms, 8_000);
     }
 
-    #[test]
-    fn a_message_the_server_would_refuse_is_kept_and_not_counted() {
+    /// Online on server 1 in text channel 7 (slow mode 6h), as someone who isn't an admin.
+    fn online_state() -> State {
         use fireside_core::IdentitySummary;
         use fireside_core::store::{Bookmark, Settings};
-        use fireside_proto::{Channel, ChannelKind, MAX_TEXT_LEN, VoiceSettings};
+        use fireside_proto::{Channel, ChannelKind, VoiceSettings};
 
         let me = IdentitySummary {
             uid: "me".into(),
@@ -297,7 +314,13 @@ mod tests {
             category: None,
             slow_mode_secs: 21_600,
         });
-        let long = "x".repeat(MAX_TEXT_LEN + 1);
+        s
+    }
+
+    #[test]
+    fn a_message_the_server_would_refuse_is_kept_and_not_counted() {
+        let mut s = online_state();
+        let long = "x".repeat(fireside_proto::MAX_TEXT_LEN + 1);
         s.draft = TextEdit::new(&long);
         s.send_draft();
         assert_eq!(s.draft.text, long);
@@ -311,13 +334,49 @@ mod tests {
     }
 
     #[test]
+    fn refused_texts_come_back_without_overwriting_anything() {
+        let mut s = online_state();
+        let refuse = |s: &mut State| {
+            let msg = ServerMsg::TextTooSoon { channel: 7, retry_after_ms: 900, reason: TextLimit::Flood };
+            s.slow_mode_event(0, &ServerEvent::Message(msg));
+        };
+        // Two sends in flight; you start typing before the refusals arrive.
+        s.draft = TextEdit::new("one");
+        s.send_draft();
+        s.slow_mode.sent((1, 7), "two".into(), now_ms());
+        s.draft = TextEdit::new("three");
+        refuse(&mut s);
+        refuse(&mut s);
+        assert_eq!(s.draft.text, "three");
+        // Each comes back, in order, once the composer is free.
+        s.draft = TextEdit::new("");
+        s.restore_refused();
+        assert_eq!(s.draft.text, "one");
+        s.draft = TextEdit::new("");
+        s.restore_refused();
+        assert_eq!(s.draft.text, "two");
+        // Only in their own channel.
+        s.slow_mode.sent((1, 7), "four".into(), now_ms());
+        refuse(&mut s);
+        s.draft = TextEdit::new("");
+        s.servers[0].text_channel = Some(8);
+        s.restore_refused();
+        assert_eq!(s.draft.text, "");
+        s.servers[0].text_channel = Some(7);
+        s.restore_refused();
+        assert_eq!(s.draft.text, "four");
+    }
+
+    #[test]
     fn flood_waits_apply_to_admins_too() {
         let mut c = Cooldowns::default();
         c.refused(K, 1_000, TextLimit::Flood, T);
         assert_eq!(c.wait(K, 0, true, T + 400), Some(Wait { remaining_ms: 600, reason: TextLimit::Flood }));
-        // Until the channels change.
+        // Channel changes only drop slow mode waits.
+        c.refused((1, 8), 30_000, TextLimit::SlowMode, T);
         c.channels_changed(1);
-        assert_eq!(c.wait(K, 0, true, T + 400), None);
+        assert_eq!(c.wait(K, 0, true, T + 400).unwrap().remaining_ms, 600);
+        assert_eq!(c.wait((1, 8), 0, false, T + 400), None);
     }
 
     #[test]
