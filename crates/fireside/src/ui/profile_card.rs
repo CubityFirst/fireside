@@ -378,15 +378,23 @@ fn actions(
                         server_deaf: !voice.server_deaf,
                     })
                 },
-            ))
-            .child(
-                row()
+            ));
+        if u.voice_channel.is_some() {
+            list = list.child(
+                button("profile-card/disconnect-voice", "Disconnect from voice", Kind::Secondary, p)
                     .w_full()
-                    .gap(8.0)
-                    .pt(8.0)
-                    .child(moderate_button(session, Confirm::Kick, confirm, p))
-                    .child(moderate_button(session, Confirm::Ban, confirm, p)),
+                    .mt(4.0)
+                    .on_press(move |s: &mut State| s.admin(fireside_proto::AdminAction::DisconnectVoice { session })),
             );
+        }
+        list = list.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .pt(8.0)
+                .child(moderate_button(session, Confirm::Kick, confirm, p))
+                .child(moderate_button(session, Confirm::Ban, confirm, p)),
+        );
     }
     list
 }
