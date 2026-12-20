@@ -14,6 +14,11 @@
 //! - the admin group shows as `@`; admins can KICK (from the whole server, as in Fireside), ban
 //!   with `MODE +b` and set topics
 //! - markdown becomes IRC formatting and back ([`text`])
+//! - `draft/chathistory` serves channel history (every message has a stable `msgid`: its id); a
+//!   nickname's history is empty, as direct messages are end-to-end encrypted and only kept until
+//!   delivered
+//! - `draft/read-marker` read markers are per identity, shared by all of its IRC connections
+//!   ([`Peers`] carries changes between them); the Fireside app keeps its read state locally
 //!
 //! Signing in needs an IRC password made with `fireside-server irc password <user>`, sent with
 //! SASL PLAIN or as the server password. The identity must have connected from the Fireside app
@@ -138,6 +143,58 @@ impl Drop for Slot {
             *count -= 1;
             if *count == 0 {
                 open.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// What one IRC connection tells the others of the same identity. Stays inside the server: the
+/// Fireside protocol doesn't carry it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Note {
+    /// The identity's read marker for a target moved (Unix ms).
+    ReadMarker { target: Target, ms: i64 },
+}
+
+/// A channel or a person, independent of the names one connection shows them by.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Target {
+    Channel(fireside_proto::ChannelId),
+    User(String),
+}
+
+impl Target {
+    /// The key read markers are stored under.
+    fn key(&self) -> String {
+        match self {
+            Self::Channel(id) => format!("c:{id}"),
+            Self::User(uid) => format!("u:{uid}"),
+        }
+    }
+}
+
+/// The IRC connections signed in, by session, so one can reach the others of its identity.
+#[derive(Default)]
+pub struct Peers {
+    sessions: Mutex<HashMap<fireside_proto::SessionId, (String, tokio::sync::mpsc::UnboundedSender<Note>)>>,
+}
+
+impl Peers {
+    fn add(&self, session: fireside_proto::SessionId, uid: &str) -> tokio::sync::mpsc::UnboundedReceiver<Note> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.sessions.lock().unwrap().insert(session, (uid.to_owned(), tx));
+        rx
+    }
+
+    fn remove(&self, session: fireside_proto::SessionId) {
+        self.sessions.lock().unwrap().remove(&session);
+    }
+
+    /// Sends `note` to every IRC connection of `uid` but `except`.
+    fn notify(&self, uid: &str, except: fireside_proto::SessionId, note: &Note) {
+        for (session, (owner, tx)) in self.sessions.lock().unwrap().iter() {
+            if owner == uid && *session != except {
+                let _ = tx.send(note.clone());
             }
         }
     }

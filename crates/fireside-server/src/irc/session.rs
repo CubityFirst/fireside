@@ -17,7 +17,8 @@ use tokio::sync::mpsc;
 
 use super::line::{self, Line, LineReader, Message};
 use super::names::{self, fold};
-use super::text;
+use super::store::{Pos, Stored};
+use super::{Note, Target, text};
 use crate::Ctx;
 use crate::conn::Client;
 
@@ -37,10 +38,17 @@ const FLOOD_BURST: f64 = 20.0;
 const FLOOD_PER_SEC: f64 = 2.0;
 /// What a PRIVMSG or NOTICE costs from that allowance: about one chat message a second.
 const MESSAGE_COST: f64 = 2.0;
+/// Most messages one CHATHISTORY request returns (`CHATHISTORY=` in ISUPPORT).
+const CHATHISTORY_MAX: usize = 100;
+/// Positions before and after every message.
+const START: Pos = (i64::MIN, i64::MIN);
+const END: Pos = (i64::MAX, i64::MAX);
 const CAPS: &[&str] = &[
     "account-tag",
     "batch",
     "cap-notify",
+    "draft/chathistory",
+    "draft/read-marker",
     "echo-message",
     "extended-join",
     "message-tags",
@@ -52,6 +60,9 @@ const CAPS: &[&str] = &[
 ];
 /// User part of every hostmask. The host part is the UID, so `*!*@<UID>` names an identity.
 const IDENT: &str = "fs";
+/// Longest nickname, and longest channel name with its `#`, advertised in ISUPPORT.
+const NICKLEN: usize = 64;
+const CHANNELLEN: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Flow {
@@ -108,6 +119,9 @@ struct Irc<S> {
     /// shown to clients with `echo-message`; our identity's messages from other devices always
     /// are.
     own_sent: HashSet<i64>,
+    /// The latest read marker shown per target. Another connection's notice can arrive after a
+    /// newer one, and a marker must never be shown moving back.
+    markers: HashMap<Target, i64>,
     channels: Vec<Channel>,
     chan_names: HashMap<ChannelId, String>,
     /// Text channels this connection has left. Everyone is in every channel otherwise.
@@ -117,6 +131,8 @@ struct Irc<S> {
     /// there). Live copies of those still in the queue are
     /// skipped, so nothing shows twice.
     replayed: HashMap<ChannelId, (i64, i64)>,
+    /// What this identity's other IRC connections tell this one.
+    notes: Option<mpsc::UnboundedReceiver<Note>>,
 
     tokens: f64,
     refilled: Instant,
@@ -156,11 +172,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             users: BTreeMap::new(),
             nicks: HashMap::new(),
             own_sent: HashSet::new(),
+            markers: HashMap::new(),
             channels: Vec::new(),
             chan_names: HashMap::new(),
             parted: HashSet::new(),
             next_batch: 0,
             replayed: HashMap::new(),
+            notes: None,
             tokens: FLOOD_BURST,
             refilled: Instant::now(),
             last_heard: Instant::now(),
@@ -187,6 +205,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     /// Takes this connection out of the hub, if it got in.
     fn leave(&mut self) {
         self.client = None;
+        self.ctx.irc.remove(self.session);
         if self.session != 0 && self.ctx.hub.remove(self.session).is_some() {
             self.ctx.hub.broadcast(&ServerMsg::UserLeft { session: self.session }, None);
             tracing::info!(peer = %self.peer, uid = %self.uid, session = self.session, "IRC user disconnected");
@@ -566,6 +585,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         }
         self.session = session;
         self.uid = uid.clone();
+        self.notes = Some(ctx.irc.add(session, &uid));
         // Our view starts from the registration snapshot. Anything that changed since is already
         // queued and is applied on top, so nothing is lost or applied twice.
         self.users = users.into_iter().map(|u| (u.session, u)).collect();
@@ -584,6 +604,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
 
     async fn serve(&mut self, rx: &mut mpsc::UnboundedReceiver<ServerMsg>) -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
+        let mut notes = self.notes.take().unwrap_or_else(|| mpsc::unbounded_channel().1);
         loop {
             // A client that stops reading blocks this write; meanwhile the queue keeps filling, so
             // it's watched here too.
@@ -618,6 +639,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     }
                     Some(msg) => self.event(msg).await?,
                 },
+                Some(note) = notes.recv() => {
+                    self.note(note);
+                    Flow::Continue
+                }
                 _ = tick.tick() => self.keepalive(),
             };
             if flow == Flow::Quit {
@@ -699,6 +724,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             "KICK" => self.kick(&msg).await?,
             "NICK" => self.nick(&msg).await?,
             "SETNAME" => self.setname(&msg).await?,
+            "CHATHISTORY" => self.chathistory(&msg).await,
+            "MARKREAD" => self.markread(&msg).await,
             "AWAY" => {
                 // Fireside has no away status, so it isn't shared.
                 if msg.param(0).is_some_and(|m| !m.is_empty()) {
@@ -773,7 +800,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                 self.refresh_nicks();
                 self.person_changed(&uid, before);
             }
-            ServerMsg::Text(message) => self.text(&message, None),
+            ServerMsg::Text(message) => self.live_text(&message).await?,
             ServerMsg::ChannelsUpdated(channels) => self.channels_updated(channels).await?,
             ServerMsg::Kicked { reason, banned } => {
                 self.fatal(&if banned { format!("Banned: {reason}") } else { reason });
@@ -839,18 +866,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             "CASEMAPPING=ascii".to_owned(),
             "CHANLIMIT=#:".to_owned(),
             "CHANMODES=b,,,nt".to_owned(),
-            "CHANNELLEN=64".to_owned(),
+            format!("CHANNELLEN={CHANNELLEN}"),
             "CHANTYPES=#".to_owned(),
+            format!("CHATHISTORY={CHATHISTORY_MAX}"),
             "MODES=4".to_owned(),
+            "MSGREFTYPES=timestamp,msgid".to_owned(),
             format!("NETWORK={network}"),
-            "NICKLEN=64".to_owned(),
+            format!("NICKLEN={NICKLEN}"),
             "PREFIX=(o)@".to_owned(),
             "TARGMAX=JOIN:,KICK:1,NAMES:1,NOTICE:4,PART:,PRIVMSG:4,WHOIS:1".to_owned(),
             format!("TOPICLEN={}", fireside_proto::MAX_TOPIC_CHARS),
             "UTF8ONLY".to_owned(),
         ];
-        let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
-        self.reply("005", &tokens, "are supported by this server");
+        // At most 15 parameters a line, with the nickname and the text.
+        for chunk in tokens.chunks(12) {
+            let chunk: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            self.reply("005", &chunk, "are supported by this server");
+        }
         self.lusers();
         self.motd();
         self.notice(
@@ -946,6 +978,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         if !topic.is_empty() {
             self.reply("332", &[&name], &topic);
         }
+        // draft/read-marker: before the end of NAMES.
+        if self.has("draft/read-marker") {
+            let marker = self.ctx.db.read_marker(&self.uid, &Target::Channel(id).key()).await?;
+            self.saw_marker(Target::Channel(id), marker);
+            self.push_marker(&name, marker);
+        }
         self.names(id);
         if replay {
             self.replay(id).await?;
@@ -983,33 +1021,43 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     }
 
     /// Recent messages for a channel just joined, with their original timestamps. Skipped for
-    /// clients without `server-time`, which would show old messages as new ones.
+    /// clients without `server-time`, which would show old messages as new ones, and for clients
+    /// with `draft/chathistory`, which fetch what they're missing themselves.
     async fn replay(&mut self, id: ChannelId) -> anyhow::Result<()> {
         let n = self.ctx.config().irc.history_on_join;
-        if n == 0 || !self.has("server-time") {
+        if n == 0 || !self.has("server-time") || self.has("draft/chathistory") {
             return Ok(());
         }
-        let mut messages = self.ctx.db.history(id).await?;
-        messages.drain(..messages.len().saturating_sub(n));
+        let messages = self.ctx.db.history_between(id, START, END, n, true).await?;
         let (Some(oldest), Some(newest)) = (messages.first(), messages.last()) else { return Ok(()) };
-        self.replayed.insert(id, (oldest.id, newest.id));
+        self.replayed.insert(id, (oldest.message.id, newest.message.id));
         let chan = self.chan_names.get(&id).cloned().unwrap_or_default();
-        let batch = self.has("batch").then(|| {
-            self.next_batch += 1;
-            format!("h{}", self.next_batch)
-        });
-        if let Some(batch) = &batch {
-            let line = Line::new(&self.server, "BATCH").arg(&format!("+{batch}")).arg("chathistory").arg(&chan).done();
-            self.push(line);
+        let batch = self.open_batch("chathistory", &chan);
+        for stored in &messages {
+            self.text(&stored.message, stored.ms, batch.as_deref());
         }
-        for message in &messages {
-            self.text(message, Some(batch.as_deref().unwrap_or("")));
+        self.close_batch(batch);
+        Ok(())
+    }
+
+    /// Starts a batch if the client takes them, and returns its reference.
+    fn open_batch(&mut self, kind: &str, arg: &str) -> Option<String> {
+        if !self.has("batch") {
+            return None;
         }
-        if let Some(batch) = &batch {
+        self.next_batch += 1;
+        let batch = format!("h{}", self.next_batch);
+        let line = Line::new(&self.server, "BATCH").arg(&format!("+{batch}")).arg(kind);
+        let line = if arg.is_empty() { line.done() } else { line.arg(arg).done() };
+        self.push(line);
+        Some(batch)
+    }
+
+    fn close_batch(&mut self, batch: Option<String>) {
+        if let Some(batch) = batch {
             let line = Line::new(&self.server, "BATCH").arg(&format!("-{batch}")).done();
             self.push(line);
         }
-        Ok(())
     }
 
     /// Someone's IRC nickname from their UID, or a stand-in for people who've left.
@@ -1026,50 +1074,61 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         }
     }
 
-    /// A Fireside message as PRIVMSG lines. `replay` is `Some(batch)` for history ("" if the
-    /// client has no batches).
-    fn text(&mut self, message: &TextMessage, replay: Option<&str>) {
-        let Some(chan) = self.chan_names.get(&message.channel).cloned() else { return };
-        if self.parted.contains(&message.channel) {
-            return;
+    /// A message as it's posted, from the event queue.
+    async fn live_text(&mut self, message: &TextMessage) -> anyhow::Result<()> {
+        if !self.chan_names.contains_key(&message.channel) || self.parted.contains(&message.channel) {
+            return Ok(());
         }
-        if replay.is_none()
-            && self
-                .replayed
-                .get(&message.channel)
-                .is_some_and(|&(oldest, newest)| (oldest..=newest).contains(&message.id))
+        // Already shown by the replay on JOIN.
+        if self.replayed.get(&message.channel).is_some_and(|&(oldest, newest)| (oldest..=newest).contains(&message.id))
         {
-            return;
+            return Ok(());
         }
         // Our own messages come back only as an echo, if the client wants one. Messages from our
         // identity's other devices (the app on a phone, say) always show, as from us.
-        if replay.is_none() && self.own_sent.remove(&message.id) && !self.has("echo-message") {
-            return;
+        if self.own_sent.remove(&message.id) && !self.has("echo-message") {
+            return Ok(());
         }
+        // The same millisecond time CHATHISTORY gives it, so clients can page from it.
+        let ms = match self.has("server-time") {
+            true => self.ctx.db.message_ms(message.channel, message.id).await?,
+            false => None,
+        };
+        self.text(message, ms.unwrap_or(message.sent_at * 1000), None);
+        Ok(())
+    }
+
+    /// A Fireside message as PRIVMSG lines, sent at `ms`, in `batch` if given. Every line gets a
+    /// msgid: the message id, then `<id>-<n>` for the second and later lines of a long one.
+    fn text(&mut self, message: &TextMessage, ms: i64, batch: Option<&str>) {
+        let Some(chan) = self.chan_names.get(&message.channel).cloned() else { return };
         let nick = self.author_nick(&message.author_uid, &message.author_nickname);
         let source = Self::hostmask(&nick, &message.author_uid);
-        let budget = line::MAX_OUTPUT.saturating_sub(source.len() + chan.len() + 14);
-        let time = text::server_time(message.sent_at);
-        let msgid = message.id.to_string();
-        let mut first = true;
+        // Split as if nick and channel were their longest, so a message is cut the same way live
+        // and in history after a rename, and each `<id>-<n>` msgid always names the same text.
+        let longest = Self::hostmask(&"x".repeat(NICKLEN), &message.author_uid).len().max(source.len());
+        let budget = line::MAX_OUTPUT.saturating_sub(longest + CHANNELLEN.max(chan.len()) + 14);
+        let time = text::server_time_ms(ms);
+        let mut n = 0;
         for piece in text::to_irc(&message.body) {
             for chunk in text::split(&piece, budget) {
                 let mut line = Line::new(&source, "PRIVMSG");
                 if self.has("server-time") {
                     line = line.tag("time", &time);
                 }
-                if first && self.has("message-tags") {
+                if self.has("message-tags") {
+                    let msgid = if n == 0 { message.id.to_string() } else { format!("{}-{n}", message.id) };
                     line = line.tag("msgid", &msgid);
                 }
                 if self.has("account-tag") {
                     line = line.tag("account", &message.author_uid);
                 }
-                if let Some(batch) = replay.filter(|b| !b.is_empty()) {
+                if let Some(batch) = batch {
                     line = line.tag("batch", batch);
                 }
                 let line = line.arg(&chan).text(chunk);
                 self.push(line);
-                first = false;
+                n += 1;
             }
         }
     }
@@ -1537,6 +1596,311 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         self.fireside(ClientMsg::SetProfile { nickname: name.to_owned(), avatar, profile }).await
     }
 
+    // ---- draft/chathistory ----
+
+    /// `FAIL <command> <code> <args...> :<text>`.
+    fn fail(&mut self, command: &str, code: &str, args: &[&str], text: &str) {
+        let mut line = Line::new(&self.server, "FAIL").arg(command).arg(code);
+        for arg in args {
+            line = line.arg(arg);
+        }
+        let line = line.text(text);
+        self.push(line);
+    }
+
+    /// CHATHISTORY BEFORE/AFTER/LATEST/AROUND/BETWEEN/TARGETS. Every text channel is readable by
+    /// everyone signed in, as in Fireside, so any `#channel` this connection knows of (joined or
+    /// parted) has history; voice channels and unknown names don't. Direct messages are
+    /// end-to-end encrypted and only kept until delivered, so a nickname has no history: its
+    /// batch is empty.
+    async fn chathistory(&mut self, msg: &Message) {
+        let sub = msg.param(0).unwrap_or("").to_ascii_uppercase();
+        let args = &msg.params[msg.params.len().min(1)..];
+        let wanted = match sub.as_str() {
+            "BEFORE" | "AFTER" | "LATEST" | "AROUND" | "TARGETS" => 3,
+            "BETWEEN" => 4,
+            _ => {
+                let given = if sub.is_empty() { "*".to_owned() } else { sub.clone() };
+                self.fail("CHATHISTORY", "INVALID_PARAMS", &[&given], "Unknown command");
+                return;
+            }
+        };
+        if args.len() < wanted {
+            self.fail("CHATHISTORY", "INVALID_PARAMS", &[&sub], "Insufficient parameters");
+            return;
+        }
+        if args.len() > wanted {
+            self.fail("CHATHISTORY", "INVALID_PARAMS", &[&sub], "Too many parameters");
+            return;
+        }
+        let limit_arg = &args[wanted - 1];
+        let Some(limit) = limit_arg.parse::<usize>().ok().filter(|&n| n > 0) else {
+            self.fail("CHATHISTORY", "INVALID_PARAMS", &[&sub, limit_arg], "Invalid limit");
+            return;
+        };
+        let limit = limit.min(CHATHISTORY_MAX);
+        if sub == "TARGETS" {
+            return self.chathistory_targets(&args[0], &args[1], limit).await;
+        }
+        let target = args[0].clone();
+        let channel = if target.starts_with('#') {
+            match self.channel_by_name(&target) {
+                Some(id) => Some(id),
+                None => {
+                    self.fail("CHATHISTORY", "INVALID_TARGET", &[&sub, &target], "Messages could not be retrieved");
+                    return;
+                }
+            }
+        } else if names::valid_nick(&target) {
+            None
+        } else {
+            self.fail("CHATHISTORY", "INVALID_TARGET", &[&sub, &target], "Messages could not be retrieved");
+            return;
+        };
+        let Some(id) = channel else {
+            // A nickname: no direct message history over IRC.
+            let name = self.uid_by_nick(&target).map(|uid| self.nick_of(&uid)).unwrap_or(target);
+            let batch = self.open_batch("chathistory", &name);
+            self.close_batch(batch);
+            return;
+        };
+        match self.chathistory_query(&sub, id, &args[1..wanted - 1], limit).await {
+            Ok(Ok(messages)) => {
+                let chan = self.chan_names[&id].clone();
+                let batch = self.open_batch("chathistory", &chan);
+                for stored in &messages {
+                    self.text(&stored.message, stored.ms, batch.as_deref());
+                }
+                self.close_batch(batch);
+            }
+            Ok(Err((code, arg, why))) => self.fail("CHATHISTORY", code, &[&sub, &arg], why),
+            Err(e) => {
+                tracing::warn!(uid = %self.uid, "CHATHISTORY failed: {e:#}");
+                self.fail("CHATHISTORY", "MESSAGE_ERROR", &[&sub, &target], "Messages could not be retrieved");
+            }
+        }
+    }
+
+    /// Resolves a `timestamp=` or `msgid=` reference in `channel`. `Ok(Err(..))` is a FAIL to
+    /// send: `(code, the bad argument, text)`.
+    async fn message_ref(&self, channel: ChannelId, arg: &str) -> anyhow::Result<Result<Ref, Refusal>> {
+        let Some((kind, value)) = arg.split_once('=') else {
+            return Ok(Err(("INVALID_PARAMS", arg.to_owned(), "Invalid message reference")));
+        };
+        match kind {
+            "timestamp" => Ok(match text::parse_server_time(value) {
+                Some(ms) => Ok(Ref::Time(ms)),
+                None => Err(("INVALID_PARAMS", arg.to_owned(), "Invalid timestamp")),
+            }),
+            "msgid" => {
+                // `<id>` or `<id>-<n>` (a later line of the same message).
+                let id = value.split('-').next().and_then(|id| id.parse::<i64>().ok());
+                let ms = match id {
+                    Some(id) => self.ctx.db.message_ms(channel, id).await?,
+                    None => None,
+                };
+                Ok(match (id, ms) {
+                    (Some(id), Some(ms)) => Ok(Ref::Msg(ms, id)),
+                    _ => Err(("INVALID_PARAMS", arg.to_owned(), "Unknown msgid")),
+                })
+            }
+            _ => Ok(Err(("INVALID_MSGREFTYPE", arg.to_owned(), "Unknown message reference type"))),
+        }
+    }
+
+    /// The messages a CHATHISTORY subcommand asks for, oldest first. `refs` are its message
+    /// references (one, or two for BETWEEN).
+    async fn chathistory_query(
+        &self,
+        sub: &str,
+        id: ChannelId,
+        refs: &[String],
+        limit: usize,
+    ) -> anyhow::Result<Result<Vec<Stored>, Refusal>> {
+        let db = &self.ctx.db;
+        let first = if sub == "LATEST" && refs[0] == "*" {
+            None
+        } else {
+            match self.message_ref(id, &refs[0]).await? {
+                Ok(r) => Some(r),
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        };
+        let messages = match (sub, first) {
+            ("LATEST", None) => db.history_between(id, START, END, limit, true).await?,
+            ("LATEST", Some(r)) => db.history_between(id, r.after(), END, limit, true).await?,
+            ("BEFORE", Some(r)) => db.history_between(id, START, r.before(), limit, true).await?,
+            ("AFTER", Some(r)) => db.history_between(id, r.after(), END, limit, false).await?,
+            ("AROUND", Some(r)) => {
+                // Up to `limit` on each side, then about half from each.
+                let earlier = db.history_between(id, START, r.before(), limit, true).await?;
+                let later = db.history_between(id, r.from(), END, limit, false).await?;
+                let before = earlier.len().min((limit / 2).max(limit.saturating_sub(later.len())));
+                let after = later.len().min(limit - before);
+                let mut out = earlier[earlier.len() - before..].to_vec();
+                out.extend_from_slice(&later[..after]);
+                out
+            }
+            ("BETWEEN", Some(a)) => {
+                let b = match self.message_ref(id, &refs[1]).await? {
+                    Ok(r) => r,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                // Counted from the first reference, whichever way that is in time.
+                if a.position() <= b.position() {
+                    db.history_between(id, a.after(), b.before(), limit, false).await?
+                } else {
+                    db.history_between(id, b.after(), a.before(), limit, true).await?
+                }
+            }
+            _ => Vec::new(),
+        };
+        Ok(Ok(messages))
+    }
+
+    /// CHATHISTORY TARGETS: channels whose latest message is between two timestamps, oldest
+    /// latest message first. Direct messages have no history here, so it lists only channels.
+    async fn chathistory_targets(&mut self, from: &str, to: &str, limit: usize) {
+        let parse = |arg: &str| arg.strip_prefix("timestamp=").and_then(text::parse_server_time);
+        let (Some(from_ms), Some(to_ms)) = (parse(from), parse(to)) else {
+            let bad = if parse(from).is_none() { from } else { to };
+            self.fail("CHATHISTORY", "INVALID_PARAMS", &["TARGETS", bad], "Invalid timestamp");
+            return;
+        };
+        let latest = match self.ctx.db.latest_per_channel().await {
+            Ok(latest) => latest,
+            Err(e) => {
+                tracing::warn!(uid = %self.uid, "CHATHISTORY TARGETS failed: {e:#}");
+                self.fail("CHATHISTORY", "MESSAGE_ERROR", &["TARGETS", "*"], "Messages could not be retrieved");
+                return;
+            }
+        };
+        let (lo, hi) = (from_ms.min(to_ms), from_ms.max(to_ms));
+        let mut found: Vec<(i64, String)> = latest
+            .into_iter()
+            .filter(|&(_, ms)| lo < ms && ms < hi)
+            .filter_map(|(id, ms)| self.chan_names.get(&id).map(|name| (ms, name.clone())))
+            .collect();
+        found.sort();
+        // Counted from the first timestamp, like BETWEEN.
+        let found = if from_ms <= to_ms {
+            &found[..found.len().min(limit)]
+        } else {
+            &found[found.len().saturating_sub(limit)..]
+        };
+        let batch = self.open_batch("draft/chathistory-targets", "");
+        for (ms, name) in found {
+            let mut line = Line::new(&self.server, "CHATHISTORY");
+            if let Some(batch) = &batch {
+                line = line.tag("batch", batch);
+            }
+            let line = line.arg("TARGETS").arg(name).arg(&text::server_time_ms(*ms)).done();
+            self.push(line);
+        }
+        self.close_batch(batch);
+    }
+
+    // ---- draft/read-marker ----
+
+    /// Records a marker about to be shown for `target`. False if it's older than one already shown
+    /// (or the same), as a queued notice from another connection can be.
+    fn saw_marker(&mut self, target: Target, ms: Option<i64>) -> bool {
+        let Some(ms) = ms else { return true };
+        let shown = self.markers.entry(target).or_insert(i64::MIN);
+        let newer = ms > *shown;
+        *shown = (*shown).max(ms);
+        newer
+    }
+
+    /// `MARKREAD <target> timestamp=...`, or `*` if there's no marker.
+    fn push_marker(&mut self, name: &str, ms: Option<i64>) {
+        let value = ms.map_or_else(|| "*".to_owned(), |ms| format!("timestamp={}", text::server_time_ms(ms)));
+        let line = Line::new(&self.server, "MARKREAD").arg(name).arg(&value).done();
+        self.push(line);
+    }
+
+    /// A channel (by its id) or a connected person (by their UID), and the name shown here.
+    fn target(&self, name: &str) -> Option<(Target, String)> {
+        if name.starts_with('#') {
+            let id = self.channel_by_name(name)?;
+            Some((Target::Channel(id), self.chan_names[&id].clone()))
+        } else {
+            let uid = self.uid_by_nick(name)?;
+            let nick = self.nick_of(&uid);
+            Some((Target::User(uid), nick))
+        }
+    }
+
+    /// MARKREAD: gets or moves forward this identity's read marker for a target. Markers are kept
+    /// per identity, so every IRC connection of it shares them, and the others hear when one
+    /// moves. The Fireside app has no server-side read state, so they don't reach it.
+    async fn markread(&mut self, msg: &Message) {
+        let Some(name) = msg.param(0).filter(|t| !t.is_empty()).map(str::to_owned) else {
+            self.fail("MARKREAD", "NEED_MORE_PARAMS", &[], "Missing parameters");
+            return;
+        };
+        let target = self.target(&name);
+        let Some(value) = msg.param(1) else {
+            match target {
+                Some((target, shown)) => match self.ctx.db.read_marker(&self.uid, &target.key()).await {
+                    Ok(ms) => {
+                        self.saw_marker(target, ms);
+                        self.push_marker(&shown, ms);
+                    }
+                    Err(e) => {
+                        tracing::warn!(uid = %self.uid, "MARKREAD failed: {e:#}");
+                        self.fail("MARKREAD", "INTERNAL_ERROR", &[&name], "The read timestamp could not be retrieved");
+                    }
+                },
+                // Someone who isn't here: nothing read yet, as far as this server knows.
+                None if !name.starts_with('#') && names::valid_nick(&name) => self.push_marker(&name, None),
+                None => self.fail("MARKREAD", "INVALID_PARAMS", &[&name], "Invalid parameters"),
+            }
+            return;
+        };
+        let Some(ms) = value.strip_prefix("timestamp=").and_then(text::parse_server_time) else {
+            self.fail("MARKREAD", "INVALID_PARAMS", &[value], "Invalid parameters");
+            return;
+        };
+        let Some((target, shown)) = target else {
+            self.fail("MARKREAD", "INVALID_PARAMS", &[&name], "Invalid parameters");
+            return;
+        };
+        // Nothing can have been read after now.
+        let ms = ms.min(crate::db::now_ms());
+        match self.ctx.db.set_read_marker(&self.uid, &target.key(), ms).await {
+            Ok((stored, moved)) => {
+                self.saw_marker(target.clone(), Some(stored));
+                self.push_marker(&shown, Some(stored));
+                if moved {
+                    self.ctx.irc.notify(&self.uid, self.session, &Note::ReadMarker { target, ms: stored });
+                }
+            }
+            Err(e) => {
+                tracing::warn!(uid = %self.uid, "MARKREAD failed: {e:#}");
+                self.fail("MARKREAD", "INTERNAL_ERROR", &[&name], "The read timestamp could not be set");
+            }
+        }
+    }
+
+    /// Something another IRC connection of this identity did.
+    fn note(&mut self, note: Note) {
+        match note {
+            Note::ReadMarker { target, ms } => {
+                if !self.has("draft/read-marker") || !self.saw_marker(target.clone(), Some(ms)) {
+                    return;
+                }
+                let name = match &target {
+                    Target::Channel(id) => self.chan_names.get(id).cloned(),
+                    Target::User(uid) => self.nicks.get(uid).cloned(),
+                };
+                if let Some(name) = name {
+                    self.push_marker(&name, Some(ms));
+                }
+            }
+        }
+    }
+
     fn motd(&mut self) {
         let motd = self.ctx.config().motd.clone();
         if motd.trim().is_empty() {
@@ -1557,5 +1921,435 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         let channels = self.chan_names.len().to_string();
         self.reply("254", &[&channels], "channels formed");
         self.reply("255", &[], &format!("I have {n} clients and 0 servers"));
+    }
+}
+
+/// A CHATHISTORY request that can't be answered: `(FAIL code, the argument at fault, text)`.
+type Refusal = (&'static str, String, &'static str);
+
+/// A message reference in a CHATHISTORY request.
+#[derive(Clone, Copy, Debug)]
+enum Ref {
+    /// `timestamp=`, in ms.
+    Time(i64),
+    /// `msgid=`: the message's time and id.
+    Msg(i64, i64),
+}
+
+impl Ref {
+    /// The bound for messages before this one, not including it.
+    fn before(self) -> Pos {
+        match self {
+            Self::Time(ms) => (ms, i64::MIN),
+            Self::Msg(ms, id) => (ms, id),
+        }
+    }
+
+    /// The bound for messages after this one, not including it.
+    fn after(self) -> Pos {
+        match self {
+            Self::Time(ms) => (ms, i64::MAX),
+            Self::Msg(ms, id) => (ms, id),
+        }
+    }
+
+    /// The bound for messages from this one on, including it.
+    fn from(self) -> Pos {
+        match self {
+            Self::Time(ms) => (ms, i64::MIN),
+            Self::Msg(ms, id) => (ms, id - 1),
+        }
+    }
+
+    fn position(self) -> Pos {
+        match self {
+            Self::Time(ms) => (ms, 0),
+            Self::Msg(ms, id) => (ms, id),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::RwLock;
+
+    use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
+
+    use super::*;
+    use crate::config::Config;
+    use crate::db::Db;
+
+    /// A server with a fresh database in a temp file, removed when the guard drops.
+    struct Server {
+        ctx: Arc<Ctx>,
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            for ext in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{ext}", self.path.display()));
+            }
+        }
+    }
+
+    async fn server() -> Server {
+        let mut tag = [0u8; 8];
+        getrandom::fill(&mut tag).unwrap();
+        let path = std::env::temp_dir().join(format!("fireside-irc-test-{}.db", hex::encode(tag)));
+        let ctx = Arc::new(Ctx {
+            config: RwLock::new(Config::default()),
+            config_path: path.with_extension("toml"),
+            db: Db::open(&path).await.unwrap(),
+            hub: Default::default(),
+            slow_mode: Default::default(),
+            video: Default::default(),
+            irc: Default::default(),
+        });
+        Server { ctx, path }
+    }
+
+    /// Makes `uid` a known identity and returns an IRC password for it.
+    async fn password(ctx: &Ctx, uid: &str) -> String {
+        ctx.db.upsert_user(uid, &[0; 32], uid).await.unwrap();
+        let level = ctx.config().min_security_level;
+        ctx.db.set_security_level(uid, level).await.unwrap();
+        ctx.db.create_irc_password(uid, "test").await.unwrap().1
+    }
+
+    struct Client {
+        reader: LineReader<ReadHalf<DuplexStream>>,
+        writer: WriteHalf<DuplexStream>,
+        syncs: u32,
+    }
+
+    impl Client {
+        /// Signs in as `uid` with `caps` and returns once the welcome is done, with its lines.
+        async fn connect(ctx: &Arc<Ctx>, uid: &str, caps: &str) -> (Self, Vec<String>) {
+            let token = password(ctx, uid).await;
+            let (ours, theirs) = tokio::io::duplex(1 << 20);
+            let peer: SocketAddr = "192.0.2.1:5000".parse().unwrap();
+            tokio::spawn(run(theirs, peer, true, ctx.clone()));
+            let (reader, writer) = tokio::io::split(ours);
+            let mut client = Self { reader: LineReader::new(reader), writer, syncs: 0 };
+            client.send("CAP LS 302").await;
+            if !caps.is_empty() {
+                client.send(&format!("CAP REQ :{caps}")).await;
+            }
+            client.send(&format!("PASS {token}")).await;
+            client.send(&format!("NICK {uid}")).await;
+            client.send(&format!("USER {uid} 0 * :{uid}")).await;
+            client.send("CAP END").await;
+            let welcome = client.sync().await;
+            assert!(welcome.iter().any(|l| l.contains(" 001 ")), "{welcome:#?}");
+            (client, welcome)
+        }
+
+        async fn send(&mut self, line: &str) {
+            self.writer.write_all(format!("{line}\r\n").as_bytes()).await.unwrap();
+        }
+
+        /// Everything the server sent until it answered a PING sent now.
+        async fn sync(&mut self) -> Vec<String> {
+            self.syncs += 1;
+            let token = format!("sync{}", self.syncs);
+            self.send(&format!("PING :{token}")).await;
+            let mut lines = Vec::new();
+            loop {
+                let line = tokio::time::timeout(Duration::from_secs(10), self.reader.next_line())
+                    .await
+                    .expect("server answered")
+                    .unwrap()
+                    .expect("connection open");
+                if line.contains("PONG") && line.ends_with(&token) {
+                    return lines;
+                }
+                lines.push(line);
+            }
+        }
+
+        /// Sends `line` and returns what came back.
+        async fn ask(&mut self, line: &str) -> Vec<String> {
+            self.send(line).await;
+            self.sync().await
+        }
+    }
+
+    const CAPS: &str = "batch server-time message-tags account-tag draft/chathistory draft/read-marker";
+
+    fn tag<'a>(msg: &'a Message, key: &str) -> Option<&'a str> {
+        msg.tags.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    /// The bodies of the PRIVMSGs among `lines`, in order.
+    fn bodies(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .filter_map(|l| line::parse(l))
+            .filter(|m| m.command == "PRIVMSG")
+            .map(|m| m.params[1].clone())
+            .collect()
+    }
+
+    fn fails(lines: &[String]) -> Vec<String> {
+        lines.iter().filter(|l| l.contains(" FAIL ")).cloned().collect()
+    }
+
+    /// `m0`..`m<n-1>` posted in `channel`, with their ids.
+    async fn post(ctx: &Ctx, channel: ChannelId, n: usize) -> Vec<i64> {
+        let mut ids = Vec::new();
+        for i in 0..n {
+            ids.push(ctx.db.insert_message(channel, "misty", "misty", &format!("m{i}")).await.unwrap().id);
+        }
+        ids
+    }
+
+    async fn general(ctx: &Ctx) -> ChannelId {
+        ctx.db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap().id
+    }
+
+    #[tokio::test]
+    async fn chathistory_subcommands_page_in_order() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        let ids = post(&s.ctx, general, 10).await;
+        let (mut c, welcome) = Client::connect(&s.ctx, "ash", CAPS).await;
+        assert!(welcome.iter().any(|l| l.contains("CHATHISTORY=100") && l.contains("MSGREFTYPES=timestamp,msgid")));
+
+        let got = c.ask("CHATHISTORY LATEST #general * 3").await;
+        assert_eq!(bodies(&got), ["m7", "m8", "m9"]);
+        let first = line::parse(&got[0]).unwrap();
+        assert_eq!(
+            (first.command.as_str(), first.params[1].as_str(), first.params[2].as_str()),
+            ("BATCH", "chathistory", "#general")
+        );
+        let batch = first.params[0].trim_start_matches('+').to_owned();
+        assert_eq!(got.last().unwrap(), &format!(":fireside.local BATCH -{batch}"));
+        let msgs: Vec<Message> = got.iter().filter_map(|l| line::parse(l)).filter(|m| m.command == "PRIVMSG").collect();
+        for (m, id) in msgs.iter().zip(&ids[7..]) {
+            assert_eq!(tag(m, "batch"), Some(batch.as_str()));
+            assert_eq!(tag(m, "msgid"), Some(id.to_string().as_str()));
+            assert_eq!(tag(m, "account"), Some("misty"));
+            let ms = s.ctx.db.message_ms(general, *id).await.unwrap().unwrap();
+            assert_eq!(tag(m, "time"), Some(text::server_time_ms(ms).as_str()));
+        }
+        let mut times = Vec::new();
+        for id in &ids {
+            times.push(text::server_time_ms(s.ctx.db.message_ms(general, *id).await.unwrap().unwrap()));
+        }
+        let time = |i: usize| times[i].clone();
+
+        // References are exclusive; results are always oldest first.
+        assert_eq!(bodies(&c.ask(&format!("CHATHISTORY BEFORE #general msgid={} 2", ids[7])).await), ["m5", "m6"]);
+        assert_eq!(bodies(&c.ask(&format!("CHATHISTORY BEFORE #general timestamp={} 2", time(7))).await), ["m5", "m6"]);
+        assert_eq!(
+            bodies(&c.ask(&format!("CHATHISTORY AFTER #general timestamp={} 3", time(2))).await),
+            ["m3", "m4", "m5"]
+        );
+        assert_eq!(bodies(&c.ask(&format!("CHATHISTORY AFTER #general msgid={} 3", ids[2])).await), ["m3", "m4", "m5"]);
+        // A later line of a long message names the same message.
+        assert_eq!(bodies(&c.ask(&format!("CHATHISTORY AFTER #general msgid={}-1 1", ids[2])).await), ["m3"]);
+        assert_eq!(bodies(&c.ask(&format!("CHATHISTORY LATEST #general msgid={} 10", ids[7])).await), ["m8", "m9"]);
+        assert_eq!(bodies(&c.ask(&format!("CHATHISTORY LATEST #general timestamp={} 1", time(7))).await), ["m9"]);
+        assert_eq!(
+            bodies(&c.ask(&format!("CHATHISTORY AROUND #general msgid={} 3", ids[5])).await),
+            ["m4", "m5", "m6"]
+        );
+        assert_eq!(
+            bodies(&c.ask(&format!("CHATHISTORY AROUND #general msgid={} 4", ids[9])).await),
+            ["m6", "m7", "m8", "m9"]
+        );
+        assert_eq!(
+            bodies(&c.ask(&format!("CHATHISTORY BETWEEN #general msgid={} msgid={} 10", ids[1], ids[6])).await),
+            ["m2", "m3", "m4", "m5"]
+        );
+        // Backwards: counted from the first reference.
+        assert_eq!(
+            bodies(&c.ask(&format!("CHATHISTORY BETWEEN #general msgid={} msgid={} 2", ids[6], ids[1])).await),
+            ["m4", "m5"]
+        );
+        assert_eq!(
+            bodies(&c.ask(&format!("CHATHISTORY BETWEEN #general timestamp={} msgid={} 2", time(1), ids[6])).await),
+            ["m2", "m3"]
+        );
+        // Limits are capped at CHATHISTORY=, and a channel's whole history fits.
+        assert_eq!(bodies(&c.ask("CHATHISTORY LATEST #general * 100000").await).len(), 10);
+        // Nothing before the first message: an empty batch.
+        let empty = c.ask(&format!("CHATHISTORY BEFORE #general msgid={} 5", ids[0])).await;
+        assert_eq!((empty.len(), bodies(&empty).len()), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn chathistory_refuses_what_it_cant_show() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        let other = s.ctx.db.create_channel("other", ChannelKind::Text, None).await.unwrap();
+        post(&s.ctx, general, 2).await;
+        let elsewhere = post(&s.ctx, other, 1).await[0];
+        let (mut c, _) = Client::connect(&s.ctx, "ash", CAPS).await;
+
+        let fail = |lines: Vec<String>| {
+            assert!(bodies(&lines).is_empty(), "{lines:#?}");
+            let fails = fails(&lines);
+            assert_eq!(fails.len(), 1, "{lines:#?}");
+            fails[0].split_once(" FAIL ").unwrap().1.to_owned()
+        };
+        // Voice channels have no #name and no history; nor do channels that don't exist.
+        assert_eq!(
+            fail(c.ask("CHATHISTORY LATEST #Lounge * 10").await),
+            "CHATHISTORY INVALID_TARGET LATEST #Lounge :Messages could not be retrieved"
+        );
+        assert_eq!(
+            fail(c.ask("CHATHISTORY LATEST #nope * 10").await),
+            "CHATHISTORY INVALID_TARGET LATEST #nope :Messages could not be retrieved"
+        );
+        // A msgid from another channel doesn't reveal anything about it.
+        assert_eq!(
+            fail(c.ask(&format!("CHATHISTORY BEFORE #general msgid={elsewhere} 10")).await),
+            format!("CHATHISTORY INVALID_PARAMS BEFORE msgid={elsewhere} :Unknown msgid")
+        );
+        assert_eq!(
+            fail(c.ask("CHATHISTORY LATEST #general * 0").await),
+            "CHATHISTORY INVALID_PARAMS LATEST 0 :Invalid limit"
+        );
+        assert_eq!(
+            fail(c.ask("CHATHISTORY BEFORE #general timestamp=yesterday 5").await),
+            "CHATHISTORY INVALID_PARAMS BEFORE timestamp=yesterday :Invalid timestamp"
+        );
+        assert_eq!(
+            fail(c.ask("CHATHISTORY BEFORE #general when=now 5").await),
+            "CHATHISTORY INVALID_MSGREFTYPE BEFORE when=now :Unknown message reference type"
+        );
+        assert_eq!(fail(c.ask("CHATHISTORY FOO #general").await), "CHATHISTORY INVALID_PARAMS FOO :Unknown command");
+        assert_eq!(
+            fail(c.ask("CHATHISTORY LATEST #general").await),
+            "CHATHISTORY INVALID_PARAMS LATEST :Insufficient parameters"
+        );
+
+        // Direct messages aren't kept, so a person's history is an empty batch.
+        let dm = c.ask("CHATHISTORY LATEST misty * 10").await;
+        assert!(fails(&dm).is_empty() && bodies(&dm).is_empty());
+        assert!(dm[0].ends_with(" chathistory misty"), "{dm:#?}");
+
+        // A parted channel can still be read: everyone can read every text channel.
+        c.ask("PART #general").await;
+        assert_eq!(bodies(&c.ask("CHATHISTORY LATEST #general * 10").await), ["m0", "m1"]);
+
+        // TARGETS: channels with something new between the timestamps, oldest first.
+        let got =
+            c.ask("CHATHISTORY TARGETS timestamp=2000-01-01T00:00:00.000Z timestamp=2999-01-01T00:00:00.000Z 10").await;
+        let targets: Vec<String> = got
+            .iter()
+            .filter_map(|l| line::parse(l))
+            .filter(|m| m.command == "CHATHISTORY")
+            .map(|m| m.params[1].clone())
+            .collect();
+        assert_eq!(targets, ["#general", "#other"]);
+        assert!(got[0].ends_with(" draft/chathistory-targets"), "{got:#?}");
+        let none =
+            c.ask("CHATHISTORY TARGETS timestamp=2000-01-01T00:00:00.000Z timestamp=2000-01-02T00:00:00.000Z 10").await;
+        assert_eq!(none.len(), 2, "{none:#?}");
+    }
+
+    #[tokio::test]
+    async fn join_replay_is_skipped_for_chathistory_clients() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        post(&s.ctx, general, 3).await;
+
+        let (mut old, welcome) = Client::connect(&s.ctx, "ash", "batch server-time message-tags").await;
+        assert_eq!(bodies(&welcome), ["m0", "m1", "m2"]);
+        old.ask("PART #general").await;
+        assert_eq!(bodies(&old.ask("JOIN #general").await), ["m0", "m1", "m2"]);
+
+        let (mut modern, welcome) = Client::connect(&s.ctx, "misty", CAPS).await;
+        assert!(bodies(&welcome).is_empty(), "{welcome:#?}");
+        modern.ask("PART #general").await;
+        assert!(bodies(&modern.ask("JOIN #general").await).is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_messages_match_their_history() {
+        let s = server().await;
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", CAPS).await;
+        let (mut misty, _) = Client::connect(&s.ctx, "misty", "").await;
+        misty.ask("PRIVMSG #general :hello there").await;
+        let live = ash.sync().await;
+        let live: Vec<Message> =
+            live.iter().filter_map(|l| line::parse(l)).filter(|m| m.command == "PRIVMSG").collect();
+        assert_eq!(live.len(), 1);
+        let history = ash.ask("CHATHISTORY LATEST #general * 1").await;
+        let stored = history.iter().filter_map(|l| line::parse(l)).find(|m| m.command == "PRIVMSG").unwrap();
+        assert_eq!(tag(&live[0], "msgid"), tag(&stored, "msgid"));
+        assert_eq!(tag(&live[0], "time"), tag(&stored, "time"));
+        assert!(tag(&live[0], "msgid").is_some_and(|id| id.parse::<i64>().is_ok()));
+    }
+
+    #[tokio::test]
+    async fn read_markers_are_shared_by_an_identitys_connections() {
+        let s = server().await;
+        let (mut phone, welcome) = Client::connect(&s.ctx, "ash", CAPS).await;
+        // After JOIN, before the end of NAMES.
+        let marker = welcome.iter().position(|l| l.ends_with(" MARKREAD #general *")).expect("marker sent");
+        let join = welcome.iter().position(|l| l.contains(" JOIN #general")).unwrap();
+        let end = welcome.iter().position(|l| l.contains(" 366 ")).unwrap();
+        assert!(join < marker && marker < end, "{welcome:#?}");
+
+        let (mut pc, _) = Client::connect(&s.ctx, "ash", CAPS).await;
+        let (mut plain, welcome) = Client::connect(&s.ctx, "ash", "batch server-time").await;
+        assert!(!welcome.iter().any(|l| l.contains("MARKREAD")));
+        let (mut misty, _) = Client::connect(&s.ctx, "misty", CAPS).await;
+        // Misty arriving.
+        for client in [&mut phone, &mut pc, &mut plain] {
+            client.sync().await;
+        }
+
+        let t1 = "timestamp=2026-01-02T03:04:05.678Z";
+        let t0 = "timestamp=2026-01-01T00:00:00.000Z";
+        assert_eq!(
+            phone.ask(&format!("MARKREAD #general {t1}")).await,
+            [format!(":fireside.local MARKREAD #general {t1}")]
+        );
+        // The identity's other connections hear about it; other people don't.
+        assert_eq!(pc.sync().await, [format!(":fireside.local MARKREAD #general {t1}")]);
+        assert!(plain.sync().await.is_empty());
+        assert!(misty.sync().await.is_empty());
+        assert_eq!(misty.ask("MARKREAD #general").await, [":fireside.local MARKREAD #general *"]);
+
+        // Markers only move forward: an older one gets the current one back, and nobody else
+        // hears anything.
+        assert_eq!(
+            pc.ask(&format!("MARKREAD #general {t0}")).await,
+            [format!(":fireside.local MARKREAD #general {t1}")]
+        );
+        assert_eq!(
+            pc.ask(&format!("MARKREAD #general {t1}")).await,
+            [format!(":fireside.local MARKREAD #general {t1}")]
+        );
+        assert!(phone.sync().await.is_empty());
+        assert_eq!(plain.ask("MARKREAD #general").await, [format!(":fireside.local MARKREAD #general {t1}")]);
+
+        // A notice that was queued behind a newer marker doesn't show the marker moving back.
+        let general = s.ctx.db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap().id;
+        let old = text::parse_server_time(t0.trim_start_matches("timestamp=")).unwrap();
+        s.ctx.irc.notify("ash", 0, &super::Note::ReadMarker { target: Target::Channel(general), ms: old });
+        assert!(phone.sync().await.is_empty());
+        assert!(pc.sync().await.is_empty());
+
+        // A new connection starts from it.
+        let (_, welcome) = Client::connect(&s.ctx, "ash", CAPS).await;
+        assert!(welcome.iter().any(|l| l.ends_with(&format!(" MARKREAD #general {t1}"))), "{welcome:#?}");
+
+        // Mistakes.
+        let bad = phone.ask("MARKREAD").await;
+        assert_eq!(bad, [":fireside.local FAIL MARKREAD NEED_MORE_PARAMS :Missing parameters"]);
+        let bad = phone.ask("MARKREAD #general *").await;
+        assert_eq!(bad, [":fireside.local FAIL MARKREAD INVALID_PARAMS * :Invalid parameters"]);
+        let bad = phone.ask(&format!("MARKREAD #nope {t1}")).await;
+        assert_eq!(bad, [":fireside.local FAIL MARKREAD INVALID_PARAMS #nope :Invalid parameters"]);
+        // A future time is taken as now.
+        let future = phone.ask("MARKREAD #general timestamp=2999-01-01T00:00:00.000Z").await;
+        let now = text::parse_server_time(future[0].rsplit('=').next().unwrap()).unwrap();
+        assert!(now <= crate::db::now_ms() && now > crate::db::now_ms() - 60_000, "{future:#?}");
     }
 }

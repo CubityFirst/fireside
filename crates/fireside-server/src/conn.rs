@@ -805,6 +805,7 @@ mod tests {
             hub: Default::default(),
             slow_mode: Default::default(),
             video: Default::default(),
+            irc: Default::default(),
         });
         Server { ctx, path }
     }

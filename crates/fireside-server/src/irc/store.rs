@@ -2,7 +2,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use fireside_proto::KnownUser;
+use fireside_proto::{ChannelId, KnownUser, TextMessage};
 use sha2::{Digest, Sha256};
 
 use crate::db::{Db, now};
@@ -132,5 +132,163 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// When a channel message was sent, in milliseconds (see migration 0008), if it's in that
+    /// channel.
+    pub async fn message_ms(&self, channel: ChannelId, id: i64) -> anyhow::Result<Option<i64>> {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT sent_ms FROM messages WHERE id = ? AND channel_id = ?")
+            .bind(id)
+            .bind(channel)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|(ms,)| ms))
+    }
+
+    /// Up to `limit` messages of `channel` strictly between two [`Pos`]itions, oldest first:
+    /// the newest such messages if `newest`, else the oldest.
+    pub async fn history_between(
+        &self,
+        channel: ChannelId,
+        after: Pos,
+        before: Pos,
+        limit: usize,
+        newest: bool,
+    ) -> anyhow::Result<Vec<Stored>> {
+        let sql = if newest {
+            "SELECT id, author_uid, author_nickname, body, sent_at, sent_ms FROM messages
+             WHERE channel_id = ? AND (sent_ms, id) > (?, ?) AND (sent_ms, id) < (?, ?)
+             ORDER BY sent_ms DESC, id DESC LIMIT ?"
+        } else {
+            "SELECT id, author_uid, author_nickname, body, sent_at, sent_ms FROM messages
+             WHERE channel_id = ? AND (sent_ms, id) > (?, ?) AND (sent_ms, id) < (?, ?)
+             ORDER BY sent_ms ASC, id ASC LIMIT ?"
+        };
+        let mut rows: Vec<(i64, String, String, String, i64, i64)> = sqlx::query_as(sql)
+            .bind(channel)
+            .bind(after.0)
+            .bind(after.1)
+            .bind(before.0)
+            .bind(before.1)
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?;
+        if newest {
+            rows.reverse();
+        }
+        Ok(rows
+            .into_iter()
+            .map(|(id, author_uid, author_nickname, body, sent_at, ms)| Stored {
+                message: TextMessage { id, channel, author_uid, author_nickname, body, sent_at },
+                ms,
+            })
+            .collect())
+    }
+
+    /// Every channel with messages, and when its latest was sent (ms).
+    pub async fn latest_per_channel(&self) -> anyhow::Result<Vec<(ChannelId, i64)>> {
+        Ok(sqlx::query_as("SELECT channel_id, MAX(sent_ms) FROM messages GROUP BY channel_id")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// How far `uid` has read `target` (ms), if it has said.
+    pub async fn read_marker(&self, uid: &str, target: &str) -> anyhow::Result<Option<i64>> {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT read_ms FROM read_markers WHERE uid = ? AND target = ?")
+            .bind(uid)
+            .bind(target)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|(ms,)| ms))
+    }
+
+    /// Moves `uid`'s read marker for `target` forward to `ms`. Markers never move back. Returns
+    /// the marker now stored, and whether this moved it.
+    pub async fn set_read_marker(&self, uid: &str, target: &str, ms: i64) -> anyhow::Result<(i64, bool)> {
+        let mut tx = self.pool.begin().await?;
+        let done = sqlx::query(
+            "INSERT INTO read_markers (uid, target, read_ms) VALUES (?, ?, ?)
+             ON CONFLICT(uid, target) DO UPDATE SET read_ms = excluded.read_ms WHERE excluded.read_ms > read_ms",
+        )
+        .bind(uid)
+        .bind(target)
+        .bind(ms)
+        .execute(&mut *tx)
+        .await?;
+        let (stored,): (i64,) = sqlx::query_as("SELECT read_ms FROM read_markers WHERE uid = ? AND target = ?")
+            .bind(uid)
+            .bind(target)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok((stored, done.rows_affected() > 0))
+    }
+}
+
+/// A place in a channel's history: `(sent_ms, id)`. Messages are ordered by it.
+pub type Pos = (i64, i64);
+
+/// A channel message with its send time in milliseconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stored {
+    pub message: TextMessage,
+    pub ms: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use fireside_proto::ChannelKind;
+
+    use super::*;
+
+    async fn open() -> (Db, std::path::PathBuf) {
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).unwrap();
+        let path = std::env::temp_dir().join(format!("fireside-irc-store-{}.db", u64::from_le_bytes(raw)));
+        (Db::open(&path).await.unwrap(), path)
+    }
+
+    fn cleanup(path: &std::path::Path) {
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+        }
+    }
+
+    #[tokio::test]
+    async fn message_times_are_unique_and_increasing_per_channel() {
+        let (db, path) = open().await;
+        let general = db.channels().await.unwrap()[0].id;
+        let other = db.create_channel("other", ChannelKind::Text, None).await.unwrap();
+        let mut last = 0;
+        for i in 0..20 {
+            let m = db.insert_message(general, "a", "a", &format!("m{i}")).await.unwrap();
+            let ms = db.message_ms(general, m.id).await.unwrap().unwrap();
+            assert!(ms > last, "{ms} after {last}");
+            assert_eq!(m.sent_at, ms / 1000);
+            last = ms;
+        }
+        let m = db.insert_message(other, "a", "a", "x").await.unwrap();
+        // Not in that channel.
+        assert_eq!(db.message_ms(general, m.id).await.unwrap(), None);
+        let all = db.history_between(general, (i64::MIN, i64::MIN), (i64::MAX, i64::MAX), 100, false).await.unwrap();
+        assert_eq!(all.len(), 20);
+        let newest = db.history_between(general, (i64::MIN, i64::MIN), (i64::MAX, i64::MAX), 3, true).await.unwrap();
+        let bodies: Vec<&str> = newest.iter().map(|s| s.message.body.as_str()).collect();
+        assert_eq!(bodies, ["m17", "m18", "m19"]);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn read_markers_only_move_forward() {
+        let (db, path) = open().await;
+        db.upsert_user("ash", &[0; 32], "ash").await.unwrap();
+        assert_eq!(db.read_marker("ash", "c:1").await.unwrap(), None);
+        assert_eq!(db.set_read_marker("ash", "c:1", 1000).await.unwrap(), (1000, true));
+        assert_eq!(db.set_read_marker("ash", "c:1", 500).await.unwrap(), (1000, false));
+        assert_eq!(db.set_read_marker("ash", "c:1", 1000).await.unwrap(), (1000, false));
+        assert_eq!(db.set_read_marker("ash", "c:1", 2000).await.unwrap(), (2000, true));
+        assert_eq!(db.read_marker("ash", "c:1").await.unwrap(), Some(2000));
+        assert_eq!(db.read_marker("ash", "c:2").await.unwrap(), None);
+        cleanup(&path);
     }
 }
