@@ -52,6 +52,7 @@ const SCENES: &[Scene] = &[
     ("keybinds", keybinds),
     ("call-stats", call_stats),
     ("server-overview", server_overview),
+    ("leave-server", leave_server),
     ("channels", channel_settings),
     ("channel-edit", channel_edit),
     ("channel-edit-voice", channel_edit_voice),
@@ -478,6 +479,12 @@ fn call_stats(s: &mut State) {
 fn server_overview(s: &mut State) {
     demo(s);
     s.open_server_settings(ServerTab::Overview);
+}
+
+/// The confirmation a rail icon's "Leave server" asks for.
+fn leave_server(s: &mut State) {
+    demo(s);
+    s.ask_leave(s.servers[2].bookmark.id);
 }
 
 fn channel_settings(s: &mut State) {

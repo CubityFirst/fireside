@@ -243,9 +243,10 @@ fn local(server: &Server, p: &Palette) -> El {
                     button("server/reconnect", "Reconnect", Kind::Secondary, p)
                         .on_press(|s: &mut State| s.reconnect_current()),
                 )
-                .child(
-                    button("server/leave", "Leave server", Kind::Danger, p)
-                        .on_press(|s: &mut State| s.remove_current()),
-                ),
+                .child(button("server/leave", "Leave server", Kind::Danger, p).on_press(|s: &mut State| {
+                    if let Some(id) = s.current().map(|sv| sv.bookmark.id) {
+                        s.ask_leave(id);
+                    }
+                })),
         )
 }
