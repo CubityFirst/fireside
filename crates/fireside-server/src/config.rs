@@ -63,7 +63,8 @@ pub struct IrcConfig {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     /// Recent messages replayed when an IRC client joins a channel (to clients that understand
-    /// message timestamps). 0 turns it off.
+    /// message timestamps, but not to those with `draft/chathistory`, which fetch history
+    /// themselves). 0 turns it off.
     pub history_on_join: usize,
     /// Most IRC connections from one IP address, signed in or not.
     pub max_connections_per_ip: usize,

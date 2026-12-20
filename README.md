@@ -154,8 +154,9 @@ searches count against it. Keep `config.toml` private, because it holds the key.
 
 ### IRC gateway (optional)
 
-A server can also let ordinary IRC clients (WeeChat, irssi, HexChat, The Lounge, Halloy, …) into
-its text channels. IRC and Fireside users see each other's messages live. It's off by default:
+A server can also let ordinary IRC clients (WeeChat, irssi, HexChat, The Lounge, Halloy, Goguma,
+…) into its text channels. IRC and Fireside users see each other's messages live. It's off by
+default:
 
 ```toml
 [irc]
@@ -164,7 +165,7 @@ tls_bind = "0.0.0.0:6697"        # IRC over TLS; open TCP 6697 in your firewall
 # plain_bind = "127.0.0.1:6667"  # plaintext, only takes passwords from this machine (bouncers, proxies)
 # tls_cert = "/etc/letsencrypt/live/example.com/fullchain.pem"
 # tls_key = "/etc/letsencrypt/live/example.com/privkey.pem"
-history_on_join = 20             # recent messages replayed to clients that support server-time
+history_on_join = 20             # recent messages replayed on join (not to clients with draft/chathistory)
 ```
 
 Without `tls_cert`/`tls_key` the server makes a self-signed certificate for the `public_address`
@@ -194,7 +195,17 @@ Over IRC:
 - you can be on IRC and in the Fireside app (on any number of devices) at the same time; each
   person has one nickname and joins once however many devices they're on, and what you send from
   the app shows in IRC as from you
-- not available: voice, image uploads, direct messages
+- modern clients get IRCv3 history and read state:
+  - `draft/chathistory` (`CHATHISTORY LATEST/BEFORE/AFTER/AROUND/BETWEEN/TARGETS`, up to 100
+    messages a request, by `timestamp=` or `msgid=`), so a phone client such as Goguma catches up
+    on what it missed while asleep and scrolls back through a channel. Every message carries a
+    stable `msgid` and a millisecond `time`. Clients that use it don't get the replay on join.
+  - `draft/read-marker` (`MARKREAD`): how far you've read each channel is kept per identity, so
+    your IRC clients on different devices share it. The Fireside app doesn't use it yet.
+  - also: `account-tag`, `batch`, `cap-notify`, `echo-message`, `extended-join`,
+    `message-tags`, `multi-prefix`, `sasl`, `server-time`, `setname`, `userhost-in-names`
+- not available: voice, image uploads, direct messages (they're end-to-end encrypted and only
+  kept until delivered, so a nickname's chat history is always empty)
 
 ## Screen sharing
 

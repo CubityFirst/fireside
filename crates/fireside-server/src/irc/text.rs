@@ -233,6 +233,12 @@ pub fn split(text: &str, max: usize) -> Vec<&str> {
 
 /// Unix seconds as an IRCv3 `server-time` timestamp (`2026-12-20T16:48:16.000Z`).
 pub fn server_time(secs: i64) -> String {
+    server_time_ms(secs.saturating_mul(1000))
+}
+
+/// Unix milliseconds as an IRCv3 `server-time` timestamp.
+pub fn server_time_ms(ms: i64) -> String {
+    let (secs, millis) = (ms.div_euclid(1000), ms.rem_euclid(1000));
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Howard Hinnant's civil_from_days.
     let z = days + 719_468;
@@ -244,7 +250,35 @@ pub fn server_time(secs: i64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z", rem / 3600, rem % 3600 / 60, rem % 60)
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// Parses an IRCv3 timestamp (`YYYY-MM-DDThh:mm:ss[.sss]Z`) into Unix milliseconds.
+pub fn parse_server_time(s: &str) -> Option<i64> {
+    let s = s.strip_suffix('Z')?;
+    let (date, time) = s.split_once('T')?;
+    let mut date = date.splitn(3, '-').map(|p| p.parse::<i64>().ok().filter(|_| p.bytes().all(|b| b.is_ascii_digit())));
+    let (year, month, day) = (date.next()??, date.next()??, date.next()??);
+    let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+    let mut hms = hms.splitn(3, ':').map(|p| p.parse::<i64>().ok().filter(|_| p.bytes().all(|b| b.is_ascii_digit())));
+    let (hour, minute, second) = (hms.next()??, hms.next()??, hms.next()??);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    if frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Milliseconds: the first three digits of the fraction.
+    let millis = format!("{frac:0<3}")[..3].parse::<i64>().ok()?;
+    // Howard Hinnant's days_from_civil.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 86_400) + hour * 3600 + minute * 60 + second) * 1000 + millis)
 }
 
 #[cfg(test)]
@@ -306,5 +340,19 @@ mod tests {
         assert_eq!(server_time(0), "1970-01-01T00:00:00.000Z");
         assert_eq!(server_time(1_798_217_296), "2026-12-25T16:48:16.000Z");
         assert_eq!(server_time(951_782_400), "2000-02-29T00:00:00.000Z");
+    }
+
+    #[test]
+    fn millisecond_timestamps_round_trip() {
+        for ms in [0, 1, 999, 1_798_217_296_042, 951_782_399_999, 4_102_444_800_123] {
+            assert_eq!(parse_server_time(&server_time_ms(ms)), Some(ms), "{ms}");
+        }
+        assert_eq!(server_time_ms(1_798_217_296_042), "2026-12-25T16:48:16.042Z");
+        assert_eq!(parse_server_time("2026-12-25T16:48:16Z"), Some(1_798_217_296_000));
+        assert_eq!(parse_server_time("2026-12-25T16:48:16.5Z"), Some(1_798_217_296_500));
+        assert_eq!(parse_server_time("2026-12-25T16:48:16.123456Z"), Some(1_798_217_296_123));
+        for bad in ["", "*", "2026-12-25", "2026-12-25T16:48:16", "2026-13-25T16:48:16Z", "2026-12-25T16:48:1xZ"] {
+            assert_eq!(parse_server_time(bad), None, "{bad}");
+        }
     }
 }

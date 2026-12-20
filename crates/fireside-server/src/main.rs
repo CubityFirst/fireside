@@ -89,6 +89,8 @@ pub struct Ctx {
     /// Last-post times and flood buckets for text messages, in memory.
     pub slow_mode: slow_mode::SlowMode,
     pub video: video::Video,
+    /// IRC connections, so one can reach the others of its identity.
+    pub irc: irc::Peers,
 }
 
 impl Ctx {
@@ -172,6 +174,7 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
         hub: Hub::default(),
         slow_mode,
         video: Default::default(),
+        irc: Default::default(),
     });
     irc::start(&ctx, &data).await?;
     tokio::spawn(dm::purge_loop(ctx.clone()));

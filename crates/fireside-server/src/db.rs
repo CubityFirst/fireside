@@ -67,6 +67,11 @@ pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// Unix time in milliseconds.
+pub fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
 impl Db {
     pub async fn open(path: &Path) -> anyhow::Result<Self> {
         let options = SqliteConnectOptions::new()
@@ -500,18 +505,22 @@ impl Db {
         nickname: &str,
         body: &str,
     ) -> anyhow::Result<TextMessage> {
-        let sent_at = now();
-        let id = sqlx::query(
-            "INSERT INTO messages (channel_id, author_uid, author_nickname, body, sent_at) VALUES (?, ?, ?, ?, ?)",
+        // `sent_ms` is unique and increasing per channel (see migration 0008); `sent_at` is its
+        // second.
+        let (id, sent_at): (i64, i64) = sqlx::query_as(
+            "INSERT INTO messages (channel_id, author_uid, author_nickname, body, sent_at, sent_ms)
+             SELECT ?1, ?2, ?3, ?4, t / 1000, t FROM (
+                 SELECT MAX(?5, COALESCE((SELECT MAX(sent_ms) FROM messages WHERE channel_id = ?1), 0) + 1) AS t
+             )
+             RETURNING id, sent_at",
         )
         .bind(channel)
         .bind(uid)
         .bind(nickname)
         .bind(body)
-        .bind(sent_at)
-        .execute(&self.pool)
-        .await?
-        .last_insert_rowid();
+        .bind(now_ms())
+        .fetch_one(&self.pool)
+        .await?;
         Ok(TextMessage {
             id,
             channel,
@@ -675,6 +684,41 @@ mod tests {
         db.insert_message(general, "bob", "bob", "hey").await.unwrap();
         assert_eq!(db.last_message_at(general, "alice").await.unwrap(), Some(sent.sent_at));
         assert_eq!(db.last_message_at(general + 1, "alice").await.unwrap(), None);
+    }
+
+    /// Messages stored before migration 0008 get millisecond times that keep their order, even
+    /// several in one second.
+    #[tokio::test]
+    async fn older_messages_get_ordered_millisecond_times() {
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).unwrap();
+        let guard = TempDb(std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw))));
+        let options = SqliteConnectOptions::new().filename(&guard.0).create_if_missing(true);
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+        let mut before = sqlx::migrate!("./migrations");
+        before.migrations = before.migrations.iter().filter(|m| m.version < 8).cloned().collect::<Vec<_>>().into();
+        before.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO channels (id, name, kind) VALUES (1, 'a', 'text'), (2, 'b', 'text')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (channel, sent_at) in [(1, 100), (1, 100), (2, 100), (1, 100), (1, 101)] {
+            sqlx::query("INSERT INTO messages (channel_id, author_uid, author_nickname, body, sent_at) VALUES (?, 'x', 'x', '', ?)")
+                .bind(channel)
+                .bind(sent_at)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        pool.close().await;
+
+        let db = Db::open(&guard.0).await.unwrap();
+        let rows: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT channel_id, sent_ms FROM messages ORDER BY id").fetch_all(&db.pool).await.unwrap();
+        assert_eq!(rows, [(1, 100_000), (1, 100_001), (2, 100_000), (1, 100_002), (1, 101_000)]);
+        // New messages come after, whatever the clock says.
+        let next = db.insert_message(1, "x", "x", "").await.unwrap();
+        assert!(next.sent_at >= 101);
     }
 
     #[tokio::test]
