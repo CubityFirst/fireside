@@ -432,6 +432,11 @@ impl Client {
                     self.error("no such category");
                 }
             }
+            AdminAction::DisconnectVoice { session } => match ctx.hub.update(session, |u| u.voice_channel = None) {
+                Some(info) => ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None),
+                None if ctx.hub.user(session).is_none() => self.error("that user has left"),
+                None => {} // Already out of voice.
+            },
         }
         Ok(())
     }

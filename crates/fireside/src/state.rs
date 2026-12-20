@@ -1155,7 +1155,11 @@ impl State {
             menu = menu
                 .separator()
                 .item(PopupItem::new("server-mute", "Server mute").checked(user.voice.server_mute))
-                .item(PopupItem::new("server-deaf", "Server deafen").checked(user.voice.server_deaf))
+                .item(PopupItem::new("server-deaf", "Server deafen").checked(user.voice.server_deaf));
+            if user.voice_channel.is_some() {
+                menu = menu.item(PopupItem::new("disconnect-voice", "Disconnect from voice"));
+            }
+            menu = menu
                 .separator()
                 .item(PopupItem::new("kick", format!("Kick {}", user.nickname)).destructive(true))
                 .item(PopupItem::new("ban", format!("Ban {}", user.nickname)).destructive(true));
@@ -1181,6 +1185,7 @@ impl State {
                     server_mute: voice.server_mute,
                     server_deaf: !voice.server_deaf,
                 }),
+                "disconnect-voice" => s.admin(AdminAction::DisconnectVoice { session }),
                 "kick" => s.admin(AdminAction::Kick { session, reason: String::new() }),
                 "ban" => s.admin(AdminAction::Ban { session, reason: String::new() }),
                 "copy-uid" => tx.copy(uid.clone()),
