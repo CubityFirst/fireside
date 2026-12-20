@@ -239,6 +239,44 @@ max_fps = 60
 max_bitrate_kbps = 8000
 ```
 
+### Browsers (optional)
+
+A server can also accept browsers. It's off by default. The site is plain HTTP, meant to sit
+behind an HTTPS proxy such as a [Cloudflare tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/):
+
+```toml
+public_address = "voice.example.com"   # reaches UDP 7710 directly
+
+[web]
+enabled = true
+domain = "chat.example.com"            # where the proxy serves the site
+http_bind = "127.0.0.1:7780"           # point the proxy here
+```
+
+```sh
+cloudflared tunnel route dns <tunnel> chat.example.com
+# and in the tunnel's ingress rules:
+#   - hostname: chat.example.com
+#     service: http://127.0.0.1:7780
+```
+
+- **Site:** serves the browser client from `site_dir`. Without one it shows a status page with
+  the server's name, MOTD, who's online and the invite link. `/api/info` returns the same as
+  JSON, plus how browsers connect: the WebTransport URL, the domain they sign in for and the
+  certificate hashes.
+- **WebTransport:** a tunnel can't carry it, so browsers connect straight to
+  `https://<public_address>:7710/fireside` over HTTP/3 on the **same UDP port** as the app (set
+  `webtransport_address` to use another host). The server tells them apart by ALPN; the app
+  still gets the pinned certificate, so invite links don't change.
+- **Certificates:** browsers check WebTransport's certificate against the hashes in `/api/info`
+  (`serverCertificateHashes`), which they fetched over the proxy's HTTPS. No certificate
+  authority or extra port is needed. Browsers only accept such certificates for 14 days, so the
+  server makes a new one every 6 days; `/api/info` lists the next one too.
+- **Auth:** browsers can't read TLS keying material, so they ask for a nonce first and sign it,
+  bound to `domain` (see `fireside_proto::web_auth_material`). Identities and security levels
+  work the same way.
+- Browsers can't share or watch screens yet.
+
 ## Running the client
 
 ```sh
@@ -365,7 +403,8 @@ notarised yet, so the first launch needs right-click → Open.
 - [x] Roles and permissions, `@mentions` of people, roles, `@everyone` and `@here`
 - [ ] Per-channel permission overrides
 - [ ] Identity export/import screen
-- [ ] WebTransport so a browser build of the client can connect
+- [x] Server side of browser support: WebTransport, a site to put behind a tunnel
+- [ ] Browser build of the client (Rune on wasm32) and browser voice
 - [ ] Post-quantum TLS key exchange (switch rustls from ring to aws-lc-rs)
 - [x] End-to-end encrypted direct messages
 - [ ] Forward secrecy for direct messages (a ratchet)

@@ -15,9 +15,11 @@ mod dm;
 mod gifs;
 mod hub;
 mod irc;
+mod link;
 mod slow_mode;
 mod tls;
 mod video;
+mod web;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -173,7 +175,14 @@ async fn main() -> anyhow::Result<()> {
 
 async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> anyhow::Result<()> {
     let tls = tls::load_or_create(&data)?;
-    let endpoint = quinn::Endpoint::server(tls::quic_server_config(&tls)?, config.bind)
+    let web = match config.web.enabled {
+        true if config.web.domain.trim().is_empty() => {
+            anyhow::bail!("[web] is enabled but has no domain: set it to the site's host name, e.g. chat.example.com")
+        }
+        true => Some(web::certs::WebCerts::start(&config.webtransport_host())?),
+        false => None,
+    };
+    let endpoint = quinn::Endpoint::server(tls::quic_server_config(&tls, web.as_ref())?, config.bind)
         .with_context(|| format!("binding {}", config.bind))?;
 
     let invite = format!("fireside://{}?fp={}", config.invite_address(), tls.fingerprint);
@@ -204,6 +213,9 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
     });
     irc::start(&ctx, &data).await?;
     tokio::spawn(dm::purge_loop(ctx.clone()));
+    if let Some(web) = &web {
+        web::site::spawn(web, ctx.clone(), &data, invite.clone())?;
+    }
     loop {
         tokio::select! {
             incoming = endpoint.accept() => {

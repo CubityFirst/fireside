@@ -43,6 +43,8 @@ pub struct Config {
     /// Most undelivered direct messages one person can have waiting for one recipient, so a
     /// single sender can't fill someone's whole inbox.
     pub dm_max_per_sender: u32,
+    /// The browser side: a site with the web client, and WebTransport on `bind`'s port.
+    pub web: WebConfig,
 }
 
 /// `[irc]` in `config.toml`: lets ordinary IRC clients read and write the text channels.
@@ -84,6 +86,58 @@ impl Default for IrcConfig {
     }
 }
 
+/// `[web]` in config.toml. Off by default.
+///
+/// The site is plain HTTP, meant to sit behind an HTTPS proxy such as a Cloudflare tunnel.
+/// Browsers then connect straight to the server's UDP port over WebTransport, which no such proxy
+/// carries, and check its certificate against the hashes the site publishes.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
+pub struct WebConfig {
+    /// Serve the site and accept browsers over WebTransport. Needs `domain`.
+    pub enabled: bool,
+    /// The site's public host name, e.g. `chat.example.com`: where the proxy serves it. Browsers
+    /// sign in for this name.
+    pub domain: String,
+    /// TCP address for the plain-HTTP site. Point the proxy here. Keep it on loopback unless the
+    /// proxy runs on another machine.
+    pub http_bind: SocketAddr,
+    /// `host` or `host:port` where browsers reach this server's UDP port directly, not through
+    /// the proxy. Defaults to `public_address`; the port defaults to `bind`'s.
+    pub webtransport_address: String,
+    /// Folder holding a build of the browser client. Without one, the site shows the server's
+    /// status and invite link.
+    pub site_dir: Option<PathBuf>,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            domain: String::new(),
+            http_bind: SocketAddr::from(([127, 0, 0, 1], 7780)),
+            webtransport_address: String::new(),
+            site_dir: None,
+        }
+    }
+}
+
+/// `host`, `host:port`, `[v6]`, `[v6]:port` or a bare IPv6 address, as host and port.
+fn split_host_port(address: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = address.strip_prefix('[') {
+        let (host, after) = rest.split_once(']').unwrap_or((rest, ""));
+        return (host, after.strip_prefix(':').and_then(|p| p.parse().ok()));
+    }
+    match address.rsplit_once(':') {
+        // A bare IPv6 address has more than one colon and no port.
+        Some((host, port)) if !host.contains(':') => match port.parse() {
+            Ok(port) => (host, Some(port)),
+            Err(_) => (address, None),
+        },
+        _ => (address, None),
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -102,6 +156,7 @@ impl Default for Config {
             dm_retention_days: 30,
             dm_max_queued: 500,
             dm_max_per_sender: 100,
+            web: WebConfig::default(),
         }
     }
 }
@@ -153,17 +208,27 @@ impl Config {
     /// The host part of `public_address`, if one is set.
     pub fn public_host(&self) -> Option<String> {
         let address = self.public_address.trim();
-        if address.is_empty() {
-            return None;
-        }
-        if let Some(rest) = address.strip_prefix('[') {
-            return rest.split(']').next().map(str::to_owned);
-        }
-        match address.rsplit_once(':') {
-            // A bare IPv6 address has more than one colon and no port.
-            Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => Some(host.to_owned()),
-            _ => Some(address.to_owned()),
-        }
+        (!address.is_empty()).then(|| split_host_port(address).0.to_owned())
+    }
+
+    /// Where browsers open their WebTransport session (see [`WebConfig::webtransport_address`]).
+    pub fn webtransport_url(&self) -> String {
+        let address = [&self.web.webtransport_address, &self.public_address]
+            .into_iter()
+            .map(|a| a.trim())
+            .find(|a| !a.is_empty())
+            .unwrap_or("localhost");
+        let (host, port) = split_host_port(address);
+        let host = if host.contains(':') { format!("[{host}]") } else { host.to_owned() };
+        let port = port.unwrap_or(self.bind.port());
+        format!("https://{host}:{port}{}", fireside_proto::WEBTRANSPORT_PATH)
+    }
+
+    /// The host browsers connect to for WebTransport, which goes in its certificate.
+    pub fn webtransport_host(&self) -> String {
+        let url = self.webtransport_url();
+        let authority = url.trim_start_matches("https://").split('/').next().unwrap_or_default();
+        split_host_port(authority).0.to_owned()
     }
 
     pub fn invite_address(&self) -> String {
@@ -172,5 +237,33 @@ impl Config {
         } else {
             self.public_address.trim().to_owned()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_hosts_and_ports() {
+        assert_eq!(split_host_port("chat.example.com"), ("chat.example.com", None));
+        assert_eq!(split_host_port("chat.example.com:7710"), ("chat.example.com", Some(7710)));
+        assert_eq!(split_host_port("[::1]:7710"), ("::1", Some(7710)));
+        assert_eq!(split_host_port("[::1]"), ("::1", None));
+        assert_eq!(split_host_port("2001:db8::1"), ("2001:db8::1", None));
+    }
+
+    #[test]
+    fn webtransport_url_falls_back_to_the_public_address_and_bind_port() {
+        let mut config = Config { bind: SocketAddr::from(([0, 0, 0, 0], 7710)), ..Default::default() };
+        assert_eq!(config.webtransport_url(), "https://localhost:7710/fireside");
+        config.public_address = "voice.example.com".into();
+        assert_eq!(config.webtransport_url(), "https://voice.example.com:7710/fireside");
+        assert_eq!(config.webtransport_host(), "voice.example.com");
+        config.web.webtransport_address = "2001:db8::1".into();
+        assert_eq!(config.webtransport_url(), "https://[2001:db8::1]:7710/fireside");
+        assert_eq!(config.webtransport_host(), "2001:db8::1");
+        config.web.webtransport_address = "203.0.113.7:9000".into();
+        assert_eq!(config.webtransport_url(), "https://203.0.113.7:9000/fireside");
     }
 }

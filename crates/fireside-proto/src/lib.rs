@@ -12,6 +12,15 @@
 //! The handshake is one round trip: the client's [`ClientMsg::Hello`] carries a signature over
 //! TLS exported keying material (label [`AUTH_EXPORTER_LABEL`]), and the server answers with
 //! [`ServerMsg::Welcome`] or [`ServerMsg::Rejected`].
+//!
+//! ## Browsers (WebTransport)
+//!
+//! Browsers can't open raw QUIC connections, so a server with its web side turned on also
+//! accepts WebTransport over HTTP/3 on the same UDP port (ALPN `h3`, path [`WEBTRANSPORT_PATH`]).
+//! Frames and voice datagrams are the same. Browsers can't read TLS keying material, so the
+//! handshake gains a round trip: the client sends [`ClientMsg::Challenge`] first, the server
+//! answers [`ServerMsg::Challenge`] with a random nonce, and the `Hello` signature covers
+//! [`web_auth_material`] instead of the exporter output.
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -41,6 +50,10 @@ pub const AUTH_EXPORTER_LEN: usize = 32;
 /// TLS server name clients send. Certificates are pinned by fingerprint, not by name, so this is
 /// a constant rather than the host name.
 pub const TLS_SERVER_NAME: &str = "fireside";
+/// ALPN for HTTP/3, which carries WebTransport sessions from browsers.
+pub const H3_ALPN: &[u8] = b"h3";
+/// URL path of the WebTransport endpoint: `https://<host>:<port>/fireside`.
+pub const WEBTRANSPORT_PATH: &str = "/fireside";
 /// Largest control frame either side accepts.
 pub const MAX_FRAME: usize = 1 << 20;
 /// Longest text message body, in bytes.
@@ -493,6 +506,9 @@ pub enum ClientMsg {
         channel: ChannelId,
         message: MessageId,
     },
+    /// WebTransport only: the first message, asking for the nonce that `Hello` signs. See
+    /// [`web_auth_material`].
+    Challenge,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -827,6 +843,26 @@ pub enum ServerMsg {
         channel: ChannelId,
         message: MessageId,
     },
+    /// Answer to [`ClientMsg::Challenge`].
+    Challenge {
+        nonce: [u8; 32],
+    },
+}
+
+/// What a browser's `Hello` signs instead of TLS keying material: the server's nonce, bound to
+/// the server's site domain (the `domain` in its `/api/info`), where the browser client came from.
+///
+/// The domain stops a malicious server relaying its visitors' signatures to another server. The
+/// victim signs the malicious server's domain, so the real server, which checks against its
+/// own domain, rejects the relayed signature.
+pub fn web_auth_material(nonce: &[u8; 32], domain: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"fireside-web-auth\0");
+    hash.update(domain.trim_end_matches('.').to_ascii_lowercase().as_bytes());
+    hash.update([0]);
+    hash.update(nonce);
+    hash.finalize().into()
 }
 
 #[derive(Debug, thiserror::Error)]

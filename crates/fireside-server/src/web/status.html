@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{name} · Fireside</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+    background: oklch(0.145 0 0); color: oklch(0.96 0 0);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }}
+  main {{ width: 100%; max-width: 440px; background: oklch(0.205 0 0); border-radius: 14px; padding: 28px; }}
+  .icon {{ width: 64px; height: 64px; border-radius: 16px; object-fit: cover; display: block; margin-bottom: 16px; }}
+  h1 {{ font-size: 22px; font-weight: 650; margin: 0 0 4px; overflow-wrap: anywhere; }}
+  .motd {{ color: oklch(0.74 0 0); margin: 0 0 16px; white-space: pre-wrap; overflow-wrap: anywhere; }}
+  .people {{ display: flex; align-items: center; gap: 8px; color: oklch(0.74 0 0); margin: 0 0 24px; }}
+  .people::before {{ content: ""; width: 8px; height: 8px; border-radius: 50%; background: oklch(0.76 0.16 150); }}
+  label {{ display: block; font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: oklch(0.56 0 0); margin-bottom: 6px; }}
+  .invite {{ display: flex; gap: 8px; }}
+  code {{
+    flex: 1; min-width: 0; padding: 9px 11px; border-radius: 8px; background: oklch(0.145 0 0);
+    font: 13px ui-monospace, "Cascadia Code", Menlo, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }}
+  button {{
+    border: 0; border-radius: 8px; padding: 0 14px; font: inherit; font-weight: 600; cursor: pointer;
+    background: oklch(0.70 0.15 45); color: oklch(0.14 0 0);
+  }}
+  button:hover {{ background: oklch(0.75 0.15 45); }}
+  p.hint {{ color: oklch(0.56 0 0); font-size: 13px; margin: 12px 0 0; }}
+  a {{ color: oklch(0.74 0.12 240); }}
+</style>
+</head>
+<body>
+<main>
+  {icon}
+  <h1>{name}</h1>
+  <p class="motd">{motd}</p>
+  <p class="people">{people}</p>
+  <label for="invite">Invite link</label>
+  <div class="invite">
+    <code id="invite">{invite}</code>
+    <button type="button" id="copy">Copy</button>
+  </div>
+  <p class="hint">Paste it into the <a href="https://github.com/CubityFirst/fireside/releases">Fireside app</a> with <b>+</b>.</p>
+</main>
+<script>
+  const copy = document.getElementById("copy");
+  copy.addEventListener("click", async () => {{
+    await navigator.clipboard.writeText(document.getElementById("invite").textContent);
+    copy.textContent = "Copied";
+    setTimeout(() => copy.textContent = "Copy", 1500);
+  }});
+</script>
+</body>
+</html>

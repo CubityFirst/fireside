@@ -342,8 +342,8 @@ impl Video {
 
     pub fn watch(&self, ctx: &Arc<crate::Ctx>, viewer: SessionId, sharer: SessionId) -> Result<(), ShareError> {
         let hub = &ctx.hub;
-        // IRC sessions have no QUIC connection to send video on.
-        let Some((_, Some(conn), _)) = hub.handle(viewer) else { return Ok(()) };
+        // IRC sessions and browsers have no QUIC connection to send video on.
+        let Some(conn) = hub.handle(viewer).and_then(|(_, link, _)| link?.native().cloned()) else { return Ok(()) };
         let added = {
             let mut state = self.state.lock().unwrap();
             // Read under the lock, so a voice change can't slip in between and miss this viewer.
