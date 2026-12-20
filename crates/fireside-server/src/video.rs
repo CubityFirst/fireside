@@ -1,0 +1,655 @@
+//! Screen share relay. The server never decodes video: it reads each frame stream from a sharer
+//! and forwards it to everyone in the sharer's voice channel who chose to watch.
+//!
+//! - **Who gets frames:** [`Registry`] holds the rules. Only someone in a voice channel can share,
+//!   only people in that same channel can watch, and moving or leaving ends the share or the
+//!   watching.
+//! - **Bounded queues:** each viewer has a forwarder with a tiny queue. If a viewer falls behind
+//!   (its queue is full, or its oldest unacknowledged frame is too old), the forwarder drops frames
+//!   and skips ahead to the next keyframe, asking the sharer for one. Stale streams are reset so
+//!   QUIC stops retransmitting them.
+//! - **Limits:** requests are clamped to [`VideoLimits`] from `config.toml`, and a token bucket
+//!   per share drops frames from a sharer that goes well over the bitrate or frame rate cap.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use fireside_proto::video::{self, Frame, ScreenShare, ShareRequest, VideoLimits};
+use fireside_proto::{ChannelId, ServerMsg, SessionId};
+use tokio::sync::{Semaphore, mpsc};
+
+use crate::hub::Hub;
+
+/// Frames waiting for one viewer's forwarder. Anything more means it's behind.
+const VIEWER_QUEUE: usize = 4;
+/// A viewer whose oldest unacknowledged frame is older than this (or 3 RTTs, if longer) is
+/// behind: skip to the next keyframe.
+const MAX_BACKLOG: Duration = Duration::from_millis(400);
+/// A frame stream still unacknowledged after this is abandoned (reset), so QUIC stops
+/// retransmitting stale video.
+const STALE_AFTER: Duration = Duration::from_millis(1500);
+/// Longest a sharer may take to deliver one frame stream.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// Frame streams read at once per sharer. Bounds memory to this many frames per connection.
+const CONCURRENT_UPLOADS: usize = 6;
+/// Keyframe requests passed on to a sharer at most this often.
+const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(300);
+/// Headroom over the bitrate and frame rate caps before frames are dropped, as encoders
+/// overshoot briefly (keyframes especially).
+const BUDGET_SLACK: f64 = 1.25;
+/// Seconds of burst the bitrate bucket holds.
+const BUDGET_BURST_SECS: f64 = 2.0;
+
+/// Screen share limits in `config.toml`.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(default)]
+pub struct ScreenShareConfig {
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_fps: u32,
+    /// Per sharer, in kilobits per second.
+    pub max_bitrate_kbps: u32,
+}
+
+impl Default for ScreenShareConfig {
+    fn default() -> Self {
+        Self { max_width: 1920, max_height: 1080, max_fps: 60, max_bitrate_kbps: 8_000 }
+    }
+}
+
+impl ScreenShareConfig {
+    pub fn limits(&self) -> VideoLimits {
+        VideoLimits {
+            max_width: self.max_width.clamp(video::MIN_DIMENSION, 3840),
+            max_height: self.max_height.clamp(video::MIN_DIMENSION, 2160),
+            max_fps: self.max_fps.clamp(1, 120),
+            max_bitrate: self.max_bitrate_kbps.clamp(100, 1_000_000) * 1000,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rules
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ShareError {
+    #[error("join a voice channel to share your screen")]
+    NotInVoice,
+    #[error("that person isn't sharing their screen")]
+    NotSharing,
+    #[error("you can only watch screen shares in your own voice channel")]
+    OtherChannel,
+    #[error("you can't watch your own screen share")]
+    OwnShare,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShareState {
+    channel: ChannelId,
+    request: ShareRequest,
+    viewers: BTreeSet<SessionId>,
+}
+
+/// Who's sharing and who's watching. Pure bookkeeping, no I/O.
+#[derive(Debug, Default)]
+pub struct Registry {
+    shares: BTreeMap<SessionId, ShareState>,
+}
+
+/// What a move or a disconnect changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Moved {
+    /// The session's own share ended.
+    pub stopped_share: bool,
+    /// Shares the session stopped watching.
+    pub unwatched: Vec<SessionId>,
+}
+
+impl Moved {
+    pub fn changed(&self) -> bool {
+        self.stopped_share || !self.unwatched.is_empty()
+    }
+}
+
+impl Registry {
+    /// Starts a share, or updates the size and frame rate of one already running (keeping its
+    /// viewers). Returns the request clamped to `limits`.
+    pub fn start(
+        &mut self,
+        sharer: SessionId,
+        channel: Option<ChannelId>,
+        request: ShareRequest,
+        limits: &VideoLimits,
+    ) -> Result<ShareRequest, ShareError> {
+        let channel = channel.ok_or(ShareError::NotInVoice)?;
+        let request = limits.clamp(request);
+        match self.shares.get_mut(&sharer) {
+            Some(share) if share.channel == channel => share.request = request,
+            _ => {
+                self.shares.insert(sharer, ShareState { channel, request, viewers: BTreeSet::new() });
+            }
+        }
+        Ok(request)
+    }
+
+    /// Ends a share. Returns its viewers, or `None` if there was no share.
+    pub fn stop(&mut self, sharer: SessionId) -> Option<BTreeSet<SessionId>> {
+        self.shares.remove(&sharer).map(|s| s.viewers)
+    }
+
+    /// Adds a viewer. `Ok(false)` if they were already watching.
+    pub fn watch(
+        &mut self,
+        viewer: SessionId,
+        viewer_channel: Option<ChannelId>,
+        sharer: SessionId,
+    ) -> Result<bool, ShareError> {
+        if viewer == sharer {
+            return Err(ShareError::OwnShare);
+        }
+        let share = self.shares.get_mut(&sharer).ok_or(ShareError::NotSharing)?;
+        if viewer_channel != Some(share.channel) {
+            return Err(ShareError::OtherChannel);
+        }
+        Ok(share.viewers.insert(viewer))
+    }
+
+    pub fn unwatch(&mut self, viewer: SessionId, sharer: SessionId) -> bool {
+        self.shares.get_mut(&sharer).is_some_and(|s| s.viewers.remove(&viewer))
+    }
+
+    /// A session's voice channel is now `channel`. Its share ends if it left the share's channel,
+    /// and it stops watching shares in other channels.
+    pub fn moved(&mut self, session: SessionId, channel: Option<ChannelId>) -> Moved {
+        let stopped_share = match self.shares.get(&session) {
+            Some(share) if Some(share.channel) != channel => self.shares.remove(&session).is_some(),
+            _ => false,
+        };
+        let mut unwatched = Vec::new();
+        for (&sharer, share) in self.shares.iter_mut() {
+            if Some(share.channel) != channel && share.viewers.remove(&session) {
+                unwatched.push(sharer);
+            }
+        }
+        Moved { stopped_share, unwatched }
+    }
+
+    /// A session disconnected. (The live path calls `moved(session, None)` via `Video::moved`.)
+    #[cfg(test)]
+    pub fn left(&mut self, session: SessionId) -> Moved {
+        self.moved(session, None)
+    }
+
+    pub fn request(&self, sharer: SessionId) -> Option<ShareRequest> {
+        self.shares.get(&sharer).map(|s| s.request)
+    }
+
+    /// Who should receive `sharer`'s frames. (The relay keeps its own per-viewer links.)
+    #[cfg(test)]
+    pub fn viewers(&self, sharer: SessionId) -> impl Iterator<Item = SessionId> + '_ {
+        self.shares.get(&sharer).into_iter().flat_map(|s| s.viewers.iter().copied())
+    }
+
+    pub fn is_watching(&self, viewer: SessionId, sharer: SessionId) -> bool {
+        self.shares.get(&sharer).is_some_and(|s| s.viewers.contains(&viewer))
+    }
+
+    pub fn list(&self) -> Vec<ScreenShare> {
+        self.shares
+            .iter()
+            .map(|(&session, s)| ScreenShare {
+                session,
+                channel: s.channel,
+                source: s.request.source,
+                width: s.request.width,
+                height: s.request.height,
+                fps: s.request.fps,
+                viewers: s.viewers.iter().copied().collect(),
+            })
+            .collect()
+    }
+}
+
+/// Token buckets for one share's bytes and frames. Generous enough for a well-behaved encoder;
+/// only a sharer ignoring the limits loses frames.
+#[derive(Debug, Clone)]
+pub struct Budget {
+    bytes: f64,
+    frames: f64,
+    byte_rate: f64,
+    frame_rate: f64,
+    last: Instant,
+}
+
+impl Budget {
+    pub fn new(limits: &VideoLimits, fps: u32, now: Instant) -> Self {
+        let byte_rate = limits.max_bitrate as f64 / 8.0 * BUDGET_SLACK;
+        let frame_rate = fps.min(limits.max_fps).max(1) as f64 * BUDGET_SLACK;
+        // Start full, so the first keyframe always fits.
+        Self { bytes: byte_rate * BUDGET_BURST_SECS, frames: frame_rate, byte_rate, frame_rate, last: now }
+    }
+
+    /// Takes one frame of `len` bytes if the budget allows it.
+    pub fn take(&mut self, len: usize, now: Instant) -> bool {
+        let secs = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.bytes = (self.bytes + secs * self.byte_rate).min(self.byte_rate * BUDGET_BURST_SECS);
+        self.frames = (self.frames + secs * self.frame_rate).min(self.frame_rate);
+        if self.frames < 1.0 || self.bytes < len as f64 {
+            return false;
+        }
+        self.frames -= 1.0;
+        self.bytes -= len as f64;
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Relay
+
+/// A frame ready to forward: the relayed stream prefix and the payload.
+struct RelayFrame {
+    prefix: Bytes,
+    payload: Bytes,
+    keyframe: bool,
+}
+
+/// One viewer's forwarder for one share.
+struct Link {
+    tx: mpsc::Sender<Arc<RelayFrame>>,
+    /// Set when this viewer missed a frame: forward nothing until the next keyframe.
+    need_key: Arc<AtomicBool>,
+}
+
+struct Live {
+    budget: Budget,
+    links: HashMap<SessionId, Link>,
+    last_key_request: Option<Instant>,
+}
+
+#[derive(Default)]
+struct State {
+    registry: Registry,
+    live: HashMap<SessionId, Live>,
+}
+
+/// Shared by every connection.
+#[derive(Default)]
+pub struct Video {
+    state: Mutex<State>,
+}
+
+impl Video {
+    /// Starts or updates `sharer`'s share and announces it.
+    pub fn start(
+        &self,
+        hub: &Hub,
+        sharer: SessionId,
+        request: ShareRequest,
+        limits: VideoLimits,
+    ) -> Result<(), ShareError> {
+        let channel = hub.user(sharer).and_then(|u| u.voice_channel);
+        let accepted = {
+            let mut state = self.state.lock().unwrap();
+            let accepted = state.registry.start(sharer, channel, request, &limits)?;
+            let now = Instant::now();
+            let live = state.live.entry(sharer).or_insert_with(|| Live {
+                budget: Budget::new(&limits, accepted.fps, now),
+                links: HashMap::new(),
+                last_key_request: None,
+            });
+            live.budget = Budget::new(&limits, accepted.fps, now);
+            // A restarted encoder begins with a keyframe; until then nobody can decode.
+            for link in live.links.values() {
+                link.need_key.store(true, Ordering::Relaxed);
+            }
+            accepted
+        };
+        if let Some((tx, _, _)) = hub.handle(sharer) {
+            let _ = tx.send(ServerMsg::ScreenShareAccepted { request: accepted, limits });
+        }
+        self.announce(hub);
+        Ok(())
+    }
+
+    /// Ends `sharer`'s share, telling them `why` if the server ended it.
+    pub fn stop(&self, hub: &Hub, sharer: SessionId, why: Option<&str>) {
+        let stopped = {
+            let mut state = self.state.lock().unwrap();
+            state.live.remove(&sharer);
+            state.registry.stop(sharer).is_some()
+        };
+        if stopped {
+            if let (Some(reason), Some((tx, _, _))) = (why, hub.handle(sharer)) {
+                let _ = tx.send(ServerMsg::ScreenShareStopped { reason: reason.to_owned() });
+            }
+            self.announce(hub);
+        }
+    }
+
+    pub fn watch(&self, ctx: &Arc<crate::Ctx>, viewer: SessionId, sharer: SessionId) -> Result<(), ShareError> {
+        let hub = &ctx.hub;
+        let channel = hub.user(viewer).and_then(|u| u.voice_channel);
+        // IRC sessions have no QUIC connection to send video on.
+        let Some((_, Some(conn), _)) = hub.handle(viewer) else { return Ok(()) };
+        let added = {
+            let mut state = self.state.lock().unwrap();
+            let added = state.registry.watch(viewer, channel, sharer)?;
+            if added {
+                let (tx, rx) = mpsc::channel(VIEWER_QUEUE);
+                let need_key = Arc::new(AtomicBool::new(true));
+                let link = Link { tx, need_key: need_key.clone() };
+                if let Some(live) = state.live.get_mut(&sharer) {
+                    live.links.insert(viewer, link);
+                }
+                let ctx = ctx.clone();
+                tokio::spawn(forward(conn, rx, need_key, move || ctx.video.want_keyframe(&ctx.hub, sharer)));
+            }
+            added
+        };
+        if added {
+            self.want_keyframe(hub, sharer);
+            self.announce(hub);
+        }
+        Ok(())
+    }
+
+    pub fn unwatch(&self, hub: &Hub, viewer: SessionId, sharer: SessionId) {
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(live) = state.live.get_mut(&sharer) {
+                live.links.remove(&viewer);
+            }
+            state.registry.unwatch(viewer, sharer)
+        };
+        if removed {
+            self.announce(hub);
+        }
+    }
+
+    /// `session`'s voice channel changed (or it disconnected, with `None`).
+    pub fn moved(&self, hub: &Hub, session: SessionId, channel: Option<ChannelId>) {
+        let moved = {
+            let mut state = self.state.lock().unwrap();
+            let moved = state.registry.moved(session, channel);
+            if moved.stopped_share {
+                state.live.remove(&session);
+            }
+            for sharer in &moved.unwatched {
+                if let Some(live) = state.live.get_mut(sharer) {
+                    live.links.remove(&session);
+                }
+            }
+            moved
+        };
+        if moved.stopped_share
+            && channel.is_some()
+            && let Some((tx, _, _)) = hub.handle(session)
+        {
+            let _ = tx.send(ServerMsg::ScreenShareStopped { reason: "you left the voice channel".into() });
+        }
+        if moved.changed() {
+            self.announce(hub);
+        }
+    }
+
+    /// A viewer asked for a keyframe.
+    pub fn viewer_wants_keyframe(&self, hub: &Hub, viewer: SessionId, sharer: SessionId) {
+        let watching = self.state.lock().unwrap().registry.is_watching(viewer, sharer);
+        if watching {
+            self.want_keyframe(hub, sharer);
+        }
+    }
+
+    /// Passes a keyframe request on to `sharer`, at most every [`KEYFRAME_REQUEST_INTERVAL`].
+    fn want_keyframe(&self, hub: &Hub, sharer: SessionId) {
+        let send = {
+            let mut state = self.state.lock().unwrap();
+            let Some(live) = state.live.get_mut(&sharer) else { return };
+            let now = Instant::now();
+            let due = live.last_key_request.is_none_or(|t| now.duration_since(t) >= KEYFRAME_REQUEST_INTERVAL);
+            if due {
+                live.last_key_request = Some(now);
+            }
+            due
+        };
+        if send && let Some((tx, _, _)) = hub.handle(sharer) {
+            let _ = tx.send(ServerMsg::KeyframeRequested);
+        }
+    }
+
+    pub fn is_sharing(&self, sharer: SessionId) -> bool {
+        self.state.lock().unwrap().live.contains_key(&sharer)
+    }
+
+    /// Sends the share list to everyone.
+    pub fn announce(&self, hub: &Hub) {
+        hub.broadcast(&ServerMsg::ScreenShares(self.list()), None);
+    }
+
+    pub fn list(&self) -> Vec<ScreenShare> {
+        self.state.lock().unwrap().registry.list()
+    }
+
+    /// Forwards one frame from `sharer` to its viewers.
+    fn relay(&self, hub: &Hub, sharer: SessionId, frame: Frame, limits: &VideoLimits) {
+        let mut want_key = false;
+        {
+            let mut state = self.state.lock().unwrap();
+            let State { registry, live } = &mut *state;
+            let (Some(request), Some(live)) = (registry.request(sharer), live.get_mut(&sharer)) else { return };
+            let (w, h) = (u32::from(frame.header.width), u32::from(frame.header.height));
+            let fits = w <= limits.max_width.max(request.width) && h <= limits.max_height.max(request.height);
+            if !fits || !live.budget.take(frame.payload.len(), Instant::now()) {
+                // Everyone just lost a frame: they need a keyframe once the sharer is back
+                // within limits.
+                for link in live.links.values() {
+                    link.need_key.store(true, Ordering::Relaxed);
+                }
+                tracing::debug!(sharer, w, h, len = frame.payload.len(), "dropped a frame over the share limits");
+                return;
+            }
+            if live.links.is_empty() {
+                return;
+            }
+            let relayed = Arc::new(RelayFrame {
+                prefix: Bytes::copy_from_slice(&video::relayed_prefix(sharer, &frame.header)),
+                payload: Bytes::from(frame.payload),
+                keyframe: frame.header.keyframe,
+            });
+            for link in live.links.values() {
+                if link.tx.try_send(relayed.clone()).is_err() {
+                    // Its forwarder is behind: drop to the next keyframe.
+                    link.need_key.store(true, Ordering::Relaxed);
+                    want_key = true;
+                }
+            }
+        }
+        if want_key {
+            self.want_keyframe(hub, sharer);
+        }
+    }
+}
+
+/// Reads frame streams from one connection and relays them. Runs for the connection's life.
+pub async fn receive(conn: quinn::Connection, sharer: SessionId, ctx: Arc<crate::Ctx>) {
+    let uploads = Arc::new(Semaphore::new(CONCURRENT_UPLOADS));
+    while let Ok(mut recv) = conn.accept_uni().await {
+        let Ok(permit) = uploads.clone().acquire_owned().await else { break };
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let mut kind = [0u8; 1];
+            let ok = recv.read_exact(&mut kind).await.is_ok();
+            if !ok || kind[0] != video::STREAM_VIDEO_FRAME || !ctx.video.is_sharing(sharer) {
+                let _ = recv.stop(0u32.into());
+                return;
+            }
+            match tokio::time::timeout(UPLOAD_TIMEOUT, video::read_outgoing(&mut recv)).await {
+                Ok(Ok(frame)) => {
+                    let limits = ctx.config().screen_share.limits();
+                    ctx.video.relay(&ctx.hub, sharer, frame, &limits);
+                }
+                Ok(Err(e)) => tracing::debug!(sharer, "bad frame stream: {e}"),
+                Err(_) => {
+                    let _ = recv.stop(0u32.into());
+                }
+            }
+        });
+    }
+}
+
+/// Sends one share's frames to one viewer until the link is dropped.
+async fn forward(
+    conn: quinn::Connection,
+    mut rx: mpsc::Receiver<Arc<RelayFrame>>,
+    need_key: Arc<AtomicBool>,
+    want_keyframe: impl Fn() + Send + 'static,
+) {
+    // Send time of each frame not yet acknowledged, oldest first.
+    let mut in_flight: VecDeque<(Instant, Arc<AtomicBool>)> = VecDeque::new();
+    while let Some(frame) = rx.recv().await {
+        while in_flight.front().is_some_and(|(_, done)| done.load(Ordering::Relaxed)) {
+            in_flight.pop_front();
+        }
+        let backlog = MAX_BACKLOG.max(conn.rtt() * 3);
+        if in_flight.front().is_some_and(|(sent, _)| sent.elapsed() > backlog) {
+            need_key.store(true, Ordering::Relaxed);
+            want_keyframe();
+            continue;
+        }
+        if need_key.load(Ordering::Relaxed) {
+            if !frame.keyframe {
+                want_keyframe();
+                continue;
+            }
+            need_key.store(false, Ordering::Relaxed);
+        }
+        let Ok(mut send) = conn.open_uni().await else { break };
+        // Below the control stream, so chat and moderation never wait behind video.
+        let _ = send.set_priority(-1);
+        let written = async {
+            send.write_all(&frame.prefix).await?;
+            send.write_all(&frame.payload).await?;
+            send.finish()?;
+            anyhow::Ok(())
+        };
+        if tokio::time::timeout(STALE_AFTER, written).await.map_or(true, |r| r.is_err()) {
+            let _ = send.reset(0u32.into());
+            need_key.store(true, Ordering::Relaxed);
+            continue;
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        in_flight.push_back((Instant::now(), done.clone()));
+        tokio::spawn(async move {
+            if tokio::time::timeout(STALE_AFTER, send.stopped()).await.is_err() {
+                let _ = send.reset(0u32.into());
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fireside_proto::video::ShareSource;
+
+    use super::*;
+
+    const LIMITS: VideoLimits = VideoLimits { max_width: 1920, max_height: 1080, max_fps: 30, max_bitrate: 4_000_000 };
+
+    fn request(width: u32, height: u32, fps: u32) -> ShareRequest {
+        ShareRequest { source: ShareSource::Screen, width, height, fps }
+    }
+
+    #[test]
+    fn only_people_in_voice_can_share_and_requests_are_clamped() {
+        let mut r = Registry::default();
+        assert_eq!(r.start(1, None, request(1920, 1080, 30), &LIMITS), Err(ShareError::NotInVoice));
+        let accepted = r.start(1, Some(10), request(2560, 1440, 60), &LIMITS).unwrap();
+        assert_eq!(accepted, request(1920, 1080, 30));
+        assert_eq!(r.list().len(), 1);
+        assert_eq!(r.list()[0].channel, 10);
+    }
+
+    #[test]
+    fn viewers_must_be_in_the_same_channel() {
+        let mut r = Registry::default();
+        r.start(1, Some(10), request(1280, 720, 30), &LIMITS).unwrap();
+        assert_eq!(r.watch(2, Some(11), 1), Err(ShareError::OtherChannel));
+        assert_eq!(r.watch(2, None, 1), Err(ShareError::OtherChannel));
+        assert_eq!(r.watch(1, Some(10), 1), Err(ShareError::OwnShare));
+        assert_eq!(r.watch(3, Some(10), 9), Err(ShareError::NotSharing));
+        assert_eq!(r.watch(2, Some(10), 1), Ok(true));
+        assert_eq!(r.watch(2, Some(10), 1), Ok(false));
+        assert_eq!(r.viewers(1).collect::<Vec<_>>(), vec![2]);
+        // Nobody else gets frames: not the sharer, not people who didn't ask.
+        assert!(!r.is_watching(1, 1));
+        assert!(!r.is_watching(3, 1));
+        assert!(r.unwatch(2, 1));
+        assert_eq!(r.viewers(1).count(), 0);
+    }
+
+    #[test]
+    fn moving_away_ends_watching_and_sharing() {
+        let mut r = Registry::default();
+        r.start(1, Some(10), request(1280, 720, 30), &LIMITS).unwrap();
+        r.start(4, Some(20), request(1280, 720, 30), &LIMITS).unwrap();
+        r.watch(2, Some(10), 1).unwrap();
+        r.watch(3, Some(10), 1).unwrap();
+
+        // A viewer moves to another channel: they stop watching, the share goes on.
+        assert_eq!(r.moved(2, Some(20)), Moved { stopped_share: false, unwatched: vec![1] });
+        assert_eq!(r.viewers(1).collect::<Vec<_>>(), vec![3]);
+        // Staying in the same channel changes nothing.
+        assert!(!r.moved(3, Some(10)).changed());
+        // The sharer moves: the share ends.
+        assert_eq!(r.moved(1, Some(20)), Moved { stopped_share: true, unwatched: vec![] });
+        assert_eq!(r.request(1), None);
+        // A disconnect ends both.
+        r.watch(2, Some(20), 4).unwrap();
+        assert_eq!(r.left(2), Moved { stopped_share: false, unwatched: vec![4] });
+        assert_eq!(r.left(4), Moved { stopped_share: true, unwatched: vec![] });
+        assert!(r.list().is_empty());
+    }
+
+    #[test]
+    fn restarting_a_share_keeps_viewers() {
+        let mut r = Registry::default();
+        r.start(1, Some(10), request(1920, 1080, 30), &LIMITS).unwrap();
+        r.watch(2, Some(10), 1).unwrap();
+        r.start(1, Some(10), request(1280, 720, 15), &LIMITS).unwrap();
+        assert_eq!(r.viewers(1).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(r.request(1), Some(request(1280, 720, 15)));
+        assert_eq!(r.stop(1).map(|v| v.len()), Some(1));
+        assert_eq!(r.stop(1), None);
+    }
+
+    #[test]
+    fn budget_caps_bitrate_and_frame_rate() {
+        let start = Instant::now();
+        let mut b = Budget::new(&LIMITS, 30, start);
+        // Over a simulated 10 seconds a sharer sending 3x the cap gets roughly the cap through.
+        let frame = (LIMITS.max_bitrate / 8 / 30 * 3) as usize;
+        let mut sent = 0usize;
+        for i in 0..300u64 {
+            let now = start + Duration::from_millis(i * 1000 / 30);
+            if b.take(frame, now) {
+                sent += frame;
+            }
+        }
+        let bps = sent as f64 * 8.0 / 10.0;
+        let cap = LIMITS.max_bitrate as f64;
+        // At most the slack over the cap, plus the initial burst spread over the 10 seconds.
+        assert!(bps <= cap * BUDGET_SLACK * (1.0 + BUDGET_BURST_SECS / 10.0) + 1.0, "{bps} over {cap}");
+        assert!(bps >= cap, "{bps} far under {cap}");
+
+        // Frames: 120 fps of tiny frames gets ~30 * slack through per second.
+        let mut b = Budget::new(&LIMITS, 30, start);
+        let passed = (0..120u64).filter(|i| b.take(10, start + Duration::from_micros(i * 1_000_000 / 120))).count();
+        assert!((30..=80).contains(&passed), "{passed}");
+    }
+}

@@ -13,6 +13,7 @@ pub mod link_images;
 pub mod store;
 mod tls;
 pub mod update;
+pub mod video;
 mod voice;
 
 use std::collections::HashMap;
@@ -161,6 +162,29 @@ pub enum Command {
         slug: String,
         query: String,
     },
+    /// Answered with [`Event::ScreenSources`], then an [`Event::ScreenThumbnail`] per source.
+    ListScreenSources,
+    /// Shares a screen or window in your voice channel on `server` (ending any other share).
+    /// `source_size` is the source's size as listed, to plan the encoded size.
+    StartScreenShare {
+        server: ServerId,
+        target: video::ShareTarget,
+        fps: u32,
+        resolution: video::Resolution,
+        source_size: (u32, u32),
+    },
+    StopScreenShare,
+    /// Starts receiving `session`'s share on `server`; decoded pictures go to `output` on the
+    /// decoder thread. [`Event::WatchStats`] reports on it every second.
+    WatchScreenShare {
+        server: ServerId,
+        session: SessionId,
+        output: video::VideoOutput,
+    },
+    UnwatchScreenShare {
+        server: ServerId,
+        session: SessionId,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +230,26 @@ pub enum Event {
         server: ServerId,
         seq: u64,
         result: Result<gifs::GifPage, String>,
+    },
+    /// Answer to [`Command::ListScreenSources`]: monitors, then windows.
+    ScreenSources(Result<Vec<video::CaptureSource>, String>),
+    /// A preview for one of the [`Event::ScreenSources`].
+    ScreenThumbnail {
+        id: video::SourceId,
+        thumbnail: video::Thumbnail,
+    },
+    /// Your screen share, every second while it runs.
+    Sharing(video::SharingStatus),
+    /// Your screen share ended. `reason` is set when you didn't stop it yourself.
+    ShareEnded {
+        server: ServerId,
+        reason: Option<String>,
+    },
+    /// A share you're watching, every second.
+    WatchStats {
+        server: ServerId,
+        session: SessionId,
+        stats: video::WatchStats,
     },
 }
 
@@ -307,6 +351,8 @@ pub(crate) struct Shared {
     pub sink: Sink,
     /// The audio engine and voice routing.
     pub audio: voice::Voice,
+    /// Screen sharing: your share and the ones you watch.
+    pub video: Arc<video::Video>,
 }
 
 impl Shared {
@@ -376,6 +422,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
         profile: Mutex::new(profile),
         paths: config.paths,
         audio: voice::Voice::start(&config.audio, sink.clone()),
+        video: video::Video::new(sink.clone()),
         sink: sink.clone(),
     });
     if let Some(avatar) = avatar {
@@ -535,6 +582,28 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                     }
                 });
             }
+            Command::ListScreenSources => {
+                let sink = sink.clone();
+                tokio::task::spawn_blocking(move || list_screen_sources(&sink));
+            }
+            Command::StartScreenShare { server, target, fps, resolution, source_size } => {
+                let (shared, sink) = (shared.clone(), sink.clone());
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = shared.video.start_share(server, target, fps, resolution, source_size) {
+                        sink(Event::Error(format!("couldn't share your screen: {e}")));
+                        sink(Event::ShareEnded { server, reason: Some(e) });
+                    }
+                });
+            }
+            Command::StopScreenShare => {
+                let shared = shared.clone();
+                tokio::task::spawn_blocking(move || shared.video.stop_share());
+            }
+            Command::WatchScreenShare { server, session, output } => shared.video.watch(server, session, output),
+            Command::UnwatchScreenShare { server, session } => {
+                let shared = shared.clone();
+                tokio::task::spawn_blocking(move || shared.video.unwatch(server, session));
+            }
             Command::InstallUpdate => {
                 let Some(release) = available.lock().unwrap().clone() else { continue };
                 let (sink, installed) = (sink.clone(), installed.clone());
@@ -567,6 +636,19 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
     }
     for (_, c) in connections {
         c.close();
+    }
+}
+
+/// Lists capture sources, then fills in thumbnails one at a time.
+fn list_screen_sources(sink: &Sink) {
+    /// Thumbnail box in the share picker (2x for high-DPI screens).
+    const THUMB: (u32, u32) = (320, 180);
+    let sources = fireside_video::capture::list_sources();
+    sink(Event::ScreenSources(sources.clone()));
+    for source in sources.iter().flatten() {
+        if let Some(thumbnail) = fireside_video::capture::thumbnail(source, THUMB.0, THUMB.1) {
+            sink(Event::ScreenThumbnail { id: source.id, thumbnail });
+        }
     }
 }
 

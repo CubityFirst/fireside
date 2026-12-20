@@ -17,8 +17,12 @@ use crate::theme::{self, Palette};
 
 pub fn page(s: &State, p: &Palette) -> El {
     let Some(server) = s.current() else { return el() };
-    let mut page = row().w_full().h_full().child(sidebar(s, server, p)).child(chat(s, server, p));
-    if server.status == Status::Online {
+    // A stream you're watching here takes the chat's place, and the member list's room.
+    let stage = super::screen_share::stage_for(s, server, p);
+    let watching = stage.is_some();
+    let main = stage.unwrap_or_else(|| chat(s, server, p));
+    let mut page = row().w_full().h_full().child(sidebar(s, server, p)).child(main);
+    if server.status == Status::Online && !watching {
         page = page.child(members(s, server, p));
     }
     page
@@ -310,6 +314,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, admin: bool, p: &Palett
                 .hover_fill(p.hover)
                 .child(user_picture(s, u, 22.0, speaking(s, server, u), p))
                 .child(text(u.nickname.clone()).font(theme::LABEL).color(p.muted).single_line().grow(1.0).shrink());
+            r = super::screen_share::voice_user(s, server, u.session, r, p);
             if let Some(badges) = voice_badges(u.voice, p) {
                 r = r.child(badges);
             }
@@ -348,9 +353,10 @@ fn user_panel(s: &State, p: &Palette) -> El {
                             text(format!("{} / {}", channel.name, server.bookmark.name))
                                 .font(theme::LABEL)
                                 .color(p.faint)
-                                .single_line(),
+                                .truncate_fade(),
                         ),
                     )
+                    .child(super::screen_share::share_button(s, p))
                     .child(icon_button("me/call-stats", &icons::INFO, "Call stats", p.muted, p).on_press(
                         |s: &mut State, tx: &mut Tx| {
                             tx.instant();
@@ -362,6 +368,7 @@ fn user_panel(s: &State, p: &Palette) -> El {
                             .on_press(|s: &mut State| s.leave_voice()),
                     ),
             )
+            .children(super::screen_share::sharing_row(s, p))
             .child(separator(p));
     }
     let muted = s.settings.self_mute || s.settings.self_deaf;

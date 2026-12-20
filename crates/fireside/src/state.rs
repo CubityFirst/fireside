@@ -247,6 +247,8 @@ pub struct State {
     pub emoji_admin: crate::ui::custom_emoji::EmojiAdmin,
     /// GIF search: what each server offers, and the open picker.
     pub gifs: crate::ui::gif_picker::GifUi,
+    /// Screen sharing: the picker, your share, and the one you watch.
+    pub screen: crate::screen_share::ScreenState,
 }
 
 /// Seconds of history the call stats graphs show.
@@ -373,6 +375,7 @@ impl State {
             slow_mode: Default::default(),
             emoji_admin: Default::default(),
             gifs: Default::default(),
+            screen: Default::default(),
         }
     }
 
@@ -1315,10 +1318,21 @@ impl State {
             }
             Event::LinkImage { url, result } => self.link_image_ready(url, result),
             Event::Gifs { seq, result, .. } => self.gifs_ready(seq, result),
+            event @ (Event::ScreenSources(_)
+            | Event::ScreenThumbnail { .. }
+            | Event::Sharing(_)
+            | Event::ShareEnded { .. }
+            | Event::WatchStats { .. }) => self.apply_screen(event),
         }
     }
 
     fn apply_server(&mut self, index: usize, event: ServerEvent) {
+        let id = self.servers[index].bookmark.id;
+        match &event {
+            ServerEvent::Message(msg) => self.apply_screen_message(id, msg),
+            ServerEvent::Connected { .. } | ServerEvent::Disconnected { .. } => self.screen_disconnected(id),
+            _ => {}
+        }
         let mut save = false;
         let mut fetch = false;
         {

@@ -16,6 +16,7 @@ crates/
   fireside-identity   TeamSpeak-style identities: ed25519 keypair, UID, proof-of-work security level
   fireside-proto      wire protocol: control messages, framing, voice datagram layout
   fireside-audio      capture, playback, Opus, voice activity, jitter buffer, mixing (no UI)
+  fireside-video      screen capture, scaling, H.264 encode/decode for screen sharing (no UI)
   fireside-core       client engine: identity + server list on disk, QUIC connections (no UI)
   fireside-server     the self-hosted server binary (tokio + quinn + SQLite)
   fireside            the desktop client (Rune UI)
@@ -25,6 +26,9 @@ crates/
   a reliable stream. Voice goes over unreliable datagrams, since a late audio packet is useless.
 - **Voice routing:** the server forwards Opus packets to everyone else in the channel without
   decoding them (an SFU, like Mumble). Server CPU stays tiny.
+- **Screen sharing:** each encoded video frame goes on its own QUIC stream, and the server relays
+  it to the people in the channel who chose to watch, again without decoding. See
+  [Screen sharing](#screen-sharing).
 - **Storage:** each server keeps a single SQLite file. There's no database to set up.
 - **UI:** [Rune](https://github.com/anomalyco/rune), a GPU-rendered Rust UI framework. Rune is
   pre-release, so it's pinned to a `dev` revision in the root `Cargo.toml`.
@@ -137,6 +141,35 @@ Over IRC:
   signing in to the app disconnects your IRC client
 - not available: voice, image uploads, direct messages
 
+## Screen sharing
+
+In a voice channel, press the screen button in the voice panel, pick a screen or window, a frame
+rate (15, 30 or 60 fps) and a resolution (720p, 1080p, 1440p or the source size, always keeping
+the aspect ratio), then **Go live**. Others in the channel see a **LIVE** badge next to your name
+and click it to watch. The stream replaces the chat; it can go full screen or into its own
+window. The voice panel shows what you're sending: resolution, frame rate, bitrate and viewers.
+
+- **Capture:** Windows.Graphics.Capture on Windows 10 1903 and later. macOS and Linux build, but
+  sharing from them isn't supported yet (watching works everywhere).
+- **Codec:** H.264 through OpenH264, compiled from source by the `openh264` crate. That needs
+  only a C compiler, so every platform the release workflow builds can both encode and decode.
+- **Transport:** one QUIC stream per frame. A lost packet is retransmitted inside its own frame
+  without holding up the others. A frame that's still unacknowledged after a while is abandoned.
+  A viewer who falls behind skips to the next keyframe. Viewers ask for a keyframe when they join
+  or lose data.
+- **Server:** relays only to viewers in the sharer's channel, never decodes, keeps a short queue
+  per viewer, and drops frames from a sharer that goes over the bitrate cap.
+
+Limits go in the server's `config.toml`:
+
+```toml
+[screen_share]
+max_width = 1920
+max_height = 1080
+max_fps = 60
+max_bitrate_kbps = 8000
+```
+
 ## Running the client
 
 ```sh
@@ -176,6 +209,10 @@ There's also a headless test client:
 cargo run -p fireside-core --example probe -- "fireside://localhost:7710?fp=…"
 ```
 
+For screen sharing, `PROBE_SHARE=pattern` shares a generated test picture and `PROBE_WATCH=1`
+watches the first share in the channel; both print their numbers every second. See the top of
+[`probe.rs`](crates/fireside-core/examples/probe.rs) for the rest.
+
 ### Headless UI checks
 
 Debug builds include Rune's headless tooling, which renders the UI with fixed demo data and
@@ -188,8 +225,9 @@ cargo run -p fireside -- --tree snaps/demo.json --scene demo
 
 Scenes include `demo`, `add`, `failed`, `update`, `chat` (formatted messages, jumbo emoji and the
 emoji picker), `emoji-suggest` (`:shortcode` autocomplete), `custom-emoji` (a server's own emoji
-in messages and the picker), `server-emoji` (managing them) and the GIF picker (`gifs`,
-`gifs-search`, `gifs-empty`, `gifs-error`, `gifs-privacy`, `gifs-sent`); see `SCENES` in
+in messages and the picker), `server-emoji` (managing them), the GIF picker (`gifs`,
+`gifs-search`, `gifs-empty`, `gifs-error`, `gifs-privacy`, `gifs-sent`) and screen sharing with
+generated pictures (`share-picker`, `watching`, `watching-full`); see `SCENES` in
 `crates/fireside/src/main.rs` for the rest.
 
 ## Releases and updates
@@ -223,6 +261,8 @@ notarised yet, so the first launch needs right-click → Open.
 - [ ] Noise suppression (`nnnoiseless`) and echo cancellation
 - [x] Speaking indicators, per-user volume
 - [x] Channel categories and topics, edited from the sidebar (right-click, drag to reorder)
+- [x] Screen sharing on Windows (H.264 over QUIC streams)
+- [ ] Screen capture on macOS and Linux, and hardware video encoding
 - [ ] Roles and per-channel permissions (admins can already manage channels and moderate)
 - [ ] Identity export/import screen
 - [ ] WebTransport so a browser build of the client can connect

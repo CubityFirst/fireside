@@ -4,6 +4,7 @@ members = [
     "crates/fireside-identity",
     "crates/fireside-proto",
     "crates/fireside-audio",
+    "crates/fireside-video",
     "crates/fireside-core",
     "crates/fireside-server",
     "crates/fireside",
@@ -23,6 +24,7 @@ fireside-identity = { path = "crates/fireside-identity" }
 fireside-proto = { path = "crates/fireside-proto" }
 fireside-core = { path = "crates/fireside-core" }
 fireside-audio = { path = "crates/fireside-audio" }
+fireside-video = { path = "crates/fireside-video" }
 
 # UI. Rune is pre-release: pin a `dev` revision and bump it deliberately
 # (see "Bumping Rune" in the Rune README).
@@ -81,3 +83,7 @@ strip = "symbols"
 opt-level = 2
 # Full debug info for all of Rune overflows MSVC's PDB size limit (LNK1140).
 debug = false
+
+[profile.dev.package.fireside-video]
+# Per-pixel scaling and colour conversion is far too slow unoptimised for live video.
+opt-level = 3

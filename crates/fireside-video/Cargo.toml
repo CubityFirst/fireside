@@ -1,0 +1,30 @@
+[package]
+name = "fireside-video"
+description = "Fireside screen sharing: capture, scaling, H.264 encode and decode. No UI or networking."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+fireside-proto = { workspace = true }
+# OpenH264 compiled from source with the `cc` crate: no cmake, no system libraries, the same
+# codec on every platform. Assembly kernels are used when `nasm` happens to be installed.
+openh264 = "0.9"
+# SIMD scaling and colour conversion (pure Rust, so still no C toolchain needs beyond OpenH264).
+fast_image_resize = "6"
+yuvutils-rs = "0.8"
+tracing = { workspace = true }
+
+# Windows.Graphics.Capture for frames; GDI and DWM for picker thumbnails and window filtering.
+[target.'cfg(windows)'.dependencies]
+windows-capture = "2"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

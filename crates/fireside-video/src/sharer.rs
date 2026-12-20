@@ -1,0 +1,413 @@
+//! The sharing pipeline: capture, pace to the frame rate, scale, convert, encode, hand off.
+//!
+//! Runs on its own thread. Latency stays low because nothing queues: capture keeps only the newest
+//! frame, the pipeline takes one per frame interval, and when the network says it's backed up
+//! ([`FrameSink::ready`]) the frame isn't encoded at all. That lowers the frame rate instead of
+//! adding delay, and the encoder's references stay intact, so no keyframe is needed afterwards.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use fireside_proto::video::{FrameHeader, VideoLimits};
+
+use crate::capture::{self, Capture, CapturedFrame, Next, SourceId};
+use crate::codec::{self, Encoder};
+use crate::convert;
+use crate::synthetic::TestPattern;
+use crate::{Resolution, output_size};
+
+/// Keyframes are forced at most this often, however many viewers ask.
+const MIN_KEYFRAME_INTERVAL: Duration = Duration::from_millis(300);
+/// How long to wait for a changed frame before checking for stop and keyframe requests.
+const IDLE_WAIT: Duration = Duration::from_millis(100);
+
+/// Size and frame rate choices for a share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShareConfig {
+    pub fps: u32,
+    pub resolution: Resolution,
+    /// The server's limits (from `ScreenShareLimits` or `ScreenShareAccepted`).
+    pub limits: VideoLimits,
+}
+
+/// One encoded frame, ready to send.
+#[derive(Debug, Clone)]
+pub struct EncodedFrame {
+    pub header: FrameHeader,
+    pub data: Vec<u8>,
+}
+
+/// Where encoded frames go (the network).
+pub trait FrameSink: Send + 'static {
+    /// `false` while the network is backed up. The frame is then skipped before encoding.
+    fn ready(&mut self) -> bool;
+    fn send(&mut self, frame: EncodedFrame);
+}
+
+/// The share's numbers, for the sharer's stats.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ShareStats {
+    /// Encoded size.
+    pub width: u32,
+    pub height: u32,
+    /// Captured size.
+    pub source_width: u32,
+    pub source_height: u32,
+    /// Frames sent per second, over the last second.
+    pub fps: f32,
+    /// Bits per second sent, over the last second.
+    pub bitrate: u32,
+    /// What the encoder aims for.
+    pub target_bitrate: u32,
+    pub frames: u64,
+    pub keyframes: u64,
+    /// Frames not encoded because the network was backed up.
+    pub skipped: u64,
+    /// Average time to scale, convert and encode one frame, over the last second.
+    pub encode_ms: f32,
+}
+
+/// What happened to a running share.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SharerEvent {
+    /// The encoded size changed (a window was resized).
+    Resized { width: u32, height: u32 },
+    /// The share can't go on: the window closed, or encoding failed.
+    Ended(String),
+}
+
+struct Control {
+    stop: AtomicBool,
+    keyframe: AtomicBool,
+    config: Mutex<ShareConfig>,
+    stats: Mutex<ShareStats>,
+}
+
+/// A running share. Dropping it stops capturing and encoding.
+pub struct Sharer {
+    control: Arc<Control>,
+    thread: Option<JoinHandle<()>>,
+}
+
+enum Source {
+    Capture(Capture),
+    Pattern { pattern: TestPattern, started: Instant, buffer: Vec<u8> },
+}
+
+impl Source {
+    fn next(&mut self, fps: u32) -> Next {
+        match self {
+            Source::Capture(capture) => capture.slot().wait(IDLE_WAIT),
+            Source::Pattern { pattern, started, buffer } => {
+                let (width, height) = pattern.size();
+                let mut bgra = std::mem::take(buffer);
+                pattern.render_into(started.elapsed().as_millis() as u64, &mut bgra);
+                let _ = fps;
+                Next::Frame(CapturedFrame {
+                    width,
+                    height,
+                    stride: width as usize * 4,
+                    bgra,
+                    captured_us: capture::now_us(),
+                })
+            }
+        }
+    }
+
+    fn recycle(&mut self, bgra: Vec<u8>) {
+        match self {
+            Source::Capture(capture) => capture.slot().recycle(bgra),
+            Source::Pattern { buffer, .. } => *buffer = bgra,
+        }
+    }
+}
+
+impl Sharer {
+    /// Starts sharing a monitor or window.
+    pub fn capture(
+        source: SourceId,
+        config: ShareConfig,
+        sink: impl FrameSink,
+        on_event: impl FnMut(SharerEvent) + Send + 'static,
+    ) -> Result<Self, String> {
+        let capture = capture::start(source, config.fps)?;
+        Ok(Self::spawn(Source::Capture(capture), config, sink, on_event))
+    }
+
+    /// Shares a generated test picture of `width` x `height` (for tests and the probe).
+    pub fn test_pattern(
+        width: u32,
+        height: u32,
+        config: ShareConfig,
+        sink: impl FrameSink,
+        on_event: impl FnMut(SharerEvent) + Send + 'static,
+    ) -> Self {
+        let source =
+            Source::Pattern { pattern: TestPattern::new(width, height), started: Instant::now(), buffer: Vec::new() };
+        Self::spawn(source, config, sink, on_event)
+    }
+
+    fn spawn(
+        source: Source,
+        config: ShareConfig,
+        sink: impl FrameSink,
+        on_event: impl FnMut(SharerEvent) + Send + 'static,
+    ) -> Self {
+        let control = Arc::new(Control {
+            stop: AtomicBool::new(false),
+            keyframe: AtomicBool::new(false),
+            config: Mutex::new(config),
+            stats: Mutex::default(),
+        });
+        let thread = std::thread::Builder::new()
+            .name("fireside-share".into())
+            .spawn({
+                let control = control.clone();
+                move || run(source, &control, sink, on_event)
+            })
+            .expect("spawn share thread");
+        Self { control, thread: Some(thread) }
+    }
+
+    /// A viewer needs a keyframe. Sent with the next frame (at most every 300 ms).
+    pub fn request_keyframe(&self) {
+        self.control.keyframe.store(true, Ordering::Relaxed);
+    }
+
+    /// New frame rate, resolution or server limits. Takes effect on the next frame.
+    pub fn set_config(&self, config: ShareConfig) {
+        *self.control.config.lock().unwrap() = config;
+    }
+
+    pub fn config(&self) -> ShareConfig {
+        *self.control.config.lock().unwrap()
+    }
+
+    pub fn stats(&self) -> ShareStats {
+        *self.control.stats.lock().unwrap()
+    }
+}
+
+impl Drop for Sharer {
+    fn drop(&mut self) {
+        self.control.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Counters for the current one-second stats window.
+#[derive(Default)]
+struct Window {
+    frames: u32,
+    bytes: u64,
+    encode: Duration,
+}
+
+fn run(mut source: Source, control: &Control, mut sink: impl FrameSink, mut on_event: impl FnMut(SharerEvent)) {
+    let started = Instant::now();
+    let mut encoder: Option<(Encoder, ShareConfig)> = None;
+    let mut scaled = Vec::new();
+    let mut i420 = Vec::new();
+    // The last converted picture, re-encoded as a keyframe if someone asks while the screen is
+    // still (capture only delivers frames when something changes).
+    let mut last: Option<(u32, u32, u64)> = None;
+    let mut seq = 0u32;
+    let mut last_key: Option<Instant> = None;
+    let mut next_at = Instant::now();
+    let mut window = Window::default();
+    let mut window_start = Instant::now();
+    let mut stats = ShareStats::default();
+
+    while !control.stop.load(Ordering::Relaxed) {
+        let config = *control.config.lock().unwrap();
+        let interval = Duration::from_secs_f64(1.0 / config.fps.max(1) as f64);
+        let now = Instant::now();
+        if next_at > now {
+            std::thread::sleep(next_at - now);
+        }
+        // Pace without bursting to catch up after a stall.
+        next_at = (next_at + interval).max(Instant::now() - interval);
+
+        let frame = match source.next(config.fps) {
+            Next::Frame(frame) => Some(frame),
+            Next::Idle => None,
+            Next::Closed => {
+                on_event(SharerEvent::Ended("the shared window or screen went away".into()));
+                return;
+            }
+        };
+        let want_key = control.keyframe.load(Ordering::Relaxed);
+        if frame.is_none() && !(want_key && last.is_some()) {
+            continue;
+        }
+        if !sink.ready() {
+            stats.skipped += 1;
+            control.stats.lock().unwrap().skipped = stats.skipped;
+            if let Some(frame) = frame {
+                source.recycle(frame.bgra);
+            }
+            continue;
+        }
+        let t0 = Instant::now();
+        let captured_us;
+        let (ow, oh);
+        if let Some(frame) = frame {
+            (ow, oh) = output_size(frame.width, frame.height, config.resolution, &config.limits);
+            if (ow, oh) == (frame.width, frame.height) {
+                convert::bgra_to_i420(&frame.bgra, ow, oh, frame.stride, &mut i420);
+            } else {
+                debug_assert_eq!(frame.stride, frame.width as usize * 4, "captured rows are packed");
+                convert::scale(&frame.bgra, frame.width, frame.height, ow, oh, &mut scaled);
+                convert::bgra_to_i420(&scaled, ow, oh, ow as usize * 4, &mut i420);
+            }
+            captured_us = frame.captured_us;
+            stats.source_width = frame.width;
+            stats.source_height = frame.height;
+            source.recycle(frame.bgra);
+            last = Some((ow, oh, captured_us));
+        } else {
+            let (w, h, _) = last.expect("checked above");
+            (ow, oh) = (w, h);
+            captured_us = capture::now_us();
+        }
+
+        // A new size, frame rate or server cap needs a new encoder (which starts with a keyframe).
+        let fresh = match &encoder {
+            Some((enc, made_with)) => {
+                enc.size() != (ow, oh) || made_with.fps != config.fps || made_with.limits != config.limits
+            }
+            None => true,
+        };
+        if fresh {
+            let bitrate = codec::bitrate_for(ow, oh, config.fps, config.limits.max_bitrate);
+            match Encoder::new(ow, oh, config.fps, bitrate) {
+                Ok(enc) => {
+                    let resized = encoder.as_ref().is_some_and(|(e, _)| e.size() != (ow, oh));
+                    encoder = Some((enc, config));
+                    stats.target_bitrate = bitrate;
+                    if resized {
+                        on_event(SharerEvent::Resized { width: ow, height: oh });
+                    }
+                }
+                Err(e) => {
+                    on_event(SharerEvent::Ended(e));
+                    return;
+                }
+            }
+        }
+        let (enc, _) = encoder.as_mut().expect("made above");
+        let key_due = last_key.is_none_or(|t| t.elapsed() >= MIN_KEYFRAME_INTERVAL);
+        let force = fresh || (want_key && key_due);
+        let at_ms = started.elapsed().as_millis() as u64;
+        match enc.encode(&i420, force, at_ms) {
+            Ok(Some(out)) => {
+                if out.keyframe {
+                    last_key = Some(Instant::now());
+                    control.keyframe.store(false, Ordering::Relaxed);
+                    stats.keyframes += 1;
+                }
+                window.frames += 1;
+                window.bytes += out.data.len() as u64;
+                stats.frames += 1;
+                let header = FrameHeader {
+                    keyframe: out.keyframe,
+                    seq,
+                    captured_us,
+                    width: ow.min(u16::MAX as u32) as u16,
+                    height: oh.min(u16::MAX as u32) as u16,
+                };
+                seq = seq.wrapping_add(1);
+                sink.send(EncodedFrame { header, data: out.data });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                on_event(SharerEvent::Ended(e));
+                return;
+            }
+        }
+        window.encode += t0.elapsed();
+
+        let elapsed = window_start.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let secs = elapsed.as_secs_f32();
+            stats.width = ow;
+            stats.height = oh;
+            stats.fps = window.frames as f32 / secs;
+            stats.bitrate = (window.bytes as f32 * 8.0 / secs) as u32;
+            stats.encode_ms =
+                if window.frames == 0 { 0.0 } else { window.encode.as_secs_f32() * 1000.0 / window.frames as f32 };
+            window = Window::default();
+            window_start = Instant::now();
+        } else if stats.width == 0 {
+            stats.width = ow;
+            stats.height = oh;
+        }
+        *control.stats.lock().unwrap() = stats;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    struct Collect {
+        tx: mpsc::Sender<EncodedFrame>,
+        ready: Arc<AtomicBool>,
+    }
+
+    impl FrameSink for Collect {
+        fn ready(&mut self) -> bool {
+            self.ready.load(Ordering::Relaxed)
+        }
+        fn send(&mut self, frame: EncodedFrame) {
+            let _ = self.tx.send(frame);
+        }
+    }
+
+    fn config() -> ShareConfig {
+        ShareConfig {
+            fps: 30,
+            resolution: Resolution::P720,
+            limits: VideoLimits { max_width: 1920, max_height: 1080, max_fps: 60, max_bitrate: 4_000_000 },
+        }
+    }
+
+    #[test]
+    fn shares_a_test_pattern_with_keyframes_on_request() {
+        let (tx, rx) = mpsc::channel();
+        let ready = Arc::new(AtomicBool::new(true));
+        let sharer = Sharer::test_pattern(1600, 900, config(), Collect { tx, ready: ready.clone() }, |_| {});
+        let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(first.header.keyframe);
+        assert_eq!(first.header.seq, 0);
+        // Scaled to fit 720p, keeping the aspect ratio.
+        assert_eq!((first.header.width, first.header.height), (1280, 720));
+        // Wait out the keyframe interval, then ask for one.
+        std::thread::sleep(MIN_KEYFRAME_INTERVAL);
+        sharer.request_keyframe();
+        let mut seqs = vec![0];
+        let got_key = (0..30).any(|_| {
+            let f = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            seqs.push(f.header.seq);
+            f.header.keyframe
+        });
+        assert!(got_key, "no keyframe after a request");
+        // Sequence numbers run without gaps.
+        assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
+
+        // A backed-up network gets no frames, and nothing piles up for later.
+        ready.store(false, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(200));
+        while rx.try_recv().is_ok() {}
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(rx.try_recv().is_err());
+        assert!(sharer.stats().skipped > 0);
+        drop(sharer);
+    }
+}

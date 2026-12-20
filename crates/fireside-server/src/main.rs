@@ -16,6 +16,7 @@ mod hub;
 mod irc;
 mod slow_mode;
 mod tls;
+mod video;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -86,6 +87,7 @@ pub struct Ctx {
     pub hub: Hub,
     /// Last-post times and flood buckets for text messages, in memory.
     pub slow_mode: slow_mode::SlowMode,
+    pub video: video::Video,
 }
 
 impl Ctx {
@@ -162,7 +164,14 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
 
     let slow_mode = slow_mode::SlowMode::default();
     slow_mode.set_channels(&db.channels().await?);
-    let ctx = Arc::new(Ctx { config: RwLock::new(config), config_path, db, hub: Hub::default(), slow_mode });
+    let ctx = Arc::new(Ctx {
+        config: RwLock::new(config),
+        config_path,
+        db,
+        hub: Hub::default(),
+        slow_mode,
+        video: Default::default(),
+    });
     irc::start(&ctx, &data).await?;
     loop {
         tokio::select! {
