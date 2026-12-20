@@ -16,10 +16,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod image;
+pub mod profile;
 pub mod voice;
 
 /// Bumped on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 /// QUIC ALPN identifier. Stays put across protocol versions so an old client still gets a
 /// readable [`RejectReason::VersionMismatch`] instead of a TLS failure.
 pub const ALPN: &[u8] = b"fireside/1";
@@ -57,6 +58,7 @@ pub type ChannelId = i64;
 pub type CategoryId = i64;
 pub type SessionId = u32;
 pub use image::{ImageFormat, ImageHash, MAX_IMAGE_BYTES};
+pub use profile::{KnownUser, ProfileLink, UserProfile};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelKind {
@@ -170,6 +172,10 @@ pub struct UserInfo {
     pub groups: Vec<String>,
     pub voice_channel: Option<ChannelId>,
     pub voice: VoiceState,
+    /// Identity security level (see `fireside-identity`), worked out by the server.
+    pub security_level: u8,
+    /// Bio, links and banner colour.
+    pub profile: UserProfile,
 }
 
 impl UserInfo {
@@ -222,6 +228,9 @@ pub enum ClientMsg {
         signature: Vec<u8>,
         /// One-time privilege key (like a TeamSpeak token) that grants a server group.
         privilege_key: Option<String>,
+        /// Bio, links and banner colour. A server that refuses it (see
+        /// [`profile::clean_profile`]) connects you with an empty one and says why.
+        profile: UserProfile,
     },
     JoinVoice {
         channel: ChannelId,
@@ -235,11 +244,13 @@ pub enum ClientMsg {
     FetchHistory {
         channel: ChannelId,
     },
-    /// Change nickname and profile picture. If the server lacks the image it replies with
-    /// [`ServerMsg::NeedImage`] and applies the change once [`ClientMsg::UploadImage`] arrives.
+    /// Change nickname, profile picture and profile details. If the server lacks the image it
+    /// replies with [`ServerMsg::NeedImage`] and applies the change once
+    /// [`ClientMsg::UploadImage`] arrives.
     SetProfile {
         nickname: String,
         avatar: Option<ImageHash>,
+        profile: UserProfile,
     },
     /// Image bytes the server asked for with [`ServerMsg::NeedImage`]. Unrequested uploads are
     /// ignored. At most [`MAX_IMAGE_BYTES`], PNG, JPEG, WebP or GIF.
@@ -256,6 +267,11 @@ pub enum ClientMsg {
     },
     /// Needs the admin group.
     Admin(AdminAction),
+    /// Ask what the server remembers about an identity, e.g. the author of an old message.
+    /// Answered with [`ServerMsg::KnownUser`] or [`ServerMsg::UserUnknown`].
+    FetchUser {
+        uid: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -417,6 +433,12 @@ pub enum ServerMsg {
     /// The full category list, after any category was created, renamed, moved or deleted.
     /// Sent before the [`ServerMsg::ChannelsUpdated`] that goes with it.
     CategoriesUpdated(Vec<Category>),
+    /// Answer to [`ClientMsg::FetchUser`].
+    KnownUser(KnownUser),
+    /// Answer to [`ClientMsg::FetchUser`] for an identity this server has never seen.
+    UserUnknown {
+        uid: String,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -4,6 +4,8 @@ mod add;
 mod call_stats;
 mod channel_dialog;
 pub(crate) mod embeds;
+mod profile_card;
+mod profile_edit;
 mod server;
 mod server_settings;
 mod settings;
@@ -46,6 +48,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .fill(p.bg)
         .child(titlebar(s, insets.leading, insets.trailing, &p))
         .child(row().w_full().grow(1.0).shrink().child(rail(s, &p)).child(body));
+    if let Some(card) = profile_card::overlay(s, &p) {
+        root = root.child(card);
+    }
     if let Some(dialog) = channel_dialog::overlay(s, &p) {
         root = root.child(dialog);
     }

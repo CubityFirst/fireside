@@ -98,7 +98,9 @@ pub fn page(s: &State, tab: UserTab, window_width: f32, p: &Palette) -> El {
         ));
     }
     let (title, content) = match tab {
-        UserTab::Profile => ("Profile", profile(s, p)),
+        UserTab::Profile => {
+            ("Profile", col().w_full().gap(22.0).child(profile(s, p)).child(super::profile_edit::details(s, p)))
+        }
         UserTab::Identity => ("Identity", identity(s, p)),
         UserTab::Voice => ("Voice", voice(s, window_width, p)),
         UserTab::Keybinds => ("Keybinds", keybinds(s, p)),

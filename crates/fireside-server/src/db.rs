@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fireside_proto::{
-    Category, CategoryId, Channel, ChannelId, ChannelKind, ImageHash, TextMessage, VoiceCodec, VoiceSettings,
+    Category, CategoryId, Channel, ChannelId, ChannelKind, ImageHash, KnownUser, TextMessage, UserProfile, VoiceCodec,
+    VoiceSettings,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
@@ -311,6 +312,71 @@ impl Db {
         Ok(())
     }
 
+    /// Replaces the bio, banner and links stored for `uid`. The caller cleans them first.
+    pub async fn set_profile(&self, uid: &str, profile: &UserProfile) -> anyhow::Result<()> {
+        let banner = profile.banner.map(|[r, g, b]| i64::from(u32::from_be_bytes([0, r, g, b])));
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE users SET bio = ?, banner = ? WHERE uid = ?")
+            .bind(&profile.bio)
+            .bind(banner)
+            .bind(uid)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM user_links WHERE uid = ?").bind(uid).execute(&mut *tx).await?;
+        for (position, link) in profile.links.iter().enumerate() {
+            sqlx::query("INSERT INTO user_links (uid, position, label, url) VALUES (?, ?, ?, ?)")
+                .bind(uid)
+                .bind(position as i64)
+                .bind(&link.label)
+                .bind(&link.url)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Remembers the security level an identity connected with, for [`Self::known_user`].
+    pub async fn set_security_level(&self, uid: &str, level: u8) -> anyhow::Result<()> {
+        sqlx::query("UPDATE users SET security_level = ? WHERE uid = ?")
+            .bind(i64::from(level))
+            .bind(uid)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// What this server remembers about `uid`: last nickname, picture, groups, security level and
+    /// profile details. `None` if it has never connected. Ban reasons stay private.
+    pub async fn known_user(&self, uid: &str) -> anyhow::Result<Option<KnownUser>> {
+        type Row = (String, Option<Vec<u8>>, i64, String, Option<i64>, i64);
+        let row: Option<Row> =
+            sqlx::query_as("SELECT nickname, avatar, last_seen, bio, banner, security_level FROM users WHERE uid = ?")
+                .bind(uid)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((nickname, avatar, last_seen, bio, banner, security_level)) = row else { return Ok(None) };
+        let links: Vec<(String, String)> =
+            sqlx::query_as("SELECT label, url FROM user_links WHERE uid = ? ORDER BY position")
+                .bind(uid)
+                .fetch_all(&self.pool)
+                .await?;
+        let banner = banner.map(|v| {
+            let [_, r, g, b] = (v.clamp(0, 0xFF_FFFF) as u32).to_be_bytes();
+            [r, g, b]
+        });
+        let links = links.into_iter().map(|(label, url)| fireside_proto::ProfileLink { label, url }).collect();
+        Ok(Some(KnownUser {
+            uid: uid.to_owned(),
+            nickname,
+            avatar: avatar.and_then(|a| ImageHash::try_from(a.as_slice()).ok()),
+            groups: self.groups(uid).await?,
+            security_level: security_level.clamp(0, 255) as u8,
+            profile: UserProfile { bio, banner, links },
+            last_seen,
+        }))
+    }
+
     pub async fn ban(&self, uid: &str, reason: &str) -> anyhow::Result<()> {
         sqlx::query("UPDATE users SET ban_reason = ? WHERE uid = ?").bind(reason).bind(uid).execute(&self.pool).await?;
         Ok(())
@@ -550,5 +616,34 @@ mod tests {
         let general = db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap();
         db.update_channel(general.id, "general", general.voice, "Say hi").await.unwrap();
         assert_eq!(db.channel(general.id).await.unwrap().unwrap().topic, "Say hi");
+    }
+
+    #[tokio::test]
+    async fn profiles_round_trip() {
+        use fireside_proto::ProfileLink;
+        let (db, _guard) = open().await;
+        assert_eq!(db.known_user("uid1").await.unwrap(), None);
+        db.upsert_user("uid1", &[0u8; 32], "ash").await.unwrap();
+        let known = db.known_user("uid1").await.unwrap().unwrap();
+        assert_eq!((known.nickname.as_str(), known.profile.clone()), ("ash", UserProfile::default()));
+        assert!(known.last_seen > 0);
+
+        let link = |label: &str, url: &str| ProfileLink { label: label.into(), url: url.into() };
+        let profile = UserProfile {
+            bio: "hello\nthere".into(),
+            banner: Some([0xE0, 0x7A, 0x3B]),
+            links: vec![link("site", "https://a.example"), link("", "https://b.example/x")],
+        };
+        db.set_profile("uid1", &profile).await.unwrap();
+        db.set_security_level("uid1", 17).await.unwrap();
+        db.set_avatar("uid1", "ash", Some(&[7u8; 32])).await.unwrap();
+        let known = db.known_user("uid1").await.unwrap().unwrap();
+        assert_eq!(known.profile, profile);
+        assert_eq!(known.security_level, 17);
+        assert_eq!(known.avatar, Some([7u8; 32]));
+
+        let fewer = UserProfile { links: vec![link("only", "https://c.example")], ..Default::default() };
+        db.set_profile("uid1", &fewer).await.unwrap();
+        assert_eq!(db.known_user("uid1").await.unwrap().unwrap().profile, fewer);
     }
 }

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use fireside_identity::{Identity, SearchProgress};
 use fireside_proto::{
-    Category, Channel, ClientMsg, ImageHash, RejectReason, ServerInfo, ServerMsg, SessionId, UserInfo,
+    Category, Channel, ClientMsg, ImageHash, RejectReason, ServerInfo, ServerMsg, SessionId, UserInfo, UserProfile,
 };
 use tokio::sync::mpsc;
 
@@ -46,15 +46,19 @@ pub struct IdentitySummary {
     pub nickname: String,
     pub security_level: u8,
     pub avatar: Option<ImageHash>,
+    /// Bio, links and banner colour.
+    pub profile: UserProfile,
 }
 
 impl IdentitySummary {
+    /// With an empty profile; the core fills it in from `profile.toml`.
     pub fn of(identity: &Identity, avatar: Option<ImageHash>) -> Self {
         Self {
             uid: identity.uid().to_string(),
             nickname: identity.nickname.clone(),
             security_level: identity.security_level(),
             avatar,
+            profile: UserProfile::default(),
         }
     }
 }
@@ -143,6 +147,9 @@ pub enum Command {
     CancelLinkImages {
         urls: Vec<String>,
     },
+    /// Sets the bio, links and banner colour everywhere, including servers you're connected to.
+    /// Refused with [`Event::Error`] unless it passes `fireside_proto::profile::clean_profile`.
+    SetProfileDetails(UserProfile),
 }
 
 #[derive(Debug, Clone)]
@@ -287,14 +294,20 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub fn summary(&self) -> IdentitySummary {
-        let avatar = self.profile.lock().unwrap().avatar_hash();
-        IdentitySummary::of(&self.identity.read().unwrap(), avatar)
+        let (avatar, profile) = {
+            let p = self.profile.lock().unwrap();
+            (p.avatar_hash(), p.card.clone())
+        };
+        IdentitySummary { profile, ..IdentitySummary::of(&self.identity.read().unwrap(), avatar) }
     }
 
-    /// The `SetProfile` message matching the current identity and avatar.
+    /// The `SetProfile` message matching the current identity, avatar and profile details.
     pub fn profile_msg(&self) -> ClientMsg {
-        let avatar = self.profile.lock().unwrap().avatar_hash();
-        ClientMsg::SetProfile { nickname: self.identity.read().unwrap().nickname.clone(), avatar }
+        let (avatar, profile) = {
+            let p = self.profile.lock().unwrap();
+            (p.avatar_hash(), p.card.clone())
+        };
+        ClientMsg::SetProfile { nickname: self.identity.read().unwrap().nickname.clone(), avatar, profile }
     }
 
     pub fn self_voice(&self) -> (bool, bool) {
@@ -427,6 +440,22 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 {
                     let mut profile = shared.profile.lock().unwrap();
                     profile.avatar = hash.as_ref().map(fireside_proto::image::to_hex);
+                    shared.save_profile(&profile);
+                }
+                sink(Event::Identity(shared.summary()));
+                broadcast(&connections, shared.profile_msg());
+            }
+            Command::SetProfileDetails(details) => {
+                let details = match fireside_proto::profile::clean_profile(&details) {
+                    Ok(details) => details,
+                    Err(e) => {
+                        sink(Event::Error(format!("Couldn't save your profile: {e}.")));
+                        continue;
+                    }
+                };
+                {
+                    let mut profile = shared.profile.lock().unwrap();
+                    profile.card = details;
                     shared.save_profile(&profile);
                 }
                 sink(Event::Identity(shared.summary()));
