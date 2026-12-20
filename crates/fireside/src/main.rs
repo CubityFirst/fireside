@@ -48,6 +48,8 @@ const SCENES: &[Scene] = &[
     ("channel-edit-voice", channel_edit_voice),
     ("channel-new", channel_new),
     ("channel-drag", channel_drag),
+    ("embeds", chat_embeds),
+    ("privacy", privacy_settings),
 ];
 
 fn main() {
@@ -379,4 +381,67 @@ fn channel_drag(s: &mut State) {
     s.toggle_category(11);
     s.dragging = Some(channel_admin::Dragged::Channel(5));
     s.drop_slot = Some(channel_admin::DropSlot::Channel { category: Some(12), index: 0 });
+}
+
+/// Chat with one linked image loaded (from bytes made here, no network) and one waiting behind
+/// the "Show images from links" setting.
+fn chat_embeds(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+    let photo = "https://images.example.com/campfire.png";
+    let message = |id, nick: &str, body: String| TextMessage {
+        id,
+        channel: 1,
+        author_uid: format!("{nick}-uid-0000000000000000000"),
+        author_nickname: nick.into(),
+        body,
+        sent_at: 0,
+    };
+    if let Some(list) = s.servers[0].messages.get_mut(&1) {
+        list.push(message(6, "Juniper", format!("sunset from the campsite last night {photo}")));
+        list.push(message(7, "kestrel", "loot from the raid: https://cdn.example.org/raid-loot.jpg".into()));
+    }
+    // Headless runs may not have set up the app's image cache yet.
+    if s.image_cache.is_none() {
+        s.image_cache = Some(ImageCache::new(std::sync::Arc::new(|| {})));
+    }
+    let png = sunset_png(640, 360);
+    // As if clicked: no core here, so this only marks it as loading.
+    s.load_link_image(photo);
+    s.link_image_ready(photo.into(), Ok(png.into()));
+    if let Some(ui::embeds::LinkImage::Ready(image)) = s.embeds.images.get(photo) {
+        let _ = image.wait();
+    }
+}
+
+/// A made-up sunset over hills, as PNG bytes.
+fn sunset_png(w: u32, h: u32) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    let (sun_x, sun_y, sun_r) = (w as f32 * 0.62, h as f32 * 0.58, h as f32 * 0.16);
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32, y as f32);
+            let t = fy / h as f32;
+            // Sky: deep blue at the top to orange at the horizon.
+            let mut c = [40.0 + 215.0 * t, 40.0 + 110.0 * t, 110.0 - 60.0 * t];
+            let d = ((fx - sun_x).powi(2) + (fy - sun_y).powi(2)).sqrt();
+            if d < sun_r {
+                c = [255.0, 214.0, 120.0];
+            } else if d < sun_r * 2.2 {
+                let glow = 1.0 - (d - sun_r) / (sun_r * 1.2);
+                c = [c[0] + (255.0 - c[0]) * glow * 0.5, c[1] + (190.0 - c[1]) * glow * 0.5, c[2]];
+            }
+            let hills = h as f32 * (0.70 + 0.06 * (fx * 0.012).sin() + 0.03 * (fx * 0.031).cos());
+            if fy > hills {
+                c = [34.0, 30.0, 44.0];
+            }
+            rgba.extend([c[0] as u8, c[1] as u8, c[2] as u8, 255]);
+        }
+    }
+    rune::encode_png_rgba8(w, h, &rgba).expect("encoding the demo image")
+}
+
+fn privacy_settings(s: &mut State) {
+    demo(s);
+    s.open_user_settings(UserTab::Privacy);
 }

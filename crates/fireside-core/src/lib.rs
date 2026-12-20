@@ -8,6 +8,7 @@
 mod conn;
 mod images;
 pub mod invite;
+pub mod link_images;
 pub mod store;
 mod tls;
 pub mod update;
@@ -131,6 +132,17 @@ pub enum Command {
     SetAutoUpdateCheck(bool),
     /// Downloads and installs the release found by the last check.
     InstallUpdate,
+    /// Fetches an image linked from a chat message (see [`link_images`] for the limits). Answered
+    /// with [`Event::LinkImage`]. Fetching reveals your IP address to the link's host, so only
+    /// send this when the user allows it.
+    FetchLinkImage {
+        url: String,
+    },
+    /// Drops queued [`Command::FetchLinkImage`]s for these URLs that haven't started (e.g. when
+    /// automatic loading is turned off). They're never answered.
+    CancelLinkImages {
+        urls: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +177,12 @@ pub enum Event {
     /// The voice connection's numbers, every second while [`Command::WatchVoiceStats`] is on.
     /// `None` while you're not in a voice channel.
     VoiceStats(Option<VoiceStats>),
+    /// Answer to [`Command::FetchLinkImage`]: the image bytes (checked to be PNG, JPEG, WebP or
+    /// GIF), or why not.
+    LinkImage {
+        url: String,
+        result: Result<Arc<[u8]>, String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -345,6 +363,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut watching_stats = false;
     let mut stats_ticker = tokio::time::interval(voice::STATS_EVERY);
+    let mut link_images = link_images::LinkImages::new(sink.clone());
 
     loop {
         let command = tokio::select! {
@@ -484,6 +503,8 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                     sink(Event::Update(event));
                 });
             }
+            Command::FetchLinkImage { url } => link_images.fetch(url),
+            Command::CancelLinkImages { urls } => link_images.cancel(&urls),
         }
     }
     if let Some(progress) = improving.lock().unwrap().as_ref() {

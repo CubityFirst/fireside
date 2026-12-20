@@ -3,9 +3,11 @@
 mod add;
 mod call_stats;
 mod channel_dialog;
+pub(crate) mod embeds;
 mod server;
 mod server_settings;
 mod settings;
+mod settings_privacy;
 mod widgets;
 
 use fireside_core::UpdateEvent;
@@ -187,6 +189,7 @@ fn breadcrumbs(s: &State) -> Vec<(String, Option<Crumb>)> {
                 UserTab::Voice => "Voice",
                 UserTab::Keybinds => "Keybinds",
                 UserTab::Updates => "Updates",
+                UserTab::Privacy => "Privacy",
             }));
             crumbs
         }
