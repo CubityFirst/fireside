@@ -81,6 +81,9 @@ pub enum Command {
     /// Sets (or with `None` clears) the profile picture everywhere. PNG, JPEG, WebP or GIF, at
     /// most 512 KB.
     SetAvatar(Option<Vec<u8>>),
+    /// Validates and caches an image (e.g. a new server icon) so servers can ask for it. The
+    /// UI computes the hash itself with `fireside_proto::image::validate`.
+    StoreImage(Vec<u8>),
     /// Mute and deafen apply to every server at once, like Discord.
     SetVoiceState {
         self_mute: bool,
@@ -343,6 +346,11 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 }
                 sink(Event::Identity(shared.summary()));
                 broadcast(&connections, shared.profile_msg());
+            }
+            Command::StoreImage(bytes) => {
+                if let Err(e) = shared.images.store_local(&bytes) {
+                    sink(Event::Error(format!("couldn't use that picture: {e:#}")));
+                }
             }
             Command::SetVoiceState { self_mute, self_deaf } => {
                 *shared.voice.write().unwrap() = (self_mute, self_deaf);
