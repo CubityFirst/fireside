@@ -93,8 +93,12 @@ pub fn channel_names(channels: &[Channel]) -> HashMap<ChannelId, String> {
             .collect::<String>()
             .to_lowercase();
         let mut name = if base.is_empty() { format!("#channel-{}", channel.id) } else { format!("#{base}") };
-        if taken.contains(&fold(&name)) {
-            name = format!("{name}-{}", channel.id);
+        let plain = name.clone();
+        let mut n = 0;
+        while taken.contains(&fold(&name)) {
+            // `-<id>` almost always does it; it can only clash with a channel literally named that.
+            name = if n == 0 { format!("{plain}-{}", channel.id) } else { format!("{plain}-{}-{n}", channel.id) };
+            n += 1;
         }
         taken.insert(fold(&name));
         out.insert(channel.id, name);
@@ -180,6 +184,13 @@ mod tests {
         assert_eq!(names[&5], "#general-chat-5");
         assert_eq!(names[&4], "#-");
         assert!(!names.contains_key(&3));
+        // "foo#" loses its "#", clashes with "foo", and its "-3" suffix clashes with "foo-3".
+        let names = channel_names(&[
+            channel(1, "foo", ChannelKind::Text),
+            channel(2, "foo-3", ChannelKind::Text),
+            channel(3, "foo#", ChannelKind::Text),
+        ]);
+        assert_eq!(names[&3], "#foo-3-1");
     }
 
     #[test]

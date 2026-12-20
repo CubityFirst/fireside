@@ -108,6 +108,10 @@ struct Irc<S> {
     /// Text channels this connection has left. Everyone is in every channel otherwise.
     parted: HashSet<ChannelId>,
     next_batch: u32,
+    /// The range of message ids replayed per channel (the channel's latest ones, so contiguous
+    /// there). Live copies of those still in the queue are
+    /// skipped, so nothing shows twice.
+    replayed: HashMap<ChannelId, (i64, i64)>,
 
     tokens: f64,
     refilled: Instant,
@@ -150,6 +154,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             chan_names: HashMap::new(),
             parted: HashSet::new(),
             next_batch: 0,
+            replayed: HashMap::new(),
             tokens: FLOOD_BURST,
             refilled: Instant::now(),
             last_heard: Instant::now(),
@@ -167,7 +172,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                 return Ok(());
             }
         };
-        let Some(mut rx) = self.admit(uid).await? else { return Ok(()) };
+        let Some((mut rx, server)) = self.admit(uid).await? else { return Ok(()) };
+        // Before reading the queue, so everything in it applies on top of the snapshot.
+        self.welcome(&server).await?;
         self.serve(&mut rx).await
     }
 
@@ -471,7 +478,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
 
     /// Checks the identity may come in (not banned, security level high enough, not already here
     /// in the Fireside app) and adds it to the hub. Returns its event queue.
-    async fn admit(&mut self, uid: String) -> anyhow::Result<Option<mpsc::UnboundedReceiver<ServerMsg>>> {
+    async fn admit(&mut self, uid: String) -> anyhow::Result<Option<(mpsc::UnboundedReceiver<ServerMsg>, ServerInfo)>> {
         let ctx = self.ctx.clone();
         let Some(profile) = ctx.db.irc_profile(&uid).await? else {
             self.fatal("Unknown identity");
@@ -530,15 +537,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         }
         self.session = session;
         self.uid = uid.clone();
+        // Our view starts from the registration snapshot. Anything that changed since is already
+        // queued and is applied on top, so nothing is lost or applied twice.
+        self.users = users.into_iter().map(|u| (u.session, u)).collect();
+        self.nicks = names::assign_nicks(self.users.values().map(|u| (u.session, u.uid.as_str(), u.nickname.as_str())));
+        let channels = ctx.db.channels().await?;
+        self.chan_names = names::channel_names(&channels);
+        self.channels = channels;
         let server = ctx.config().server_info();
-        let (channels, categories) = (ctx.db.channels().await?, ctx.db.categories().await?);
-        // Through the queue, like the QUIC side, so it's handled before any broadcast.
-        let _ = tx.send(ServerMsg::Welcome { session, server, groups, channels, users, categories });
         ctx.hub.broadcast(&ServerMsg::UserJoined(me), Some(session));
         ctx.db.touch_user(&uid).await?;
         self.client = Some(Client::new(session, uid.clone(), tx, ctx.clone()));
         tracing::info!(peer = %self.peer, %uid, session, "{} connected over IRC", known.nickname);
-        Ok(Some(rx))
+        Ok(Some((rx, server)))
     }
 
     // ---- Signed in ----
@@ -546,7 +557,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     async fn serve(&mut self, rx: &mut mpsc::UnboundedReceiver<ServerMsg>) -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
         loop {
-            self.flush().await?;
+            // A client that stops reading blocks this write; meanwhile the queue keeps filling, so
+            // it's watched here too.
+            let sendq_exceeded = tokio::select! {
+                written = self.flush() => {
+                    written?;
+                    false
+                }
+                () = async {
+                    while rx.len() <= MAX_SENDQ {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                } => true,
+            };
+            if sendq_exceeded {
+                return Err(anyhow::anyhow!("SendQ exceeded"));
+            }
             let flow = tokio::select! {
                 line = self.reader.next_line() => match line? {
                     None => Flow::Quit,
@@ -686,14 +712,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
 
     async fn event(&mut self, msg: ServerMsg) -> anyhow::Result<Flow> {
         match msg {
-            ServerMsg::Welcome { server, channels, users, .. } => {
-                self.users = users.into_iter().map(|u| (u.session, u)).collect();
-                self.nicks =
-                    names::assign_nicks(self.users.values().map(|u| (u.session, u.uid.as_str(), u.nickname.as_str())));
-                self.chan_names = names::channel_names(&channels);
-                self.channels = channels;
-                self.welcome(&server).await?;
-            }
             ServerMsg::UserJoined(user) => {
                 self.users.insert(user.session, user);
                 self.refresh_nicks();
@@ -742,7 +760,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                 };
                 self.reply("404", &[&chan], &why);
             }
-            ServerMsg::Rejected(_)
+            // IRC sessions start from the registration snapshot instead of a Welcome.
+            ServerMsg::Welcome { .. }
+            | ServerMsg::Rejected(_)
             | ServerMsg::History { .. }
             | ServerMsg::NeedImage { .. }
             | ServerMsg::Image { .. }
@@ -903,9 +923,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         }
         let mut messages = self.ctx.db.history(id).await?;
         messages.drain(..messages.len().saturating_sub(n));
-        if messages.is_empty() {
-            return Ok(());
-        }
+        let (Some(oldest), Some(newest)) = (messages.first(), messages.last()) else { return Ok(()) };
+        self.replayed.insert(id, (oldest.id, newest.id));
         let chan = self.chan_names.get(&id).cloned().unwrap_or_default();
         let batch = self.has("batch").then(|| {
             self.next_batch += 1;
@@ -944,6 +963,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     fn text(&mut self, message: &TextMessage, replay: Option<&str>) {
         let Some(chan) = self.chan_names.get(&message.channel).cloned() else { return };
         if self.parted.contains(&message.channel) {
+            return;
+        }
+        if replay.is_none()
+            && self
+                .replayed
+                .get(&message.channel)
+                .is_some_and(|&(oldest, newest)| (oldest..=newest).contains(&message.id))
+        {
             return;
         }
         if replay.is_none() && message.author_uid == self.uid && !self.has("echo-message") {
@@ -1284,12 +1311,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         };
         let mut args = msg.params.iter().skip(2);
         let mut adding = true;
-        for c in modes.chars() {
+        let mut listed = false;
+        // MODES=4 in ISUPPORT: at most four mode letters per command, the rest are ignored.
+        for c in modes.chars().scan(0, |letters, c| {
+            if !matches!(c, '+' | '-') {
+                *letters += 1;
+            }
+            (*letters <= 4).then_some(c)
+        }) {
             match c {
                 '+' => adding = true,
                 '-' => adding = false,
                 'b' => match args.next() {
-                    None => self.ban_list(&chan).await?,
+                    None if listed => {}
+                    None => {
+                        listed = true;
+                        self.ban_list(&chan).await?;
+                    }
                     Some(_) if !self.is_admin() => self.reply("482", &[&chan], "Only admins can ban"),
                     Some(mask) if adding => self.ban(mask).await?,
                     Some(mask) => self.unban(mask).await?,
