@@ -446,11 +446,11 @@ impl Control {
             let (state, ctl) = (self.state.clone(), self.ctl.clone());
             let opened = device::open_input(
                 self.input_device.as_deref(),
-                move |rate, samples| {
+                move |rate, channels, samples| {
                     let controls = state.controls.snapshot();
                     // Uncontended while the stream runs; see `State::processor`.
                     if let Ok(mut processor) = state.processor.lock() {
-                        processor.push(rate, samples, &controls, &mut |output| state.emit(output));
+                        processor.push(rate, channels, samples, &controls, &mut |output| state.emit(output));
                     }
                 },
                 move |e| report(&ctl, true, e),

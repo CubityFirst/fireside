@@ -5,44 +5,71 @@
 
 #[derive(Debug, Clone)]
 pub struct Resampler {
-    /// Input samples per output sample.
+    /// Input frames per output frame.
     step: f64,
-    /// Position of the next output sample, in input samples after `prev`.
+    /// Position of the next output frame, in input frames after `prev`.
     pos: f64,
-    /// Last input sample of the previous block.
-    prev: f32,
+    /// Interleaved channels, 1 or 2.
+    channels: usize,
+    /// Last input frame of the previous block.
+    prev: [f32; 2],
     passthrough: bool,
+    /// Output staging, reused so the audio callbacks don't allocate.
+    produced: Vec<f32>,
 }
 
 impl Resampler {
+    /// A mono resampler.
     pub fn new(from_rate: u32, to_rate: u32) -> Self {
-        Self { step: from_rate as f64 / to_rate as f64, pos: 1.0, prev: 0.0, passthrough: from_rate == to_rate }
+        Self::with_channels(from_rate, to_rate, 1)
     }
 
-    /// Converts `input`, appending to `out`.
+    /// A resampler for `channels` (1 or 2) interleaved channels.
+    pub fn with_channels(from_rate: u32, to_rate: u32, channels: usize) -> Self {
+        assert!((1..=2).contains(&channels), "1 or 2 channels");
+        Self {
+            step: from_rate as f64 / to_rate as f64,
+            pos: 1.0,
+            channels,
+            prev: [0.0; 2],
+            passthrough: from_rate == to_rate,
+            produced: Vec::new(),
+        }
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Converts `input` (interleaved, whole frames), appending to `out`.
     pub fn process(&mut self, input: &[f32], out: &mut impl Extend<f32>) {
         if self.passthrough {
             out.extend(input.iter().copied());
             return;
         }
-        if input.is_empty() {
+        let ch = self.channels;
+        let frames = input.len() / ch;
+        if frames == 0 {
             return;
         }
-        // Index 0 is `prev`, index i (1..=n) is input[i - 1].
-        let at = |i: usize| if i == 0 { self.prev } else { input[i - 1] };
-        let n = input.len() as f64;
-        let mut produced = Vec::with_capacity((n / self.step) as usize + 2);
+        // Frame 0 is `prev`, frame i (1..=n) is input frame i - 1.
+        let prev = self.prev;
+        let at = |i: usize, c: usize| if i == 0 { prev[c] } else { input[(i - 1) * ch + c] };
+        let n = frames as f64;
+        self.produced.clear();
         while self.pos <= n {
             let i = self.pos.floor() as usize;
             let frac = (self.pos - i as f64) as f32;
-            let a = at(i);
-            let b = if i < input.len() { at(i + 1) } else { a };
-            produced.push(a + (b - a) * frac);
+            let next = if i < frames { i + 1 } else { i };
+            for c in 0..ch {
+                let (a, b) = (at(i, c), at(next, c));
+                self.produced.push(a + (b - a) * frac);
+            }
             self.pos += self.step;
         }
-        out.extend(produced);
+        out.extend(self.produced.iter().copied());
         self.pos -= n;
-        self.prev = input[input.len() - 1];
+        self.prev[..ch].copy_from_slice(&input[(frames - 1) * ch..frames * ch]);
     }
 }
 
@@ -81,5 +108,20 @@ mod tests {
         r.process(&[2.0], &mut out);
         // Upsampling by two: midpoints appear between the originals (after the first sample).
         assert_eq!(out, vec![0.0, 0.5, 1.0, 1.5, 2.0]);
+    }
+
+    #[test]
+    fn keeps_stereo_channels_apart() {
+        let mut r = Resampler::with_channels(1, 2, 2);
+        let mut out = Vec::new();
+        // Left ramps up, right ramps down.
+        r.process(&[0.0, 0.0, 1.0, -1.0], &mut out);
+        r.process(&[2.0, -2.0], &mut out);
+        assert_eq!(out, vec![0.0, 0.0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0]);
+        let mut down = Resampler::with_channels(96_000, 48_000, 2);
+        let mut out = Vec::new();
+        down.process(&[0.25, -0.25].repeat(960), &mut out);
+        assert!(out.len().is_multiple_of(2) && (478..=482).contains(&(out.len() / 2)), "{}", out.len());
+        assert!(out.chunks(2).all(|f| f[0] == -f[1]));
     }
 }

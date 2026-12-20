@@ -1,13 +1,16 @@
 //! Fireside voice audio. No UI code and no networking: the caller hands in received datagrams
 //! and sends the ones this produces.
 //!
-//! - **Capture:** the microphone (any rate, any channel count) is downmixed and resampled to
-//!   48 kHz mono, cut into 20 ms frames, gated by voice activity ([`vad`]) or push-to-talk, and
-//!   Opus-encoded ([`codec`]) with the channel's [`fireside_proto::VoiceSettings`]. Each talk
-//!   burst ends with one empty Opus payload. See [`capture`].
-//! - **Playback:** each sender gets a [`jitter`] buffer and an Opus decoder; the [`mixer`]
-//!   applies per-user mute and volume and sums them, and the result is resampled to the output
-//!   device.
+//! - **Capture:** the microphone (any rate, any channel count) is folded to mono or stereo,
+//!   resampled to 48 kHz, cut into 20 ms frames, gated by voice activity ([`vad`]) or
+//!   push-to-talk, and Opus-encoded ([`codec`]) with the channel's
+//!   [`fireside_proto::VoiceSettings`]: mono for Opus Voice, stereo for Opus Music, in 20 ms
+//!   packets or 10 ms ones at the highest bitrates. Each talk burst ends with one empty Opus
+//!   payload. See [`capture`].
+//! - **Playback:** each sender gets a [`jitter`] buffer and a stereo Opus decoder, which reads
+//!   each packet's length and channel count from the packet itself; the [`mixer`] applies
+//!   per-user mute and volume and sums them in stereo, and the result is resampled and mapped
+//!   to the output device's channels.
 //! - **Threads:** [`Audio`] runs on its own threads (device control, encoding, and the device
 //!   callbacks). Its methods never block for long, so it's safe to call from async code.
 //!
@@ -30,9 +33,10 @@ pub use engine::{Audio, AudioEvent, AudioSettings};
 
 /// Sample rate of everything between the device conversions.
 pub const SAMPLE_RATE: u32 = 48_000;
-/// Opus frame length.
+/// Length of a capture frame and a mixer tick. Opus packets are this long, or half that at the
+/// highest Opus Music bitrates.
 pub const FRAME_MS: u32 = 20;
-/// Samples per frame at [`SAMPLE_RATE`], mono.
+/// Samples per frame at [`SAMPLE_RATE`], per channel.
 pub const FRAME_SAMPLES: usize = (SAMPLE_RATE * FRAME_MS / 1000) as usize;
 
 /// Where received voice came from: a session on one server connection. Session ids are only

@@ -1,11 +1,15 @@
 //! Turns microphone audio into voice datagrams: resample to 48 kHz, cut into 20 ms frames, gate
 //! with voice activity or push-to-talk, encode, and mark the end of each talk burst.
+//!
+//! The microphone arrives mono or stereo. Gating always works on 20 ms frames, whatever the
+//! codec sends: the encoder turns each frame into one packet, or two 10 ms packets at the highest
+//! Opus Music bitrates, each with its own sequence number.
 
 use fireside_proto::{VoiceSettings, voice};
 
 use crate::codec::Encoder;
 use crate::resample::Resampler;
-use crate::vad::{Vad, level_db};
+use crate::vad::{Vad, level_db_interleaved};
 use crate::{FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE, TransmitMode};
 
 /// Frames per input level report (~16 Hz).
@@ -56,8 +60,12 @@ pub enum Output {
 }
 
 pub struct Processor {
+    /// Resampler for the current device rate and channel count.
     resampler: Option<(u32, Resampler)>,
+    /// Resampled audio not yet cut into frames, interleaved.
     pending: Vec<f32>,
+    /// The frame being processed, reused.
+    frame: Vec<f32>,
     vad: Vad,
     encoder: Encoder,
     seq: u16,
@@ -73,7 +81,8 @@ impl Processor {
     pub fn new(settings: VoiceSettings, threshold_db: f32) -> Self {
         Self {
             resampler: None,
-            pending: Vec::with_capacity(FRAME_SAMPLES * 4),
+            pending: Vec::with_capacity(FRAME_SAMPLES * 8),
+            frame: Vec::with_capacity(FRAME_SAMPLES * 2),
             vad: Vad::new(threshold_db),
             encoder: Encoder::new(settings),
             seq: 0,
@@ -93,29 +102,42 @@ impl Processor {
         self.in_burst
     }
 
-    /// Feeds mono samples captured at `rate`.
-    pub fn push(&mut self, rate: u32, samples: &[f32], controls: &Controls, out: &mut impl FnMut(Output)) {
+    /// Feeds samples captured at `rate`: mono, or stereo interleaved when `channels` is 2.
+    pub fn push(
+        &mut self,
+        rate: u32,
+        channels: usize,
+        samples: &[f32],
+        controls: &Controls,
+        out: &mut impl FnMut(Output),
+    ) {
+        let channels = channels.clamp(1, 2);
         let resampler = match &mut self.resampler {
-            Some((r, resampler)) if *r == rate => resampler,
+            Some((r, resampler)) if *r == rate && resampler.channels() == channels => resampler,
             slot => {
                 // New device or format: start the stream over.
                 self.pending.clear();
-                &mut slot.insert((rate, Resampler::new(rate, SAMPLE_RATE))).1
+                self.preroll.clear();
+                &mut slot.insert((rate, Resampler::with_channels(rate, SAMPLE_RATE, channels))).1
             }
         };
         resampler.process(samples, &mut self.pending);
+        let len = FRAME_SAMPLES * channels;
+        let gain = controls.input_gain.clamp(0.0, 2.0);
+        let mut frame = std::mem::take(&mut self.frame);
         let mut start = 0;
-        while self.pending.len() - start >= FRAME_SAMPLES {
-            let mut frame: Vec<f32> = self.pending[start..start + FRAME_SAMPLES].to_vec();
-            start += FRAME_SAMPLES;
-            let gain = controls.input_gain.clamp(0.0, 2.0);
+        while self.pending.len() - start >= len {
+            frame.clear();
+            frame.extend_from_slice(&self.pending[start..start + len]);
+            start += len;
             if gain != 1.0 {
                 for sample in &mut frame {
                     *sample = (*sample * gain).clamp(-1.0, 1.0);
                 }
             }
-            self.frame(&frame, controls, out);
+            self.frame(&frame, channels, controls, out);
         }
+        self.frame = frame;
         self.pending.drain(..start);
     }
 
@@ -135,11 +157,11 @@ impl Processor {
         }
     }
 
-    fn frame(&mut self, frame: &[f32], controls: &Controls, out: &mut impl FnMut(Output)) {
+    fn frame(&mut self, frame: &[f32], channels: usize, controls: &Controls, out: &mut impl FnMut(Output)) {
         if controls.codec.clamped() != self.encoder.settings() {
             self.encoder.update(controls.codec);
         }
-        let level = level_db(frame);
+        let level = level_db_interleaved(frame, channels);
         if controls.monitor {
             self.level_peak = self.level_peak.max(level);
             self.level_frames += 1;
@@ -172,12 +194,13 @@ impl Processor {
             if !self.in_burst {
                 self.in_burst = true;
                 out(Output::Speaking(true));
-                if controls.mode == TransmitMode::VoiceActivity && self.preroll.len() == FRAME_SAMPLES {
+                if controls.mode == TransmitMode::VoiceActivity && self.preroll.len() == frame.len() {
                     let preroll = std::mem::take(&mut self.preroll);
-                    self.send(&preroll, out);
+                    self.send(&preroll, channels, out);
+                    self.preroll = preroll;
                 }
             }
-            self.send(frame, out);
+            self.send(frame, channels, out);
         } else if self.in_burst {
             self.end_burst(out);
         }
@@ -185,11 +208,12 @@ impl Processor {
         self.preroll.extend_from_slice(frame);
     }
 
-    fn send(&mut self, frame: &[f32], out: &mut impl FnMut(Output)) {
-        if let Some(opus) = self.encoder.encode(frame) {
-            out(Output::Datagram(voice::encode_outgoing(self.seq, opus)));
-            self.seq = self.seq.wrapping_add(1);
-        }
+    fn send(&mut self, frame: &[f32], channels: usize, out: &mut impl FnMut(Output)) {
+        let seq = &mut self.seq;
+        self.encoder.encode(frame, channels, |opus| {
+            out(Output::Datagram(voice::encode_outgoing(*seq, opus)));
+            *seq = seq.wrapping_add(1);
+        });
     }
 
     fn end_burst(&mut self, out: &mut impl FnMut(Output)) {
@@ -211,7 +235,7 @@ mod tests {
 
     fn collect(p: &mut Processor, rate: u32, samples: &[f32], controls: &Controls) -> Vec<Output> {
         let mut outputs = Vec::new();
-        p.push(rate, samples, controls, &mut |o| outputs.push(o));
+        p.push(rate, 1, samples, controls, &mut |o| outputs.push(o));
         outputs
     }
 
@@ -330,5 +354,66 @@ mod tests {
         let out = collect(&mut p, 44_100, &samples, &c);
         let n = datagrams(&out).len();
         assert!((49..=50).contains(&n), "{n} frames");
+    }
+
+    fn music(kbps: u32) -> VoiceSettings {
+        VoiceSettings { codec: fireside_proto::VoiceCodec::OpusMusic, bitrate: kbps * 1000 }
+    }
+
+    fn stereo(left: f32, right: f32, frames: usize) -> Vec<f32> {
+        tone(1.0, frames).into_iter().flat_map(|s| [s * left, s * right]).collect()
+    }
+
+    #[test]
+    fn stereo_input_is_sent_as_stereo_packets() {
+        let mut p = Processor::new(music(128), -40.0);
+        let c = Controls { mode: TransmitMode::PushToTalk, push_to_talk: true, codec: music(128), ..vad_on() };
+        let mut out = Vec::new();
+        p.push(SAMPLE_RATE, 2, &stereo(0.3, 0.1, 5), &c, &mut |o| out.push(o));
+        let packets: Vec<Vec<u8>> = out
+            .iter()
+            .filter_map(|o| match o {
+                Output::Datagram(d) => voice::decode_outgoing(d).map(|(_, opus)| opus.to_vec()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(packets.len(), 5);
+        assert!(packets.iter().all(|p| crate::codec::packet_channels(p) == Some(2)));
+    }
+
+    #[test]
+    fn highest_bitrates_send_two_packets_per_frame() {
+        let mut p = Processor::new(music(510), -40.0);
+        let c = Controls { mode: TransmitMode::PushToTalk, push_to_talk: true, codec: music(510), ..vad_on() };
+        let mut out = Vec::new();
+        p.push(44_100, 2, &stereo(0.3, 0.3, 5), &c, &mut |o| out.push(o));
+        let d = datagrams(&out);
+        // Five 20 ms frames at 44.1 kHz resample to four or five at 48 kHz; two packets each.
+        assert!(d.len() == 8 || d.len() == 10, "{} packets", d.len());
+        assert!(d.windows(2).all(|w| w[1].0 == w[0].0.wrapping_add(1)));
+        assert!(d.iter().all(|&(_, len)| len > 0 && len <= voice::MAX_OPUS_PAYLOAD));
+    }
+
+    #[test]
+    fn a_sound_on_one_side_opens_voice_activity() {
+        let mut p = Processor::new(VoiceSettings::default(), -40.0);
+        let c = Controls { monitor: true, ..vad_on() };
+        let mut out = Vec::new();
+        p.push(SAMPLE_RATE, 2, &stereo(0.0, 0.3, 6), &c, &mut |o| out.push(o));
+        assert!(p.is_transmitting());
+        let levels: Vec<f32> =
+            out.iter().filter_map(|o| if let Output::Level(l) = o { Some(*l) } else { None }).collect();
+        assert!(levels.iter().all(|&l| l > -20.0), "{levels:?}");
+    }
+
+    #[test]
+    fn switching_between_mono_and_stereo_devices_starts_clean() {
+        let mut p = Processor::new(VoiceSettings::default(), -40.0);
+        let c = Controls { mode: TransmitMode::PushToTalk, push_to_talk: true, ..vad_on() };
+        let mut out = Vec::new();
+        // Half a frame in stereo, then a mono device: the stereo leftovers are dropped.
+        p.push(SAMPLE_RATE, 2, &stereo(0.3, 0.3, 1)[..FRAME_SAMPLES], &c, &mut |o| out.push(o));
+        p.push(SAMPLE_RATE, 1, &tone(0.3, 2), &c, &mut |o| out.push(o));
+        assert_eq!(datagrams(&out).len(), 2);
     }
 }

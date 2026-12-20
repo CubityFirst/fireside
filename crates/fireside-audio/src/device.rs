@@ -1,5 +1,6 @@
-//! Audio devices through cpal: listing, and opening capture and playback streams that convert to
-//! and from 48 kHz mono.
+//! Audio devices through cpal: listing, and opening capture and playback streams. Capture hands
+//! over mono or stereo at the device rate; playback takes the mixer's 48 kHz stereo and converts
+//! it to the device's rate and channel count.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -8,9 +9,9 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig};
 
-use crate::mixer::Mixer;
+use crate::SAMPLE_RATE;
+use crate::mixer::{Mixer, TICK_LEN};
 use crate::resample::Resampler;
-use crate::{FRAME_SAMPLES, SAMPLE_RATE};
 
 const BUILD_TIMEOUT: Option<Duration> = Some(Duration::from_secs(3));
 
@@ -130,11 +131,12 @@ pub fn is_recoverable(kind: ErrorKind) -> bool {
     matches!(kind, ErrorKind::Xrun | ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied)
 }
 
-/// Opens the microphone. `on_audio(rate, samples)` gets each chunk, downmixed to mono, on the
-/// device's callback thread.
+/// Opens the microphone. `on_audio(rate, channels, samples)` gets each chunk on the device's
+/// callback thread: mono from a one-channel device, else interleaved stereo (see
+/// [`fold_to_stereo`]).
 pub fn open_input(
     name: Option<&str>,
-    on_audio: impl FnMut(u32, &[f32]) + Send + 'static,
+    on_audio: impl FnMut(u32, usize, &[f32]) + Send + 'static,
     on_error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<(cpal::Stream, String), String> {
     let device = find(true, name)?;
@@ -160,7 +162,7 @@ pub fn open_input(
 fn build_input<T>(
     device: &Device,
     config: StreamConfig,
-    mut on_audio: impl FnMut(u32, &[f32]) + Send + 'static,
+    mut on_audio: impl FnMut(u32, usize, &[f32]) + Send + 'static,
     on_error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::Error>
 where
@@ -169,20 +171,59 @@ where
 {
     let channels = config.channels.max(1) as usize;
     let rate = config.sample_rate;
-    let scale = 1.0 / channels as f32;
-    let mut mono = Vec::new();
+    let mut converted = Vec::new();
     device.build_input_stream::<T, _, _>(
         config,
         move |data: &[T], _| {
-            mono.clear();
-            mono.extend(
-                data.chunks(channels).map(|frame| frame.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() * scale),
-            );
-            on_audio(rate, &mono);
+            converted.clear();
+            if channels == 1 {
+                converted.extend(data.iter().map(|s| s.to_sample::<f32>()));
+                on_audio(rate, 1, &converted);
+            } else {
+                fold_to_stereo(data, channels, &mut converted);
+                on_audio(rate, 2, &converted);
+            }
         },
         on_error,
         BUILD_TIMEOUT,
     )
+}
+
+/// Interleaved stereo from a device with `channels` (2 or more): even-numbered channels average
+/// into the left, odd ones into the right. Two channels pass straight through.
+fn fold_to_stereo<T>(data: &[T], channels: usize, out: &mut Vec<f32>)
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let left_scale = 1.0 / channels.div_ceil(2) as f32;
+    let right_scale = 1.0 / (channels / 2) as f32;
+    for frame in data.chunks_exact(channels) {
+        let (mut left, mut right) = (0.0, 0.0);
+        for (i, s) in frame.iter().enumerate() {
+            if i % 2 == 0 {
+                left += s.to_sample::<f32>();
+            } else {
+                right += s.to_sample::<f32>();
+            }
+        }
+        out.extend([left * left_scale, right * right_scale]);
+    }
+}
+
+/// Writes interleaved stereo `(left, right)` to one device frame of any width: averaged for
+/// mono, left and right first with their average in any further channels (centre, surrounds),
+/// which keeps voice audible on every speaker as before stereo.
+fn write_frame<T: SizedSample + FromSample<f32>>(frame: &mut [T], left: f32, right: f32) {
+    match frame {
+        [mono] => *mono = T::from_sample((left + right) * 0.5),
+        [l, r, rest @ ..] => {
+            *l = T::from_sample(left);
+            *r = T::from_sample(right);
+            rest.fill(T::from_sample((left + right) * 0.5));
+        }
+        [] => {}
+    }
 }
 
 /// Opens the speakers, playing whatever `mixer` renders.
@@ -221,28 +262,63 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels.max(1) as usize;
-    let mut resampler = Resampler::new(SAMPLE_RATE, config.sample_rate);
-    let mut pending: VecDeque<f32> = VecDeque::with_capacity(FRAME_SAMPLES * 4);
-    let mut tick = vec![0.0f32; FRAME_SAMPLES];
+    let mut resampler = Resampler::with_channels(SAMPLE_RATE, config.sample_rate, 2);
+    // Interleaved stereo at the device rate.
+    let mut pending: VecDeque<f32> = VecDeque::with_capacity(TICK_LEN * 4);
+    let mut tick = vec![0.0f32; TICK_LEN];
     device.build_output_stream::<T, _, _>(
         config,
         move |data: &mut [T], _| {
-            let frames = data.len() / channels;
-            if pending.len() < frames {
+            let needed = data.len() / channels * 2;
+            if pending.len() < needed {
                 // A poisoned lock means a panic elsewhere already; play silence rather than die.
                 if let Ok(mut mixer) = mixer.lock() {
-                    while pending.len() < frames {
+                    while pending.len() < needed {
                         mixer.render(&mut tick);
                         resampler.process(&tick, &mut pending);
                     }
                 }
             }
             for frame in data.chunks_mut(channels) {
-                let s = T::from_sample(pending.pop_front().unwrap_or(0.0));
-                frame.fill(s);
+                let left = pending.pop_front().unwrap_or(0.0);
+                let right = pending.pop_front().unwrap_or(0.0);
+                write_frame(frame, left, right);
             }
         },
         on_error,
         BUILD_TIMEOUT,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folds_device_channels_to_stereo() {
+        let mut out = Vec::new();
+        fold_to_stereo(&[0.5f32, -0.5, 0.25, -0.25], 2, &mut out);
+        assert_eq!(out, vec![0.5, -0.5, 0.25, -0.25]);
+        out.clear();
+        // Four channels: 0 and 2 go left, 1 and 3 right.
+        fold_to_stereo(&[0.2f32, 0.4, 0.6, 0.8], 4, &mut out);
+        assert!((out[0] - 0.4).abs() < 1e-6 && (out[1] - 0.6).abs() < 1e-6, "{out:?}");
+        out.clear();
+        fold_to_stereo(&[16384i16, -16384, 0], 3, &mut out);
+        assert!((out[0] - 0.25).abs() < 1e-3 && (out[1] + 0.5).abs() < 1e-3, "{out:?}");
+    }
+
+    #[test]
+    fn writes_stereo_to_any_device_width() {
+        let mut mono = [0.0f32];
+        write_frame(&mut mono, 0.5, 0.1);
+        assert!((mono[0] - 0.3).abs() < 1e-6);
+        let mut stereo = [0.0f32; 2];
+        write_frame(&mut stereo, 0.5, 0.1);
+        assert_eq!(stereo, [0.5, 0.1]);
+        let mut surround = [0i16; 6];
+        write_frame(&mut surround, 0.5, -0.5);
+        assert_eq!(&surround[..2], &[16384, -16384]);
+        assert!(surround[2..].iter().all(|&s| s == 0));
+    }
 }

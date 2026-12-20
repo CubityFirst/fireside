@@ -1,12 +1,15 @@
-//! Mixes every sender's decoded voice into one 48 kHz mono stream, applying per-user local mute
-//! and volume.
+//! Mixes every sender's decoded voice into one 48 kHz stereo stream (interleaved), applying
+//! per-user local mute and volume. Mono senders come out of the decoder on both channels, so
+//! they sit in the centre; Opus Music senders keep their stereo image.
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::codec::Decoder;
+use crate::codec::{Decoder, MAX_PACKET_SAMPLES, OUT_CHANNELS};
 use crate::jitter::{JitterBuffer, Playout};
 use crate::{FRAME_SAMPLES, LocalUser, Source};
 
+/// Interleaved samples in one 20 ms tick of mixer output.
+pub const TICK_LEN: usize = FRAME_SAMPLES * OUT_CHANNELS;
 /// A sender idle this long (in 20 ms ticks) has its decoder freed.
 const IDLE_TICKS: u32 = 30 * 50;
 
@@ -14,11 +17,32 @@ struct Stream {
     jitter: JitterBuffer,
     decoder: Decoder,
     idle_ticks: u32,
+    /// Decoded audio not yet mixed, interleaved stereo. Packets don't have to line up with
+    /// ticks: two 10 ms packets fill one, and the rest of a long one waits for the next.
+    pcm: Vec<f32>,
 }
 
 impl Stream {
     fn new() -> Self {
-        Self { jitter: JitterBuffer::new(), decoder: Decoder::new(), idle_ticks: 0 }
+        Self {
+            jitter: JitterBuffer::new(),
+            decoder: Decoder::new(),
+            idle_ticks: 0,
+            pcm: Vec::with_capacity(TICK_LEN + MAX_PACKET_SAMPLES * OUT_CHANNELS),
+        }
+    }
+
+    /// Decodes packets until a tick's worth is ready or the sender has nothing more for now.
+    fn fill(&mut self) {
+        while self.pcm.len() < TICK_LEN {
+            let decoded = match self.jitter.pop() {
+                Playout::Silent => break,
+                Playout::Packet(packet) => self.decoder.decode(&packet),
+                Playout::Conceal => self.decoder.conceal(),
+                Playout::Recover(next) => self.decoder.recover(&next),
+            };
+            self.pcm.extend_from_slice(decoded);
+        }
     }
 }
 
@@ -31,7 +55,6 @@ pub struct Mixer {
     volume: f32,
     /// Join/leave chimes still to play.
     cue: VecDeque<f32>,
-    scratch: Vec<f32>,
 }
 
 impl Default for Mixer {
@@ -52,7 +75,6 @@ impl Mixer {
             users: HashMap::new(),
             volume: volume.clamp(0.0, 2.0),
             cue: VecDeque::new(),
-            scratch: Vec::new(),
         }
     }
 
@@ -112,51 +134,37 @@ impl Mixer {
         self.streams.clear();
     }
 
-    fn user(&self, source: &Source) -> LocalUser {
-        self.uids.get(source).and_then(|uid| self.users.get(uid)).copied().unwrap_or_default()
-    }
-
     /// Senders currently playing audio.
     pub fn active(&self) -> usize {
         self.streams.values().filter(|s| s.jitter.is_playing()).count()
     }
 
-    /// Renders the next 20 ms into `out` ([`FRAME_SAMPLES`] long).
+    /// Renders the next 20 ms into `out` ([`TICK_LEN`] long, interleaved stereo).
     pub fn render(&mut self, out: &mut [f32]) {
-        debug_assert_eq!(out.len(), FRAME_SAMPLES);
+        debug_assert_eq!(out.len(), TICK_LEN);
         out.fill(0.0);
-        self.scratch.resize(FRAME_SAMPLES, 0.0);
-        let mut scratch = std::mem::take(&mut self.scratch);
-        let gains: Vec<(Source, f32)> = self
-            .streams
-            .keys()
-            .map(|source| {
-                let user = self.user(source);
-                (*source, if user.muted { 0.0 } else { user.volume.clamp(0.0, 2.0) * self.volume })
-            })
-            .collect();
-        for (source, gain) in gains {
-            let Some(stream) = self.streams.get_mut(&source) else { continue };
+        let master = self.volume;
+        for (source, stream) in self.streams.iter_mut() {
+            let user = self.uids.get(source).and_then(|uid| self.users.get(uid)).copied().unwrap_or_default();
+            let gain = if user.muted { 0.0 } else { user.volume.clamp(0.0, 2.0) * master };
             // Decode even when muted so the decoder state stays in step with the sender.
-            match stream.jitter.pop() {
-                Playout::Silent => {
-                    stream.idle_ticks += 1;
-                    continue;
-                }
-                Playout::Packet(packet) => stream.decoder.decode(&packet, &mut scratch),
-                Playout::Conceal => stream.decoder.conceal(&mut scratch),
-                Playout::Recover(next) => stream.decoder.recover(&next, &mut scratch),
+            stream.fill();
+            if stream.pcm.is_empty() {
+                stream.idle_ticks += 1;
+                continue;
             }
+            stream.idle_ticks = 0;
+            let n = stream.pcm.len().min(TICK_LEN);
             if gain > 0.0 {
-                for (o, s) in out.iter_mut().zip(&scratch) {
+                for (o, s) in out.iter_mut().zip(&stream.pcm[..n]) {
                     *o += s * gain;
                 }
             }
+            stream.pcm.drain(..n);
         }
-        self.scratch = scratch;
-        for o in out.iter_mut() {
+        for frame in out.as_chunks_mut::<OUT_CHANNELS>().0 {
             match self.cue.pop_front() {
-                Some(c) => *o += c * self.volume,
+                Some(c) => frame.iter_mut().for_each(|o| *o += c * master),
                 None => break,
             }
         }
@@ -185,8 +193,9 @@ pub fn soft_clip(x: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::codec::Encoder;
+    use crate::codec::tests::stereo_sines;
     use crate::vad::level_db;
-    use fireside_proto::VoiceSettings;
+    use fireside_proto::{VoiceCodec, VoiceSettings};
 
     fn sine(freq: f32, amplitude: f32, frame: usize) -> Vec<f32> {
         (frame * FRAME_SAMPLES..(frame + 1) * FRAME_SAMPLES)
@@ -196,7 +205,25 @@ mod tests {
 
     fn packets(freq: f32, amplitude: f32, n: usize) -> Vec<Vec<u8>> {
         let mut enc = Encoder::new(VoiceSettings::default());
-        (0..n).map(|i| enc.encode(&sine(freq, amplitude, i)).unwrap().to_vec()).collect()
+        let mut out = Vec::new();
+        for i in 0..n {
+            enc.encode(&sine(freq, amplitude, i), 1, |p| out.push(p.to_vec()));
+        }
+        out
+    }
+
+    /// `n` 20 ms frames of [`stereo_sines`] as Opus Music packets at `kbps`.
+    fn music(kbps: u32, n: usize) -> Vec<Vec<u8>> {
+        let mut enc = Encoder::new(VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: kbps * 1000 });
+        let mut out = Vec::new();
+        for i in 0..n {
+            enc.encode(&stereo_sines(i), 2, |p| out.push(p.to_vec()));
+        }
+        out
+    }
+
+    fn side(tick: &[f32], side: usize) -> Vec<f32> {
+        tick.iter().skip(side).step_by(2).copied().collect()
     }
 
     const A: Source = Source { server: 1, session: 1 };
@@ -211,7 +238,7 @@ mod tests {
         }
         (0..ticks)
             .map(|_| {
-                let mut out = vec![0.0; FRAME_SAMPLES];
+                let mut out = vec![0.0; TICK_LEN];
                 mixer.render(&mut out);
                 out
             })
@@ -242,7 +269,7 @@ mod tests {
         let both = run(&mut Mixer::new(), &[(A, &a), (B, &b)], 10);
         let only_b = run(&mut Mixer::new(), &[(B, &b)], 10);
         // Below the soft-clip knee, mixing is plain addition.
-        for i in 0..FRAME_SAMPLES {
+        for i in 0..TICK_LEN {
             assert!((both[8][i] - (single[8][i] + only_b[8][i])).abs() < 1e-5);
         }
     }
@@ -256,7 +283,7 @@ mod tests {
         half.set_uid(A, "alice".into());
         half.set_user("alice".into(), LocalUser { muted: false, volume: 0.5 });
         let halved = run(&mut half, &[(A, &p)], 10);
-        for i in 0..FRAME_SAMPLES {
+        for i in 0..TICK_LEN {
             assert!((halved[8][i] - reference[8][i] * 0.5).abs() < 1e-6);
         }
 
@@ -281,7 +308,7 @@ mod tests {
         loud.set_uid(A, "a".into());
         loud.set_user("a".into(), LocalUser { muted: false, volume: 50.0 });
         let out = run(&mut loud, &[(A, &p)], 10);
-        for i in 0..FRAME_SAMPLES {
+        for i in 0..TICK_LEN {
             assert!((out[8][i] - soft_clip(reference[8][i] * 2.0)).abs() < 1e-5);
         }
     }
@@ -304,5 +331,71 @@ mod tests {
         assert_eq!(mixer.streams.len(), 1);
         mixer.remove_server(1);
         assert!(mixer.streams.is_empty());
+    }
+
+    #[test]
+    fn mono_senders_sit_in_the_centre() {
+        let p = packets(440.0, 0.3, 10);
+        let out = run(&mut Mixer::new(), &[(A, &p)], 10);
+        assert!(level_db(&out[8]) > -20.0);
+        assert_eq!(side(&out[8], 0), side(&out[8], 1));
+    }
+
+    #[test]
+    fn stereo_senders_keep_their_sides() {
+        let p = music(256, 10);
+        let out = run(&mut Mixer::new(), &[(A, &p)], 10);
+        let (left, right) = (level_db(&side(&out[8], 0)), level_db(&side(&out[8], 1)));
+        assert!((left + 9.0).abs() < 2.0 && (right + 23.0).abs() < 2.0, "left {left}, right {right}");
+    }
+
+    #[test]
+    fn mixes_stereo_with_mono() {
+        let voice = packets(660.0, 0.2, 10);
+        let stereo = music(128, 10);
+        let both = run(&mut Mixer::new(), &[(A, &voice), (B, &stereo)], 10);
+        let only_voice = run(&mut Mixer::new(), &[(A, &voice)], 10);
+        let only_music = run(&mut Mixer::new(), &[(B, &stereo)], 10);
+        for i in 0..TICK_LEN {
+            assert!((both[8][i] - (only_voice[8][i] + only_music[8][i])).abs() < 1e-5);
+        }
+    }
+
+    /// 10 ms packets fill each 20 ms tick with two of them, with no gaps, and a sender switching
+    /// between 10 and 20 ms mid-stream plays on without a hiccup.
+    #[test]
+    fn ten_ms_packets_play_continuously() {
+        let mut short = music(510, 20);
+        assert_eq!(short.len(), 40);
+        short.push(Vec::new()); // End of burst, so concealment doesn't run on afterwards.
+        let out = run(&mut Mixer::new(), &[(A, &short)], 22);
+        let playing: Vec<usize> = (0..22).filter(|&t| level_db(&side(&out[t], 0)) > -15.0).collect();
+        // Priming takes the first tick or two, then all twenty frames play back to back.
+        assert_eq!(playing.len(), 20, "{playing:?}");
+        assert!(playing.windows(2).all(|w| w[1] == w[0] + 1), "{playing:?}");
+        for t in &playing[1..] {
+            assert!(level_db(&side(&out[*t][..TICK_LEN / 2], 0)) > -15.0, "first half of tick {t}");
+            assert!(level_db(&side(&out[*t][TICK_LEN / 2..], 0)) > -15.0, "second half of tick {t}");
+        }
+
+        let mut mixed = music(510, 6);
+        mixed.extend(music(128, 6));
+        mixed.extend(music(448, 6));
+        mixed.push(Vec::new());
+        let mut mixer = Mixer::new();
+        let out = run(&mut mixer, &[(A, &mixed)], 4 + 6 + 3 + 6);
+        let playing = (0..out.len()).filter(|&t| level_db(&side(&out[t], 0)) > -15.0).count();
+        assert_eq!(playing, 18);
+        assert_eq!(mixer.streams[&A].jitter.dropped, 0);
+    }
+
+    #[test]
+    fn cues_play_on_both_channels() {
+        let mut mixer = Mixer::new();
+        mixer.play_cue(&crate::cues::samples(crate::Cue::Join));
+        let mut out = vec![0.0; TICK_LEN];
+        mixer.render(&mut out);
+        assert!(level_db(&out) > -40.0);
+        assert_eq!(side(&out, 0), side(&out, 1));
     }
 }

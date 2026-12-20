@@ -122,6 +122,8 @@ fn connection(s: &State, st: &VoiceStats, p: &Palette) -> El {
         VoiceCodec::OpusVoice => "Opus (voice)",
         VoiceCodec::OpusMusic => "Opus (music)",
     };
+    let layout = if st.codec.codec.channels() == 2 { "stereo" } else { "mono" };
+    let codec = format!("{codec}, {layout}, {} ms frames", st.codec.frame_ms());
     let fingerprint = server
         .and_then(|sv| sv.bookmark.fingerprint.as_deref())
         .map_or("Not pinned".to_owned(), |f| format!("Pinned {}…", &f[..f.len().min(16)]));
@@ -137,7 +139,7 @@ fn connection(s: &State, st: &VoiceStats, p: &Palette) -> El {
         ("Protocol", "QUIC over UDP".into()),
         ("Encryption", "TLS 1.3".into()),
         ("Certificate", fingerprint),
-        ("Audio codec", codec.into()),
+        ("Audio codec", codec),
         ("Channel bitrate", bitrate(st.codec.bitrate as f32)),
         ("Microphone", if st.transmit { "Can transmit".into() } else { "Muted".into() }),
         ("Path MTU", format!("{} bytes", st.mtu)),
