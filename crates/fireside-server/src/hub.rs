@@ -11,8 +11,8 @@ struct Session {
     info: UserInfo,
     /// Outbound control messages; a writer task drains it into the control stream.
     tx: UnboundedSender<ServerMsg>,
-    /// For voice datagrams.
-    conn: quinn::Connection,
+    /// For voice datagrams. `None` for IRC sessions, which have no voice.
+    conn: Option<quinn::Connection>,
 }
 
 #[derive(Default)]
@@ -24,13 +24,16 @@ pub struct Hub {
 
 pub enum RegisterError {
     Full,
+    /// An IRC login for an identity that's connected from the Fireside app. The app always wins,
+    /// so an IRC client that reconnects on its own can't keep pushing the app off.
+    InUse,
 }
 
 /// A session pushed out by a newer connection from the same identity.
 pub struct Displaced {
     pub session: SessionId,
     pub tx: UnboundedSender<ServerMsg>,
-    pub conn: quinn::Connection,
+    pub conn: Option<quinn::Connection>,
 }
 
 impl Hub {
@@ -43,16 +46,20 @@ impl Hub {
     /// If the identity is already connected, the newer connection wins: the old session is taken
     /// out and returned so the caller can tell everyone it left and close it. A client that
     /// crashed or lost its network would otherwise be locked out until the old connection timed
-    /// out.
+    /// out. The exception is an IRC session (`conn` is `None`) meeting a Fireside one: see
+    /// [`RegisterError::InUse`].
     pub fn register(
         &self,
         info: UserInfo,
         tx: UnboundedSender<ServerMsg>,
-        conn: quinn::Connection,
+        conn: Option<quinn::Connection>,
         max_clients: usize,
     ) -> Result<(Vec<UserInfo>, Option<Displaced>), RegisterError> {
         let mut sessions = self.sessions.lock().unwrap();
         let old = sessions.iter().find(|(_, s)| s.info.uid == info.uid).map(|(id, _)| *id);
+        if conn.is_none() && old.is_some_and(|id| sessions[&id].conn.is_some()) {
+            return Err(RegisterError::InUse);
+        }
         if old.is_none() && sessions.len() >= max_clients {
             return Err(RegisterError::Full);
         }
@@ -97,8 +104,17 @@ impl Hub {
             .collect()
     }
 
-    /// How to reach a session, for kicking it.
-    pub fn handle(&self, session: SessionId) -> Option<(UnboundedSender<ServerMsg>, quinn::Connection, UserInfo)> {
+    /// True if the session came in over IRC.
+    pub fn is_irc(&self, session: SessionId) -> bool {
+        self.sessions.lock().unwrap().get(&session).is_some_and(|s| s.conn.is_none())
+    }
+
+    /// How to reach a session, for kicking it. IRC sessions have no QUIC connection; they close
+    /// themselves when they get [`ServerMsg::Kicked`].
+    pub fn handle(
+        &self,
+        session: SessionId,
+    ) -> Option<(UnboundedSender<ServerMsg>, Option<quinn::Connection>, UserInfo)> {
         let sessions = self.sessions.lock().unwrap();
         sessions.get(&session).map(|s| (s.tx.clone(), s.conn.clone(), s.info.clone()))
     }
@@ -126,7 +142,7 @@ impl Hub {
         sessions
             .iter()
             .filter(|(id, s)| **id != session && s.info.voice_channel == Some(channel) && !s.info.voice.deafened())
-            .map(|(_, s)| s.conn.clone())
+            .filter_map(|(_, s)| s.conn.clone())
             .collect()
     }
 }

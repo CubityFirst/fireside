@@ -94,6 +94,49 @@ each client searches KLIPY itself. **Anyone who can join your server can read th
 searches count against it. Keep `config.toml` private, because it holds the key. A test key allows
 100 requests an hour; ask KLIPY for production access before opening the server up.
 
+### IRC gateway (optional)
+
+A server can also let ordinary IRC clients (WeeChat, irssi, HexChat, The Lounge, Halloy, …) into
+its text channels. IRC and Fireside users see each other's messages live. It's off by default:
+
+```toml
+[irc]
+enabled = true
+tls_bind = "0.0.0.0:6697"        # IRC over TLS; open TCP 6697 in your firewall
+# plain_bind = "127.0.0.1:6667"  # plaintext, only takes passwords from this machine (bouncers, proxies)
+# tls_cert = "/etc/letsencrypt/live/example.com/fullchain.pem"
+# tls_key = "/etc/letsencrypt/live/example.com/privkey.pem"
+history_on_join = 20             # recent messages replayed to clients that support server-time
+```
+
+Without `tls_cert`/`tls_key` the server makes a self-signed certificate for the `public_address`
+host and logs its fingerprint, which people pin in their client. With a real certificate,
+restart the server after it renews.
+
+Every IRC user signs in as a Fireside identity, so bans, admin rights and `min_security_level`
+apply to them too. They connect once with the Fireside app (so the server learns their security
+level), then the admin makes them an IRC password:
+
+```sh
+fireside-server irc password alice --label weechat   # or a UID
+fireside-server irc list
+fireside-server irc revoke 3
+```
+
+They sign in with SASL PLAIN (username: their UID) or send the password as the server password.
+Over IRC:
+
+- every text channel is a `#channel` and everyone is in all of them, as in Fireside; voice channels
+  aren't shown, but WHOIS says who's in voice
+- nicknames are made IRC-safe and unique (`Ash Ketchum` becomes `Ash_Ketchum`, and a second one
+  `Ash_Ketchum|KPLu`); `/nick` and `/setname` change your Fireside nickname
+- admins show as `@` and can set topics, KICK (from the whole server, like Fireside), and ban or
+  unban with `MODE #channel +b/-b` (`*!*@<UID>` names an identity)
+- markdown becomes IRC formatting and back; images are links
+- the Fireside app takes priority: while you're connected there, your IRC login is refused, and
+  signing in to the app disconnects your IRC client
+- not available: voice, image uploads, direct messages
+
 ## Running the client
 
 ```sh

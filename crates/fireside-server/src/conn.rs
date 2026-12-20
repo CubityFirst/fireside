@@ -103,9 +103,11 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
     // Config guards are taken into locals so none is held across an await.
     let max_clients = ctx.config().max_clients;
-    let (users, displaced) = match ctx.hub.register(me.clone(), tx.clone(), conn.clone(), max_clients) {
+    let (users, displaced) = match ctx.hub.register(me.clone(), tx.clone(), Some(conn.clone()), max_clients) {
         Ok(registered) => registered,
         Err(RegisterError::Full) => reject!(RejectReason::ServerFull),
+        // Only IRC logins are refused for an identity that's already here.
+        Err(RegisterError::InUse) => reject!(RejectReason::AlreadyConnected),
     };
     if let Some(old) = displaced {
         // Its own task sees it's no longer registered and doesn't announce it again.
@@ -159,7 +161,7 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         }
     });
 
-    let mut client = Client { session, uid: uid.clone(), tx: tx.clone(), ctx: ctx.clone(), awaiting: VecDeque::new() };
+    let mut client = Client::new(session, uid.clone(), tx.clone(), ctx.clone());
     if let (Some(hash), false) = (avatar, avatar_known) {
         let msg = ClientMsg::SetProfile { nickname: nickname.clone(), avatar: Some(hash), profile };
         client.await_image(hash, msg);
@@ -177,8 +179,9 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     result
 }
 
-/// A connected, authenticated client.
-struct Client {
+/// A connected, authenticated client. The IRC gateway drives one too, so both front ends share
+/// the same checks, storage and broadcasts.
+pub(crate) struct Client {
     session: SessionId,
     uid: String,
     tx: mpsc::UnboundedSender<ServerMsg>,
@@ -188,6 +191,10 @@ struct Client {
 }
 
 impl Client {
+    pub(crate) fn new(session: SessionId, uid: String, tx: mpsc::UnboundedSender<ServerMsg>, ctx: Arc<Ctx>) -> Self {
+        Self { session, uid, tx, ctx, awaiting: VecDeque::new() }
+    }
+
     async fn run(&mut self, recv: &mut quinn::RecvStream) -> anyhow::Result<()> {
         loop {
             let msg: ClientMsg = match read_frame(recv).await {
@@ -241,7 +248,7 @@ impl Client {
         }
     }
 
-    async fn handle(&mut self, msg: ClientMsg, queue: &mut VecDeque<ClientMsg>) -> anyhow::Result<()> {
+    pub(crate) async fn handle(&mut self, msg: ClientMsg, queue: &mut VecDeque<ClientMsg>) -> anyhow::Result<()> {
         let ctx = self.ctx.clone();
         match msg {
             ClientMsg::Hello { .. } => self.error("already authenticated"),
@@ -620,7 +627,9 @@ fn now_ms() -> i64 {
 }
 
 /// Closes a connection after a moment, so a [`ServerMsg::Kicked`] queued just before gets out.
-fn close_soon(conn: quinn::Connection, why: &'static [u8]) {
+/// IRC sessions (`None`) close themselves when they see the `Kicked`.
+fn close_soon(conn: Option<quinn::Connection>, why: &'static [u8]) {
+    let Some(conn) = conn else { return };
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
         conn.close(1u32.into(), why);

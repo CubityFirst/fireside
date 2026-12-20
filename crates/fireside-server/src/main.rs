@@ -5,6 +5,7 @@
 //! fireside-server --data /srv/fireside # run with another data directory
 //! fireside-server token --group admin  # mint a one-time privilege key
 //! fireside-server icon logo.png        # set the server icon (or --clear)
+//! fireside-server irc password alice   # make an IRC password for someone (see [irc] in config.toml)
 //! ```
 
 mod config;
@@ -12,6 +13,7 @@ mod conn;
 mod db;
 mod gifs;
 mod hub;
+mod irc;
 mod slow_mode;
 mod tls;
 
@@ -53,6 +55,27 @@ enum Command {
         #[arg(long, conflicts_with = "file")]
         clear: bool,
     },
+    /// Manage IRC passwords, which let someone use the IRC gateway as their identity.
+    Irc {
+        #[command(subcommand)]
+        action: IrcAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum IrcAction {
+    /// Make an IRC password for someone who has connected to this server before.
+    Password {
+        /// Their nickname or UID.
+        user: String,
+        /// A note to tell passwords apart, e.g. the client it's for.
+        #[arg(long, default_value = "")]
+        label: String,
+    },
+    /// List IRC passwords (everyone's, or one person's).
+    List { user: Option<String> },
+    /// Revoke an IRC password by its id (see `list`).
+    Revoke { id: i64 },
 }
 
 /// Shared by every connection.
@@ -115,6 +138,7 @@ async fn main() -> anyhow::Result<()> {
             println!("Server icon updated. Restart the server for connected clients to see it.");
             Ok(())
         }
+        Command::Irc { action } => irc_command(action, &config, &db).await,
         Command::Run => run(cli.data, config_path, config, db).await,
     }
 }
@@ -139,6 +163,7 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
     let slow_mode = slow_mode::SlowMode::default();
     slow_mode.set_channels(&db.channels().await?);
     let ctx = Arc::new(Ctx { config: RwLock::new(config), config_path, db, hub: Hub::default(), slow_mode });
+    irc::start(&ctx, &data).await?;
     loop {
         tokio::select! {
             incoming = endpoint.accept() => {
@@ -159,4 +184,61 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
     }
     endpoint.wait_idle().await;
     Ok(())
+}
+
+async fn irc_command(action: IrcAction, config: &Config, db: &Db) -> anyhow::Result<()> {
+    let find = |user: String| async move {
+        let found = db.find_users(&user).await?;
+        match found.as_slice() {
+            [] => anyhow::bail!("nobody called '{user}' has connected to this server"),
+            [one] => Ok(one.clone()),
+            many => {
+                let list: Vec<String> = many.iter().map(|(uid, nick)| format!("  {nick}  {uid}")).collect();
+                anyhow::bail!("several identities use the nickname '{user}'; give a UID instead:\n{}", list.join("\n"))
+            }
+        }
+    };
+    match action {
+        IrcAction::Password { user, label } => {
+            let (uid, nickname) = find(user).await?;
+            let (id, password) = db.create_irc_password(&uid, label.trim()).await?;
+            println!("IRC password #{id} for {nickname} ({uid}):\n\n    {password}\n");
+            println!("It's shown only this once. Sign in with SASL PLAIN (username: {uid}) or send it as");
+            println!("the server password. Revoke it with `fireside-server irc revoke {id}`.");
+            if db.irc_profile(&uid).await?.is_some_and(|p| p.known.security_level == 0) {
+                println!("\nThey need to connect once with the Fireside app before it works, so the server");
+                println!("learns their identity's security level.");
+            }
+            if !config.irc.enabled {
+                println!("\nIRC is off on this server: set `enabled = true` under [irc] in config.toml.");
+            }
+        }
+        IrcAction::List { user } => {
+            let uid = match user {
+                Some(user) => Some(find(user).await?.0),
+                None => None,
+            };
+            let passwords = db.irc_passwords(uid.as_deref()).await?;
+            if passwords.is_empty() {
+                println!("No IRC passwords.");
+            }
+            for p in passwords {
+                let used = p.last_used.map_or("never used".to_owned(), |t| format!("last used {}", irc_time(t)));
+                let label = if p.label.is_empty() { String::new() } else { format!(" \"{}\"", p.label) };
+                println!("#{}  {} ({}){label}, made {}, {used}", p.id, p.nickname, p.uid, irc_time(p.created_at));
+            }
+        }
+        IrcAction::Revoke { id } => {
+            if db.revoke_irc_password(id).await? {
+                println!("Revoked IRC password #{id}. Anyone signed in with it stays connected until they leave.");
+            } else {
+                anyhow::bail!("there's no IRC password #{id}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn irc_time(secs: i64) -> String {
+    irc::format_time(secs)
 }
