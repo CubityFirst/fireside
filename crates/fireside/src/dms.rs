@@ -91,6 +91,11 @@ impl State {
         if body.is_empty() {
             return;
         }
+        if body.len() > fireside_proto::MAX_TEXT_LEN {
+            let problem = format!("That message is too long (over {} bytes).", fireside_proto::MAX_TEXT_LEN);
+            self.dms.problems.insert(peer, problem);
+            return;
+        }
         self.command(Command::Dm(DmCommand::Send { peer, body }));
         self.dms.draft.clear();
     }

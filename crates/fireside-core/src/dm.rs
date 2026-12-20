@@ -95,6 +95,9 @@ pub enum DmCommand {
     Send { peer: String, body: String },
     /// You've read the conversation.
     MarkRead { peer: String },
+    /// The server's bookmark was removed: stop routing messages through it. Its id may be
+    /// reused for a different server.
+    Forget { server: ServerId },
 }
 
 #[derive(Debug, Clone)]
@@ -315,6 +318,11 @@ impl Inner {
             self.reachable = reachable.clone();
             out.push(DmEvent::Reachable(reachable));
         }
+    }
+
+    /// Connected servers where `uid` is online right now.
+    fn online_on(&self, uid: &str) -> BTreeSet<ServerId> {
+        self.links.iter().filter(|(_, l)| l.has_online(uid)).map(|(id, _)| *id).collect()
     }
 
     /// Someone online right now, on any server.
@@ -657,6 +665,7 @@ impl Dms {
             };
             let peer = dm.from_uid.clone();
             let live = inner.online_peer(&peer).cloned();
+            let online = inner.online_on(&peer);
             let conv = inner.conversations.entry(peer.clone()).or_insert_with(|| {
                 Conv::new(Conversation {
                     contact: Contact {
@@ -664,7 +673,7 @@ impl Dms {
                         public_key: dm.from_public_key,
                         nickname: live.as_ref().map_or_else(|| short(&peer), |p| p.nickname.clone()),
                         avatar: live.as_ref().and_then(|p| p.avatar),
-                        seen_on: BTreeSet::new(),
+                        seen_on: online,
                     },
                     messages: Vec::new(),
                     unread: 0,
@@ -711,6 +720,13 @@ impl Dms {
                         self.commit(&conv.data, &mut out);
                     }
                 }
+                DmCommand::Forget { server } => {
+                    for conv in inner.conversations.values_mut() {
+                        if conv.data.contact.seen_on.remove(&server) {
+                            self.commit(&conv.data, &mut out);
+                        }
+                    }
+                }
             }
             inner.update_reachable(&mut out);
         }
@@ -740,7 +756,7 @@ impl Dms {
                 public_key: peer.public_key,
                 nickname: peer.nickname,
                 avatar: peer.avatar,
-                seen_on: BTreeSet::from([server]),
+                seen_on: inner.online_on(&uid),
             },
             messages: Vec::new(),
             unread: 0,
@@ -966,6 +982,24 @@ mod tests {
         assert_eq!(dms.len(), 1);
         bob.dms.observe(1, ServerMsg::DirectMessages(dms), &bob.identity);
         assert_eq!(conversation(&bob, &alice.identity).messages[0].body, "later");
+    }
+
+    #[test]
+    fn remembers_every_shared_server_and_forgets_removed_ones() {
+        let alice = side("alice");
+        let bob = side("bob");
+        let users = [info(&alice.identity, 1), info(&bob.identity, 2)];
+        let (tx1, _rx1) = tokio::sync::mpsc::unbounded_channel();
+        let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        alice.dms.connected(1, 1, &server_info(), &users, tx1, &alice.identity);
+        alice.dms.connected(2, 2, &server_info(), &users, tx2, &alice.identity);
+        let bob_uid = bob.identity.uid().to_string();
+        // Opened from server 1, but Bob is on both, so both are offline routes to him.
+        alice.dms.command(DmCommand::Open { server: 1, uid: bob_uid.clone() }, &alice.identity);
+        assert_eq!(conversation(&alice, &bob.identity).contact.seen_on, BTreeSet::from([1, 2]));
+        // Removing server 2's bookmark drops it (its id may go to another server later).
+        alice.dms.command(DmCommand::Forget { server: 2 }, &alice.identity);
+        assert_eq!(conversation(&alice, &bob.identity).contact.seen_on, BTreeSet::from([1]));
     }
 
     #[test]
