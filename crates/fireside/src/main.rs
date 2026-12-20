@@ -19,6 +19,7 @@ mod screen_share;
 mod slow_mode;
 mod state;
 mod theme;
+mod typing;
 mod ui;
 
 use std::collections::HashMap;
@@ -71,6 +72,8 @@ const SCENES: &[Scene] = &[
     ("emoji-suggest", emoji_suggest),
     ("slow-mode", slow_mode),
     ("slow-mode-dialog", slow_mode_dialog),
+    ("typing", typing_one),
+    ("typing-three", typing_three),
     ("custom-emoji", custom_emoji_chat),
     ("server-emoji", server_emoji_settings),
     ("gifs", gifs_trending),
@@ -655,6 +658,25 @@ fn slow_mode(s: &mut State) {
     s.slow_mode.echoed((1, 1), now - 17_500);
     s.select_text_channel(1);
     s.draft = rune::TextEdit::new("also, who has the spare mic?");
+}
+
+/// Juniper typing in `#general`.
+fn typing_one(s: &mut State) {
+    typing_scene(s, &[2]);
+}
+
+/// Three people typing in `#general`.
+fn typing_three(s: &mut State) {
+    typing_scene(s, &[2, 3, 5]);
+}
+
+fn typing_scene(s: &mut State, sessions: &[u32]) {
+    demo(s);
+    s.select_text_channel(1);
+    let now = slow_mode::now_ms();
+    for (i, session) in sessions.iter().enumerate() {
+        s.servers[0].typing.started(1, *session, now + i as i64);
+    }
 }
 
 /// Editing `#general`, with slow mode set to 30 seconds.

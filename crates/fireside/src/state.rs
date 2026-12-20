@@ -80,6 +80,8 @@ pub struct Server {
     pub speaking: HashSet<SessionId>,
     /// Last non-fatal error from the server.
     pub notice: Option<String>,
+    /// Who's typing in which channel.
+    pub typing: crate::typing::Typers,
 }
 
 impl Server {
@@ -98,6 +100,7 @@ impl Server {
             text_channel: None,
             speaking: HashSet::new(),
             notice: None,
+            typing: Default::default(),
         }
     }
 
@@ -257,6 +260,8 @@ pub struct State {
     pub dms: crate::dms::Dms,
     /// The highest server id handed out, so a removed server's id isn't reused.
     last_server_id: u64,
+    /// The last typing notice sent: to which server and channel, and when (Unix milliseconds).
+    pub typing_sent: Option<((u64, ChannelId), i64)>,
 }
 
 /// Seconds of history the call stats graphs show.
@@ -387,6 +392,7 @@ impl State {
             screen: Default::default(),
             dms: Default::default(),
             last_server_id: 0,
+            typing_sent: None,
         }
     }
 
@@ -699,6 +705,8 @@ impl State {
         }
         self.slow_mode_sent(&body);
         self.send(ClientMsg::SendText { channel, body });
+        // Your message ends the indicator others see, so typing again announces itself at once.
+        self.typing_sent = None;
         self.draft.clear();
         self.restore_refused();
     }
@@ -1427,6 +1435,7 @@ impl State {
                     s.users = users;
                     s.messages.clear();
                     s.speaking.clear();
+                    s.typing.clear();
                     s.channels = channels;
                     s.categories = categories;
                     s.fix_text_channel();
@@ -1452,6 +1461,7 @@ impl State {
                     ServerMsg::UserLeft { session } => {
                         s.users.retain(|u| u.session != session);
                         s.speaking.remove(&session);
+                        s.typing.left(session);
                     }
                     ServerMsg::UserUpdated(user) => {
                         if user.voice_channel.is_none() || user.voice.silenced() {
@@ -1481,6 +1491,7 @@ impl State {
                         fetch = true;
                     }
                     ServerMsg::Text(message) => {
+                        s.typing.posted(message.channel, &message.author_uid, &s.users);
                         if let Some(list) = s.messages.get_mut(&message.channel) {
                             list.push(message);
                         }
@@ -1497,6 +1508,9 @@ impl State {
                         s.status = Status::Failed(format!("{what}: {reason}"));
                     }
                     ServerMsg::Error { message } => s.notice = Some(message),
+                    ServerMsg::Typing { channel, session } if s.session != Some(session) => {
+                        s.typing.started(channel, session, crate::slow_mode::now_ms());
+                    }
                     _ => {}
                 },
                 ServerEvent::Rejected(reason) => s.status = Status::Failed(reason.to_string()),
@@ -1507,6 +1521,7 @@ impl State {
                     s.session = None;
                     s.users.clear();
                     s.speaking.clear();
+                    s.typing.clear();
                 }
             }
         }

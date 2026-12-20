@@ -479,7 +479,8 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
             .child(text(motd).font(theme::LABEL).color(p.faint).single_line().grow(1.0).shrink());
     }
 
-    let mut messages = col().w_full().gap(16.0).px(16.0).py(16.0);
+    // No bottom padding: the typing indicator's row sits under the last message.
+    let mut messages = col().w_full().gap(16.0).px(16.0).pt(16.0);
     match channel.and_then(|c| server.messages.get(&c.id)) {
         Some(list) if !list.is_empty() => {
             for m in list {
@@ -534,7 +535,10 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         .disabled(!online)
         .on_edit(|s: &mut State| &mut s.draft)
         .pill_inline_image(super::custom_emoji::pill_images(s))
-        .on_input_key(|s: &mut State, event, tx| s.composer_key(event, tx))
+        .on_input_key(|s: &mut State, event, tx| {
+            s.typed(event);
+            s.composer_key(event, tx)
+        })
         .on_submit(|s: &mut State, _| s.send_draft());
     // Shift+Return adds lines (for code blocks and quotes); the field grows up to 10 of them.
     let composer = row()
@@ -563,6 +567,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 .scroll_edge_fade(16.0)
                 .child(messages),
         )
+        .child(crate::typing::indicator(server, p))
         .child({
             let composer_row = row().w_full().px(16.0).pb(16.0).gap(8.0).child(composer);
             match super::slow_mode::composer_badge(s, server, p) {

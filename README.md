@@ -247,12 +247,16 @@ from the picker, autocomplete or by typing. Messages still carry the plain `:nam
 draw the server's image for it, fetched once by hash like avatars. The server keeps the list under
 `[emoji]` in `config.toml` and the images in its database.
 
+While someone types in a text channel, everyone else viewing it sees "Juniper is typing…" above
+the message box, until their message arrives or eight seconds after their last keystroke.
+
 There's also a headless test client, and an end-to-end check of direct messages that runs two
 identities (in `<dir>/alice` and `<dir>/bob`) against a server:
 
 ```sh
 cargo run -p fireside-core --example probe -- "fireside://localhost:7710?fp=…"
 cargo run -p fireside-core --example dm_e2e -- "fireside://localhost:7710?fp=…" ./dm-test
+cargo run -p fireside-core --example typing -- "fireside://localhost:7710?fp=…" ./typing-test
 ```
 
 For screen sharing, `PROBE_SHARE=pattern` shares a generated test picture and `PROBE_WATCH=1`
@@ -274,7 +278,7 @@ emoji picker), `emoji-suggest` (`:shortcode` autocomplete), `custom-emoji` (a se
 in messages and the picker), `server-emoji` (managing them), the GIF picker (`gifs`,
 `gifs-search`, `gifs-empty`, `gifs-error`, `gifs-privacy`, `gifs-sent`) and screen sharing with
 generated pictures (`share-picker`, `watching`, `watching-full`) and direct messages (`dms`,
-`dms-queued`, `dms-empty`); see `SCENES` in
+`dms-queued`, `dms-empty`) and typing indicators (`typing`, `typing-three`); see `SCENES` in
 `crates/fireside/src/main.rs` for the rest.
 
 ## Releases and updates
