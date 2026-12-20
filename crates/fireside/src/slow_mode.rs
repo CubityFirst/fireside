@@ -285,12 +285,13 @@ mod tests {
         assert_eq!(c.wait(K, 10, false, T + 2_000).unwrap().remaining_ms, 8_000);
     }
 
+    use crate::state::Server;
+    use fireside_core::IdentitySummary;
+    use fireside_core::store::{Bookmark, Settings};
+    use fireside_proto::{Channel, ChannelKind, VoiceSettings};
+
     /// Online on server 1 in text channel 7 (slow mode 6h), as someone who isn't an admin.
     fn online_state() -> State {
-        use fireside_core::IdentitySummary;
-        use fireside_core::store::{Bookmark, Settings};
-        use fireside_proto::{Channel, ChannelKind, VoiceSettings};
-
         let me = IdentitySummary {
             uid: "me".into(),
             nickname: "me".into(),
@@ -362,9 +363,22 @@ mod tests {
         s.servers[0].text_channel = Some(8);
         s.restore_refused();
         assert_eq!(s.draft.text, "");
-        s.servers[0].text_channel = Some(7);
-        s.restore_refused();
+        s.select_text_channel(7);
         assert_eq!(s.draft.text, "four");
+        // Or on another server: it waits until you come back.
+        s.servers.push(Server::new(Bookmark {
+            id: 2,
+            name: "other".into(),
+            address: String::new(),
+            fingerprint: None,
+        }));
+        s.slow_mode.sent((1, 7), "five".into(), now_ms());
+        s.draft = TextEdit::new("");
+        s.select(1);
+        refuse(&mut s);
+        assert_eq!(s.draft.text, "");
+        s.select(0);
+        assert_eq!(s.draft.text, "five");
     }
 
     #[test]

@@ -414,6 +414,7 @@ impl State {
         self.selected = Some(index);
         self.page = Page::Server;
         self.request_history();
+        self.restore_refused();
     }
 
     pub fn open_add(&mut self) {
