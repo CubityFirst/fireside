@@ -10,8 +10,8 @@ use fireside_identity::PublicIdentity;
 use fireside_proto::{
     AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, CategoryId, ChannelKind, ClientMsg, ImageHash, MAX_CATEGORIES,
     MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS, MAX_MOTD_CHARS, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN,
-    PROTOCOL_VERSION, RejectReason, ServerMsg, SessionId, UserInfo, VoiceState, clean_name, clean_nickname,
-    clean_topic, image, read_frame, voice, write_frame,
+    PROTOCOL_VERSION, RejectReason, ServerMsg, SessionId, UserInfo, UserProfile, VoiceState, clean_name,
+    clean_nickname, clean_topic, image, profile, read_frame, voice, write_frame,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -28,7 +28,8 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let remote = conn.remote_address();
     let (mut send, mut recv) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await.context("no control stream")??;
     let hello: ClientMsg = timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv)).await.context("no hello")??;
-    let ClientMsg::Hello { version, public_key, counter, nickname, avatar, signature, privilege_key } = hello else {
+    let ClientMsg::Hello { version, public_key, counter, nickname, avatar, signature, privilege_key, profile } = hello
+    else {
         bail!("first message wasn't Hello");
     };
 
@@ -71,6 +72,11 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         }
     }
     let groups = ctx.db.groups(&uid).await?;
+    // A bad profile shouldn't lock anyone out: connect with an empty one and say why.
+    let (profile, profile_error) = match profile::clean_profile(&profile) {
+        Ok(profile) => (profile, None),
+        Err(why) => (UserProfile::default(), Some(format!("your profile wasn't accepted: {why}"))),
+    };
 
     // An avatar the server hasn't seen is uploaded after the welcome; until then, none.
     let avatar_known = match &avatar {
@@ -86,6 +92,8 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         groups: groups.clone(),
         voice_channel: None,
         voice: VoiceState::default(),
+        security_level: level,
+        profile: profile.clone(),
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
     // Config guards are taken into locals so none is held across an await.
@@ -107,8 +115,13 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let welcome = ServerMsg::Welcome { session, server, groups, channels, users, categories };
     // Welcome goes through the queue so it's guaranteed to precede any broadcast.
     let _ = tx.send(welcome);
+    if let Some(message) = profile_error {
+        let _ = tx.send(ServerMsg::Error { message });
+    }
     ctx.hub.broadcast(&ServerMsg::UserJoined(me), Some(session));
     ctx.db.set_avatar(&uid, &nickname, avatar.as_ref().filter(|_| avatar_known)).await?;
+    ctx.db.set_profile(&uid, &profile).await?;
+    ctx.db.set_security_level(&uid, level).await?;
     tracing::info!(%remote, %uid, session, "{nickname} connected (security level {level})");
 
     // Writer: drains the outbound queue into the control stream.
@@ -142,7 +155,8 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
 
     let mut client = Client { session, uid: uid.clone(), tx: tx.clone(), ctx: ctx.clone(), awaiting: VecDeque::new() };
     if let (Some(hash), false) = (avatar, avatar_known) {
-        client.await_image(hash, ClientMsg::SetProfile { nickname: nickname.clone(), avatar: Some(hash) });
+        let msg = ClientMsg::SetProfile { nickname: nickname.clone(), avatar: Some(hash), profile };
+        client.await_image(hash, msg);
     }
     let result = client.run(&mut recv).await;
 
@@ -248,16 +262,25 @@ impl Client {
                 let messages = ctx.db.history(channel).await?;
                 self.send(ServerMsg::History { channel, messages });
             }
-            ClientMsg::SetProfile { ref nickname, avatar } => {
+            ClientMsg::SetProfile { ref nickname, avatar, ref profile } => {
                 let Some(nickname) = clean_nickname(nickname) else {
                     self.error("nickname is empty or too long");
                     return Ok(());
                 };
+                let profile = match profile::clean_profile(profile) {
+                    Ok(profile) => profile,
+                    Err(why) => {
+                        self.error(format!("profile not saved: {why}"));
+                        return Ok(());
+                    }
+                };
                 if self.have_image(avatar, &msg).await? {
                     ctx.db.set_avatar(&self.uid, &nickname, avatar.as_ref()).await?;
+                    ctx.db.set_profile(&self.uid, &profile).await?;
                     self.update_me(|u| {
                         u.nickname = nickname;
                         u.avatar = avatar;
+                        u.profile = profile;
                     });
                 }
             }
@@ -288,6 +311,14 @@ impl Client {
                 // Deafening also mutes, like every other voice app.
                 u.voice.self_mute = self_mute || self_deaf;
             }),
+            ClientMsg::FetchUser { uid } => {
+                // UIDs are short; anything long isn't one, so don't bother the database.
+                let known = if uid.len() <= 64 { ctx.db.known_user(&uid).await? } else { None };
+                self.send(match known {
+                    Some(user) => ServerMsg::KnownUser(user),
+                    None => ServerMsg::UserUnknown { uid },
+                });
+            }
             ClientMsg::Admin(ref action) => {
                 if !self.me().is_some_and(|u| u.is_admin()) {
                     self.error("you need to be an admin to do that");

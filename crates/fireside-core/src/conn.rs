@@ -190,7 +190,10 @@ async fn serve(
     let mut keying = [0u8; AUTH_EXPORTER_LEN];
     conn.export_keying_material(&mut keying, AUTH_EXPORTER_LABEL, b"")
         .map_err(|_| anyhow!("TLS keying material export failed"))?;
-    let avatar = shared.profile.lock().unwrap().avatar_hash();
+    let (avatar, profile) = {
+        let p = shared.profile.lock().unwrap();
+        (p.avatar_hash(), p.card.clone())
+    };
     let hello = {
         let id = shared.identity.read().unwrap();
         ClientMsg::Hello {
@@ -201,6 +204,7 @@ async fn serve(
             avatar,
             signature: id.sign_session(&keying).to_vec(),
             privilege_key: params.privilege_key,
+            profile,
         }
     };
     write_frame(&mut send, &hello).await?;
@@ -301,6 +305,7 @@ fn handle_images(shared: &Shared, msg: ServerMsg, out: &mpsc::UnboundedSender<Cl
             return None;
         }
         ServerMsg::UserJoined(user) | ServerMsg::UserUpdated(user) => want(user.avatar),
+        ServerMsg::KnownUser(user) => want(user.avatar),
         ServerMsg::ServerUpdated(info) => want(info.icon),
         _ => {}
     }

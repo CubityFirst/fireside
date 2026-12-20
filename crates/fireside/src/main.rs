@@ -13,6 +13,7 @@
 mod channel_admin;
 mod icons;
 mod keybinds;
+mod profile;
 mod state;
 mod theme;
 mod ui;
@@ -22,7 +23,8 @@ use std::collections::HashMap;
 use fireside_core::store::{self, Bookmark, Settings};
 use fireside_core::{IdentitySummary, ImproveEvent, ServerEvent};
 use fireside_proto::{
-    Category, Channel, ChannelKind, ServerInfo, TextMessage, UserInfo, VoiceCodec, VoiceSettings, VoiceState,
+    Category, Channel, ChannelKind, ProfileLink, ServerInfo, TextMessage, UserInfo, UserProfile, VoiceCodec,
+    VoiceSettings, VoiceState,
 };
 use rune::{App, AppSpec, ImageCache, Titlebar};
 
@@ -50,6 +52,11 @@ const SCENES: &[Scene] = &[
     ("channel-drag", channel_drag),
     ("embeds", chat_embeds),
     ("privacy", privacy_settings),
+    ("profile-card", profile_card),
+    ("profile-card-chat", profile_card_chat),
+    ("my-card", my_card),
+    ("profile-card-offline", profile_card_offline),
+    ("profile-card-pending", profile_card_pending),
 ];
 
 fn main() {
@@ -122,6 +129,7 @@ fn offline_state() -> State {
         nickname: "ember".into(),
         security_level: 12,
         avatar: None,
+        profile: Default::default(),
     };
     State::new(me, Vec::new(), Settings::default(), None, None, None)
 }
@@ -189,9 +197,11 @@ fn demo(s: &mut State) {
         groups: if admin { vec!["admin".into()] } else { vec![] },
         voice_channel,
         voice,
+        security_level: 8 + session as u8 * 3,
+        profile: Default::default(),
     };
     let quiet = VoiceState::default();
-    let users = vec![
+    let mut users = vec![
         user(1, "ember", Some(3), true, quiet),
         user(2, "Juniper", Some(3), false, quiet),
         user(3, "kestrel", Some(3), false, VoiceState { self_mute: true, ..quiet }),
@@ -199,6 +209,15 @@ fn demo(s: &mut State) {
         user(6, "Bramble", Some(4), false, VoiceState { server_mute: true, ..quiet }),
         user(5, "Wren", None, false, quiet),
     ];
+    users[1].profile = UserProfile {
+        bio: "Night shift nurse, day shift gardener. Usually in Lounge after 10.\nAsk me about tomatoes.".into(),
+        banner: Some([0x2F, 0xA8, 0x8F]),
+        links: vec![
+            ProfileLink { label: "Garden diary".into(), url: "https://juniper.example/garden".into() },
+            ProfileLink { label: String::new(), url: "https://github.com/juniper-example".into() },
+        ],
+    };
+    users[0].profile = ember_profile();
     let message = |id, nick: &str, body: &str| TextMessage {
         id,
         channel: 1,
@@ -242,6 +261,15 @@ fn demo(s: &mut State) {
     s.select(0);
 }
 
+/// The local user's profile details in the demo.
+fn ember_profile() -> UserProfile {
+    UserProfile {
+        bio: "Runs this server. Breaks it on Tuesdays.".into(),
+        banner: Some([0xE0, 0x7A, 0x3B]),
+        links: vec![ProfileLink { label: "Fireside".into(), url: "https://github.com/CubityFirst/fireside".into() }],
+    }
+}
+
 fn update_available(s: &mut State) {
     demo(s);
     s.update = Some(fireside_core::UpdateEvent::Available {
@@ -252,7 +280,80 @@ fn update_available(s: &mut State) {
 
 fn profile_settings(s: &mut State) {
     demo(s);
+    s.me.profile = ember_profile();
     s.open_user_settings(UserTab::Profile);
+    // An unsaved edit: a second link, mid-typing.
+    s.add_profile_link();
+    s.profile_form.links[1].0 = rune::TextEdit::new("Blog");
+    s.profile_form.links[1].1 = rune::TextEdit::new("https://ember.example/notes");
+}
+
+/// Juniper's card, opened from the member list (you're an admin, so moderation shows).
+fn profile_card(s: &mut State) {
+    demo(s);
+    s.open_profile_card(Some(2), "member-2".into(), rune::Side::Left);
+}
+
+/// Moss's card (no bio or links), opened from their name on a chat message.
+fn profile_card_chat(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+    s.open_profile_card(Some(4), "msg-3/author".into(), rune::Side::Right);
+}
+
+/// Adds an old message from Rook, who has left, at the top of #general. Returns Rook's UID.
+fn rook_message(s: &mut State) -> String {
+    let uid = "Rook-uid-0000000000000000000".to_owned();
+    let message = TextMessage {
+        id: 6,
+        channel: 1,
+        author_uid: uid.clone(),
+        author_nickname: "Rook".into(),
+        body: "heading out for the night, save me a seat in Lounge tomorrow".into(),
+        sent_at: 0,
+    };
+    if let Some(list) = s.servers[0].messages.get_mut(&1) {
+        list.insert(0, message);
+    }
+    uid
+}
+
+/// Rook's card from their old message, once the server has said what it remembers.
+fn profile_card_offline(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+    let uid = rook_message(s);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let known = fireside_proto::KnownUser {
+        uid: uid.clone(),
+        nickname: "Rook".into(),
+        avatar: None,
+        groups: Vec::new(),
+        security_level: 16,
+        profile: UserProfile {
+            bio: "Mostly here for Thursday raids.".into(),
+            banner: Some([0x6E, 0x6A, 0xE0]),
+            links: vec![ProfileLink { label: "Stream".into(), url: "https://rook.example/live".into() }],
+        },
+        last_seen: now - 3 * 86_400 - 600,
+    };
+    s.known_users.insert((1, uid.clone()), profile::Lookup::Found(known));
+    s.open_offline_card(uid, "Rook".into(), "msg-6/author".into(), rune::Side::Right);
+}
+
+/// Rook's card the moment it opens, before the server answers.
+fn profile_card_pending(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+    let uid = rook_message(s);
+    s.open_offline_card(uid, "Rook".into(), "msg-6/avatar".into(), rune::Side::Right);
+}
+
+/// Your own card, from the panel at the bottom left.
+fn my_card(s: &mut State) {
+    demo(s);
+    s.me.profile = ember_profile();
+    s.open_my_card("me/profile".into());
 }
 
 fn identity_settings(s: &mut State) {

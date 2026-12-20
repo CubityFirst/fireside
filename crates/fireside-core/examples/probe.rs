@@ -13,12 +13,22 @@
 //!   topic, moves it above every category, creates a "Probed" category, and server-mutes itself
 //!   (needs the admin group).
 //! - `PROBE_STATS=5` stays in voice (self-muted) for 5 seconds printing call stats, then leaves.
+//! - `PROBE_BIO="..."`, `PROBE_LINKS="label|https://a.example;|https://b.example"` and
+//!   `PROBE_BANNER=e07a3b` set the profile details first.
+//! - `PROBE_WAIT=5` stays connected 5 seconds after the history arrives, printing what others do.
+//! - `PROBE_LIVE_BIO="..."` changes the bio once connected, so others get a `UserUpdated`.
+//! - `PROBE_FETCH_UID=<uid>` asks what the server remembers about that identity (comma-separated
+//!   for several).
+//! - `PROBE_BAD_PROFILE=1` also sends a `SetProfile` with a `javascript:` link, which the server
+//!   should refuse with an `Error`.
 
 use std::sync::mpsc;
 use std::time::Duration;
 
 use fireside_core::{Command, Event, ServerEvent, invite, store};
-use fireside_proto::{AdminAction, ChannelKind, ClientMsg, ServerMsg, VoiceCodec, VoiceSettings};
+use fireside_proto::{
+    AdminAction, ChannelKind, ClientMsg, ProfileLink, ServerMsg, UserProfile, VoiceCodec, VoiceSettings,
+};
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -51,6 +61,13 @@ fn main() -> anyhow::Result<()> {
     if let Some(path) = std::env::var_os("PROBE_AVATAR") {
         core.send(Command::SetAvatar(Some(std::fs::read(path)?)));
     }
+    if let Some(details) = profile_from_env() {
+        core.send(Command::SetProfileDetails(details));
+    }
+    let wait_secs: Option<u64> = std::env::var("PROBE_WAIT").ok().and_then(|s| s.parse().ok());
+    let bad_profile = std::env::var_os("PROBE_BAD_PROFILE").is_some();
+    let live_bio = std::env::var("PROBE_LIVE_BIO").ok();
+    let fetch_uids = std::env::var("PROBE_FETCH_UID").unwrap_or_default();
     let admin = std::env::var_os("PROBE_ADMIN").is_some();
     core.send(Command::Connect {
         server: 1,
@@ -59,7 +76,8 @@ fn main() -> anyhow::Result<()> {
         privilege_key: invite.privilege_key,
     });
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(10 + stats_secs.unwrap_or(0));
+    let deadline =
+        std::time::Instant::now() + Duration::from_secs(10 + stats_secs.unwrap_or(0) + wait_secs.unwrap_or(0));
     while let Ok(event) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
         match &event {
             Event::ImageReady { hash, bytes } => {
@@ -71,6 +89,20 @@ fn main() -> anyhow::Result<()> {
         let Event::Server { event, .. } = event else { continue };
         match event {
             ServerEvent::Connected { session, channels, .. } => {
+                for uid in fetch_uids.split(',').filter(|u| !u.is_empty()) {
+                    core.send(Command::Send { server: 1, msg: ClientMsg::FetchUser { uid: uid.to_owned() } });
+                }
+                if let Some(bio) = &live_bio {
+                    core.send(Command::SetProfileDetails(UserProfile { bio: bio.clone(), ..Default::default() }));
+                }
+                if bad_profile {
+                    let profile = UserProfile {
+                        links: vec![ProfileLink { label: "x".into(), url: "javascript:alert(1)".into() }],
+                        ..Default::default()
+                    };
+                    let msg = ClientMsg::SetProfile { nickname: "probe".into(), avatar: None, profile };
+                    core.send(Command::Send { server: 1, msg });
+                }
                 if let Some(v) = channels.iter().find(|c| c.kind == ChannelKind::Voice) {
                     core.send(Command::Send { server: 1, msg: ClientMsg::JoinVoice { channel: v.id } });
                     if stats_secs.is_some() {
@@ -101,12 +133,15 @@ fn main() -> anyhow::Result<()> {
                     core.send(Command::Send { server: 1, msg: ClientMsg::FetchHistory { channel: t.id } });
                 }
             }
-            ServerEvent::Message(ServerMsg::History { .. }) if stats_secs.is_none() => {
+            ServerEvent::Message(ServerMsg::History { .. }) if stats_secs.is_none() && wait_secs.is_none() => {
                 core.send(Command::Disconnect { server: 1 });
             }
             ServerEvent::Disconnected { .. } | ServerEvent::Rejected(_) => break,
             _ => {}
         }
+    }
+    if wait_secs.is_some() {
+        core.send(Command::Disconnect { server: 1 });
     }
     if stats_secs.is_some() {
         core.send(Command::Send { server: 1, msg: ClientMsg::LeaveVoice });
@@ -116,4 +151,28 @@ fn main() -> anyhow::Result<()> {
     }
     std::thread::sleep(Duration::from_millis(200));
     Ok(())
+}
+
+/// Profile details from `PROBE_BIO`, `PROBE_LINKS` and `PROBE_BANNER`, if any is set.
+fn profile_from_env() -> Option<UserProfile> {
+    let bio = std::env::var("PROBE_BIO").ok();
+    let links = std::env::var("PROBE_LINKS").ok();
+    let banner = std::env::var("PROBE_BANNER").ok();
+    if bio.is_none() && links.is_none() && banner.is_none() {
+        return None;
+    }
+    let links = links
+        .iter()
+        .flat_map(|l| l.split(';'))
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let (label, url) = l.split_once('|').unwrap_or(("", l));
+            ProfileLink { label: label.into(), url: url.into() }
+        })
+        .collect();
+    let banner = banner.and_then(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()).map(|v| {
+        let [_, r, g, b] = v.to_be_bytes();
+        [r, g, b]
+    });
+    Some(UserProfile { bio: bio.unwrap_or_default(), banner, links })
 }

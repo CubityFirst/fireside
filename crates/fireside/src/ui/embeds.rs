@@ -328,7 +328,13 @@ mod tests {
         use fireside_core::IdentitySummary;
         use fireside_core::store::{Bookmark, Settings};
 
-        let me = IdentitySummary { uid: "u".into(), nickname: "me".into(), security_level: 0, avatar: None };
+        let me = IdentitySummary {
+            uid: "u".into(),
+            nickname: "me".into(),
+            security_level: 0,
+            avatar: None,
+            profile: Default::default(),
+        };
         let mut s = State::new(me, Vec::new(), Settings::default(), None, None, None);
         let bookmark = Bookmark { id: 1, name: "s".into(), address: "a".into(), fingerprint: None };
         s.servers.push(crate::state::Server::new(bookmark));

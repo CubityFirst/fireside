@@ -231,6 +231,12 @@ pub struct State {
     pub drop_slot: Option<DropSlot>,
     /// Images linked in chat, by URL.
     pub embeds: crate::ui::embeds::Embeds,
+    /// The open profile card, if any.
+    pub profile_card: Option<crate::profile::ProfileCard>,
+    /// Bio, links and banner being edited in Settings → Profile.
+    pub profile_form: crate::profile::ProfileForm,
+    /// What servers said about people who aren't connected, by (server, UID).
+    pub known_users: HashMap<(u64, String), crate::profile::Lookup>,
 }
 
 /// Seconds of history the call stats graphs show.
@@ -350,6 +356,9 @@ impl State {
             dragging: None,
             drop_slot: None,
             embeds: Default::default(),
+            profile_card: None,
+            profile_form: Default::default(),
+            known_users: HashMap::new(),
         }
     }
 
@@ -384,7 +393,7 @@ impl State {
         }
     }
 
-    fn save_settings(&self) {
+    pub(crate) fn save_settings(&self) {
         let Some(path) = &self.settings_path else { return };
         if let Err(e) = self.settings.save(path) {
             tracing::error!("saving settings: {e:#}");
@@ -420,6 +429,7 @@ impl State {
         }
         if !matches!(self.page, Page::UserSettings(_)) {
             self.nick_input = TextEdit::new(&self.me.nickname);
+            self.profile_form = crate::profile::ProfileForm::new(&self.me.profile);
         }
         self.page = Page::UserSettings(tab);
     }
@@ -1211,6 +1221,7 @@ impl State {
                 self.me = me;
             }
             Event::Server { server, event } => {
+                self.note_known_user(server, &event);
                 let Some(index) = self.servers.iter().position(|s| s.bookmark.id == server) else { return };
                 let scan = crate::ui::embeds::scan_for(&event);
                 self.apply_server(index, event);

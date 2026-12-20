@@ -2,9 +2,10 @@
 
 use std::f32::consts::FRAC_PI_2;
 
-use fireside_proto::{Category, CategoryId, Channel, ChannelKind, UserInfo};
+use fireside_proto::{Category, CategoryId, Channel, ChannelKind, TextMessage, UserInfo};
 use rune::{
-    Color, DragPayload, El, PayloadHover, PointerPress, ScrollSpec, Tx, col, el, icon, row, spacer, text, text_input,
+    Color, DragPayload, El, PayloadHover, PointerPress, ScrollSpec, Side, Tx, col, el, icon, row, spacer, text,
+    text_input,
 };
 
 use super::widgets::{self, Kind, button, icon_button, section, separator, user_picture, voice_badges};
@@ -29,6 +30,27 @@ fn speaking(s: &State, server: &Server, u: &UserInfo) -> bool {
 
 fn on_user_menu(session: u32) -> impl Fn(&mut State, PointerPress, &mut Tx) + 'static {
     move |s: &mut State, at, tx| s.user_menu(session, at, tx)
+}
+
+/// Opens a message author's card beside `anchor`: their live one while `session` is connected,
+/// otherwise what the server remembers about them.
+fn on_author(session: Option<u32>, m: &TextMessage, anchor: String) -> impl Fn(&mut State, &mut Tx) + 'static {
+    let (uid, nickname) = (m.author_uid.clone(), m.author_nickname.clone());
+    move |s: &mut State, tx: &mut Tx| {
+        tx.instant();
+        match session {
+            Some(session) => s.open_profile_card(Some(session), anchor.clone(), Side::Right),
+            None => s.open_offline_card(uid.clone(), nickname.clone(), anchor.clone(), Side::Right),
+        }
+    }
+}
+
+/// Opens `session`'s profile card beside the element keyed `anchor`.
+fn on_profile(session: u32, anchor: String, side: Side) -> impl Fn(&mut State, &mut Tx) + 'static {
+    move |s: &mut State, tx: &mut Tx| {
+        tx.instant();
+        s.open_profile_card(Some(session), anchor.clone(), side)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -290,7 +312,12 @@ fn channel_item(s: &State, server: &Server, c: &Channel, admin: bool, p: &Palett
             if let Some(badges) = voice_badges(u.voice, p) {
                 r = r.child(badges);
             }
-            item = item.child(r.on_secondary_press(on_user_menu(u.session)));
+            let anchor = format!("voice-user-{}", u.session);
+            item = item.child(
+                r.role("button")
+                    .on_press(on_profile(u.session, anchor, Side::Right))
+                    .on_secondary_press(on_user_menu(u.session)),
+            );
         }
     }
     if admin {
@@ -350,7 +377,7 @@ fn user_panel(s: &State, p: &Palette) -> El {
             row()
                 .key("me/profile")
                 .role("button")
-                .label("Profile settings")
+                .label("Your profile")
                 .grow(1.0)
                 .shrink()
                 .gap(8.0)
@@ -374,7 +401,7 @@ fn user_panel(s: &State, p: &Palette) -> El {
                 )
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     tx.instant();
-                    s.open_user_settings(UserTab::Profile)
+                    s.open_my_card("me/profile".into())
                 }),
         )
         .child(
@@ -447,16 +474,23 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
             for m in list {
                 // Show the live avatar when the author is online.
                 let author = server.users.iter().find(|u| u.uid == m.author_uid);
-                let pic = match author {
+                let mut pic = match author {
                     Some(u) => user_picture(s, u, 38.0, false, p),
                     None => widgets::picture(s, None, &m.author_nickname, &m.author_uid, 38.0, false, p),
                 };
-                let name = author.map_or(m.author_nickname.clone(), |u| u.nickname.clone());
+                let mut name = text(author.map_or(m.author_nickname.clone(), |u| u.nickname.clone()))
+                    .font(theme::TITLE)
+                    .color(p.text);
+                // Authors open their card; offline ones show what the server remembers.
+                let session = author.map(|u| u.session);
+                let (pic_key, name_key) = (format!("msg-{}/avatar", m.id), format!("msg-{}/author", m.id));
+                pic = pic.key(pic_key.clone()).role("button").on_press(on_author(session, m, pic_key));
+                name = name.key(name_key.clone()).role("button").on_press(on_author(session, m, name_key));
                 let mut content = col()
                     .grow(1.0)
                     .shrink()
                     .gap(3.0)
-                    .child(text(name).font(theme::TITLE).color(p.text))
+                    .child(row().child(name))
                     .child(text(m.body.clone()).font(theme::BODY).color(p.text).w_full().wrap().selectable(true));
                 if let Some(embeds) = super::embeds::under_message(s, m.id, &m.body, p) {
                     content = content.child(embeds);
@@ -551,7 +585,12 @@ fn members(s: &State, server: &Server, p: &Palette) -> El {
         if let Some(badges) = voice_badges(u.voice, p) {
             r = r.child(badges);
         }
-        list = list.child(r.on_secondary_press(on_user_menu(u.session)));
+        let anchor = format!("member-{}", u.session);
+        list = list.child(
+            r.role("button")
+                .on_press(on_profile(u.session, anchor, Side::Left))
+                .on_secondary_press(on_user_menu(u.session)),
+        );
     }
     list.child(spacer())
 }

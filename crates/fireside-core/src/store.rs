@@ -76,6 +76,9 @@ pub struct Profile {
     pub avatar: Option<String>,
     /// Next counter the identity search tries, so stopping and restarting doesn't redo work.
     pub search_from: u64,
+    /// Bio, links and banner colour for the profile card. Last, because TOML tables follow
+    /// plain values.
+    pub card: fireside_proto::UserProfile,
 }
 
 impl Profile {
@@ -275,4 +278,33 @@ pub fn load_bookmarks(path: &Path) -> anyhow::Result<Vec<Bookmark>> {
 
 pub fn save_bookmarks(path: &Path, servers: &[Bookmark]) -> anyhow::Result<()> {
     write_atomic(path, &toml::to_string_pretty(&BookmarkFile { servers: servers.to_vec() })?)
+}
+
+#[cfg(test)]
+mod tests {
+    use fireside_proto::{ProfileLink, UserProfile};
+
+    use super::*;
+
+    #[test]
+    fn profile_round_trips_through_toml() {
+        let profile = Profile {
+            avatar: Some("ab".repeat(32)),
+            search_from: 42,
+            card: UserProfile {
+                bio: "line one\nline \"two\"".into(),
+                banner: Some([224, 122, 59]),
+                links: vec![
+                    ProfileLink { label: "Site".into(), url: "https://example.com".into() },
+                    ProfileLink { label: String::new(), url: "https://example.org/x?y=1".into() },
+                ],
+            },
+        };
+        let text = toml::to_string_pretty(&profile).unwrap();
+        assert_eq!(toml::from_str::<Profile>(&text).unwrap(), profile);
+        // Files from before profile cards still load.
+        let old: Profile = toml::from_str("search_from = 7\n").unwrap();
+        assert_eq!(old.search_from, 7);
+        assert!(old.card.is_empty());
+    }
 }
