@@ -15,13 +15,14 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub mod emoji;
 pub mod image;
 pub mod profile;
 pub mod slow_mode;
 pub mod voice;
 
 /// Bumped on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 /// QUIC ALPN identifier. Stays put across protocol versions so an old client still gets a
 /// readable [`RejectReason::VersionMismatch`] instead of a TLS failure.
 pub const ALPN: &[u8] = b"fireside/1";
@@ -58,6 +59,7 @@ pub const MAX_CATEGORIES: usize = 50;
 pub type ChannelId = i64;
 pub type CategoryId = i64;
 pub type SessionId = u32;
+pub use emoji::CustomEmoji;
 pub use image::{ImageFormat, ImageHash, MAX_IMAGE_BYTES};
 pub use profile::{KnownUser, ProfileLink, UserProfile};
 pub use slow_mode::{MAX_SLOW_MODE_SECS, TextLimit};
@@ -215,6 +217,8 @@ pub struct ServerInfo {
     pub min_security_level: u8,
     /// Server icon. Fetch the bytes with [`ClientMsg::FetchImage`].
     pub icon: Option<ImageHash>,
+    /// The server's own emoji, by name.
+    pub emoji: Vec<CustomEmoji>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -349,6 +353,20 @@ pub enum AdminAction {
     /// Take someone out of their voice channel. They stay connected and can join again.
     DisconnectVoice {
         session: SessionId,
+    },
+    /// Adds a custom emoji, or replaces the image of one with the same name. An image the server
+    /// doesn't have triggers [`ServerMsg::NeedImage`] first. See [`emoji`] for the limits.
+    AddEmoji {
+        name: String,
+        image: ImageHash,
+    },
+    DeleteEmoji {
+        name: String,
+    },
+    /// Refused if `to` is taken.
+    RenameEmoji {
+        from: String,
+        to: String,
     },
 }
 

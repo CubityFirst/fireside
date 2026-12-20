@@ -11,7 +11,8 @@ use fireside_proto::{
     AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, CategoryId, ChannelId, ChannelKind, ClientMsg, ImageHash,
     MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS, MAX_MOTD_CHARS,
     MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, PROTOCOL_VERSION, RejectReason, ServerMsg, SessionId, TextLimit, UserInfo,
-    UserProfile, VoiceState, clean_name, clean_nickname, clean_topic, image, profile, read_frame, voice, write_frame,
+    UserProfile, VoiceState, clean_name, clean_nickname, clean_topic, emoji, image, profile, read_frame, voice,
+    write_frame,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -472,6 +473,67 @@ impl Client {
                 None if ctx.hub.user(session).is_none() => self.error("that user has left"),
                 None => {} // Already out of voice.
             },
+            AdminAction::AddEmoji { name, image: hash } => {
+                let Some(name) = emoji::clean_name(&name) else {
+                    self.error("emoji names are 2 to 32 letters, digits or underscores");
+                    return Ok(());
+                };
+                let replacing = ctx.config().emoji.contains_key(&name);
+                if !replacing && ctx.config().emoji.len() >= emoji::MAX_EMOJI {
+                    self.error("this server has the most emoji it can have");
+                    return Ok(());
+                }
+                if !self.have_image(Some(hash), msg).await? {
+                    return Ok(());
+                }
+                if ctx.db.image(&hash).await?.is_none_or(|bytes| bytes.len() > emoji::MAX_EMOJI_BYTES) {
+                    self.error("emoji images can be at most 256 KB");
+                    return Ok(());
+                }
+                // Checked again under the config lock: another admin may have filled it meanwhile.
+                let mut full = false;
+                let info = ctx.update_config(|c| {
+                    full = !c.emoji.contains_key(&name) && c.emoji.len() >= emoji::MAX_EMOJI;
+                    if !full {
+                        c.emoji.insert(name, image::to_hex(&hash));
+                    }
+                })?;
+                if full {
+                    self.error("this server has the most emoji it can have");
+                } else {
+                    ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
+                }
+            }
+            AdminAction::RenameEmoji { from, to } => {
+                let Some(to) = emoji::clean_name(&to) else {
+                    self.error("emoji names are 2 to 32 letters, digits or underscores");
+                    return Ok(());
+                };
+                let from = from.trim().to_ascii_lowercase();
+                let mut problem = None;
+                let info = ctx.update_config(|c| {
+                    if c.emoji.contains_key(&to) {
+                        problem = Some("there's already an emoji with that name");
+                    } else if let Some(hash) = c.emoji.remove(&from) {
+                        c.emoji.insert(to, hash);
+                    } else {
+                        problem = Some("no such emoji");
+                    }
+                })?;
+                match problem {
+                    Some(why) => self.error(why),
+                    None => ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None),
+                }
+            }
+            AdminAction::DeleteEmoji { name } => {
+                let name = name.trim().to_ascii_lowercase();
+                if ctx.config().emoji.contains_key(&name) {
+                    let info = ctx.update_config(|c| {
+                        c.emoji.remove(&name);
+                    })?;
+                    ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
+                }
+            }
         }
         Ok(())
     }

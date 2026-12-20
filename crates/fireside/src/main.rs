@@ -67,6 +67,8 @@ const SCENES: &[Scene] = &[
     ("emoji-suggest", emoji_suggest),
     ("slow-mode", slow_mode),
     ("slow-mode-dialog", slow_mode_dialog),
+    ("custom-emoji", custom_emoji_chat),
+    ("server-emoji", server_emoji_settings),
 ];
 
 fn main() {
@@ -246,6 +248,7 @@ fn demo(s: &mut State) {
             motd: "Pull up a chair.".into(),
             min_security_level: 8,
             icon: None,
+            emoji: Vec::new(),
         },
         groups: vec!["admin".into()],
         channels,
@@ -628,4 +631,116 @@ fn slow_mode_dialog(s: &mut State) {
     s.servers[0].channels[2].slow_mode_secs = 30;
     s.select_text_channel(1);
     s.open_channel_dialog(channel_admin::DialogKind::EditChannel(1));
+}
+
+/// Gives the demo server three emoji of its own, drawn here, with their images loaded.
+fn demo_custom_emoji(s: &mut State) {
+    if s.image_cache.is_none() {
+        s.image_cache = Some(ImageCache::new(std::sync::Arc::new(|| {})));
+    }
+    let mut list = Vec::new();
+    for (name, shape) in [("ember_blob", 0), ("campfire", 1), ("gold_star", 2), ("wide_logs", 3)] {
+        let (w, h) = if shape == 3 { (128, 64) } else { (64, 64) };
+        let png = emoji_png(shape, w, h);
+        let hash = fireside_proto::image::hash(&png);
+        if let Some(cache) = &s.image_cache {
+            let image = cache.load(std::sync::Arc::<[u8]>::from(png.as_slice()));
+            let _ = image.wait();
+            s.images.insert(hash, image);
+        }
+        list.push(fireside_proto::CustomEmoji { name: name.into(), image: hash });
+    }
+    if let Some(info) = &mut s.servers[0].info {
+        info.emoji = list;
+    }
+}
+
+/// A made-up emoji: 0 a smiling orange blob, 1 a flame, 2 a star, 3 two crossed logs (wide).
+fn emoji_png(shape: u32, w: u32, h: u32) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            // -1..1 across the shorter side, centred.
+            let (fx, fy) =
+                ((x as f32 + 0.5 - w as f32 / 2.0) / (h as f32 / 2.0), (y as f32 + 0.5) / (h as f32 / 2.0) - 1.0);
+            let r = (fx * fx + fy * fy).sqrt();
+            let c: Option<[u8; 3]> = match shape {
+                0 => {
+                    let eye = ((fx.abs() - 0.32).powi(2) + (fy + 0.2).powi(2)).sqrt() < 0.12;
+                    let mouth = (r - 0.5).abs() < 0.07 && fy > 0.15;
+                    (r < 0.9).then_some(if eye || mouth { [60, 30, 20] } else { [255, 140, 60] })
+                }
+                1 => {
+                    // A teardrop pointing up, yellow inside.
+                    let fy = -fy;
+                    let width = (1.0 - fy) * 0.45 * (1.0 - ((fy - 0.35) / 0.65).max(0.0).powi(2)).sqrt();
+                    let inner = fx.abs() < width * 0.5 && fy > 0.1;
+                    (fy > -0.95 && fy < 0.95 && fx.abs() < width).then_some(if inner {
+                        [255, 210, 80]
+                    } else {
+                        [240, 90, 40]
+                    })
+                }
+                2 => {
+                    let a = fy.atan2(fx) + std::f32::consts::FRAC_PI_2;
+                    let spike = (a * 2.5).cos().abs().powf(0.6);
+                    (r < 0.45 + 0.45 * spike).then_some([250, 200, 50])
+                }
+                _ => {
+                    let log = |angle: f32| {
+                        let (sn, cs) = angle.sin_cos();
+                        let (u, v) = (fx * cs + fy * sn, -fx * sn + fy * cs);
+                        u.abs() < 1.7 && v.abs() < 0.28
+                    };
+                    let ring = r < 0.22;
+                    (log(0.35) || log(-0.35)).then_some(if ring { [230, 180, 120] } else { [140, 85, 45] })
+                }
+            };
+            match c {
+                Some([r, g, b]) => rgba.extend([r, g, b, 255]),
+                None => rgba.extend([0, 0, 0, 0]),
+            }
+        }
+    }
+    rune::encode_png_rgba8(w, h, &rgba).expect("encoding a demo emoji")
+}
+
+/// The server's own emoji in messages, a jumbo one, and the picker on their tab.
+fn custom_emoji_chat(s: &mut State) {
+    chat_formatting(s);
+    demo_custom_emoji(s);
+    let message = |id, nick: &str, body: &str| TextMessage {
+        id,
+        channel: 1,
+        author_uid: format!("{nick}-uid-0000000000000000000"),
+        author_nickname: nick.into(),
+        body: body.into(),
+        sent_at: 0,
+    };
+    let history = vec![
+        message(1, "ember", "new emoji just dropped :ember_blob: :campfire: :gold_star: and the wide one :wide_logs:"),
+        message(2, "Juniper", ":campfire::campfire::campfire:"),
+        message(3, "kestrel", "**raid night** went great :gold_star: `:not_in_code:` and ||:ember_blob:||"),
+        message(4, "Wren", ":ember_blob:"),
+        message(5, "Moss", "unknown ones stay as text: :nope:"),
+    ];
+    s.servers[0].messages.insert(1, history);
+    s.chat.revealed.clear();
+    // The composer shows them as images too, as it does once their closing `:` is typed.
+    s.draft = rune::TextEdit::new("round two ");
+    s.draft.set_selection(10, 10);
+    s.draft.insert_pill("campfire", ":campfire:");
+    s.draft.insert(" 🔥 ");
+    s.draft.insert_pill("wide_logs", ":wide_logs:");
+    s.chat.picker = Some(ui::emoji_picker::Picker { search: rune::TextEdit::new(""), group: 0 });
+}
+
+/// Server settings → Emoji, one being renamed.
+fn server_emoji_settings(s: &mut State) {
+    demo(s);
+    demo_custom_emoji(s);
+    s.open_server_settings(ServerTab::Emoji);
+    let mut edit = rune::TextEdit::new("campfire");
+    edit.set_caret(edit.text.len());
+    s.emoji_admin.renaming = Some(("campfire".into(), edit));
 }

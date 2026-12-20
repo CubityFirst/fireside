@@ -3,6 +3,7 @@
 mod add;
 mod call_stats;
 mod channel_dialog;
+pub mod custom_emoji;
 pub(crate) mod embeds;
 pub mod emoji;
 pub mod emoji_picker;
@@ -214,6 +215,7 @@ fn breadcrumbs(s: &State) -> Vec<(String, Option<Crumb>)> {
             crumbs.push(page(match tab {
                 ServerTab::Overview => "Overview",
                 ServerTab::Channels => "Channels",
+                ServerTab::Emoji => "Emoji",
                 ServerTab::Local => "This device",
             }));
             crumbs

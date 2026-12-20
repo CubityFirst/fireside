@@ -95,6 +95,12 @@ font (see `crates/fireside/assets/twemoji`). Twemoji graphics are copyright 2014
 2022–present Jason Sofonia & Justine De Caires, licensed
 [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
+Servers can have their own emoji too. Admins upload them in Server settings → Emoji (PNG, JPEG,
+WebP or GIF, up to 256 KB, at most 100 per server), and everyone can then use them as `:name:`
+from the picker, autocomplete or by typing. Messages still carry the plain `:name:` text; clients
+draw the server's image for it, fetched once by hash like avatars. The server keeps the list under
+`[emoji]` in `config.toml` and the images in its database.
+
 There's also a headless test client:
 
 ```sh
@@ -112,7 +118,8 @@ cargo run -p fireside -- --tree snaps/demo.json --scene demo
 ```
 
 Scenes include `demo`, `add`, `failed`, `update`, `chat` (formatted messages, jumbo emoji and the
-emoji picker) and `emoji-suggest` (`:shortcode` autocomplete); see `SCENES` in
+emoji picker), `emoji-suggest` (`:shortcode` autocomplete), `custom-emoji` (a server's own emoji
+in messages and the picker) and `server-emoji` (managing them); see `SCENES` in
 `crates/fireside/src/main.rs` for the rest.
 
 ## Releases and updates

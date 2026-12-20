@@ -211,7 +211,7 @@ async fn serve(
     let mut fetches = Vec::new();
     match read_frame::<_, ServerMsg>(&mut recv).await? {
         ServerMsg::Welcome { session, server: info, groups, channels, users, categories } => {
-            let hashes = info.icon.into_iter().chain(users.iter().filter_map(|u| u.avatar));
+            let hashes = server_images(&info).chain(users.iter().filter_map(|u| u.avatar));
             fetches.extend(hashes.filter_map(|h| shared.images.want(h)));
             shared.audio.connected(server, conn.clone(), session, &channels, &users, shared.self_voice());
             emit(ServerEvent::Connected { session, info, groups, channels, users, categories });
@@ -306,10 +306,15 @@ fn handle_images(shared: &Shared, msg: ServerMsg, out: &mpsc::UnboundedSender<Cl
         }
         ServerMsg::UserJoined(user) | ServerMsg::UserUpdated(user) => want(user.avatar),
         ServerMsg::KnownUser(user) => want(user.avatar),
-        ServerMsg::ServerUpdated(info) => want(info.icon),
+        ServerMsg::ServerUpdated(info) => server_images(info).for_each(|h| want(Some(h))),
         _ => {}
     }
     Some(msg)
+}
+
+/// The server icon and custom emoji.
+fn server_images(info: &fireside_proto::ServerInfo) -> impl Iterator<Item = fireside_proto::ImageHash> + '_ {
+    info.icon.into_iter().chain(info.emoji.iter().map(|e| e.image))
 }
 
 /// Removes a connection from voice routing when dropped.

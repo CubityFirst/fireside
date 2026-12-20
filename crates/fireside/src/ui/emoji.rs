@@ -1,11 +1,15 @@
 //! Emoji data for chat: `:shortcode:` lookup and replacement, search for the picker and the
 //! composer's autocomplete, and spotting emoji-only ("jumbo") messages.
 //!
+//! A server's own emoji (see `custom_emoji.rs`) stay `:name:` in messages; the functions here take
+//! them as a list, or as an `is_custom` test on lowercase names.
+//!
 //! The data (names, GitHub shortcodes, CLDR groups) comes from the `emojis` crate. Emoji draw with
 //! the bundled Twemoji font (see `main.rs` and `assets/twemoji`), so they look the same on every
 //! platform, flags included.
 
 use emojis::{Emoji, Group, UnicodeVersion};
+use fireside_proto::CustomEmoji;
 
 /// Picker categories in display order: the group, its tab label and the emoji on its tab.
 pub const GROUPS: &[(Group, &str, &str)] = &[
@@ -39,9 +43,36 @@ fn is_shortcode_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-')
 }
 
-/// Replaces every known `:shortcode:` in `text` with its emoji, leaving unknown ones and anything
-/// inside `inline code` or ``` code blocks ``` as typed.
-pub fn replace_shortcodes(text: &str) -> String {
+/// An emoji the picker or autocomplete offers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Choice {
+    Unicode(&'static Emoji),
+    /// One of the server's own.
+    Custom(CustomEmoji),
+}
+
+impl Choice {
+    /// What picking it puts in the draft.
+    pub fn text(&self) -> String {
+        match self {
+            Self::Unicode(e) => e.as_str().to_owned(),
+            Self::Custom(e) => format!(":{}:", e.name),
+        }
+    }
+}
+
+/// The `:name:` at the start of `s` if `is_custom` knows it: (byte length, lowercase name).
+pub fn custom_at(s: &str, is_custom: impl Fn(&str) -> bool) -> Option<(usize, String)> {
+    let after = s.strip_prefix(':')?;
+    let len = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len());
+    let name = after[..len].to_ascii_lowercase();
+    (len > 0 && after[len..].starts_with(':') && is_custom(&name)).then_some((len + 2, name))
+}
+
+/// Replaces every known `:shortcode:` in `text` with its emoji, leaving unknown ones, the server's
+/// own (`is_custom`, which wins over a shortcode of the same name) and anything inside
+/// `inline code` or ``` code blocks ``` as typed.
+pub fn replace_shortcodes(text: &str, is_custom: impl Fn(&str) -> bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
@@ -58,6 +89,11 @@ pub fn replace_shortcodes(text: &str) -> String {
                 out.push_str(fence);
                 rest = &rest[ticks..];
             }
+            continue;
+        }
+        if let Some((len, _)) = custom_at(rest, &is_custom) {
+            out.push_str(&rest[..len]);
+            rest = &rest[len..];
             continue;
         }
         if let Some(after) = rest.strip_prefix(':') {
@@ -98,9 +134,17 @@ pub fn shortcode_query(text: &str, caret: usize) -> Option<(usize, &str)> {
 }
 
 /// Up to `limit` emoji whose shortcode matches `query`: shortcodes starting with it first (shorter
-/// ones before longer), then ones containing it. Each comes with the shortcode that matched.
-pub fn suggest(query: &str, limit: usize) -> Vec<(&'static Emoji, &'static str)> {
+/// ones before longer), then ones containing it, the server's own (`custom`) ahead of the rest.
+/// Each comes with the shortcode that matched.
+pub fn suggest(query: &str, custom: &[CustomEmoji], limit: usize) -> Vec<(Choice, String)> {
     let query = query.to_ascii_lowercase();
+    let (mut own, mut own_inner): (Vec<_>, Vec<_>) = custom
+        .iter()
+        .filter(|e| e.name.contains(query.as_str()))
+        .map(|e| (Choice::Custom(e.clone()), e.name.clone()))
+        .partition(|(_, name)| name.starts_with(query.as_str()));
+    own.sort_by_key(|(_, name)| name.len());
+    own.append(&mut own_inner);
     let mut prefix = Vec::new();
     let mut inner = Vec::new();
     for emoji in emojis::iter().filter(|e| offered(e)) {
@@ -122,32 +166,33 @@ pub fn suggest(query: &str, limit: usize) -> Vec<(&'static Emoji, &'static str)>
         }
     }
     prefix.sort_by_key(|(_, code)| code.len());
-    prefix.into_iter().chain(inner).take(limit).collect()
+    let unicode = prefix.into_iter().chain(inner).map(|(e, code)| (Choice::Unicode(e), code.to_owned()));
+    own.into_iter().chain(unicode).take(limit).collect()
 }
 
-/// Emoji for the picker's search box: name or shortcode contains every word of `query`.
-pub fn search(query: &str, limit: usize) -> Vec<&'static Emoji> {
+/// Emoji for the picker's search box: name or shortcode contains every word of `query`. The
+/// server's own (`custom`) come first.
+pub fn search(query: &str, custom: &[CustomEmoji], limit: usize) -> Vec<Choice> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     if words.is_empty() {
         return Vec::new();
     }
-    emojis::iter()
-        .filter(|e| offered(e))
-        .filter(|e| {
-            let name = e.name().to_lowercase();
-            words.iter().all(|w| name.contains(w.as_str()) || e.shortcodes().any(|c| c.contains(w.as_str())))
-        })
-        .take(limit)
-        .collect()
+    let own = custom.iter().filter(|e| words.iter().all(|w| e.name.contains(w.as_str()))).cloned().map(Choice::Custom);
+    let unicode = emojis::iter().filter(|e| offered(e)).filter(|e| {
+        let name = e.name().to_lowercase();
+        words.iter().all(|w| name.contains(w.as_str()) || e.shortcodes().any(|c| c.contains(w.as_str())))
+    });
+    own.chain(unicode.map(Choice::Unicode)).take(limit).collect()
 }
 
 /// How many emoji `text` is made of, ignoring whitespace between them, or `None` if it holds
-/// anything else (or nothing). Messages of 1–3 emoji draw large, like Discord's jumbo emoji.
-pub fn emoji_only_count(text: &str) -> Option<usize> {
+/// anything else (or nothing). The server's own `:name:`s (`is_custom`) count too. Messages of 1–3
+/// emoji draw large, like Discord's jumbo emoji.
+pub fn emoji_only_count(text: &str, is_custom: impl Fn(&str) -> bool) -> Option<usize> {
     let mut count = 0;
     let mut rest = text.trim_start();
     while !rest.is_empty() {
-        let len = longest_emoji_prefix(rest)?;
+        let len = custom_at(rest, &is_custom).map(|(len, _)| len).or_else(|| longest_emoji_prefix(rest))?;
         count += 1;
         rest = rest[len..].trim_start();
     }
@@ -171,22 +216,52 @@ fn longest_emoji_prefix(s: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
+    fn none(_: &str) -> bool {
+        false
+    }
+
+    fn party(name: &str) -> bool {
+        name == "party_parrot" || name == "fire"
+    }
+
+    #[test]
+    fn custom_emoji_stay_as_names() {
+        assert_eq!(custom_at(":Party_Parrot: x", party), Some((14, "party_parrot".into())));
+        assert_eq!(custom_at(":nope:", party), None);
+        // A server's own emoji wins over the shortcode of the same name.
+        assert_eq!(replace_shortcodes(":party_parrot: :fire: :tada:", party), ":party_parrot: :fire: 🎉");
+        assert_eq!(emoji_only_count(":party_parrot: 🔥 :Fire:", party), Some(3));
+        assert_eq!(emoji_only_count(":party_parrot:x", party), None);
+        assert_eq!(emoji_only_count(":tada:", party), None, "shortcodes are replaced before sending");
+
+        let custom = vec![
+            CustomEmoji { name: "fireside".into(), image: [1; 32] },
+            CustomEmoji { name: "campfire".into(), image: [2; 32] },
+        ];
+        let found = suggest("fir", &custom, 8);
+        assert_eq!(found[0].1, "fireside", "the server's own come first");
+        assert_eq!(found[1].1, "campfire");
+        assert_eq!(found[2].0.text(), "🔥");
+        assert_eq!(found[0].0.text(), ":fireside:");
+        assert_eq!(search("camp", &custom, 5)[0], Choice::Custom(custom[1].clone()));
+    }
+
     #[test]
     fn replaces_known_shortcodes() {
-        assert_eq!(replace_shortcodes("this is :fire: :FIRE:"), "this is 🔥 🔥");
-        assert_eq!(replace_shortcodes(":+1::tada:"), "👍🎉");
-        assert_eq!(replace_shortcodes("at 12:30:45 :not_an_emoji_xyz: ::"), "at 12:30:45 :not_an_emoji_xyz: ::");
-        assert_eq!(replace_shortcodes("a:fire:b"), "a🔥b");
+        assert_eq!(replace_shortcodes("this is :fire: :FIRE:", none), "this is 🔥 🔥");
+        assert_eq!(replace_shortcodes(":+1::tada:", none), "👍🎉");
+        assert_eq!(replace_shortcodes("at 12:30:45 :not_an_emoji_xyz: ::", none), "at 12:30:45 :not_an_emoji_xyz: ::");
+        assert_eq!(replace_shortcodes("a:fire:b", none), "a🔥b");
     }
 
     #[test]
     fn leaves_code_alone() {
-        assert_eq!(replace_shortcodes("`:fire:` :fire:"), "`:fire:` 🔥");
-        assert_eq!(replace_shortcodes("```\n:fire:\n``` :fire:"), "```\n:fire:\n``` 🔥");
-        assert_eq!(replace_shortcodes("`unclosed :fire:"), "`unclosed 🔥");
+        assert_eq!(replace_shortcodes("`:fire:` :fire:", none), "`:fire:` 🔥");
+        assert_eq!(replace_shortcodes("```\n:fire:\n``` :fire:", none), "```\n:fire:\n``` 🔥");
+        assert_eq!(replace_shortcodes("`unclosed :fire:", none), "`unclosed 🔥");
         // Longer backtick runs inside a code span: still left alone, as the renderer reads it.
         for code in ["`a``:fire:`", "``a```:fire:``", "`a``b :fire:` x`", "`a```:fire:`"] {
-            assert_eq!(replace_shortcodes(code), code);
+            assert_eq!(replace_shortcodes(code, none), code);
         }
     }
 
@@ -204,19 +279,19 @@ mod tests {
 
     #[test]
     fn suggests_prefix_matches_first() {
-        let found = suggest("fir", 8);
+        let found = suggest("fir", &[], 8);
         assert!(!found.is_empty());
         assert_eq!(found[0].1, "fire");
-        assert_eq!(found[0].0.as_str(), "🔥");
+        assert_eq!(found[0].0.text(), "🔥");
         assert!(found.iter().all(|(_, c)| c.contains("fir")));
-        assert!(suggest("zzzzqq", 8).is_empty());
+        assert!(suggest("zzzzqq", &[], 8).is_empty());
     }
 
     #[test]
     fn searches_names_and_shortcodes() {
-        assert!(search("fire", 50).iter().any(|e| e.as_str() == "🔥"));
-        assert!(search("red heart", 50).iter().any(|e| e.as_str() == "❤️"));
-        assert!(search("  ", 50).is_empty());
+        assert!(search("fire", &[], 50).iter().any(|e| e.text() == "🔥"));
+        assert!(search("red heart", &[], 50).iter().any(|e| e.text() == "❤️"));
+        assert!(search("  ", &[], 50).is_empty());
     }
 
     #[test]
@@ -229,16 +304,16 @@ mod tests {
 
     #[test]
     fn counts_emoji_only_messages() {
-        assert_eq!(emoji_only_count("🔥"), Some(1));
-        assert_eq!(emoji_only_count(" 🔥 🎉👍🏽 "), Some(3));
-        assert_eq!(emoji_only_count("👩‍💻"), Some(1), "a ZWJ sequence is one emoji");
-        assert_eq!(emoji_only_count("🇬🇧🇫🇷"), Some(2), "flags pair up");
-        assert_eq!(emoji_only_count("❤️"), Some(1));
-        assert_eq!(emoji_only_count("1️⃣"), Some(1));
-        assert_eq!(emoji_only_count("hi 🔥"), None);
-        assert_eq!(emoji_only_count("1"), None);
-        assert_eq!(emoji_only_count("#"), None);
-        assert_eq!(emoji_only_count(""), None);
-        assert_eq!(emoji_only_count("   "), None);
+        assert_eq!(emoji_only_count("🔥", none), Some(1));
+        assert_eq!(emoji_only_count(" 🔥 🎉👍🏽 ", none), Some(3));
+        assert_eq!(emoji_only_count("👩‍💻", none), Some(1), "a ZWJ sequence is one emoji");
+        assert_eq!(emoji_only_count("🇬🇧🇫🇷", none), Some(2), "flags pair up");
+        assert_eq!(emoji_only_count("❤️", none), Some(1));
+        assert_eq!(emoji_only_count("1️⃣", none), Some(1));
+        assert_eq!(emoji_only_count("hi 🔥", none), None);
+        assert_eq!(emoji_only_count("1", none), None);
+        assert_eq!(emoji_only_count("#", none), None);
+        assert_eq!(emoji_only_count("", none), None);
+        assert_eq!(emoji_only_count("   ", none), None);
     }
 }

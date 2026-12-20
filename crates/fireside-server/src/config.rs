@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 
@@ -22,6 +23,9 @@ pub struct Config {
     /// SHA-256 (hex) of the server icon in the database. Set it with
     /// `fireside-server icon <file>` or from a client's server settings.
     pub icon: Option<String>,
+    /// Custom emoji: name to SHA-256 (hex) of the image in the database. Admins add them from a
+    /// client's server settings.
+    pub emoji: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -34,6 +38,7 @@ impl Default for Config {
             min_security_level: fireside_identity::DEFAULT_SECURITY_LEVEL,
             max_clients: 64,
             icon: None,
+            emoji: BTreeMap::new(),
         }
     }
 }
@@ -70,6 +75,14 @@ impl Config {
             motd: self.motd.clone(),
             min_security_level: self.min_security_level,
             icon: self.icon_hash(),
+            emoji: self
+                .emoji
+                .iter()
+                .filter_map(|(name, hex)| {
+                    let image = fireside_proto::image::from_hex(hex)?;
+                    Some(fireside_proto::CustomEmoji { name: name.clone(), image })
+                })
+                .collect(),
         }
     }
 

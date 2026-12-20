@@ -491,8 +491,10 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 pic = pic.key(pic_key.clone()).role("button").on_press(on_author(session, m, pic_key));
                 name = name.key(name_key.clone()).role("button").on_press(on_author(session, m, name_key));
                 // Markdown, or big emoji when that's all the message is.
-                let body = match emoji::emoji_only_count(&m.body) {
-                    Some(1..=3) => markdown::jumbo(&m.body),
+                let custom = super::custom_emoji::of(s, server.bookmark.id);
+                let is_custom = |name: &str| super::custom_emoji::find(custom, name).is_some();
+                let body = match emoji::emoji_only_count(&m.body, is_custom) {
+                    Some(1..=3) => markdown::jumbo(s, server.bookmark.id, &m.body),
                     _ => markdown::message(s, (server.bookmark.id, m.id), &m.body, p),
                 };
                 let mut content = col().grow(1.0).shrink().gap(3.0).child(row().child(name)).child(body);
@@ -521,6 +523,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         .padding(12.0)
         .disabled(!online)
         .on_edit(|s: &mut State| &mut s.draft)
+        .pill_inline_image(super::custom_emoji::pill_images(s))
         .on_input_key(|s: &mut State, event, tx| s.composer_key(event, tx))
         .on_submit(|s: &mut State, _| s.send_draft());
     // Shift+Return adds lines (for code blocks and quotes); the field grows up to 10 of them.

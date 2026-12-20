@@ -22,6 +22,7 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
     if admin {
         tabs.insert(0, (ServerTab::Overview, "Overview"));
         tabs.insert(1, (ServerTab::Channels, "Channels"));
+        tabs.insert(2, (ServerTab::Emoji, "Emoji"));
     }
     for (t, label) in tabs {
         nav = nav.child(nav_item(format!("server-settings/tab-{label}"), label, t == tab, p).on_press(
@@ -34,6 +35,7 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
     let (title, content) = match tab {
         ServerTab::Overview if admin => ("Overview", overview(s, form, p)),
         ServerTab::Channels if admin => ("Channels", channels(server, form, p)),
+        ServerTab::Emoji if admin => ("Emoji", super::custom_emoji::settings(s, p)),
         _ => ("This device", local(server, p)),
     };
     layout(nav, title, content, p)
