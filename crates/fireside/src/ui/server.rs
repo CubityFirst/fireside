@@ -462,6 +462,9 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         header = header
             .child(icon(&icons::HASH, 20.0).color(p.faint))
             .child(text(c.name.clone()).font(theme::TITLE).color(p.text).single_line());
+        if let Some(badge) = super::slow_mode::header_badge(c, p) {
+            header = header.child(badge);
+        }
     }
     if !motd.is_empty() {
         header = header
@@ -546,7 +549,13 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 .scroll_edge_fade(16.0)
                 .child(messages),
         )
-        .child(row().w_full().px(16.0).pb(16.0).child(composer));
+        .child({
+            let composer_row = row().w_full().px(16.0).pb(16.0).gap(8.0).child(composer);
+            match super::slow_mode::composer_badge(s, server, p) {
+                Some(badge) => composer_row.child(badge),
+                None => composer_row,
+            }
+        });
     if let Some(popup) = emoji_picker::autocomplete(s, p) {
         body = body.child(popup);
     }

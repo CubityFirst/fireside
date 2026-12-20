@@ -17,10 +17,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod image;
 pub mod profile;
+pub mod slow_mode;
 pub mod voice;
 
 /// Bumped on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 /// QUIC ALPN identifier. Stays put across protocol versions so an old client still gets a
 /// readable [`RejectReason::VersionMismatch`] instead of a TLS failure.
 pub const ALPN: &[u8] = b"fireside/1";
@@ -59,6 +60,7 @@ pub type CategoryId = i64;
 pub type SessionId = u32;
 pub use image::{ImageFormat, ImageHash, MAX_IMAGE_BYTES};
 pub use profile::{KnownUser, ProfileLink, UserProfile};
+pub use slow_mode::{MAX_SLOW_MODE_SECS, TextLimit};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelKind {
@@ -124,6 +126,9 @@ pub struct Channel {
     /// The category it's listed under. `None` sits above every category. `position` orders
     /// channels within their category.
     pub category: Option<CategoryId>,
+    /// Text channels: seconds each identity must wait between messages (see [`slow_mode`]).
+    /// `0` is off. Always `0` for voice channels.
+    pub slow_mode_secs: u32,
 }
 
 /// A named group of channels in the sidebar. Text and voice channels mix freely inside one.
@@ -295,6 +300,9 @@ pub enum AdminAction {
         name: String,
         voice: VoiceSettings,
         topic: String,
+        /// Slow mode interval for a text channel, clamped to [`MAX_SLOW_MODE_SECS`]. Ignored for
+        /// voice channels.
+        slow_mode_secs: u32,
     },
     DeleteChannel {
         channel: ChannelId,
@@ -438,6 +446,13 @@ pub enum ServerMsg {
     /// Answer to [`ClientMsg::FetchUser`] for an identity this server has never seen.
     UserUnknown {
         uid: String,
+    },
+    /// A [`ClientMsg::SendText`] came too soon and wasn't stored. Try again after
+    /// `retry_after_ms`.
+    TextTooSoon {
+        channel: ChannelId,
+        retry_after_ms: u32,
+        reason: TextLimit,
     },
 }
 

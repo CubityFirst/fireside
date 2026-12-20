@@ -26,6 +26,8 @@ pub struct ChannelDialog {
     pub voice: VoiceSettings,
     /// For a new channel.
     pub kind: ChannelKind,
+    /// Text channels: seconds between messages, `0` for off.
+    pub slow_mode_secs: u32,
 }
 
 impl Default for ChannelDialog {
@@ -36,6 +38,7 @@ impl Default for ChannelDialog {
             topic: TextEdit::new(""),
             voice: VoiceSettings::default(),
             kind: ChannelKind::Text,
+            slow_mode_secs: 0,
         }
     }
 }
@@ -219,6 +222,7 @@ impl State {
         d.name = TextEdit::new(channel.as_ref().map(|c| c.name.as_str()).or(category_name.as_deref()).unwrap_or(""));
         d.topic = TextEdit::new(channel.as_ref().map_or("", |c| c.topic.as_str()));
         d.voice = channel.as_ref().map_or_else(VoiceSettings::default, |c| c.voice);
+        d.slow_mode_secs = channel.as_ref().map_or(0, |c| c.slow_mode_secs);
         if let Some(c) = &channel {
             d.kind = c.kind;
         }
@@ -248,7 +252,13 @@ impl State {
                 if name.is_empty() {
                     return;
                 }
-                AdminAction::UpdateChannel { channel, name, voice: d.voice, topic: d.topic.text.trim().to_owned() }
+                AdminAction::UpdateChannel {
+                    channel,
+                    name,
+                    voice: d.voice,
+                    topic: d.topic.text.trim().to_owned(),
+                    slow_mode_secs: d.slow_mode_secs,
+                }
             }
             DialogKind::NewChannel(category) => {
                 if name.is_empty() {
@@ -383,6 +393,7 @@ mod tests {
             voice: VoiceSettings::default(),
             topic: String::new(),
             category,
+            slow_mode_secs: 0,
         }
     }
 

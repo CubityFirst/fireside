@@ -115,6 +115,7 @@ fn main() -> anyhow::Result<()> {
                             name: format!("{} (probed)", v.name),
                             voice,
                             topic: "set by probe".into(),
+                            slow_mode_secs: 0,
                         };
                         core.send(Command::Send { server: 1, msg: ClientMsg::Admin(rename) });
                         let category = AdminAction::CreateCategory { name: "Probed".into() };

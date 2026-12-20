@@ -14,6 +14,7 @@ mod channel_admin;
 mod icons;
 mod keybinds;
 mod profile;
+mod slow_mode;
 mod state;
 mod theme;
 mod ui;
@@ -64,6 +65,8 @@ const SCENES: &[Scene] = &[
     ("profile-card-pending", profile_card_pending),
     ("chat", chat_formatting),
     ("emoji-suggest", emoji_suggest),
+    ("slow-mode", slow_mode),
+    ("slow-mode-dialog", slow_mode_dialog),
 ];
 
 fn main() {
@@ -183,6 +186,7 @@ fn demo(s: &mut State) {
         voice,
         topic: String::new(),
         category: Some(category),
+        slow_mode_secs: 0,
     };
     let music = VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 128_000 };
     let plain = VoiceSettings::default();
@@ -602,4 +606,26 @@ fn emoji_suggest(s: &mut State) {
     draft.set_caret(draft.text.len());
     draft.focused = true;
     s.draft = draft;
+}
+
+/// `#general` has a 30 second slow mode. You're not an admin here, posted 17.5 seconds ago, and
+/// have the next message ready.
+fn slow_mode(s: &mut State) {
+    demo(s);
+    let server = &mut s.servers[0];
+    server.users[0].groups.clear();
+    server.channels[2].slow_mode_secs = 30;
+    let now = slow_mode::now_ms();
+    s.slow_mode.sent((1, 1), "thanks!".into(), now - 17_500);
+    s.slow_mode.echoed((1, 1), now - 17_500);
+    s.select_text_channel(1);
+    s.draft = rune::TextEdit::new("also, who has the spare mic?");
+}
+
+/// Editing `#general`, with slow mode set to 30 seconds.
+fn slow_mode_dialog(s: &mut State) {
+    demo(s);
+    s.servers[0].channels[2].slow_mode_secs = 30;
+    s.select_text_channel(1);
+    s.open_channel_dialog(channel_admin::DialogKind::EditChannel(1));
 }

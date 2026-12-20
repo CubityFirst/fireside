@@ -13,6 +13,7 @@ mod server;
 mod server_settings;
 mod settings;
 mod settings_privacy;
+mod slow_mode;
 mod widgets;
 
 use fireside_core::UpdateEvent;
@@ -34,7 +35,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.caption_color(p.muted);
     let insets = cx.chrome_insets();
     let page = match s.page {
-        Page::Server if s.current().is_some() => server::page(s, &p),
+        Page::Server if s.current().is_some() => {
+            slow_mode::wake(s, cx);
+            server::page(s, &p)
+        }
         Page::Server | Page::Add => add::page(s, &p),
         Page::UserSettings(tab) => settings::page(s, tab, cx.window_size().0, &p),
         Page::ServerSettings(tab) => server_settings::page(s, tab, &p),
