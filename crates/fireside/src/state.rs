@@ -1,14 +1,16 @@
-//! App state and how core events change it. No drawing here.
+//! App state and how core events and user actions change it. No drawing here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use fireside_core::store::{self, Bookmark};
-use fireside_core::{Command, CoreHandle, Event, IdentitySummary, ServerEvent, UpdateEvent, invite};
+use fireside_core::store::{self, Bookmark, LocalUser, Settings, VoiceMode};
+use fireside_core::{Command, CoreHandle, Event, IdentitySummary, ImproveEvent, ServerEvent, UpdateEvent, invite};
 use fireside_proto::{
-    Channel, ChannelId, ChannelKind, ClientMsg, ServerInfo, ServerMsg, SessionId, TextMessage, UserInfo,
+    AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, ImageHash, ServerInfo, ServerMsg, SessionId, TextMessage,
+    UserInfo, VoiceSettings,
 };
-use rune::TextEdit;
+use rune::{FileDialogOptions, ImageCache, PointerPress, PopupItem, PopupMenu, TextEdit, Tx};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -18,6 +20,32 @@ pub enum Status {
     Failed(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    /// The selected server's channels and chat.
+    Server,
+    /// Join a server.
+    Add,
+    UserSettings(UserTab),
+    ServerSettings(ServerTab),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserTab {
+    Profile,
+    Identity,
+    Voice,
+    Updates,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerTab {
+    Overview,
+    Channels,
+    /// Per-server options that only affect this client.
+    Local,
+}
+
 pub struct Server {
     pub bookmark: Bookmark,
     /// Privilege key from the invite, redeemed on the next connect.
@@ -25,11 +53,12 @@ pub struct Server {
     pub status: Status,
     pub info: Option<ServerInfo>,
     pub session: Option<SessionId>,
-    pub groups: Vec<String>,
     pub channels: Vec<Channel>,
     pub users: Vec<UserInfo>,
     pub messages: HashMap<ChannelId, Vec<TextMessage>>,
     pub text_channel: Option<ChannelId>,
+    /// Sessions transmitting voice right now.
+    pub speaking: HashSet<SessionId>,
     /// Last non-fatal error from the server.
     pub notice: Option<String>,
 }
@@ -42,11 +71,11 @@ impl Server {
             status: Status::Offline,
             info: None,
             session: None,
-            groups: Vec::new(),
             channels: Vec::new(),
             users: Vec::new(),
             messages: HashMap::new(),
             text_channel: None,
+            speaking: HashSet::new(),
             notice: None,
         }
     }
@@ -56,6 +85,10 @@ impl Server {
         self.users.iter().find(|u| u.session == session)
     }
 
+    pub fn is_admin(&self) -> bool {
+        self.me().is_some_and(|u| u.is_admin())
+    }
+
     pub fn my_voice_channel(&self) -> Option<ChannelId> {
         self.me().and_then(|u| u.voice_channel)
     }
@@ -63,63 +96,121 @@ impl Server {
     pub fn channel(&self, id: ChannelId) -> Option<&Channel> {
         self.channels.iter().find(|c| c.id == id)
     }
+
+    pub fn user(&self, session: SessionId) -> Option<&UserInfo> {
+        self.users.iter().find(|u| u.session == session)
+    }
+
+    pub fn icon(&self) -> Option<ImageHash> {
+        self.info.as_ref().and_then(|i| i.icon)
+    }
+
+    fn fix_text_channel(&mut self) {
+        let keep =
+            self.text_channel.filter(|id| self.channels.iter().any(|c| c.id == *id && c.kind == ChannelKind::Text));
+        self.text_channel = keep.or_else(|| self.channels.iter().find(|c| c.kind == ChannelKind::Text).map(|c| c.id));
+    }
+}
+
+/// Latest report from a running identity search.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImproveStatus {
+    pub running: bool,
+    pub target: u8,
+    pub tried: u64,
+    pub rate: f64,
+    pub expected_secs: Option<f64>,
+    /// Set when a run ends: whether it reached the target.
+    pub finished: Option<bool>,
+}
+
+/// Server settings form, filled when the page opens.
+pub struct ServerForm {
+    pub server: u64,
+    pub name: TextEdit,
+    pub motd: TextEdit,
+    pub min_level: u8,
+    pub icon: Option<ImageHash>,
+    pub editing_channel: Option<ChannelId>,
+    pub channel_name: TextEdit,
+    pub channel_voice: VoiceSettings,
+    pub new_channel: TextEdit,
+    pub new_channel_kind: ChannelKind,
+}
+
+impl ServerForm {
+    fn empty() -> Self {
+        Self {
+            server: 0,
+            name: TextEdit::new(""),
+            motd: TextEdit::new(""),
+            min_level: fireside_core::DEFAULT_SECURITY_LEVEL,
+            icon: None,
+            editing_channel: None,
+            channel_name: TextEdit::new(""),
+            channel_voice: VoiceSettings::default(),
+            new_channel: TextEdit::new(""),
+            new_channel_kind: ChannelKind::Voice,
+        }
+    }
 }
 
 pub struct State {
     pub me: IdentitySummary,
-    pub improving: bool,
     pub servers: Vec<Server>,
     pub selected: Option<usize>,
-    pub adding: bool,
+    pub page: Page,
     pub add_input: TextEdit,
     pub add_error: Option<String>,
     pub draft: TextEdit,
     /// `None` in headless scenes, where nothing touches the network or disk.
     pub core: Option<CoreHandle>,
     pub servers_path: Option<PathBuf>,
+    pub settings: Settings,
+    pub settings_path: Option<PathBuf>,
     /// Latest self-update status; `None` until a check runs.
     pub update: Option<UpdateEvent>,
+    pub image_cache: Option<ImageCache>,
+    pub images: HashMap<ImageHash, rune::Image>,
+    pub improve: Option<ImproveStatus>,
+    /// The local user is transmitting.
+    pub local_speaking: bool,
+    /// Last app-level error, shown as a dismissible bar.
+    pub error: Option<String>,
+    pub nick_input: TextEdit,
+    pub server_form: Option<ServerForm>,
 }
 
 impl State {
     pub fn new(
         me: IdentitySummary,
         bookmarks: Vec<Bookmark>,
+        settings: Settings,
         core: Option<CoreHandle>,
         servers_path: Option<PathBuf>,
+        settings_path: Option<PathBuf>,
     ) -> Self {
         let servers: Vec<Server> = bookmarks.into_iter().map(Server::new).collect();
         Self {
+            nick_input: TextEdit::new(&me.nickname),
             me,
-            improving: false,
             selected: if servers.is_empty() { None } else { Some(0) },
-            adding: servers.is_empty(),
+            page: if servers.is_empty() { Page::Add } else { Page::Server },
             servers,
             add_input: TextEdit::new(""),
             add_error: None,
             draft: TextEdit::new(""),
             core,
             servers_path,
+            settings,
+            settings_path,
             update: None,
-        }
-    }
-
-    pub fn check_for_update(&mut self) {
-        if !matches!(self.update, Some(UpdateEvent::Checking | UpdateEvent::Installing { .. })) {
-            self.command(Command::CheckForUpdate { manual: true });
-        }
-    }
-
-    pub fn install_update(&mut self) {
-        if matches!(self.update, Some(UpdateEvent::Available { .. })) {
-            self.command(Command::InstallUpdate);
-        }
-    }
-
-    /// Relaunches into the freshly installed version. Does nothing in headless scenes.
-    pub fn restart_for_update(&mut self) {
-        if self.core.is_some() && matches!(self.update, Some(UpdateEvent::Installed { .. })) {
-            fireside_core::update::restart();
+            image_cache: None,
+            images: HashMap::new(),
+            improve: None,
+            local_speaking: false,
+            error: None,
+            server_form: None,
         }
     }
 
@@ -130,7 +221,20 @@ impl State {
     }
 
     pub fn current(&self) -> Option<&Server> {
-        if self.adding { None } else { self.selected.and_then(|i| self.servers.get(i)) }
+        self.selected.and_then(|i| self.servers.get(i))
+    }
+
+    fn current_mut(&mut self) -> Option<&mut Server> {
+        self.selected.and_then(|i| self.servers.get_mut(i))
+    }
+
+    /// The server where the local user is in a voice channel, if any.
+    pub fn voice_server(&self) -> Option<&Server> {
+        self.servers.iter().find(|s| s.my_voice_channel().is_some())
+    }
+
+    pub fn image(&self, hash: Option<ImageHash>) -> Option<&rune::Image> {
+        hash.and_then(|h| self.images.get(&h))
     }
 
     fn save_bookmarks(&self) {
@@ -140,6 +244,68 @@ impl State {
             tracing::error!("saving servers: {e:#}");
         }
     }
+
+    fn save_settings(&self) {
+        let Some(path) = &self.settings_path else { return };
+        if let Err(e) = self.settings.save(path) {
+            tracing::error!("saving settings: {e:#}");
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Navigation
+
+    pub fn select(&mut self, index: usize) {
+        self.selected = Some(index);
+        self.page = Page::Server;
+        self.request_history();
+    }
+
+    pub fn open_add(&mut self) {
+        self.page = Page::Add;
+        self.add_error = None;
+    }
+
+    pub fn open_user_settings(&mut self, tab: UserTab) {
+        if !matches!(self.page, Page::UserSettings(_)) {
+            self.nick_input = TextEdit::new(&self.me.nickname);
+        }
+        self.page = Page::UserSettings(tab);
+    }
+
+    pub fn open_server_settings(&mut self, tab: ServerTab) {
+        let Some(server) = self.current() else { return };
+        let fresh = self.server_form.as_ref().is_none_or(|f| f.server != server.bookmark.id)
+            || !matches!(self.page, Page::ServerSettings(_));
+        if fresh {
+            let info = server.info.clone();
+            self.server_form = Some(ServerForm {
+                server: server.bookmark.id,
+                name: TextEdit::new(info.as_ref().map_or(server.bookmark.name.as_str(), |i| i.name.as_str())),
+                motd: TextEdit::new(info.as_ref().map_or("", |i| i.motd.as_str())),
+                min_level: info.as_ref().map_or(fireside_core::DEFAULT_SECURITY_LEVEL, |i| i.min_security_level),
+                icon: info.as_ref().and_then(|i| i.icon),
+                editing_channel: None,
+                channel_name: TextEdit::new(""),
+                channel_voice: VoiceSettings::default(),
+                new_channel: TextEdit::new(""),
+                new_channel_kind: ChannelKind::Voice,
+            });
+        }
+        self.page = Page::ServerSettings(tab);
+    }
+
+    /// The server settings form, for text field bindings. Always present while the page shows.
+    pub fn form_mut(&mut self) -> &mut ServerForm {
+        self.server_form.get_or_insert_with(ServerForm::empty)
+    }
+
+    pub fn close_settings(&mut self) {
+        self.page = if self.current().is_some() { Page::Server } else { Page::Add };
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Servers
 
     pub fn connect(&mut self, index: usize) {
         let Some(server) = self.servers.get_mut(index) else { return };
@@ -159,15 +325,10 @@ impl State {
         }
     }
 
-    pub fn select(&mut self, index: usize) {
-        self.selected = Some(index);
-        self.adding = false;
-        self.request_history();
-    }
-
-    pub fn open_add(&mut self) {
-        self.adding = true;
-        self.add_error = None;
+    pub fn reconnect_current(&mut self) {
+        if let Some(i) = self.selected {
+            self.connect(i);
+        }
     }
 
     /// Handles the "add a server" form.
@@ -203,23 +364,21 @@ impl State {
     }
 
     pub fn remove_current(&mut self) {
-        let Some(i) = self.selected else { return };
-        if i >= self.servers.len() {
-            return;
-        }
+        let Some(i) = self.selected.filter(|i| *i < self.servers.len()) else { return };
         let server = self.servers.remove(i);
         self.command(Command::Disconnect { server: server.bookmark.id });
         self.save_bookmarks();
         if self.servers.is_empty() {
             self.selected = None;
-            self.adding = true;
+            self.page = Page::Add;
         } else {
             self.selected = Some(i.min(self.servers.len() - 1));
+            self.page = Page::Server;
         }
     }
 
     pub fn select_text_channel(&mut self, channel: ChannelId) {
-        let Some(server) = self.selected.and_then(|i| self.servers.get_mut(i)) else { return };
+        let Some(server) = self.current_mut() else { return };
         server.text_channel = Some(channel);
         self.request_history();
     }
@@ -229,24 +388,36 @@ impl State {
         if let (Status::Online, Some(channel)) = (&server.status, server.text_channel)
             && !server.messages.contains_key(&channel)
         {
-            self.command(Command::Send { server: server.bookmark.id, msg: ClientMsg::FetchHistory { channel } });
+            self.send(ClientMsg::FetchHistory { channel });
         }
     }
 
-    /// Joins a voice channel, or leaves it if already there.
+    /// Sends a control message to the selected server.
+    fn send(&self, msg: ClientMsg) {
+        if let Some(server) = self.current() {
+            self.command(Command::Send { server: server.bookmark.id, msg });
+        }
+    }
+
+    /// Joins a voice channel, or leaves it if already there. Leaves voice on any other server
+    /// first: you're in one voice channel at a time.
     pub fn toggle_voice(&mut self, channel: ChannelId) {
         let Some(server) = self.current() else { return };
-        let msg = if server.my_voice_channel() == Some(channel) {
-            ClientMsg::LeaveVoice
-        } else {
-            ClientMsg::JoinVoice { channel }
-        };
-        self.command(Command::Send { server: server.bookmark.id, msg });
+        if server.my_voice_channel() == Some(channel) {
+            self.send(ClientMsg::LeaveVoice);
+            return;
+        }
+        let here = server.bookmark.id;
+        for other in self.servers.iter().filter(|s| s.bookmark.id != here && s.my_voice_channel().is_some()) {
+            self.command(Command::Send { server: other.bookmark.id, msg: ClientMsg::LeaveVoice });
+        }
+        self.send(ClientMsg::JoinVoice { channel });
     }
 
     pub fn leave_voice(&mut self) {
-        let Some(server) = self.current() else { return };
-        self.command(Command::Send { server: server.bookmark.id, msg: ClientMsg::LeaveVoice });
+        if let Some(server) = self.voice_server() {
+            self.command(Command::Send { server: server.bookmark.id, msg: ClientMsg::LeaveVoice });
+        }
     }
 
     pub fn send_draft(&mut self) {
@@ -256,29 +427,350 @@ impl State {
         }
         let Some(server) = self.current() else { return };
         let (Status::Online, Some(channel)) = (&server.status, server.text_channel) else { return };
-        self.command(Command::Send { server: server.bookmark.id, msg: ClientMsg::SendText { channel, body } });
+        self.send(ClientMsg::SendText { channel, body });
         self.draft.clear();
     }
 
-    pub fn improve_identity(&mut self) {
-        if !self.improving {
-            self.improving = true;
-            self.command(Command::ImproveIdentity { target: self.me.security_level.saturating_add(2) });
+    // -----------------------------------------------------------------------------------------
+    // Voice state
+
+    pub fn toggle_mute(&mut self) {
+        if self.settings.self_deaf {
+            // Unmuting while deafened undeafens too, like Discord.
+            self.settings.self_deaf = false;
+            self.settings.self_mute = false;
+        } else {
+            self.settings.self_mute = !self.settings.self_mute;
+        }
+        self.voice_state_changed();
+    }
+
+    pub fn toggle_deafen(&mut self) {
+        self.settings.self_deaf = !self.settings.self_deaf;
+        self.voice_state_changed();
+    }
+
+    fn voice_state_changed(&mut self) {
+        self.save_settings();
+        self.command(Command::SetVoiceState {
+            self_mute: self.settings.self_mute || self.settings.self_deaf,
+            self_deaf: self.settings.self_deaf,
+        });
+    }
+
+    pub fn set_voice_mode(&mut self, mode: VoiceMode) {
+        self.settings.voice_mode = mode;
+        self.save_settings();
+        self.audio_settings_changed();
+    }
+
+    pub fn nudge_threshold(&mut self, delta: f32) {
+        self.settings.voice_activity_threshold = (self.settings.voice_activity_threshold + delta).clamp(-80.0, 0.0);
+        self.save_settings();
+        self.audio_settings_changed();
+    }
+
+    /// Hook for the audio engine; wired once it lands.
+    fn audio_settings_changed(&self) {}
+
+    pub fn local_user(&self, uid: &str) -> LocalUser {
+        self.settings.local_user(uid)
+    }
+
+    pub fn set_local_user(&mut self, uid: &str, user: LocalUser) {
+        if user == LocalUser::default() {
+            self.settings.local_users.remove(uid);
+        } else {
+            self.settings.local_users.insert(uid.to_owned(), user);
+        }
+        self.save_settings();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Profile and identity
+
+    pub fn save_nickname(&mut self) {
+        let nick = self.nick_input.text.trim().to_owned();
+        match fireside_proto::clean_nickname(&nick) {
+            Some(nick) if nick != self.me.nickname => {
+                self.command(Command::SetNickname(nick.clone()));
+                // Show it right away; the core confirms with an Identity event.
+                self.me.nickname = nick;
+            }
+            Some(_) => {}
+            None => self.error = Some("Nicknames are 1 to 32 characters.".into()),
         }
     }
+
+    pub fn pick_avatar(&mut self, tx: &mut Tx) {
+        tx.open_file(image_dialog("Choose a profile picture"), |s: &mut State, result, _| {
+            if let Some(bytes) = s.read_picked_image(result) {
+                s.command(Command::SetAvatar(Some(bytes)));
+            }
+        });
+    }
+
+    pub fn clear_avatar(&mut self) {
+        self.command(Command::SetAvatar(None));
+    }
+
+    /// Reads and checks a picked image file, reporting problems in the error bar.
+    fn read_picked_image(&mut self, result: rune::FileDialogResult) -> Option<Vec<u8>> {
+        let path = match result {
+            Ok(Some(path)) => path,
+            Ok(None) => return None,
+            Err(e) => {
+                self.error = Some(format!("Couldn't open the file picker: {e:?}"));
+                return None;
+            }
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.error = Some(format!("Couldn't read {}: {e}", path.display()));
+                return None;
+            }
+        };
+        match fireside_proto::image::validate(&bytes) {
+            Ok(_) => Some(bytes),
+            Err(why) => {
+                self.error = Some(format!("Can't use that picture: {why}."));
+                None
+            }
+        }
+    }
+
+    pub fn nudge_target_level(&mut self, delta: i32) {
+        let min = (self.me.security_level as i32 + 1).min(40);
+        self.settings.target_security_level = (self.settings.target_security_level as i32 + delta).clamp(min, 40) as u8;
+        self.save_settings();
+    }
+
+    pub fn start_improving(&mut self) {
+        let target = self.settings.target_security_level.max(self.me.security_level.saturating_add(1));
+        self.improve =
+            Some(ImproveStatus { running: true, target, tried: 0, rate: 0.0, expected_secs: None, finished: None });
+        self.command(Command::ImproveIdentity { target });
+    }
+
+    pub fn stop_improving(&mut self) {
+        self.command(Command::StopImproving);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Updates
+
+    pub fn check_for_update(&mut self) {
+        if !matches!(self.update, Some(UpdateEvent::Checking | UpdateEvent::Installing { .. })) {
+            self.command(Command::CheckForUpdate { manual: true });
+        }
+    }
+
+    pub fn install_update(&mut self) {
+        if matches!(self.update, Some(UpdateEvent::Available { .. })) {
+            self.command(Command::InstallUpdate);
+        }
+    }
+
+    /// Relaunches into the freshly installed version. Does nothing in headless scenes.
+    pub fn restart_for_update(&mut self) {
+        if self.core.is_some() && matches!(self.update, Some(UpdateEvent::Installed { .. })) {
+            fireside_core::update::restart();
+        }
+    }
+
+    pub fn update_ready(&self) -> bool {
+        matches!(self.update, Some(UpdateEvent::Available { .. } | UpdateEvent::Installed { .. }))
+    }
+
+    pub fn set_auto_update(&mut self, on: bool) {
+        self.settings.auto_update_check = on;
+        self.save_settings();
+        self.command(Command::SetAutoUpdateCheck(on));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Server administration
+
+    pub fn admin(&self, action: AdminAction) {
+        self.send(ClientMsg::Admin(action));
+    }
+
+    pub fn save_server_overview(&mut self) {
+        let Some(form) = &self.server_form else { return };
+        self.admin(AdminAction::UpdateServer {
+            name: form.name.text.clone(),
+            motd: form.motd.text.clone(),
+            icon: form.icon,
+            min_security_level: form.min_level,
+        });
+    }
+
+    pub fn nudge_min_level(&mut self, delta: i32) {
+        if let Some(form) = &mut self.server_form {
+            form.min_level = (form.min_level as i32 + delta).clamp(0, 40) as u8;
+        }
+    }
+
+    pub fn pick_server_icon(&mut self, tx: &mut Tx) {
+        tx.open_file(image_dialog("Choose a server icon"), |s: &mut State, result, _| {
+            let Some(bytes) = s.read_picked_image(result) else { return };
+            let Ok(hash) = fireside_proto::image::validate(&bytes) else { return };
+            if let Some(cache) = &s.image_cache {
+                s.images.insert(hash, cache.load(Arc::<[u8]>::from(bytes.as_slice())));
+            }
+            s.command(Command::StoreImage(bytes));
+            if let Some(form) = &mut s.server_form {
+                form.icon = Some(hash);
+            }
+        });
+    }
+
+    pub fn clear_server_icon(&mut self) {
+        if let Some(form) = &mut self.server_form {
+            form.icon = None;
+        }
+    }
+
+    pub fn edit_channel(&mut self, id: ChannelId) {
+        let Some(channel) = self.current().and_then(|s| s.channel(id)).cloned() else { return };
+        if let Some(form) = &mut self.server_form {
+            form.editing_channel = Some(id);
+            form.channel_name = TextEdit::new(&channel.name);
+            form.channel_voice = channel.voice;
+        }
+    }
+
+    pub fn set_channel_voice(&mut self, voice: VoiceSettings) {
+        if let Some(form) = &mut self.server_form {
+            form.channel_voice = voice.clamped();
+        }
+    }
+
+    pub fn save_channel(&mut self) {
+        let Some(form) = &mut self.server_form else { return };
+        let Some(channel) = form.editing_channel.take() else { return };
+        let action =
+            AdminAction::UpdateChannel { channel, name: form.channel_name.text.clone(), voice: form.channel_voice };
+        self.admin(action);
+    }
+
+    pub fn cancel_channel_edit(&mut self) {
+        if let Some(form) = &mut self.server_form {
+            form.editing_channel = None;
+        }
+    }
+
+    pub fn delete_channel(&mut self, channel: ChannelId) {
+        self.admin(AdminAction::DeleteChannel { channel });
+        if let Some(form) = &mut self.server_form
+            && form.editing_channel == Some(channel)
+        {
+            form.editing_channel = None;
+        }
+    }
+
+    pub fn create_channel(&mut self) {
+        let Some(form) = &mut self.server_form else { return };
+        let name = form.new_channel.text.trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let kind = form.new_channel_kind;
+        form.new_channel.clear();
+        self.admin(AdminAction::CreateChannel { name, kind });
+    }
+
+    /// Right-click menu on a person: local mute and volume for everyone, moderation for admins.
+    pub fn user_menu(&mut self, session: SessionId, at: PointerPress, tx: &mut Tx) {
+        let Some(server) = self.current() else { return };
+        let Some(user) = server.user(session) else { return };
+        let is_me = server.session == Some(session);
+        let local = self.local_user(&user.uid);
+        let mut menu = PopupMenu::new();
+        if !is_me {
+            menu = menu.item(PopupItem::new("local-mute", "Mute for me").checked(local.muted));
+            let volumes = [25, 50, 75, 100, 150, 200].map(|pct| {
+                let checked = (local.volume * 100.0).round() as i32 == pct;
+                PopupItem::new(format!("volume-{pct}"), format!("{pct}%")).checked(checked)
+            });
+            menu = menu.submenu("Volume", PopupMenu::new().items(volumes));
+        }
+        if server.is_admin() && !is_me {
+            menu = menu
+                .separator()
+                .item(PopupItem::new("server-mute", "Server mute").checked(user.voice.server_mute))
+                .item(PopupItem::new("server-deaf", "Server deafen").checked(user.voice.server_deaf))
+                .separator()
+                .item(PopupItem::new("kick", format!("Kick {}", user.nickname)).destructive(true))
+                .item(PopupItem::new("ban", format!("Ban {}", user.nickname)).destructive(true));
+        }
+        menu = menu.separator().item(PopupItem::new("copy-uid", "Copy identity UID"));
+        let uid = user.uid.clone();
+        let voice = user.voice;
+        tx.popup_menu(menu, at, move |s: &mut State, pick, tx| {
+            let Some(pick) = pick else { return };
+            let mut local = s.local_user(&uid);
+            match pick {
+                "local-mute" => {
+                    local.muted = !local.muted;
+                    s.set_local_user(&uid, local);
+                }
+                "server-mute" => s.admin(AdminAction::SetUserVoice {
+                    session,
+                    server_mute: !voice.server_mute,
+                    server_deaf: voice.server_deaf,
+                }),
+                "server-deaf" => s.admin(AdminAction::SetUserVoice {
+                    session,
+                    server_mute: voice.server_mute,
+                    server_deaf: !voice.server_deaf,
+                }),
+                "kick" => s.admin(AdminAction::Kick { session, reason: String::new() }),
+                "ban" => s.admin(AdminAction::Ban { session, reason: String::new() }),
+                "copy-uid" => tx.copy(uid.clone()),
+                other => {
+                    if let Some(pct) = other.strip_prefix("volume-").and_then(|p| p.parse::<f32>().ok()) {
+                        local.volume = pct / 100.0;
+                        s.set_local_user(&uid, local);
+                    }
+                }
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Core events
 
     pub fn apply(&mut self, event: Event) {
         match event {
             Event::Identity(me) => {
+                if !matches!(self.page, Page::UserSettings(_)) {
+                    self.nick_input = TextEdit::new(&me.nickname);
+                }
                 self.me = me;
-                self.improving = false;
             }
             Event::Server { server, event } => {
                 let Some(index) = self.servers.iter().position(|s| s.bookmark.id == server) else { return };
                 self.apply_server(index, event);
             }
             Event::Update(event) => self.update = Some(event),
-            _ => {}
+            Event::Improve(ImproveEvent::Progress { target, tried, rate, expected_secs, .. }) => {
+                self.improve =
+                    Some(ImproveStatus { running: true, target, tried, rate, expected_secs, finished: None });
+            }
+            Event::Improve(ImproveEvent::Finished { reached, .. }) => {
+                if let Some(status) = &mut self.improve {
+                    status.running = false;
+                    status.finished = Some(reached);
+                }
+            }
+            Event::ImageReady { hash, bytes } => {
+                if let Some(cache) = &self.image_cache {
+                    self.images.insert(hash, cache.load(bytes));
+                }
+            }
+            Event::Error(message) => self.error = Some(message),
         }
     }
 
@@ -289,7 +781,7 @@ impl State {
             let s = &mut self.servers[index];
             match event {
                 ServerEvent::Connecting => s.status = Status::Connecting,
-                ServerEvent::Connected { session, info, groups, channels, users } => {
+                ServerEvent::Connected { session, info, channels, users, .. } => {
                     if s.bookmark.name != info.name {
                         s.bookmark.name = info.name.clone();
                         save = true;
@@ -297,13 +789,11 @@ impl State {
                     s.status = Status::Online;
                     s.session = Some(session);
                     s.info = Some(info);
-                    s.groups = groups;
                     s.users = users;
                     s.messages.clear();
-                    let keep = s.text_channel.filter(|id| channels.iter().any(|c| c.id == *id));
-                    s.text_channel =
-                        keep.or_else(|| channels.iter().find(|c| c.kind == ChannelKind::Text).map(|c| c.id));
+                    s.speaking.clear();
                     s.channels = channels;
+                    s.fix_text_channel();
                     s.notice = None;
                     fetch = true;
                 }
@@ -311,16 +801,43 @@ impl State {
                     s.bookmark.fingerprint = Some(fp);
                     save = true;
                 }
+                ServerEvent::Speaking { session, speaking } => {
+                    if speaking {
+                        s.speaking.insert(session);
+                    } else {
+                        s.speaking.remove(&session);
+                    }
+                }
                 ServerEvent::Message(msg) => match msg {
                     ServerMsg::UserJoined(user) => {
                         s.users.retain(|u| u.session != user.session);
                         s.users.push(user);
                     }
-                    ServerMsg::UserLeft { session } => s.users.retain(|u| u.session != session),
+                    ServerMsg::UserLeft { session } => {
+                        s.users.retain(|u| u.session != session);
+                        s.speaking.remove(&session);
+                    }
                     ServerMsg::UserUpdated(user) => {
+                        if user.voice_channel.is_none() || user.voice.silenced() {
+                            s.speaking.remove(&user.session);
+                        }
                         if let Some(u) = s.users.iter_mut().find(|u| u.session == user.session) {
                             *u = user;
                         }
+                    }
+                    ServerMsg::ServerUpdated(info) => {
+                        if s.bookmark.name != info.name {
+                            s.bookmark.name = info.name.clone();
+                            save = true;
+                        }
+                        s.info = Some(info);
+                    }
+                    ServerMsg::ChannelsUpdated(channels) => {
+                        s.channels = channels;
+                        let channels = &s.channels;
+                        s.messages.retain(|id, _| channels.iter().any(|c| c.id == *id));
+                        s.fix_text_channel();
+                        fetch = true;
                     }
                     ServerMsg::Text(message) => {
                         if let Some(list) = s.messages.get_mut(&message.channel) {
@@ -330,10 +847,13 @@ impl State {
                     ServerMsg::History { channel, messages } => {
                         s.messages.insert(channel, messages);
                     }
+                    ServerMsg::Kicked { reason, banned } => {
+                        let what = if banned { "Banned" } else { "Kicked" };
+                        s.status = Status::Failed(format!("{what}: {reason}"));
+                    }
                     ServerMsg::Error { message } => s.notice = Some(message),
                     _ => {}
                 },
-                ServerEvent::Speaking { .. } => {}
                 ServerEvent::Rejected(reason) => s.status = Status::Failed(reason.to_string()),
                 ServerEvent::Disconnected { reason } => {
                     if !matches!(s.status, Status::Failed(_)) {
@@ -341,6 +861,7 @@ impl State {
                     }
                     s.session = None;
                     s.users.clear();
+                    s.speaking.clear();
                 }
             }
         }
@@ -351,4 +872,10 @@ impl State {
             self.request_history();
         }
     }
+}
+
+fn image_dialog(title: &str) -> FileDialogOptions {
+    let mut options = FileDialogOptions::new().filter("Images", &["png", "jpg", "jpeg", "webp", "gif"]);
+    options.title = title.to_owned();
+    options
 }

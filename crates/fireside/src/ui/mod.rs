@@ -1,0 +1,204 @@
+//! The window: app-drawn title bar on top, then server rail | page.
+
+mod add;
+mod server;
+mod server_settings;
+mod settings;
+mod widgets;
+
+use fireside_core::UpdateEvent;
+use fireside_core::update::CURRENT_VERSION;
+use rune::{Color, Cx, El, SurfaceFit, col, el, icon, row, spacer, text};
+
+use crate::icons;
+use crate::state::{Page, State, Status, UserTab};
+use crate::theme::{self, Palette, palette};
+use widgets::{Kind, button};
+
+/// Height of the app-drawn title bar. The window's own minimize/maximize/close buttons are
+/// drawn over its right end at this height.
+pub const TITLEBAR_HEIGHT: f32 = 36.0;
+
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let p = palette();
+    cx.caption_color(p.muted);
+    let insets = cx.chrome_insets();
+    let page = match s.page {
+        Page::Server if s.current().is_some() => server::page(s, &p),
+        Page::Server | Page::Add => add::page(s, &p),
+        Page::UserSettings(tab) => settings::page(s, tab, &p),
+        Page::ServerSettings(tab) => server_settings::page(s, tab, &p),
+    };
+    let mut body = col().grow(1.0).shrink().h_full();
+    if let Some(err) = &s.error {
+        body = body.child(error_bar(err, &p));
+    }
+    body = body.child(page);
+    col()
+        .w_full()
+        .h_full()
+        .fill(p.bg)
+        .child(titlebar(s, insets.leading, insets.trailing, &p))
+        .child(row().w_full().grow(1.0).shrink().child(rail(s, &p)).child(body))
+}
+
+fn status_color(status: &Status, p: &Palette) -> Color {
+    match status {
+        Status::Online => p.live,
+        Status::Connecting => p.warn,
+        Status::Offline => p.faint,
+        Status::Failed(_) => p.danger,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Title bar
+
+fn titlebar(s: &State, leading: f32, trailing: f32, p: &Palette) -> El {
+    let where_ = match s.page {
+        Page::UserSettings(_) => "Settings".to_owned(),
+        Page::ServerSettings(_) => {
+            s.current().map_or("Server settings".to_owned(), |sv| format!("{} settings", sv.bookmark.name))
+        }
+        Page::Add => "Join a server".to_owned(),
+        Page::Server => s.current().map_or(String::new(), |sv| sv.bookmark.name.clone()),
+    };
+    let mut bar = row()
+        .key("titlebar")
+        .w_full()
+        .h(TITLEBAR_HEIGHT)
+        .pl(leading.max(14.0))
+        .pr(trailing + 8.0)
+        .gap(10.0)
+        .center_y()
+        .fill(p.chrome)
+        .window_drag()
+        .child(el().size(10.0, 10.0).radius(5.0).fill(p.accent))
+        .child(text("Fireside").font(theme::LABEL).color(p.muted).single_line());
+    if !where_.is_empty() {
+        bar = bar
+            .child(text("/").font(theme::LABEL).color(p.faint))
+            .child(text(where_).font(theme::LABEL).color(p.text).single_line().shrink());
+    }
+    bar = bar.child(spacer());
+    if s.update_ready() {
+        let help = match &s.update {
+            Some(UpdateEvent::Installed { version }) => format!("Fireside {version} is installed. Restart to use it."),
+            Some(UpdateEvent::Available { version, .. }) => format!("Fireside {version} is available"),
+            _ => String::new(),
+        };
+        bar = bar.child(
+            el().key("titlebar/update")
+                .role("button")
+                .label(help.clone())
+                .help(help)
+                .h(26.0)
+                .px(8.0)
+                .gap(6.0)
+                .center()
+                .radius(6.0)
+                .hover_fill(p.hover)
+                .no_window_drag()
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&icons::DOWNLOAD, 16.0).color(p.live))
+                        .child(text("Update").font(theme::LABEL).color(p.live)),
+                )
+                .on_press(|s: &mut State| s.open_user_settings(UserTab::Updates)),
+        );
+    }
+    bar
+}
+
+fn error_bar(message: &str, p: &Palette) -> El {
+    row()
+        .key("error")
+        .w_full()
+        .px(16.0)
+        .py(8.0)
+        .gap(12.0)
+        .center_y()
+        .fill(rune::oklcha(0.65, 0.20, 25.0, 0.16))
+        .child(text(message.to_owned()).font(theme::LABEL).color(p.text).grow(1.0).shrink().wrap())
+        .child(button("error/dismiss", "Dismiss", Kind::Ghost, p).on_press(|s: &mut State| s.error = None))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Server rail
+
+fn rail(s: &State, p: &Palette) -> El {
+    let mut rail = col().key("rail").w(72.0).h_full().pt(10.0).gap(8.0).items_center().fill(p.chrome);
+    for (i, server) in s.servers.iter().enumerate() {
+        let selected = s.selected == Some(i) && matches!(s.page, Page::Server | Page::ServerSettings(_));
+        let radius = if selected { 16.0 } else { 24.0 };
+        let mut tile = el()
+            .key(format!("rail/server-{}", server.bookmark.id))
+            .role("button")
+            .label(server.bookmark.name.clone())
+            .help(server.bookmark.name.clone())
+            .size(48.0, 48.0)
+            .radius(radius)
+            .center();
+        tile = match s.image(server.icon()) {
+            Some(image) => tile.fill(p.surface).pixels_fit(image.pixels(), SurfaceFit::Fill).clip_rounded(radius),
+            None => tile
+                .fill(if selected { p.accent } else { p.surface })
+                .hover_fill(if selected { p.accent } else { p.raised })
+                .child(text(widgets::initials(&server.bookmark.name)).font(theme::TITLE).color(if selected {
+                    p.on_accent
+                } else {
+                    p.text
+                })),
+        };
+        // Selection pill on the left edge, like Discord.
+        let pill = el().w(4.0).h(if selected { 36.0 } else { 0.0 }).radius(2.0).fill(p.text);
+        let dot = el()
+            .size(14.0, 14.0)
+            .radius(7.0)
+            .fill(p.chrome)
+            .center()
+            .child(el().size(10.0, 10.0).radius(5.0).fill(status_color(&server.status, p)));
+        rail = rail.child(
+            row().w(72.0).h(48.0).center_y().child(pill).child(
+                el().size(48.0, 48.0)
+                    .ml(8.0)
+                    .child(tile.on_press(move |s: &mut State| s.select(i)))
+                    .child(dot.absolute(36.0, 36.0)),
+            ),
+        );
+    }
+    if !s.servers.is_empty() {
+        rail = rail.child(el().w(32.0).h(2.0).radius(1.0).fill(p.separator));
+    }
+    let adding = s.page == Page::Add;
+    rail.child(
+        el().key("rail/add")
+            .role("button")
+            .label("Join a server")
+            .help("Join a server")
+            .size(48.0, 48.0)
+            .radius(if adding { 16.0 } else { 24.0 })
+            .center()
+            .fill(if adding { p.live } else { p.surface })
+            .hover_fill(if adding { p.live } else { p.raised })
+            .child(icon(&icons::PLUS, 24.0).color(if adding { p.on_accent } else { p.live }))
+            .on_press(|s: &mut State| s.open_add()),
+    )
+    .child(spacer())
+    .child(
+        el().key("rail/version")
+            .role("button")
+            .label(format!("Fireside {CURRENT_VERSION}"))
+            .help("Updates")
+            .w(64.0)
+            .h(26.0)
+            .mb(10.0)
+            .center()
+            .radius(6.0)
+            .hover_fill(p.hover)
+            .child(text(format!("v{CURRENT_VERSION}")).font(theme::SECTION).color(p.faint).single_line())
+            .on_press(|s: &mut State| s.open_user_settings(UserTab::Updates)),
+    )
+}

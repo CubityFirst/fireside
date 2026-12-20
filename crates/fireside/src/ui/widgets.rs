@@ -1,0 +1,235 @@
+//! Small building blocks shared by every page.
+
+use fireside_proto::{ImageHash, UserInfo, VoiceState};
+use rune::{Color, El, Icon, SurfaceFit, Tx, col, el, icon, row, text, text_input};
+
+use crate::icons;
+use crate::state::State;
+use crate::theme::{self, Palette};
+
+pub fn initials(name: &str) -> String {
+    let mut out: String = name.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect();
+    if out.is_empty() {
+        out = name.chars().take(1).collect();
+    }
+    out.to_uppercase()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Primary,
+    Secondary,
+    Danger,
+    Ghost,
+}
+
+pub fn button(key: &str, label: &str, kind: Kind, p: &Palette) -> El {
+    let (fill, hover, color) = match kind {
+        Kind::Primary => (p.accent, p.accent_hover, p.on_accent),
+        Kind::Secondary => (p.raised, p.selected, p.text),
+        Kind::Danger => (Color::TRANSPARENT, p.hover, p.danger),
+        Kind::Ghost => (Color::TRANSPARENT, p.hover, p.muted),
+    };
+    let mut b = el()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .h(32.0)
+        .px(14.0)
+        .center()
+        .radius(8.0)
+        .fill(fill)
+        .hover_fill(hover)
+        .child(text(label.to_owned()).font(theme::LABEL).color(color).single_line());
+    if kind == Kind::Danger {
+        b = b.border(1.0, p.danger);
+    }
+    b
+}
+
+/// A square icon button. `active` tints it (e.g. a muted microphone).
+pub fn icon_button(key: &str, glyph: &'static Icon, help: &str, color: Color, p: &Palette) -> El {
+    el().key(key.to_owned())
+        .role("button")
+        .label(help.to_owned())
+        .help(help.to_owned())
+        .size(32.0, 32.0)
+        .center()
+        .radius(8.0)
+        .hover_fill(p.hover)
+        .child(icon(glyph, 20.0).color(color))
+}
+
+pub fn separator(p: &Palette) -> El {
+    el().w_full().h(1.0).fill(p.separator)
+}
+
+pub fn section(label: &str, p: &Palette) -> El {
+    text(label.to_uppercase()).font(theme::SECTION).color(p.faint).pt(14.0).pb(4.0).px(8.0)
+}
+
+/// A labelled block on a settings page.
+pub fn field(title: &str, hint: Option<&str>, control: El, p: &Palette) -> El {
+    let mut c = col().w_full().gap(6.0).child(text(title.to_uppercase()).font(theme::SECTION).color(p.muted));
+    // In a row, so compact controls (steppers, segments) keep their size; `w_full` ones still fill.
+    c = c.child(row().w_full().child(control));
+    if let Some(hint) = hint {
+        c = c.child(text(hint.to_owned()).font(theme::LABEL).color(p.faint).w_full().wrap());
+    }
+    c
+}
+
+/// A single-line text field styled for this app.
+pub fn input(edit: &rune::TextEdit, key: &str, label: &str, placeholder: &str, p: &Palette) -> El {
+    text_input(edit, theme::BODY)
+        .key(key.to_owned())
+        .label(label.to_owned())
+        .placeholder(placeholder.to_owned(), p.faint)
+        .color(p.text)
+        .w_full()
+        .h(40.0)
+        .padding(10.0)
+        .radius(8.0)
+        .fill(p.chrome)
+}
+
+/// An on/off switch with a label to its left.
+pub fn toggle(key: &str, label: &str, on: bool, p: &Palette) -> El {
+    let track = el()
+        .size(38.0, 22.0)
+        .radius(11.0)
+        .fill(if on { p.accent } else { p.raised })
+        .child(el().size(16.0, 16.0).radius(8.0).fill(p.text).absolute(if on { 19.0 } else { 3.0 }, 3.0));
+    row()
+        .key(key.to_owned())
+        .role("switch")
+        .label(label.to_owned())
+        .w_full()
+        .h(36.0)
+        .gap(12.0)
+        .center_y()
+        .child(text(label.to_owned()).font(theme::BODY).color(p.text).grow(1.0).shrink().wrap())
+        .child(track)
+}
+
+/// One option of a segmented control.
+pub fn segment(key: String, label: &str, selected: bool, p: &Palette) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .h(30.0)
+        .px(12.0)
+        .center()
+        .radius(6.0)
+        .fill(if selected { p.raised } else { Color::TRANSPARENT })
+        .hover_fill(if selected { p.raised } else { p.hover })
+        .child(text(label.to_owned()).font(theme::LABEL).color(if selected { p.text } else { p.muted }).single_line())
+}
+
+pub fn segments(children: Vec<El>, p: &Palette) -> El {
+    row().gap(2.0).padding(3.0).radius(8.0).fill(p.chrome).children(children)
+}
+
+/// `[ - ]  value  [ + ]`
+pub fn stepper(key: &str, value: String, minus: El, plus: El, p: &Palette) -> El {
+    row()
+        .key(key.to_owned())
+        .gap(4.0)
+        .center_y()
+        .padding(3.0)
+        .radius(8.0)
+        .fill(p.chrome)
+        .child(minus)
+        .child(text(value).font(theme::TITLE).color(p.text).min_w(64.0).center())
+        .child(plus)
+}
+
+pub fn step_button(key: &str, label: &str, p: &Palette) -> El {
+    el().key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .size(28.0, 28.0)
+        .center()
+        .radius(6.0)
+        .hover_fill(p.hover)
+        .child(text(label.to_owned()).font(theme::TITLE).color(p.muted))
+}
+
+/// A round picture (avatar or icon) with an initials fallback. `ring` draws the speaking
+/// indicator around it.
+pub fn picture(s: &State, hash: Option<ImageHash>, name: &str, seed: &str, size: f32, ring: bool, p: &Palette) -> El {
+    let radius = size / 2.0;
+    let base = el().size(size, size).radius(radius).center();
+    let base = match s.image(hash) {
+        Some(image) => base.fill(p.surface).pixels_fit(image.pixels(), SurfaceFit::Fill).clip_rounded(radius),
+        None => {
+            let hue = seed.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) % 360;
+            base.fill(rune::oklch(0.60, 0.10, hue as f32)).child(
+                text(initials(name))
+                    .font(match size {
+                        s if s >= 64.0 => theme::HERO,
+                        s if s >= 28.0 => theme::LABEL,
+                        _ => theme::SECTION,
+                    })
+                    .color(rune::oklch(0.98, 0.0, 0.0)),
+            )
+        }
+    };
+    if ring { base.outline(2.0, 2.0, p.live) } else { base }
+}
+
+pub fn user_picture(s: &State, u: &UserInfo, size: f32, speaking: bool, p: &Palette) -> El {
+    picture(s, u.avatar, &u.nickname, &u.uid, size, speaking, p)
+}
+
+/// Mute and deafen icons to the right of a name. Grey for self-applied, red when a server
+/// admin applied it.
+pub fn voice_badges(v: VoiceState, p: &Palette) -> Option<El> {
+    let mut badges = row().gap(2.0).center_y();
+    let mut any = false;
+    if v.server_mute || (v.self_mute && !v.self_deaf && !v.server_deaf) {
+        let color = if v.server_mute { p.danger } else { p.faint };
+        let help = if v.server_mute { "Muted by the server" } else { "Muted" };
+        badges = badges.child(icon(&icons::MIC_OFF, 15.0).color(color).help(help));
+        any = true;
+    }
+    if v.self_deaf || v.server_deaf {
+        let color = if v.server_deaf { p.danger } else { p.faint };
+        let help = if v.server_deaf { "Deafened by the server" } else { "Deafened" };
+        badges = badges.child(icon(&icons::HEADSET_OFF, 15.0).color(color).help(help));
+        any = true;
+    }
+    any.then_some(badges)
+}
+
+/// "12.3 M"-style number.
+pub fn si(n: f64) -> String {
+    match n {
+        n if n >= 1e12 => format!("{:.1} T", n / 1e12),
+        n if n >= 1e9 => format!("{:.1} G", n / 1e9),
+        n if n >= 1e6 => format!("{:.1} M", n / 1e6),
+        n if n >= 1e3 => format!("{:.1} k", n / 1e3),
+        n => format!("{n:.0}"),
+    }
+}
+
+/// "about 3 minutes"-style duration.
+pub fn about(secs: f64) -> String {
+    let (n, unit) = match secs {
+        s if s < 90.0 => return "under a minute or two".into(),
+        s if s < 5400.0 => (s / 60.0, "minute"),
+        s if s < 172_800.0 => (s / 3600.0, "hour"),
+        s if s < 5_184_000.0 => (s / 86_400.0, "day"),
+        s if s < 63_072_000.0 => (s / 2_592_000.0, "month"),
+        s => (s / 31_536_000.0, "year"),
+    };
+    let n = n.round().max(1.0) as u64;
+    format!("about {n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Opens a URL, logging failures.
+pub fn open_url(tx: &mut Tx, url: &str) {
+    if let Err(e) = tx.open_url(url) {
+        tracing::warn!("couldn't open {url}: {e:?}");
+    }
+}

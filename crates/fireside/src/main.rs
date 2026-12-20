@@ -10,22 +10,33 @@
 // No console window behind the app in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod icons;
 mod state;
 mod theme;
 mod ui;
 
 use std::collections::HashMap;
 
-use fireside_core::store::{self, Bookmark};
-use fireside_core::{IdentitySummary, ServerEvent};
-use fireside_proto::{Channel, ChannelKind, ServerInfo, TextMessage, UserInfo};
-use rune::{App, AppSpec};
+use fireside_core::store::{self, Bookmark, Settings};
+use fireside_core::{IdentitySummary, ImproveEvent, ServerEvent};
+use fireside_proto::{Channel, ChannelKind, ServerInfo, TextMessage, UserInfo, VoiceCodec, VoiceSettings, VoiceState};
+use rune::{App, AppSpec, ImageCache, Titlebar};
 
-use crate::state::{State, Status};
+use crate::state::{Page, ServerTab, State, Status, UserTab};
 
 /// Headless scenes (`--scene <name>`): fixed data, no network, no disk.
 type Scene = (&'static str, fn(&mut State));
-const SCENES: &[Scene] = &[("demo", demo), ("add", add_page), ("failed", failed), ("update", update_available)];
+const SCENES: &[Scene] = &[
+    ("demo", demo),
+    ("add", add_page),
+    ("failed", failed),
+    ("update", update_available),
+    ("profile", profile_settings),
+    ("identity", identity_settings),
+    ("voice-settings", voice_settings),
+    ("server-overview", server_overview),
+    ("channels", channel_settings),
+];
 
 fn main() {
     tracing_subscriber::fmt()
@@ -41,28 +52,40 @@ fn main() {
         tracing::error!("couldn't read the server list: {e:#}");
         Vec::new()
     });
+    let settings = Settings::load(&paths.settings()).unwrap_or_else(|e| {
+        tracing::error!("couldn't read settings, using defaults: {e:#}");
+        Settings::default()
+    });
 
     let app = App::new(AppSpec {
         scenes: SCENES,
-        ..AppSpec::new("Fireside", (1200.0, 760.0), || unreachable!("state comes from App::init"), ui::view)
-    });
+        min_size: Some((940.0, 560.0)),
+        setup: Some(|s: &mut State, waker| s.image_cache = Some(ImageCache::new(waker))),
+        ..AppSpec::new("Fireside", (1240.0, 780.0), || unreachable!("state comes from App::init"), ui::view)
+    })
+    .titlebar(Titlebar::new(ui::TITLEBAR_HEIGHT));
     // Core events land on the UI thread through the app handle.
     let handle = app.handle();
+    let auto_update = settings.auto_update_check && fireside_core::update::auto_check_enabled();
     let config = fireside_core::CoreConfig {
         identity,
         paths: paths.clone(),
-        auto_update_check: fireside_core::update::auto_check_enabled(),
-        self_mute: false,
-        self_deaf: false,
+        auto_update_check: auto_update,
+        self_mute: settings.self_mute || settings.self_deaf,
+        self_deaf: settings.self_deaf,
     };
     let core = fireside_core::start(config, move |event| {
-        handle.update(move |s: &mut State, _| s.apply(event));
+        handle.update(move |s: &mut State, _| {
+            // Headless scenes swap in an offline state; keep live events out of it.
+            if s.core.is_some() {
+                s.apply(event)
+            }
+        });
     });
-    let servers_path = paths.servers();
     app.init(move || {
-        let mut state = State::new(me, bookmarks, Some(core), Some(servers_path));
+        let mut state = State::new(me, bookmarks, settings, Some(core), Some(paths.servers()), Some(paths.settings()));
         state.connect_all();
-        if fireside_core::update::auto_check_enabled() {
+        if auto_update {
             state.check_for_update();
         }
         state
@@ -80,15 +103,17 @@ fn offline_state() -> State {
         security_level: 12,
         avatar: None,
     };
-    State::new(me, Vec::new(), None, None)
+    State::new(me, Vec::new(), Settings::default(), None, None, None)
 }
 
 fn add_page(s: &mut State) {
+    let cache = s.image_cache.take();
     *s = offline_state();
+    s.image_cache = cache;
 }
 
 fn failed(s: &mut State) {
-    *s = offline_state();
+    add_page(s);
     s.servers.push(state::Server::new(Bookmark {
         id: 1,
         name: "The Workshop".into(),
@@ -100,7 +125,7 @@ fn failed(s: &mut State) {
 }
 
 fn demo(s: &mut State) {
-    *s = offline_state();
+    add_page(s);
     let names = ["Night Owls", "The Workshop", "Raid Group"];
     for (i, name) in names.iter().enumerate() {
         s.servers.push(state::Server::new(Bookmark {
@@ -113,33 +138,37 @@ fn demo(s: &mut State) {
     s.servers[1].status = Status::Connecting;
     s.servers[2].status = Status::Failed("timed out".into());
 
+    let channel = |id, name: &str, kind, voice| Channel { id, name: name.into(), kind, position: id as i32, voice };
+    let music = VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 128_000 };
     let channels = vec![
-        Channel { id: 1, name: "general".into(), kind: ChannelKind::Text, position: 0, voice: Default::default() },
-        Channel { id: 2, name: "screenshots".into(), kind: ChannelKind::Text, position: 1, voice: Default::default() },
-        Channel { id: 3, name: "Lounge".into(), kind: ChannelKind::Voice, position: 2, voice: Default::default() },
-        Channel { id: 4, name: "Gaming".into(), kind: ChannelKind::Voice, position: 3, voice: Default::default() },
-        Channel { id: 5, name: "AFK".into(), kind: ChannelKind::Voice, position: 4, voice: Default::default() },
+        channel(1, "general", ChannelKind::Text, VoiceSettings::default()),
+        channel(2, "screenshots", ChannelKind::Text, VoiceSettings::default()),
+        channel(3, "Lounge", ChannelKind::Voice, VoiceSettings::default()),
+        channel(4, "Listening Party", ChannelKind::Voice, music),
+        channel(5, "AFK", ChannelKind::Voice, VoiceSettings { bitrate: 16_000, ..Default::default() }),
     ];
-    let user = |session, nick: &str, voice, admin: bool| UserInfo {
+    let user = |session, nick: &str, voice_channel, admin: bool, voice: VoiceState| UserInfo {
         session,
         uid: format!("{nick}-uid-0000000000000000000"),
         nickname: nick.into(),
         avatar: None,
-        voice: Default::default(),
         groups: if admin { vec!["admin".into()] } else { vec![] },
-        voice_channel: voice,
+        voice_channel,
+        voice,
     };
+    let quiet = VoiceState::default();
     let users = vec![
-        user(1, "ember", Some(3), true),
-        user(2, "Juniper", Some(3), false),
-        user(3, "kestrel", Some(3), false),
-        user(4, "Moss", Some(4), false),
-        user(5, "Wren", None, false),
+        user(1, "ember", Some(3), true, quiet),
+        user(2, "Juniper", Some(3), false, quiet),
+        user(3, "kestrel", Some(3), false, VoiceState { self_mute: true, ..quiet }),
+        user(4, "Moss", Some(4), false, VoiceState { self_mute: true, self_deaf: true, ..quiet }),
+        user(6, "Bramble", Some(4), false, VoiceState { server_mute: true, ..quiet }),
+        user(5, "Wren", None, false, quiet),
     ];
     let message = |id, nick: &str, body: &str| TextMessage {
         id,
         channel: 1,
-        author_uid: format!("{nick}-uid"),
+        author_uid: format!("{nick}-uid-0000000000000000000"),
         author_nickname: nick.into(),
         body: body.into(),
         sent_at: 0,
@@ -157,6 +186,8 @@ fn demo(s: &mut State) {
         users,
     };
     s.apply(fireside_core::Event::Server { server: 1, event });
+    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Speaking { session: 2, speaking: true } });
+    s.local_speaking = true;
     let mut history = HashMap::new();
     history.insert(
         1,
@@ -182,4 +213,38 @@ fn update_available(s: &mut State) {
         version: "0.2.0".into(),
         page_url: "https://github.com/CubityFirst/fireside/releases".into(),
     });
+}
+
+fn profile_settings(s: &mut State) {
+    demo(s);
+    s.open_user_settings(UserTab::Profile);
+}
+
+fn identity_settings(s: &mut State) {
+    demo(s);
+    s.open_user_settings(UserTab::Identity);
+    s.apply(fireside_core::Event::Improve(ImproveEvent::Progress {
+        level: 12,
+        target: 24,
+        tried: 1_840_000_000,
+        rate: 41_500_000.0,
+        expected_secs: Some(404.0),
+    }));
+}
+
+fn voice_settings(s: &mut State) {
+    demo(s);
+    s.open_user_settings(UserTab::Voice);
+}
+
+fn server_overview(s: &mut State) {
+    demo(s);
+    s.open_server_settings(ServerTab::Overview);
+}
+
+fn channel_settings(s: &mut State) {
+    demo(s);
+    s.open_server_settings(ServerTab::Channels);
+    s.edit_channel(4);
+    debug_assert_eq!(s.page, Page::ServerSettings(ServerTab::Channels));
 }
