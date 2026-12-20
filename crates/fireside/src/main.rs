@@ -34,6 +34,9 @@ const SCENES: &[Scene] = &[
     ("profile", profile_settings),
     ("identity", identity_settings),
     ("voice-settings", voice_settings),
+    ("mic-test", mic_test),
+    ("voice-ptt", voice_ptt),
+    ("call-stats", call_stats),
     ("server-overview", server_overview),
     ("channels", channel_settings),
 ];
@@ -61,11 +64,13 @@ fn main() {
         scenes: SCENES,
         min_size: Some((940.0, 560.0)),
         setup: Some(|s: &mut State, waker| s.image_cache = Some(ImageCache::new(waker))),
+        on_key: Some(|s: &mut State, event, tx| s.key(event, tx)),
         ..AppSpec::new("Fireside", (1240.0, 780.0), || unreachable!("state comes from App::init"), ui::view)
     })
     .titlebar(Titlebar::new(ui::TITLEBAR_HEIGHT));
     // Core events land on the UI thread through the app handle.
     let handle = app.handle();
+    let shortcuts = app.handle();
     let auto_update = settings.auto_update_check && fireside_core::update::auto_check_enabled();
     let config = fireside_core::CoreConfig {
         identity,
@@ -73,6 +78,7 @@ fn main() {
         auto_update_check: auto_update,
         self_mute: settings.self_mute || settings.self_deaf,
         self_deaf: settings.self_deaf,
+        audio: fireside_core::AudioConfig::from_settings(&settings),
     };
     let core = fireside_core::start(config, move |event| {
         handle.update(move |s: &mut State, _| {
@@ -84,6 +90,9 @@ fn main() {
     });
     app.init(move || {
         let mut state = State::new(me, bookmarks, settings, Some(core), Some(paths.servers()), Some(paths.settings()));
+        // Global shortcuts register once the app is running.
+        shortcuts.update(|s: &mut State, _| s.sync_ptt());
+        state.app = Some(shortcuts);
         state.connect_all();
         if auto_update {
             state.check_for_update();
@@ -235,6 +244,73 @@ fn identity_settings(s: &mut State) {
 fn voice_settings(s: &mut State) {
     demo(s);
     s.open_user_settings(UserTab::Voice);
+}
+
+fn voice_ptt(s: &mut State) {
+    voice_settings(s);
+    s.set_voice_mode(fireside_core::store::VoiceMode::PushToTalk);
+    s.settings.push_to_talk_key = "ctrl+backquote".into();
+    s.settings.input_device = Some("Chat Mic (TC-HELICON GoXLR)".into());
+    s.settings.output_volume = 0.8;
+}
+
+fn mic_test(s: &mut State) {
+    voice_settings(s);
+    s.start_mic_test();
+    // A made-up voice: quiet room noise with two bursts of speech.
+    let samples = (0..state::MIC_TEST_SAMPLES).map(|i| {
+        let t = i as f32;
+        let speech = ((t - 30.0).abs() < 14.0 || (t - 85.0).abs() < 18.0) as u8 as f32;
+        -62.0 + 6.0 * (t * 0.7).sin() + speech * (24.0 + 6.0 * (t * 0.45).sin())
+    });
+    for db in samples {
+        s.apply(fireside_core::Event::InputLevel(db));
+    }
+}
+
+fn call_stats(s: &mut State) {
+    use fireside_core::{Traffic, VoiceStats};
+    demo(s);
+    s.open_call_stats();
+    let mut stats = VoiceStats {
+        server: 1,
+        remote: "203.0.113.40:7710".parse().unwrap(),
+        local_ip: Some("192.168.1.24".parse().unwrap()),
+        rtt: std::time::Duration::from_millis(18),
+        min_rtt: std::time::Duration::from_millis(11),
+        codec: VoiceSettings::default(),
+        transmit: true,
+        voice_sent: Traffic::default(),
+        voice_received: Traffic::default(),
+        voice_lost: 0,
+        send_errors: 0,
+        udp_sent: Traffic::default(),
+        udp_received: Traffic::default(),
+        quic_sent: 0,
+        quic_lost: 0,
+        congestion_window: 38_400,
+        mtu: 1452,
+    };
+    // A minute of two people chatting: you talk in bursts, Juniper answers.
+    for t in 0..=state::STATS_HISTORY as u64 {
+        let talking = (t / 6) % 2 == 0;
+        let hearing = (t / 5) % 3 != 0;
+        let out = if talking { 50 } else { 1 };
+        let inn = if hearing { 50 } else { 1 };
+        stats.rtt = std::time::Duration::from_millis(14 + (t * 7 % 9) + if t % 17 == 0 { 20 } else { 0 });
+        stats.voice_sent.packets += out;
+        stats.voice_sent.bytes += out * 160;
+        stats.voice_received.packets += inn;
+        stats.voice_received.bytes += inn * 150;
+        stats.voice_lost += u64::from(t % 23 == 0);
+        stats.udp_sent.packets += out + 2;
+        stats.udp_sent.bytes += out * 210 + 120;
+        stats.udp_received.packets += inn + 2;
+        stats.udp_received.bytes += inn * 200 + 120;
+        stats.quic_sent += out + 2;
+        stats.quic_lost += u64::from(t % 31 == 0);
+        s.apply(fireside_core::Event::VoiceStats(Some(stats.clone())));
+    }
 }
 
 fn server_overview(s: &mut State) {

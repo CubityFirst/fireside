@@ -3,13 +3,14 @@
 use fireside_core::UpdateEvent;
 use fireside_core::store::VoiceMode;
 use fireside_core::update::CURRENT_VERSION;
-use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, Drag, El, LineCap, Phase, ScrollSpec, Shape, Tx, col, el, icon, row, spacer, text};
 
 use super::widgets::{
-    self, Kind, about, button, field, input, picture, segment, segments, si, step_button, stepper, toggle,
+    self, Kind, about, button, dropdown, field, input, picture, segment, segments, si, slider, step_button, stepper,
+    toggle,
 };
 use crate::icons;
-use crate::state::{State, UserTab};
+use crate::state::{MIC_FLOOR_DB, MIC_TEST_SAMPLES, State, UserTab, default_device_label, key_label};
 use crate::theme::{self, Palette};
 
 /// Shared by user and server settings: a nav column, the page, and a close button.
@@ -23,6 +24,9 @@ pub(super) fn layout(nav: El, title: &str, content: El, p: &Palette) -> El {
             col().grow(1.0).shrink().h_full().fill(p.bg).scroll(ScrollSpec::default()).child(
                 row().w_full().px(40.0).py(28.0).gap(24.0).child(
                     col()
+                        // Its own key per page, so switching pages swaps content instead of
+                        // morphing one page's elements into the next.
+                        .key(format!("settings/page-{title}"))
                         .grow(1.0)
                         .shrink()
                         .max_w(660.0)
@@ -44,7 +48,10 @@ pub(super) fn layout(nav: El, title: &str, content: El, p: &Palette) -> El {
                     .border(1.5, p.faint)
                     .hover_fill(p.hover)
                     .child(icon(&icons::CLOSE, 20.0).color(p.muted))
-                    .on_press(|s: &mut State| s.close_settings()),
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        tx.instant();
+                        s.close_settings()
+                    }),
             ),
         )
 }
@@ -71,7 +78,7 @@ pub(super) fn card(p: &Palette) -> El {
     col().w_full().padding(18.0).gap(16.0).radius(12.0).fill(p.sidebar)
 }
 
-pub fn page(s: &State, tab: UserTab, p: &Palette) -> El {
+pub fn page(s: &State, tab: UserTab, window_width: f32, p: &Palette) -> El {
     let tabs = [
         (UserTab::Profile, "Profile"),
         (UserTab::Identity, "Identity"),
@@ -80,15 +87,17 @@ pub fn page(s: &State, tab: UserTab, p: &Palette) -> El {
     ];
     let mut nav = col().w_full().gap(2.0).child(nav_heading("User settings", p));
     for (t, label) in tabs {
-        nav = nav.child(
-            nav_item(format!("settings/tab-{label}"), label, t == tab, p)
-                .on_press(move |s: &mut State| s.open_user_settings(t)),
-        );
+        nav = nav.child(nav_item(format!("settings/tab-{label}"), label, t == tab, p).on_press(
+            move |s: &mut State, tx: &mut Tx| {
+                tx.instant();
+                s.open_user_settings(t)
+            },
+        ));
     }
     let (title, content) = match tab {
         UserTab::Profile => ("Profile", profile(s, p)),
         UserTab::Identity => ("Identity", identity(s, p)),
-        UserTab::Voice => ("Voice", voice(s, p)),
+        UserTab::Voice => ("Voice", voice(s, window_width, p)),
         UserTab::Updates => ("Updates", updates(s, p)),
     };
     layout(nav, title, content, p)
@@ -203,7 +212,59 @@ fn identity(s: &State, p: &Palette) -> El {
     col().w_full().gap(16.0).child(uid).child(improve)
 }
 
-fn voice(s: &State, p: &Palette) -> El {
+fn voice(s: &State, window_width: f32, p: &Palette) -> El {
+    let device_label = |input: bool| -> String {
+        let chosen = if input { &s.settings.input_device } else { &s.settings.output_device };
+        chosen.clone().unwrap_or_else(|| default_device_label(input).to_owned())
+    };
+    let half = |child: El| col().w(0.0).grow(1.0).shrink().child(child);
+    let devices = row()
+        .w_full()
+        .gap(16.0)
+        .child(half(field(
+            "Microphone",
+            None,
+            dropdown(INPUT_MENU, &device_label(true), p)
+                .on_press(|s: &mut State, tx: &mut Tx| s.device_menu(true, INPUT_MENU, tx)),
+            p,
+        )))
+        .child(half(field(
+            "Speaker",
+            None,
+            dropdown(OUTPUT_MENU, &device_label(false), p)
+                .on_press(|s: &mut State, tx: &mut Tx| s.device_menu(false, OUTPUT_MENU, tx)),
+            p,
+        )));
+    let volumes = row()
+        .w_full()
+        .gap(16.0)
+        .child(half(slider(
+            "voice/input-volume",
+            "Microphone volume",
+            s.settings.input_volume,
+            2.0,
+            |s, v, done| {
+                s.set_volume(true, v);
+                if done {
+                    s.commit_volume()
+                }
+            },
+            p,
+        )))
+        .child(half(slider(
+            "voice/output-volume",
+            "Speaker volume",
+            s.settings.output_volume,
+            2.0,
+            |s, v, done| {
+                s.set_volume(false, v);
+                if done {
+                    s.commit_volume()
+                }
+            },
+            p,
+        )));
+
     let mode = s.settings.voice_mode;
     let modes = segments(
         vec![
@@ -214,7 +275,7 @@ fn voice(s: &State, p: &Palette) -> El {
         ],
         p,
     );
-    let mut c = card(p).child(field("Input mode", None, modes, p));
+    let mut c = card(p).child(devices).child(volumes).child(field("Input mode", None, modes, p));
     c = match mode {
         VoiceMode::VoiceActivity => c.child(field(
             "Sensitivity",
@@ -228,25 +289,141 @@ fn voice(s: &State, p: &Palette) -> El {
             ),
             p,
         )),
-        VoiceMode::PushToTalk => c.child(field(
-            "Push-to-talk key",
-            Some("Hold it to talk, even while Fireside is in the background."),
-            el().h(36.0).px(14.0).center().radius(8.0).fill(p.chrome).child(
-                text(s.settings.push_to_talk_key.clone()).font(theme::TITLE).color(p.text),
-            ),
-            p,
-        )),
+        VoiceMode::PushToTalk => c.child(push_to_talk_key(s, p)),
     };
-    let states = card(p)
-        .child(
-            toggle("voice/mute", "Mute microphone", s.settings.self_mute || s.settings.self_deaf, p)
-                .on_press(|s: &mut State| s.toggle_mute()),
-        )
-        .child(
-            toggle("voice/deafen", "Deafen (mute everyone, and your microphone)", s.settings.self_deaf, p)
-                .on_press(|s: &mut State| s.toggle_deafen()),
+    c.child(mic_test(s, window_width, p))
+}
+
+const INPUT_MENU: &str = "voice/input-device";
+const OUTPUT_MENU: &str = "voice/output-device";
+
+fn push_to_talk_key(s: &State, p: &Palette) -> El {
+    let (label, color) = if s.recording_ptt {
+        ("Press a key…".to_owned(), p.muted)
+    } else {
+        (key_label(&s.settings.push_to_talk_key), p.text)
+    };
+    let chip = el()
+        .h(36.0)
+        .min_w(120.0)
+        .px(14.0)
+        .center()
+        .radius(8.0)
+        .fill(p.chrome)
+        .border(1.0, if s.recording_ptt { p.accent } else { p.chrome })
+        .child(text(label).font(theme::TITLE).color(color));
+    let action = if s.recording_ptt {
+        button("voice/ptt-cancel", "Cancel", Kind::Secondary, p).on_press(|s: &mut State| s.cancel_ptt_recording())
+    } else {
+        button("voice/ptt-change", "Change key", Kind::Secondary, p).on_press(|s: &mut State| s.record_ptt_key())
+    };
+    let mut c = col()
+        .w_full()
+        .gap(6.0)
+        .child(text("PUSH-TO-TALK KEY").font(theme::SECTION).color(p.muted))
+        .child(row().gap(10.0).center_y().child(chip).child(action));
+    c = c.child(match &s.ptt_error {
+        Some(error) => text(error.clone()).font(theme::LABEL).color(p.danger).w_full().wrap(),
+        None if s.recording_ptt => {
+            text("Press the key to use, with Ctrl, Alt or Super if it isn't an F key. Esc cancels.")
+                .font(theme::LABEL)
+                .color(p.faint)
+                .w_full()
+                .wrap()
+        }
+        None => text("Hold it to talk, even while Fireside is in the background.")
+            .font(theme::LABEL)
+            .color(p.faint)
+            .w_full()
+            .wrap(),
+    });
+    c
+}
+
+/// Height of the microphone test graph.
+const GRAPH_H: f32 = 120.0;
+
+fn db_to_y(db: f32) -> f32 {
+    GRAPH_H * (1.0 - ((db - MIC_FLOOR_DB) / -MIC_FLOOR_DB).clamp(0.0, 1.0))
+}
+
+fn y_to_db(y: f32, h: f32) -> f32 {
+    MIC_FLOOR_DB * (y / h.max(1.0)).clamp(0.0, 1.0)
+}
+
+/// "Test microphone": your live input level (yellow) against the voice activity threshold
+/// (red, draggable). Testing mutes you everywhere else.
+fn mic_test(s: &State, window_width: f32, p: &Palette) -> El {
+    let Some(levels) = &s.mic_test else {
+        return field(
+            "Microphone test",
+            Some(
+                "See how loud your microphone is and where the sensitivity sits. You're muted on every server while testing.",
+            ),
+            button("voice/test-start", "Test microphone", Kind::Secondary, p)
+                .on_press(|s: &mut State| s.start_mic_test()),
+            p,
         );
-    col().w_full().gap(16.0).child(c).child(states)
+    };
+    // Settings content: window minus rail, nav, close column and padding; capped by the page.
+    let w = (window_width - 72.0 - 232.0 - 72.0 - 80.0).clamp(280.0, 660.0) - 36.0;
+    let threshold = s.settings.voice_activity_threshold;
+    let va = s.settings.voice_mode == VoiceMode::VoiceActivity;
+    let mut shape = Shape::new();
+    if va {
+        let y = db_to_y(threshold);
+        shape = shape.line([0.0, y], [w, y], 2.0, LineCap::Butt, p.danger);
+    }
+    if levels.len() >= 2 {
+        let dx = w / (MIC_TEST_SAMPLES - 1) as f32;
+        let start = w - dx * (levels.len() - 1) as f32;
+        let points: Vec<[f32; 2]> =
+            levels.iter().enumerate().map(|(i, db)| [start + dx * i as f32, db_to_y(*db)]).collect();
+        shape = shape.stroke(points, 2.5, p.warn);
+    }
+    let mut graph = el()
+        .key("voice/test-graph")
+        .size(w, GRAPH_H)
+        .radius(8.0)
+        .fill(p.chrome)
+        .border(1.0, p.separator)
+        .clip_rounded(8.0)
+        .shape(shape);
+    if va {
+        graph = graph.help("Drag to move the red line: you transmit when the yellow line is above it").on_drag(
+            |s: &mut State, d: &mut Drag, _: &mut Tx| {
+                s.set_threshold(y_to_db(d.y, d.h));
+                if d.phase == Phase::Up {
+                    s.commit_threshold();
+                }
+            },
+        );
+    }
+
+    let latest = levels.back().copied().unwrap_or(MIC_FLOOR_DB);
+    let open = va && latest >= threshold;
+    let status = if levels.is_empty() {
+        "Listening…".to_owned()
+    } else if !va {
+        format!("{latest:.0} dB. In push-to-talk you transmit while holding the key, whatever the level.")
+    } else if open {
+        format!("{latest:.0} dB · this would transmit")
+    } else {
+        format!("{latest:.0} dB · below the {threshold:.0} dB threshold")
+    };
+    let status_row = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(el().size(8.0, 8.0).radius(4.0).fill(if open { p.live } else { p.faint }))
+        .child(text(status).font(theme::LABEL).color(p.muted).grow(1.0).shrink().wrap())
+        .child(button("voice/test-stop", "Stop test", Kind::Secondary, p).on_press(|s: &mut State| s.stop_mic_test()));
+    field(
+        "Microphone test",
+        Some("You're muted on every server while this runs."),
+        col().w_full().gap(10.0).child(graph).child(status_row),
+        p,
+    )
 }
 
 fn updates(s: &State, p: &Palette) -> El {

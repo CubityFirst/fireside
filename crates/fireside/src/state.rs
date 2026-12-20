@@ -1,16 +1,21 @@
 //! App state and how core events and user actions change it. No drawing here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use fireside_core::store::{self, Bookmark, LocalUser, Settings, VoiceMode};
-use fireside_core::{Command, CoreHandle, Event, IdentitySummary, ImproveEvent, ServerEvent, UpdateEvent, invite};
+use fireside_core::{
+    Command, CoreHandle, Event, IdentitySummary, ImproveEvent, ServerEvent, UpdateEvent, VoiceStats, invite,
+};
 use fireside_proto::{
     AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, ImageHash, ServerInfo, ServerMsg, SessionId, TextMessage,
     UserInfo, VoiceSettings,
 };
-use rune::{FileDialogOptions, ImageCache, PointerPress, PopupItem, PopupMenu, TextEdit, Tx};
+use rune::{
+    AppHandle, FileDialogOptions, GlobalShortcutEvent, ImageCache, Key, KeyEvent, PointerPress, PopupItem, PopupMenu,
+    Shortcut, ShortcutError, ShortcutId, ShortcutPhase, TextEdit, Tx,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -28,6 +33,8 @@ pub enum Page {
     Add,
     UserSettings(UserTab),
     ServerSettings(ServerTab),
+    /// Numbers for the voice connection.
+    CallStats,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +131,11 @@ pub struct ImproveStatus {
     pub finished: Option<bool>,
 }
 
+/// Samples kept for the microphone test graph (about 8 seconds at the engine's ~15 Hz).
+pub const MIC_TEST_SAMPLES: usize = 120;
+/// Range the microphone test graph and the voice activity threshold cover, in dBFS.
+pub const MIC_FLOOR_DB: f32 = -80.0;
+
 /// Server settings form, filled when the page opens.
 pub struct ServerForm {
     pub server: u64,
@@ -179,7 +191,94 @@ pub struct State {
     pub error: Option<String>,
     pub nick_input: TextEdit,
     pub server_form: Option<ServerForm>,
+    /// Input levels (dBFS) while the microphone test runs, oldest first. `None` when not testing.
+    pub mic_test: Option<VecDeque<f32>>,
+    /// Registers global shortcuts. `None` in headless scenes.
+    pub app: Option<AppHandle<State>>,
+    ptt: Option<ShortcutId>,
+    /// Why the push-to-talk key isn't working, shown under it.
+    pub ptt_error: Option<String>,
+    /// Waiting for a key press to become the push-to-talk key.
+    pub recording_ptt: bool,
+    /// Audio device names (inputs, outputs), once the engine has listed them.
+    pub audio_devices: Option<(Vec<String>, Vec<String>)>,
+    /// Latest voice connection numbers and their recent history, while the call stats page is
+    /// open.
+    pub call_stats: CallStats,
 }
+
+/// Seconds of history the call stats graphs show.
+pub const STATS_HISTORY: usize = 60;
+
+/// One second of the voice connection, worked out from two snapshots.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StatsSample {
+    pub rtt_ms: f32,
+    pub out_bps: f32,
+    pub in_bps: f32,
+    pub out_pps: f32,
+    pub in_pps: f32,
+    /// QUIC packets lost on the way out, percent.
+    pub out_loss: f32,
+    /// Voice frames missing on the way in, percent.
+    pub in_loss: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CallStats {
+    pub latest: Option<VoiceStats>,
+    /// Oldest first, at most [`STATS_HISTORY`].
+    pub history: VecDeque<StatsSample>,
+    /// A snapshot has arrived since the page opened (`latest` may still be `None`: not in voice).
+    pub heard: bool,
+}
+
+impl CallStats {
+    fn push(&mut self, stats: Option<VoiceStats>) {
+        self.heard = true;
+        let Some(now) = stats else {
+            self.latest = None;
+            self.history.clear();
+            return;
+        };
+        if let Some(before) = self.latest.as_ref().filter(|b| b.server == now.server && b.remote == now.remote) {
+            let secs = crate::state::STATS_SECS;
+            let rate = |a: u64, b: u64| a.saturating_sub(b) as f32 / secs;
+            let percent = |part: u64, whole: u64| if whole == 0 { 0.0 } else { 100.0 * part as f32 / whole as f32 };
+            let lost_in = now.voice_lost.saturating_sub(before.voice_lost);
+            let got_in = now.voice_received.packets.saturating_sub(before.voice_received.packets);
+            self.history.push_back(StatsSample {
+                rtt_ms: now.rtt.as_secs_f32() * 1000.0,
+                out_bps: 8.0 * rate(now.udp_sent.bytes, before.udp_sent.bytes),
+                in_bps: 8.0 * rate(now.udp_received.bytes, before.udp_received.bytes),
+                out_pps: rate(now.voice_sent.packets, before.voice_sent.packets),
+                in_pps: rate(now.voice_received.packets, before.voice_received.packets),
+                out_loss: percent(
+                    now.quic_lost.saturating_sub(before.quic_lost),
+                    now.quic_sent.saturating_sub(before.quic_sent),
+                ),
+                in_loss: percent(lost_in, lost_in + got_in),
+            });
+            while self.history.len() > STATS_HISTORY {
+                self.history.pop_front();
+            }
+        } else {
+            self.history.clear();
+        }
+        self.latest = Some(now);
+    }
+
+    pub fn current(&self) -> StatsSample {
+        let mut sample = self.history.back().copied().unwrap_or_default();
+        if let Some(latest) = &self.latest {
+            sample.rtt_ms = latest.rtt.as_secs_f32() * 1000.0;
+        }
+        sample
+    }
+}
+
+/// Seconds between stats snapshots.
+pub const STATS_SECS: f32 = 1.0;
 
 impl State {
     pub fn new(
@@ -211,6 +310,13 @@ impl State {
             local_speaking: false,
             error: None,
             server_form: None,
+            mic_test: None,
+            app: None,
+            ptt: None,
+            ptt_error: None,
+            recording_ptt: false,
+            audio_devices: None,
+            call_stats: CallStats::default(),
         }
     }
 
@@ -256,17 +362,25 @@ impl State {
     // Navigation
 
     pub fn select(&mut self, index: usize) {
+        self.leave_voice_page();
         self.selected = Some(index);
         self.page = Page::Server;
         self.request_history();
     }
 
     pub fn open_add(&mut self) {
+        self.leave_voice_page();
         self.page = Page::Add;
         self.add_error = None;
     }
 
     pub fn open_user_settings(&mut self, tab: UserTab) {
+        self.close_call_stats();
+        if tab == UserTab::Voice {
+            self.command(Command::ListAudioDevices);
+        } else {
+            self.leave_voice_page();
+        }
         if !matches!(self.page, Page::UserSettings(_)) {
             self.nick_input = TextEdit::new(&self.me.nickname);
         }
@@ -274,6 +388,7 @@ impl State {
     }
 
     pub fn open_server_settings(&mut self, tab: ServerTab) {
+        self.leave_voice_page();
         let Some(server) = self.current() else { return };
         let fresh = self.server_form.as_ref().is_none_or(|f| f.server != server.bookmark.id)
             || !matches!(self.page, Page::ServerSettings(_));
@@ -301,6 +416,7 @@ impl State {
     }
 
     pub fn close_settings(&mut self) {
+        self.leave_voice_page();
         self.page = if self.current().is_some() { Page::Server } else { Page::Add };
     }
 
@@ -452,16 +568,116 @@ impl State {
 
     fn voice_state_changed(&mut self) {
         self.save_settings();
+        self.send_voice_state();
+    }
+
+    /// Tells the servers. The microphone test counts as muted, so nobody hears you testing.
+    fn send_voice_state(&self) {
         self.command(Command::SetVoiceState {
-            self_mute: self.settings.self_mute || self.settings.self_deaf,
+            self_mute: self.settings.self_mute || self.settings.self_deaf || self.mic_test.is_some(),
             self_deaf: self.settings.self_deaf,
         });
+    }
+
+    pub fn start_mic_test(&mut self) {
+        if self.mic_test.is_none() {
+            self.mic_test = Some(VecDeque::with_capacity(MIC_TEST_SAMPLES));
+            self.send_voice_state();
+            self.command(Command::MonitorInputLevel(true));
+        }
+    }
+
+    /// Leaving Settings → Voice ends the mic test and any key recording.
+    fn leave_voice_page(&mut self) {
+        self.stop_mic_test();
+        self.cancel_ptt_recording();
+        self.close_call_stats();
+    }
+
+    pub fn open_call_stats(&mut self) {
+        self.leave_voice_page();
+        self.call_stats = CallStats::default();
+        self.page = Page::CallStats;
+        self.command(Command::WatchVoiceStats(true));
+    }
+
+    fn close_call_stats(&mut self) {
+        if self.page == Page::CallStats {
+            self.command(Command::WatchVoiceStats(false));
+        }
+    }
+
+    /// Plain-text copy of the call stats.
+    pub fn call_stats_report(&self) -> String {
+        let Some(st) = &self.call_stats.latest else { return "Not in a voice channel.".into() };
+        let now = self.call_stats.current();
+        let server = self.servers.iter().find(|sv| sv.bookmark.id == st.server);
+        let mut out = String::from("Fireside call stats\n");
+        if let Some(sv) = server {
+            out += &format!("Server: {} ({})\n", sv.bookmark.name, sv.bookmark.address);
+        }
+        out += &format!(
+            "Remote address: {}\nLocal IP: {}\nPing: {:.0} ms (lowest {:.0} ms)\nCodec: {:?} at {} kbps\n",
+            st.remote,
+            st.local_ip.map_or("unknown".into(), |ip| ip.to_string()),
+            now.rtt_ms,
+            st.min_rtt.as_secs_f32() * 1000.0,
+            st.codec.codec,
+            st.codec.bitrate / 1000,
+        );
+        out += &format!(
+            "Out: {:.0} bps, {:.1} voice packets/s, {:.1}% lost\nIn: {:.0} bps, {:.1} voice packets/s, {:.1}% lost\n",
+            now.out_bps, now.out_pps, now.out_loss, now.in_bps, now.in_pps, now.in_loss,
+        );
+        out += &format!(
+            "Voice sent: {} packets, {} bytes\nVoice received: {} packets, {} bytes, {} missing\n",
+            st.voice_sent.packets,
+            st.voice_sent.bytes,
+            st.voice_received.packets,
+            st.voice_received.bytes,
+            st.voice_lost,
+        );
+        out += &format!(
+            "UDP sent: {} datagrams, {} bytes\nUDP received: {} datagrams, {} bytes\nQUIC packets: {} sent, {} lost\nSend errors: {}\nMTU: {}, congestion window: {} bytes\n",
+            st.udp_sent.packets,
+            st.udp_sent.bytes,
+            st.udp_received.packets,
+            st.udp_received.bytes,
+            st.quic_sent,
+            st.quic_lost,
+            st.send_errors,
+            st.mtu,
+            st.congestion_window,
+        );
+        out
+    }
+
+    pub fn stop_mic_test(&mut self) {
+        if self.mic_test.take().is_some() {
+            self.command(Command::MonitorInputLevel(false));
+            self.send_voice_state();
+        }
+    }
+
+    /// Sets the voice activity threshold directly (dragging the line in the mic test).
+    pub fn set_threshold(&mut self, db: f32) {
+        let db = db.clamp(MIC_FLOOR_DB, 0.0).round();
+        if db != self.settings.voice_activity_threshold {
+            self.settings.voice_activity_threshold = db;
+            self.audio_settings_changed();
+        }
+    }
+
+    /// Saves after a drag ends, rather than on every pointer move.
+    pub fn commit_threshold(&mut self) {
+        self.save_settings();
     }
 
     pub fn set_voice_mode(&mut self, mode: VoiceMode) {
         self.settings.voice_mode = mode;
         self.save_settings();
         self.audio_settings_changed();
+        self.sync_ptt();
     }
 
     pub fn nudge_threshold(&mut self, delta: f32) {
@@ -470,8 +686,143 @@ impl State {
         self.audio_settings_changed();
     }
 
-    /// Hook for the audio engine; wired once it lands.
-    fn audio_settings_changed(&self) {}
+    /// Hands mode, threshold and devices to the audio engine.
+    fn audio_settings_changed(&self) {
+        self.command(Command::SetAudio {
+            mode: self.settings.voice_mode,
+            vad_threshold_db: self.settings.voice_activity_threshold,
+            input_device: self.settings.input_device.clone(),
+            output_device: self.settings.output_device.clone(),
+        });
+    }
+
+    /// Microphone (`input`) or speaker volume, 0.0 to 2.0, while dragging its slider.
+    pub fn set_volume(&mut self, input: bool, volume: f32) {
+        let volume = ((volume * 100.0).round() / 100.0).clamp(0.0, 2.0);
+        let slot = if input { &mut self.settings.input_volume } else { &mut self.settings.output_volume };
+        if *slot != volume {
+            *slot = volume;
+            self.command(Command::SetVolumes {
+                input: self.settings.input_volume,
+                output: self.settings.output_volume,
+            });
+        }
+    }
+
+    /// Saves after a slider drag ends.
+    pub fn commit_volume(&mut self) {
+        self.save_settings();
+    }
+
+    /// Opens the microphone (`input`) or speaker picker under its dropdown.
+    pub fn device_menu(&mut self, input: bool, anchor: &str, tx: &mut Tx) {
+        // Refresh for next time: headsets come and go.
+        self.command(Command::ListAudioDevices);
+        let current = if input { &self.settings.input_device } else { &self.settings.output_device };
+        let names: Vec<String> = match &self.audio_devices {
+            Some((inputs, outputs)) => if input { inputs } else { outputs }.clone(),
+            None => Vec::new(),
+        };
+        let mut menu =
+            PopupMenu::new().item(PopupItem::new("default", default_device_label(input)).checked(current.is_none()));
+        if !names.is_empty() {
+            menu = menu.separator();
+        }
+        for (i, name) in names.iter().enumerate() {
+            menu = menu.item(PopupItem::new(format!("{i}"), name.clone()).checked(current.as_deref() == Some(name)));
+        }
+        // A saved device that's unplugged right now stays listed, so it's clear what's chosen.
+        if let Some(missing) = current.as_ref().filter(|c| !names.contains(c)) {
+            menu = menu.item(PopupItem::new("missing", format!("{missing} (not connected)")).checked(true));
+        }
+        tx.popup_menu(menu, anchor.to_owned(), move |s: &mut State, pick, _| {
+            let device = match pick {
+                Some("default") => None,
+                Some(i) => match i.parse::<usize>().ok().and_then(|i| names.get(i)) {
+                    Some(name) => Some(name.clone()),
+                    None => return,
+                },
+                None => return,
+            };
+            if input {
+                s.settings.input_device = device;
+            } else {
+                s.settings.output_device = device;
+            }
+            s.save_settings();
+            s.audio_settings_changed();
+        });
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Push to talk
+
+    /// Registers the push-to-talk key as a global hold shortcut while push-to-talk is on (and no
+    /// new key is being recorded), and releases it otherwise.
+    pub fn sync_ptt(&mut self) {
+        let Some(app) = self.app.clone() else { return };
+        if let Some(id) = self.ptt.take() {
+            let _ = app.unregister_shortcut(id);
+        }
+        self.ptt_error = None;
+        if self.settings.voice_mode != VoiceMode::PushToTalk || self.recording_ptt {
+            self.command(Command::PushToTalk(false));
+            return;
+        }
+        let key = self.settings.push_to_talk_key.clone();
+        let registered = key.parse::<Shortcut>().and_then(|shortcut| {
+            shortcut.require_modifier()?;
+            app.register_hold_shortcut_named(
+                shortcut,
+                "push-to-talk",
+                "Push to talk",
+                |s: &mut State, event: GlobalShortcutEvent, _: &mut Tx| {
+                    s.command(Command::PushToTalk(event.phase == ShortcutPhase::Pressed));
+                },
+            )
+        });
+        match registered {
+            Ok(id) => self.ptt = Some(id),
+            Err(e) => self.ptt_error = Some(ptt_error_message(&key, &e)),
+        }
+    }
+
+    pub fn record_ptt_key(&mut self) {
+        self.recording_ptt = true;
+        self.sync_ptt();
+    }
+
+    pub fn cancel_ptt_recording(&mut self) {
+        if self.recording_ptt {
+            self.recording_ptt = false;
+            self.sync_ptt();
+        }
+    }
+
+    /// The app's key handler: while recording, the next chord becomes the push-to-talk key.
+    pub fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if !self.recording_ptt {
+            return false;
+        }
+        let m = event.mods;
+        if event.key == Key::Escape && !(m.ctrl || m.alt || m.shift || m.logo) {
+            self.cancel_ptt_recording();
+            return true;
+        }
+        let Some(code) = tx.physical_key() else { return true };
+        match Shortcut::from_physical_key(code, m).and_then(|k| k.require_modifier().map(|()| k)) {
+            Ok(shortcut) => {
+                self.settings.push_to_talk_key = shortcut.to_string();
+                self.recording_ptt = false;
+                self.save_settings();
+                self.sync_ptt();
+            }
+            Err(_) => {
+                self.ptt_error = Some("Hold Ctrl, Alt or Super with that key, or use an F key. Esc cancels.".into());
+            }
+        }
+        true
+    }
 
     pub fn local_user(&self, uid: &str) -> LocalUser {
         self.settings.local_user(uid)
@@ -484,6 +835,7 @@ impl State {
             self.settings.local_users.insert(uid.to_owned(), user);
         }
         self.save_settings();
+        self.command(Command::SetLocalUser { uid: uid.to_owned(), muted: user.muted, volume: user.volume });
     }
 
     // -----------------------------------------------------------------------------------------
@@ -770,7 +1122,23 @@ impl State {
                     self.images.insert(hash, cache.load(bytes));
                 }
             }
-            Event::Error(message) => self.error = Some(message),
+            Event::Error(message) | Event::AudioError(message) => self.error = Some(message),
+            Event::LocalSpeaking(speaking) => self.local_speaking = speaking,
+            // Device list and input meter: shown once the voice settings page uses them.
+            Event::InputLevel(db) => {
+                if let Some(levels) = &mut self.mic_test {
+                    if levels.len() == MIC_TEST_SAMPLES {
+                        levels.pop_front();
+                    }
+                    levels.push_back(db.max(MIC_FLOOR_DB));
+                }
+            }
+            Event::AudioDevices { inputs, outputs } => self.audio_devices = Some((inputs, outputs)),
+            Event::VoiceStats(stats) => {
+                if self.page == Page::CallStats {
+                    self.call_stats.push(stats);
+                }
+            }
         }
     }
 
@@ -878,4 +1246,46 @@ fn image_dialog(title: &str) -> FileDialogOptions {
     let mut options = FileDialogOptions::new().filter("Images", &["png", "jpg", "jpeg", "webp", "gif"]);
     options.title = title.to_owned();
     options
+}
+
+/// What `None` means for a device setting.
+pub fn default_device_label(input: bool) -> &'static str {
+    match (input, cfg!(windows)) {
+        (true, _) => "Default",
+        (false, true) => "Default communications device",
+        (false, false) => "Default",
+    }
+}
+
+/// `"ctrl+alt+v"` as "Ctrl + Alt + V".
+pub fn key_label(key: &str) -> String {
+    key.split('+')
+        .map(|part| match part {
+            "ctrl" => "Ctrl".to_owned(),
+            "alt" if cfg!(target_os = "macos") => "Option".to_owned(),
+            "super" if cfg!(target_os = "macos") => "Cmd".to_owned(),
+            "super" if cfg!(windows) => "Win".to_owned(),
+            "backquote" => "`".to_owned(),
+            other => {
+                let mut chars = other.chars();
+                chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+fn ptt_error_message(key: &str, error: &ShortcutError) -> String {
+    let key = key_label(key);
+    match error {
+        ShortcutError::Conflict => format!("Another app is already using {key}. Choose a different key."),
+        ShortcutError::InvalidAccelerator(_) => {
+            format!("{key} would stop working everywhere else. Choose a key with Ctrl, Alt or Super, or an F key.")
+        }
+        ShortcutError::Unsupported => "This desktop doesn't let apps watch for a key in the background.".into(),
+        ShortcutError::PermissionDenied => {
+            "Push to talk wasn't allowed to watch for keys. Choose the key again to ask once more.".into()
+        }
+        other => format!("Couldn't set up push to talk: {other}"),
+    }
 }

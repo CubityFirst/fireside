@@ -39,7 +39,8 @@ fn sidebar(s: &State, server: &Server, p: &Palette) -> El {
         .center_y()
         .child(text(server.bookmark.name.clone()).font(theme::TITLE).color(p.text).single_line().grow(1.0).shrink())
         .child(icon_button("sidebar/settings", &icons::GEAR, "Server settings", p.muted, p).on_press(
-            |s: &mut State| {
+            |s: &mut State, tx: &mut Tx| {
+                tx.instant();
                 let tab =
                     if s.current().is_some_and(|sv| sv.is_admin()) { ServerTab::Overview } else { ServerTab::Local };
                 s.open_server_settings(tab)
@@ -165,6 +166,12 @@ fn user_panel(s: &State, p: &Palette) -> El {
                                 .single_line(),
                         ),
                     )
+                    .child(icon_button("me/call-stats", &icons::INFO, "Call stats", p.muted, p).on_press(
+                        |s: &mut State, tx: &mut Tx| {
+                            tx.instant();
+                            s.open_call_stats()
+                        },
+                    ))
                     .child(
                         icon_button("me/leave-voice", &icons::HANG_UP, "Disconnect from voice", p.danger, p)
                             .on_press(|s: &mut State| s.leave_voice()),
@@ -208,7 +215,10 @@ fn user_panel(s: &State, p: &Palette) -> El {
                                 .single_line(),
                         ),
                 )
-                .on_press(|s: &mut State| s.open_user_settings(UserTab::Profile)),
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.open_user_settings(UserTab::Profile)
+                }),
         )
         .child(
             icon_button(
@@ -242,10 +252,12 @@ fn user_panel(s: &State, p: &Palette) -> El {
             )
             .on_press(|s: &mut State| s.toggle_deafen()),
         )
-        .child(
-            icon_button("me/settings", &icons::GEAR, "User settings", p.muted, p)
-                .on_press(|s: &mut State| s.open_user_settings(UserTab::Profile)),
-        );
+        .child(icon_button("me/settings", &icons::GEAR, "User settings", p.muted, p).on_press(
+            |s: &mut State, tx: &mut Tx| {
+                tx.instant();
+                s.open_user_settings(UserTab::Profile)
+            },
+        ));
     panel.child(me)
 }
 

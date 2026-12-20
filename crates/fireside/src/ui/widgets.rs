@@ -1,7 +1,7 @@
 //! Small building blocks shared by every page.
 
 use fireside_proto::{ImageHash, UserInfo, VoiceState};
-use rune::{Color, El, Icon, SurfaceFit, Tx, col, el, icon, row, text, text_input};
+use rune::{Color, Drag, El, Icon, Phase, SurfaceFit, Tx, col, el, icon, row, spacer, text, text_input};
 
 use crate::icons;
 use crate::state::State;
@@ -131,6 +131,51 @@ pub fn segments(children: Vec<El>, p: &Palette) -> El {
 }
 
 /// `[ - ]  value  [ + ]`
+/// A select-style button showing the current choice; pressing it opens a menu anchored to `key`.
+pub fn dropdown(key: &str, value: &str, p: &Palette) -> El {
+    row()
+        .key(key.to_owned())
+        .w_full()
+        .h(40.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .fill(p.chrome)
+        .hover_fill(p.hover)
+        .child(text(value.to_owned()).font(theme::BODY).color(p.text).grow(1.0).truncate_fade())
+        .child(icon(&icons::CHEVRON_DOWN, 18.0).color(p.muted))
+}
+
+/// A labelled horizontal slider for `value` in `0.0..=max`, with its percentage on the right.
+/// `on_change(state, value, done)` runs while dragging; `done` is set when the drag ends.
+pub fn slider(key: &str, title: &str, value: f32, max: f32, on_change: fn(&mut State, f32, bool), p: &Palette) -> El {
+    let fraction = (value / max).clamp(0.0, 1.0);
+    let track = row()
+        .w_full()
+        .h(4.0)
+        .center_y()
+        .child(el().grow(fraction).h(4.0).radius(2.0).fill(p.accent))
+        .child(el().size(14.0, 14.0).radius(7.0).fill(p.text))
+        .child(el().grow(1.0 - fraction).h(4.0).radius(2.0).fill(p.raised));
+    let control = row().key(key.to_owned()).w_full().h(24.0).center_y().child(track).on_drag(
+        move |s: &mut State, d: &mut Drag, _: &mut Tx| {
+            on_change(s, max * (d.x / d.w.max(1.0)).clamp(0.0, 1.0), d.phase == Phase::Up);
+        },
+    );
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .child(text(title.to_uppercase()).font(theme::SECTION).color(p.muted))
+                .child(spacer())
+                .child(text(format!("{:.0}%", value * 100.0)).font(theme::LABEL).color(p.muted)),
+        )
+        .child(control)
+}
+
 pub fn stepper(key: &str, value: String, minus: El, plus: El, p: &Palette) -> El {
     row()
         .key(key.to_owned())

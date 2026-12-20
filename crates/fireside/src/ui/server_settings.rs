@@ -24,10 +24,12 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
         tabs.insert(1, (ServerTab::Channels, "Channels"));
     }
     for (t, label) in tabs {
-        nav = nav.child(
-            nav_item(format!("server-settings/tab-{label}"), label, t == tab, p)
-                .on_press(move |s: &mut State| s.open_server_settings(t)),
-        );
+        nav = nav.child(nav_item(format!("server-settings/tab-{label}"), label, t == tab, p).on_press(
+            move |s: &mut State, tx: &mut Tx| {
+                tx.instant();
+                s.open_server_settings(t)
+            },
+        ));
     }
     let (title, content) = match tab {
         ServerTab::Overview if admin => ("Overview", overview(s, form, p)),
