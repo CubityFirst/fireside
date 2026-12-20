@@ -64,6 +64,14 @@ nobody has claimed this server yet. Admin privilege key (use it once): Xk2…
 Set `public_address` in `config.toml` (for example `voice.example.com:7710`) so the printed link
 works for other people, and open **UDP** port 7710 in your firewall.
 
+To use a bare domain instead, set `public_address = "example.com"` (no port) and publish an SRV
+record. Clients look up `_fireside._udp.<domain>` for links without a port and fall back to
+`<domain>:7710` when there's none:
+
+```
+_fireside._udp.example.com. 3600 IN SRV 10 0 7710 voice.example.com.
+```
+
 ## Running the client
 
 ```sh

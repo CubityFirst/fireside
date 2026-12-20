@@ -2,15 +2,19 @@
 //!
 //! ```text
 //! fireside://voice.example.com:7710?fp=<sha256 hex>&key=<privilege key>
-//! voice.example.com            (default port, trust on first use)
+//! voice.example.com            (SRV lookup, then the default port; trust on first use)
 //! 192.168.1.20:7710
 //! ```
+//!
+//! A domain name without a port is kept bare so the connection can look up
+//! `_fireside._udp.<host>` SRV records first (see `conn::resolve`).
 
 use fireside_proto::DEFAULT_PORT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invite {
-    /// `host:port`, ready for DNS lookup.
+    /// `host:port`, or a bare domain name when the input had no port (resolved via SRV, then
+    /// the default port).
     pub address: String,
     /// Pinned certificate fingerprint (lowercase hex SHA-256). `None` means trust on first use.
     pub fingerprint: Option<String>,
@@ -29,7 +33,13 @@ pub fn parse(input: &str) -> Result<Invite, String> {
         return Err(format!("unsupported link type '{}://'", url.scheme()));
     }
     let host = url.host_str().filter(|h| !h.is_empty()).ok_or("the address has no host")?;
-    let port = url.port().unwrap_or(DEFAULT_PORT);
+    // Non-special URL schemes don't parse IPv4 hosts, so check for IP literals by hand.
+    let is_ip = host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok();
+    let address = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None if is_ip => format!("{host}:{DEFAULT_PORT}"),
+        None => host.to_owned(),
+    };
 
     let mut fingerprint = None;
     let mut privilege_key = None;
@@ -46,7 +56,7 @@ pub fn parse(input: &str) -> Result<Invite, String> {
             _ => {}
         }
     }
-    Ok(Invite { address: format!("{host}:{port}"), fingerprint, privilege_key })
+    Ok(Invite { address, fingerprint, privilege_key })
 }
 
 #[cfg(test)]
@@ -54,10 +64,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plain_hosts_get_the_default_port() {
+    fn domains_without_a_port_stay_bare_for_srv() {
         let invite = parse("example.com").unwrap();
-        assert_eq!(invite.address, format!("example.com:{DEFAULT_PORT}"));
+        assert_eq!(invite.address, "example.com");
         assert_eq!(invite.fingerprint, None);
+        assert_eq!(parse("example.com:7710").unwrap().address, "example.com:7710");
+    }
+
+    #[test]
+    fn ip_literals_get_the_default_port() {
+        assert_eq!(parse("192.168.1.20").unwrap().address, format!("192.168.1.20:{DEFAULT_PORT}"));
+        assert_eq!(parse("[::1]").unwrap().address, format!("[::1]:{DEFAULT_PORT}"));
     }
 
     #[test]
