@@ -80,7 +80,12 @@ where
     let result = irc.run().await;
     // Whatever is still queued, usually the ERROR that explains why.
     let _ = irc.flush().await;
-    irc.leave();
+    if irc.leave() {
+        // So the member list's last seen (and pruning) counts from when they left.
+        if let Err(e) = irc.ctx.db.touch_user(&irc.uid).await {
+            tracing::warn!(uid = %irc.uid, "couldn't record when they left: {e:#}");
+        }
+    }
     result
 }
 
@@ -206,14 +211,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         self.serve(&mut rx).await
     }
 
-    /// Takes this connection out of the hub, if it got in.
-    fn leave(&mut self) {
+    /// Takes this connection out of the hub, if it got in. True if it did.
+    fn leave(&mut self) -> bool {
         self.client = None;
         self.ctx.irc.remove(self.session);
         if self.session != 0 && self.ctx.hub.remove(self.session).is_some() {
             self.ctx.hub.broadcast(&ServerMsg::UserLeft { session: self.session }, None);
             tracing::info!(peer = %self.peer, uid = %self.uid, session = self.session, "IRC user disconnected");
+            return true;
         }
+        false
     }
 
     // ---- Output ----
@@ -687,23 +694,63 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         self.my_info().is_some_and(|u| u.permissions(&self.ctx.roles()).has(perm))
     }
 
-    /// Who a message from IRC pings: everyone online whose Fireside nickname it names (`nick:` or
-    /// `@nick`), and every role it names as `@Role`. The server drops any the sender may not ping.
-    fn pings(&self, body: &str) -> (Vec<String>, Vec<fireside_proto::RoleId>) {
-        let mut people: Vec<String> = Vec::new();
-        for user in self.users.values() {
-            if user.uid != self.uid && mention::mentions(body, &user.nickname) && !people.contains(&user.uid) {
-                people.push(user.uid.clone());
+    /// Who a message from IRC pings, and its body as Fireside should see it. People are named by
+    /// their IRC nickname (`nick:` or `@nick`), which is unique, or by a Fireside nickname nobody
+    /// else online shares; an IRC nickname is swapped for the Fireside one, which is what the app
+    /// shows and the server checks. Roles are named as `@Role`. Where names overlap the longest
+    /// wins. The server drops any ping the sender may not make.
+    fn pings(&self, body: &str) -> (String, Vec<String>, Vec<fireside_proto::RoleId>) {
+        let people = self.people();
+        let shared =
+            |u: &UserInfo| people.iter().any(|o| o.uid != u.uid && mention::same_name(&o.nickname, &u.nickname));
+        // (name to match, whose uid and Fireside nickname); roles have no uid.
+        let mut names: Vec<(&str, Option<&UserInfo>)> = Vec::new();
+        for u in &people {
+            if let Some(nick) = self.nicks.get(&u.uid) {
+                names.push((nick.as_str(), Some(*u)));
+            }
+            if !shared(u) {
+                names.push((u.nickname.as_str(), Some(*u)));
             }
         }
-        let roles = self
-            .roles
-            .iter()
-            .filter(|r| !r.is_everyone())
-            .filter(|r| mention::find(body, &[r.name.as_str()]).iter().any(|m| body[m.range.start..].starts_with('@')))
-            .map(|r| r.id)
-            .collect();
-        (people, roles)
+        // Only roles the sender may ping, so one they can't doesn't outmatch a person's name.
+        let everyone = self.can(Permissions::MENTION_EVERYONE);
+        let roles: Vec<&Role> = self.roles.iter().filter(|r| !r.is_everyone() && (r.mentionable || everyone)).collect();
+        names.extend(roles.iter().map(|r| (r.name.as_str(), None)));
+        let list: Vec<&str> = names.iter().map(|(n, _)| *n).collect();
+
+        let (mut text, mut last) = (String::with_capacity(body.len()), 0);
+        let (mut uids, mut role_ids): (Vec<String>, Vec<fireside_proto::RoleId>) = (Vec::new(), Vec::new());
+        for found in mention::find(body, &list) {
+            let at = body[found.range.start..].starts_with('@');
+            match names[found.who].1 {
+                Some(u) => {
+                    let name_at = found.range.start + usize::from(at);
+                    text.push_str(&body[last..name_at]);
+                    text.push_str(&u.nickname);
+                    last = found.range.end;
+                    if u.uid != self.uid && !uids.contains(&u.uid) {
+                        uids.push(u.uid.clone());
+                    }
+                }
+                None if at => {
+                    let id = roles[found.who - (names.len() - roles.len())].id;
+                    if !role_ids.contains(&id) {
+                        role_ids.push(id);
+                    }
+                }
+                None => {}
+            }
+        }
+        text.push_str(&body[last..]);
+        // A nickname like `Ash @everyone` mustn't turn a plain `Ash_everyone:` into a mass ping
+        // (or an `@here` into an `@everyone`): then the text goes as typed, and the server drops
+        // the pings it no longer names.
+        let mass = |t: &str| mention::find_mass(t).into_iter().map(|(_, m)| m).collect::<Vec<_>>();
+        if mass(&text) != mass(body) {
+            return (body.to_owned(), uids, role_ids);
+        }
+        (text, uids, role_ids)
     }
 
     /// Tells joined channels that the person signed in as `uid` gained or lost op.
@@ -1276,9 +1323,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                         }
                     }
                     Some(id) => {
-                        let (pings, role_pings) = self.pings(&body);
-                        self.fireside(ClientMsg::SendText { channel: id, body: body.clone(), pings, role_pings })
-                            .await?
+                        let (body, pings, role_pings) = self.pings(&body);
+                        self.fireside(ClientMsg::SendText { channel: id, body, pings, role_pings }).await?
                     }
                 }
             } else if self.uid_by_nick(target).is_some() {
@@ -1593,7 +1639,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                 let ctx = self.ctx.clone();
                 let _guard = ctx.role_lock.lock().await;
                 let roles = ctx.roles();
-                let Some(mine) = self.my_info().map(|u| u.hierarchy(&roles)) else { return Ok(()) };
+                // My rank as the hub has it now, not as this connection last heard.
+                let Some(mine) = ctx.hub.user(self.session).map(|u| u.hierarchy(&roles)) else { return Ok(()) };
+                if !mine.perms.has(Permissions::BAN_MEMBERS) {
+                    self.notice("You need the Ban members permission to ban.");
+                    return Ok(());
+                }
                 let theirs = Hierarchy::of(&roles, &ctx.db.member_roles(&uid).await?);
                 if !mine.outranks_member(&theirs) {
                     self.notice(&format!("{nickname} is ranked level with or above you, so you can't ban them."));
@@ -1606,11 +1657,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     );
                     return Ok(());
                 }
-                ctx.db.ban(&uid, &format!("banned by {me}")).await?;
+                let reason = format!("banned by {me}");
+                ctx.db.ban(&uid, &reason).await?;
                 tracing::info!(by = %self.uid, %uid, "banned over IRC");
                 // Tells member lists to drop them.
                 if let Some(member) = ctx.db.member(&uid).await? {
                     ctx.hub.broadcast(&ServerMsg::MemberUpdated(member), None);
+                }
+                // Anyone who connected as them since this connection last looked.
+                for session in ctx.hub.sessions_of(&uid) {
+                    let _ = session.tx.send(ServerMsg::Kicked { reason: reason.clone(), banned: true });
+                    crate::conn::close_soon(session.conn, b"removed by an admin");
                 }
                 self.notice(&format!("Banned {nickname} ({uid})."));
                 return Ok(());
@@ -2197,7 +2254,13 @@ mod tests {
     async fn post(ctx: &Ctx, channel: ChannelId, n: usize) -> Vec<i64> {
         let mut ids = Vec::new();
         for i in 0..n {
-            ids.push(ctx.db.insert_message(channel, "misty", "misty", &format!("m{i}"), crate::db::Pings::default()).await.unwrap().id);
+            ids.push(
+                ctx.db
+                    .insert_message(channel, "misty", "misty", &format!("m{i}"), crate::db::Pings::default())
+                    .await
+                    .unwrap()
+                    .id,
+            );
         }
         ids
     }
@@ -2449,5 +2512,60 @@ mod tests {
         let future = phone.ask("MARKREAD #general timestamp=2999-01-01T00:00:00.000Z").await;
         let now = text::parse_server_time(future[0].rsplit('=').next().unwrap()).unwrap();
         assert!(now <= crate::db::now_ms() && now > crate::db::now_ms() - 60_000, "{future:#?}");
+    }
+}
+
+/// Mentions sent from IRC.
+#[cfg(test)]
+mod ping_tests {
+    use super::*;
+
+    fn user(session: SessionId, uid: &str, nickname: &str) -> UserInfo {
+        UserInfo {
+            session,
+            uid: uid.into(),
+            nickname: nickname.into(),
+            avatar: None,
+            roles: Vec::new(),
+            first_seen: 0,
+            voice_channel: None,
+            voice: VoiceState::default(),
+            security_level: 8,
+            profile: fireside_proto::UserProfile::default(),
+            public_key: [0; 32],
+        }
+    }
+
+    #[tokio::test]
+    async fn irc_nicknames_ping_the_person_they_name() {
+        let s = crate::conn::tests::server().await;
+        let (stream, _other_end) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(stream);
+        let mut irc = Irc::new(s.ctx.clone(), ([127, 0, 0, 1], 1).into(), true, LineReader::new(reader), writer);
+        irc.session = 1;
+        irc.uid = "me".into();
+        let users =
+            [user(1, "me", "Me"), user(2, "ash", "Ash Ketchum"), user(3, "alex1", "Alex"), user(4, "alex2", "Alex")];
+        irc.users = users.into_iter().map(|u| (u.session, u)).collect();
+        irc.nicks = irc.assign_nicks();
+        let (ash, alex2) = (irc.nicks["ash"].clone(), irc.nicks["alex2"].clone());
+        assert_ne!(ash, "Ash Ketchum");
+
+        // An IRC nickname pings its person, and reads as their Fireside name in the app.
+        let (body, pings, _) = irc.pings(&format!("{ash}: hi, and @{alex2} too"));
+        assert_eq!(body, "Ash Ketchum: hi, and @Alex too");
+        assert_eq!(pings, ["ash", "alex2"]);
+        // A Fireside name two people share means whoever holds it as an IRC nickname, as IRC
+        // shows it; the longest name wins over a shorter one.
+        let alex = irc.uid_by_nick("Alex").unwrap();
+        assert_eq!(irc.pings("@Alex hi").1, [alex]);
+        assert_eq!(irc.pings("@Ash Ketchum hi").1, ["ash"]);
+
+        // Swapping in a nickname never adds an `@everyone` that wasn't typed.
+        let loud = user(5, "loud", "Loud @everyone");
+        irc.users.insert(loud.session, loud);
+        irc.nicks = irc.assign_nicks();
+        let nick = irc.nicks["loud"].clone();
+        assert_eq!(irc.pings(&format!("{nick}: hi")).0, format!("{nick}: hi"));
     }
 }

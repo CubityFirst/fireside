@@ -75,6 +75,9 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         reject!(RejectReason::Banned { reason });
     }
     let first_seen = connected.first_seen;
+    // Held until the session is registered, so a role change can't land between a key granting a
+    // role, reading their roles, and the hub knowing about them.
+    let role_guard = ctx.role_lock.lock().await;
     if let Some(token) = privilege_key.filter(|t| !t.trim().is_empty()) {
         let redeemed = ctx.db.redeem_privilege_key(&token, &uid).await?;
         match &redeemed {
@@ -98,10 +101,10 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     };
     // Stored before registering, so a failed write can't leave a member nobody removes.
     ctx.db.set_profile(&uid, &profile).await?;
-    // Held until the session is registered, so a role change can't land between reading their
-    // roles and the hub knowing about them.
-    let role_guard = ctx.role_lock.lock().await;
     let roles = ctx.db.member_roles(&uid).await?;
+    // A privilege key may just have granted a role: the identity's other sessions get it too,
+    // whether or not this one gets in.
+    ctx.hub.update_identity(&uid, |u| u.roles.clone_from(&roles));
 
     // An avatar the server hasn't seen is uploaded after the welcome; until then, none.
     let avatar_known = match &avatar {
@@ -139,9 +142,6 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         drop(role_guard);
         reject!(RejectReason::ServerFull);
     }
-    // A privilege key may just have granted a role: the identity's other sessions get it too,
-    // still under the lock the roles were read under.
-    ctx.hub.update_identity(&uid, |u| u.roles.clone_from(&roles));
     drop(role_guard);
     // A ban that landed after the check above swept the sessions before this one registered.
     // Nothing has been written yet, so it's refused like any banned connection.
@@ -323,11 +323,11 @@ impl Client {
     /// tells everyone, in order.
     fn join_voice(&self, channel: ChannelId) {
         let ctx = &self.ctx;
-        // Checked again under the hub lock: a role change during an await before this evicts
-        // under the same lock, so one of the two always sees the other.
-        let roles = ctx.roles();
-        let change =
-            ctx.hub.join_voice_if(self.session, channel, |u| u.permissions(&roles).has(Permissions::CONNECT_VOICE));
+        // Checked again under the hub lock, with the roles as they are then: a role change reloads
+        // them before evicting under the same lock, so one of the two always sees the other.
+        let change = ctx
+            .hub
+            .join_voice_if(self.session, channel, |u| u.permissions(&ctx.roles()).has(Permissions::CONNECT_VOICE));
         for (info, _) in change.moved {
             ctx.video.moved(&ctx.hub, info.session, None);
         }
@@ -1192,7 +1192,7 @@ fn now_ms() -> i64 {
 
 /// Closes a connection after a moment, so a [`ServerMsg::Kicked`] queued just before gets out.
 /// IRC sessions (`None`) close themselves when they see the `Kicked`.
-fn close_soon(conn: Option<quinn::Connection>, why: &'static [u8]) {
+pub(crate) fn close_soon(conn: Option<quinn::Connection>, why: &'static [u8]) {
     let Some(conn) = conn else { return };
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1225,7 +1225,7 @@ fn checked_role_pings(body: &str, asked: Vec<RoleId>, roles: &[Role], everyone: 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::RwLock;
 
     use super::*;
@@ -1233,8 +1233,8 @@ mod tests {
     use crate::db::Db;
 
     /// A server with a fresh database in a temp file, removed when the guard drops.
-    struct Server {
-        ctx: Arc<Ctx>,
+    pub(crate) struct Server {
+        pub(crate) ctx: Arc<Ctx>,
         path: std::path::PathBuf,
     }
 
@@ -1246,7 +1246,7 @@ mod tests {
         }
     }
 
-    async fn server() -> Server {
+    pub(crate) async fn server() -> Server {
         let mut tag = [0u8; 8];
         getrandom::fill(&mut tag).unwrap();
         let path = std::env::temp_dir().join(format!("fireside-conn-test-{}.db", hex::encode(tag)));

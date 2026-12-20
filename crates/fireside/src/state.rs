@@ -969,6 +969,11 @@ impl State {
     // Navigation
 
     pub fn select(&mut self, index: usize) {
+        if self.selected != Some(index) {
+            // Picks name people and roles on the server they were made on.
+            self.chosen_pings.clear();
+            self.who = None;
+        }
         self.leave_voice_page();
         self.selected = Some(index);
         self.page = Page::Server;
@@ -1179,6 +1184,9 @@ impl State {
         if selected > i {
             self.selected = Some(selected - 1);
         } else if selected == i {
+            // Picks and the "who did you mean" list were for the server that's gone.
+            self.chosen_pings.clear();
+            self.who = None;
             let on_server = matches!(self.page, Page::Server | Page::ServerSettings(_));
             if self.servers.is_empty() {
                 self.selected = None;
@@ -1343,6 +1351,7 @@ impl State {
     pub fn mention_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         let m = event.mods;
         let plain = !(m.ctrl || m.alt || m.logo || m.cmd);
+        self.forget_replaced_picks(event);
         if let Some(who) = self.who_picker() {
             let n = who.options.len() + 1;
             let picked = who.picked;
@@ -1382,9 +1391,30 @@ impl State {
         false
     }
 
+    /// A pick lasts only while the draft still mentions its name: deleting the mention forgets it,
+    /// so typing the name again asks afresh. Called before the message box sees `event`; a key
+    /// that replaces the selection (typing, deleting, cutting or pasting over it) counts as
+    /// deleting what's selected.
+    fn forget_replaced_picks(&mut self, event: &KeyEvent) {
+        let (d, m) = (&self.draft, event.mods);
+        let (lo, hi) = (d.anchor.min(d.focus), d.anchor.max(d.focus));
+        let replaces = match &event.key {
+            Key::Command(_) => event.is_command('v') || event.is_command('x'),
+            Key::Text(_) => !(m.ctrl || m.cmd || m.alt || m.logo),
+            Key::Backspace | Key::Delete => true,
+            Key::Insert => m.shift,
+            _ => false,
+        };
+        let rest = if lo < hi && replaces { format!("{}{}", &d.text[..lo], &d.text[hi..]) } else { d.text.clone() };
+        self.chosen_pings.retain(|(name, _)| mention::mentions(&rest, name));
+    }
+
     /// Swaps the `@query` before the caret for `@name `, remembering who was picked.
     pub fn accept_mention(&mut self, at: usize, pick: &Pick) {
         let caret = self.draft.focus;
+        // Picks for a name the rest of the draft no longer mentions were deleted with it.
+        let rest = format!("{}{}", &self.draft.text[..at], &self.draft.text[caret..]);
+        self.chosen_pings.retain(|(name, _)| mention::mentions(&rest, name));
         self.draft.set_selection(at, caret);
         self.draft.insert(&format!("@{} ", pick.word()));
         match pick {
@@ -2981,6 +3011,39 @@ mod tests {
         assert_eq!(s.settings.target_security_level, 47);
         s.nudge_target_level(-1);
         assert_eq!(s.settings.target_security_level, 46);
+    }
+
+    #[test]
+    fn a_deleted_mention_forgets_who_it_picked() {
+        let me = IdentitySummary {
+            uid: "me".into(),
+            nickname: "me".into(),
+            security_level: 8,
+            avatar: None,
+            profile: Default::default(),
+        };
+        let mut s = State::new(me, Vec::new(), Settings::default(), None, None, None);
+        let alex = |uid: &str| Pick::Person { uid: uid.into(), nickname: "Alex".into() };
+        // Picks one Alex from the `@` list, deletes the mention, then picks the other.
+        s.draft = TextEdit::new("@Al");
+        s.draft.set_selection(3, 3);
+        s.accept_mention(0, &alex("alex1"));
+        s.draft = TextEdit::new("hi @Al");
+        s.draft.set_selection(6, 6);
+        s.accept_mention(3, &alex("alex2"));
+        assert_eq!(s.chosen_pings, [("Alex".to_owned(), Target::Person("alex2".into()))]);
+        // Pasting over the whole draft forgets the picks it replaces, even if it names them again.
+        s.draft = TextEdit::new("@Alex ");
+        s.draft.set_selection(0, 6);
+        let paste = KeyEvent { key: Key::Command('v'), mods: rune::Mods { ctrl: true, ..Default::default() } };
+        s.forget_replaced_picks(&paste);
+        assert!(s.chosen_pings.is_empty());
+        s.chosen_pings.push(("Alex".to_owned(), Target::Person("alex2".into())));
+        // A second mention keeps the first pick.
+        s.draft = TextEdit::new("@Alex and @Al");
+        s.draft.set_selection(13, 13);
+        s.accept_mention(10, &alex("alex1"));
+        assert_eq!(s.chosen_pings.len(), 2);
     }
 
     #[test]
