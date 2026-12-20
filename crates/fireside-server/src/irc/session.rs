@@ -60,6 +60,9 @@ const CAPS: &[&str] = &[
 ];
 /// User part of every hostmask. The host part is the UID, so `*!*@<UID>` names an identity.
 const IDENT: &str = "fs";
+/// Longest nickname, and longest channel name with its `#`, advertised in ISUPPORT.
+const NICKLEN: usize = 64;
+const CHANNELLEN: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Flow {
@@ -116,6 +119,9 @@ struct Irc<S> {
     /// shown to clients with `echo-message`; our identity's messages from other devices always
     /// are.
     own_sent: HashSet<i64>,
+    /// The latest read marker shown per target. Another connection's notice can arrive after a
+    /// newer one, and a marker must never be shown moving back.
+    markers: HashMap<Target, i64>,
     channels: Vec<Channel>,
     chan_names: HashMap<ChannelId, String>,
     /// Text channels this connection has left. Everyone is in every channel otherwise.
@@ -166,6 +172,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             users: BTreeMap::new(),
             nicks: HashMap::new(),
             own_sent: HashSet::new(),
+            markers: HashMap::new(),
             channels: Vec::new(),
             chan_names: HashMap::new(),
             parted: HashSet::new(),
@@ -859,13 +866,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             "CASEMAPPING=ascii".to_owned(),
             "CHANLIMIT=#:".to_owned(),
             "CHANMODES=b,,,nt".to_owned(),
-            "CHANNELLEN=64".to_owned(),
+            format!("CHANNELLEN={CHANNELLEN}"),
             "CHANTYPES=#".to_owned(),
             format!("CHATHISTORY={CHATHISTORY_MAX}"),
             "MODES=4".to_owned(),
             "MSGREFTYPES=timestamp,msgid".to_owned(),
             format!("NETWORK={network}"),
-            "NICKLEN=64".to_owned(),
+            format!("NICKLEN={NICKLEN}"),
             "PREFIX=(o)@".to_owned(),
             "TARGMAX=JOIN:,KICK:1,NAMES:1,NOTICE:4,PART:,PRIVMSG:4,WHOIS:1".to_owned(),
             format!("TOPICLEN={}", fireside_proto::MAX_TOPIC_CHARS),
@@ -974,6 +981,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         // draft/read-marker: before the end of NAMES.
         if self.has("draft/read-marker") {
             let marker = self.ctx.db.read_marker(&self.uid, &Target::Channel(id).key()).await?;
+            self.saw_marker(Target::Channel(id), marker);
             self.push_marker(&name, marker);
         }
         self.names(id);
@@ -1096,7 +1104,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         let Some(chan) = self.chan_names.get(&message.channel).cloned() else { return };
         let nick = self.author_nick(&message.author_uid, &message.author_nickname);
         let source = Self::hostmask(&nick, &message.author_uid);
-        let budget = line::MAX_OUTPUT.saturating_sub(source.len() + chan.len() + 14);
+        // Split as if nick and channel were their longest, so a message is cut the same way live
+        // and in history after a rename, and each `<id>-<n>` msgid always names the same text.
+        let longest = Self::hostmask(&"x".repeat(NICKLEN), &message.author_uid).len().max(source.len());
+        let budget = line::MAX_OUTPUT.saturating_sub(longest + CHANNELLEN.max(chan.len()) + 14);
         let time = text::server_time_ms(ms);
         let mut n = 0;
         for piece in text::to_irc(&message.body) {
@@ -1791,6 +1802,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
 
     // ---- draft/read-marker ----
 
+    /// Records a marker about to be shown for `target`. False if it's older than one already shown
+    /// (or the same), as a queued notice from another connection can be.
+    fn saw_marker(&mut self, target: Target, ms: Option<i64>) -> bool {
+        let Some(ms) = ms else { return true };
+        let shown = self.markers.entry(target).or_insert(i64::MIN);
+        let newer = ms > *shown;
+        *shown = (*shown).max(ms);
+        newer
+    }
+
     /// `MARKREAD <target> timestamp=...`, or `*` if there's no marker.
     fn push_marker(&mut self, name: &str, ms: Option<i64>) {
         let value = ms.map_or_else(|| "*".to_owned(), |ms| format!("timestamp={}", text::server_time_ms(ms)));
@@ -1822,7 +1843,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         let Some(value) = msg.param(1) else {
             match target {
                 Some((target, shown)) => match self.ctx.db.read_marker(&self.uid, &target.key()).await {
-                    Ok(ms) => self.push_marker(&shown, ms),
+                    Ok(ms) => {
+                        self.saw_marker(target, ms);
+                        self.push_marker(&shown, ms);
+                    }
                     Err(e) => {
                         tracing::warn!(uid = %self.uid, "MARKREAD failed: {e:#}");
                         self.fail("MARKREAD", "INTERNAL_ERROR", &[&name], "The read timestamp could not be retrieved");
@@ -1846,6 +1870,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         let ms = ms.min(crate::db::now_ms());
         match self.ctx.db.set_read_marker(&self.uid, &target.key(), ms).await {
             Ok((stored, moved)) => {
+                self.saw_marker(target.clone(), Some(stored));
                 self.push_marker(&shown, Some(stored));
                 if moved {
                     self.ctx.irc.notify(&self.uid, self.session, &Note::ReadMarker { target, ms: stored });
@@ -1862,7 +1887,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     fn note(&mut self, note: Note) {
         match note {
             Note::ReadMarker { target, ms } => {
-                if !self.has("draft/read-marker") {
+                if !self.has("draft/read-marker") || !self.saw_marker(target.clone(), Some(ms)) {
                     return;
                 }
                 let name = match &target {
@@ -2303,6 +2328,13 @@ mod tests {
         );
         assert!(phone.sync().await.is_empty());
         assert_eq!(plain.ask("MARKREAD #general").await, [format!(":fireside.local MARKREAD #general {t1}")]);
+
+        // A notice that was queued behind a newer marker doesn't show the marker moving back.
+        let general = s.ctx.db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap().id;
+        let old = text::parse_server_time(t0.trim_start_matches("timestamp=")).unwrap();
+        s.ctx.irc.notify("ash", 0, &super::Note::ReadMarker { target: Target::Channel(general), ms: old });
+        assert!(phone.sync().await.is_empty());
+        assert!(pc.sync().await.is_empty());
 
         // A new connection starts from it.
         let (_, welcome) = Client::connect(&s.ctx, "ash", CAPS).await;

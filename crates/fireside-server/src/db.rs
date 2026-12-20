@@ -698,13 +698,23 @@ mod tests {
         let mut before = sqlx::migrate!("./migrations");
         before.migrations = before.migrations.iter().filter(|m| m.version < 8).cloned().collect::<Vec<_>>().into();
         before.run(&pool).await.unwrap();
-        sqlx::query("INSERT INTO channels (id, name, kind) VALUES (1, 'a', 'text'), (2, 'b', 'text')")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO channels (id, name, kind) VALUES (1, 'a', 'text'), (2, 'b', 'text'), (3, 'c', 'text')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         for (channel, sent_at) in [(1, 100), (1, 100), (2, 100), (1, 100), (1, 101)] {
             sqlx::query("INSERT INTO messages (channel_id, author_uid, author_nickname, body, sent_at) VALUES (?, 'x', 'x', '', ?)")
                 .bind(channel)
+                .bind(sent_at)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        // A second with more than 1000 messages runs into the next one.
+        for sent_at in std::iter::repeat_n(200, 1001).chain([201]) {
+            sqlx::query("INSERT INTO messages (channel_id, author_uid, author_nickname, body, sent_at) VALUES (3, 'x', 'x', '', ?)")
                 .bind(sent_at)
                 .execute(&pool)
                 .await
@@ -715,7 +725,11 @@ mod tests {
         let db = Db::open(&guard.0).await.unwrap();
         let rows: Vec<(i64, i64)> =
             sqlx::query_as("SELECT channel_id, sent_ms FROM messages ORDER BY id").fetch_all(&db.pool).await.unwrap();
-        assert_eq!(rows, [(1, 100_000), (1, 100_001), (2, 100_000), (1, 100_002), (1, 101_000)]);
+        assert_eq!(rows[..5], [(1, 100_000), (1, 100_001), (2, 100_000), (1, 100_002), (1, 101_000)]);
+        let busy: Vec<i64> = rows[5..].iter().map(|&(_, ms)| ms).collect();
+        assert_eq!(busy.len(), 1002);
+        assert!(busy.windows(2).all(|w| w[0] < w[1]), "unique and increasing");
+        assert_eq!((busy[999], busy[1000], busy[1001]), (200_999, 201_000, 201_001));
         // New messages come after, whatever the clock says.
         let next = db.insert_message(1, "x", "x", "").await.unwrap();
         assert!(next.sent_at >= 101);
