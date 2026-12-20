@@ -6,18 +6,16 @@ use super::widgets::{Kind, button, input, separator};
 use crate::state::State;
 use crate::theme::{self, Palette};
 
+/// The address field, focused when the page opens from the rail.
+pub const INPUT: &str = "add/input";
+
 pub fn page(s: &State, p: &Palette) -> El {
-    let field = input(
-        &s.add_input,
-        "add/input",
-        "Server address or invite link",
-        "fireside://host:7710?fp=…   or   host:port",
-        p,
-    )
-    .grow(1.0)
-    .h(44.0)
-    .on_edit(|s: &mut State| &mut s.add_input)
-    .on_submit(|s: &mut State, _| s.submit_add());
+    let field =
+        input(&s.add_input, INPUT, "Server address or invite link", "fireside://host:7710?fp=…   or   host:port", p)
+            .grow(1.0)
+            .h(44.0)
+            .on_edit(|s: &mut State| &mut s.add_input)
+            .on_submit(|s: &mut State, _| s.submit_add());
     let join =
         button("add/connect", "Join", Kind::Primary, p).h(44.0).px(22.0).on_press(|s: &mut State| s.submit_add());
 

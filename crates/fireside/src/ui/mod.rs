@@ -351,6 +351,7 @@ fn rail(s: &State, p: &Palette) -> El {
             .child(icon(&icons::PLUS, 24.0).color(if adding { p.on_accent } else { p.live }))
             .on_press(|s: &mut State, tx: &mut Tx| {
                 tx.instant();
+                tx.focus_when_shown(add::INPUT, false);
                 s.open_add()
             }),
     )
