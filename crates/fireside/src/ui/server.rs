@@ -9,6 +9,7 @@ use rune::{
 };
 
 use super::widgets::{self, Kind, button, icon_button, section, separator, user_picture, voice_badges};
+use super::{emoji, emoji_picker, markdown};
 use crate::channel_admin::{CategoryDrag, ChannelDrag, DialogKind, Dragged, DropSlot};
 use crate::icons;
 use crate::state::{Server, ServerTab, State, Status, UserTab};
@@ -486,12 +487,12 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 let (pic_key, name_key) = (format!("msg-{}/avatar", m.id), format!("msg-{}/author", m.id));
                 pic = pic.key(pic_key.clone()).role("button").on_press(on_author(session, m, pic_key));
                 name = name.key(name_key.clone()).role("button").on_press(on_author(session, m, name_key));
-                let mut content = col()
-                    .grow(1.0)
-                    .shrink()
-                    .gap(3.0)
-                    .child(row().child(name))
-                    .child(text(m.body.clone()).font(theme::BODY).color(p.text).w_full().wrap().selectable(true));
+                // Markdown, or big emoji when that's all the message is.
+                let body = match emoji::emoji_only_count(&m.body) {
+                    Some(1..=3) => markdown::jumbo(&m.body),
+                    _ => markdown::message(s, (server.bookmark.id, m.id), &m.body, p),
+                };
+                let mut content = col().grow(1.0).shrink().gap(3.0).child(row().child(name)).child(body);
                 if let Some(embeds) = super::embeds::under_message(s, m.id, &m.body, p) {
                     content = content.child(embeds);
                 }
@@ -508,35 +509,48 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
 
     let online = server.status == Status::Online && channel.is_some();
     let placeholder = channel.map_or("Not connected".to_owned(), |c| format!("Message #{}", c.name));
-    let composer = text_input(&s.draft, theme::BODY)
-        .key("chat/composer")
+    let field = text_input(&s.draft, theme::BODY)
+        .key(emoji_picker::COMPOSER)
         .label("Message")
         .placeholder(placeholder, p.faint)
         .color(p.text)
-        .grow(1.0)
-        .h(44.0)
+        .w_full()
         .padding(12.0)
-        .radius(10.0)
-        .fill(p.surface)
         .disabled(!online)
         .on_edit(|s: &mut State| &mut s.draft)
+        .on_input_key(|s: &mut State, event, tx| s.composer_key(event, tx))
         .on_submit(|s: &mut State, _| s.send_draft());
+    // Shift+Return adds lines (for code blocks and quotes); the field grows up to 10 of them.
+    let composer = row()
+        .grow(1.0)
+        .shrink()
+        .min_h(44.0)
+        .pr(5.0)
+        .radius(10.0)
+        .fill(p.surface)
+        .child(col().grow(1.0).shrink().child(rune::auto_grow(field, 1, 10)))
+        .child(col().h_full().pt(5.0).child(emoji_picker::button(s, online, p)));
 
     let mut body = col().key("chat").grow(1.0).shrink().h_full().fill(p.bg).child(header).child(separator(p));
     if let Some(notice) = &server.notice {
         body = body.child(text(notice.clone()).font(theme::LABEL).color(p.warn).px(16.0).py(6.0));
     }
-    body.child(
-        col()
-            .key("chat/messages")
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .scroll(ScrollSpec { stick_bottom: true })
-            .scroll_edge_fade(16.0)
-            .child(messages),
-    )
-    .child(row().w_full().px(16.0).pb(16.0).child(composer))
+    body = body
+        .child(
+            col()
+                .key("chat/messages")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .scroll(ScrollSpec { stick_bottom: true })
+                .scroll_edge_fade(16.0)
+                .child(messages),
+        )
+        .child(row().w_full().px(16.0).pb(16.0).child(composer));
+    if let Some(popup) = emoji_picker::autocomplete(s, p) {
+        body = body.child(popup);
+    }
+    body.children(emoji_picker::picker(s, p))
 }
 
 // ---------------------------------------------------------------------------------------------

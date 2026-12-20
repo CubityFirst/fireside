@@ -30,6 +30,11 @@ use rune::{App, AppSpec, ImageCache, Titlebar};
 
 use crate::state::{Page, ServerTab, State, Status, UserTab};
 
+/// Twemoji (https://github.com/discord/twemoji, graphics CC-BY 4.0) as a COLR colour font, built by
+/// `assets/twemoji/build_font.py`. Emoji draw with it rather than the system's emoji font, so they
+/// look the same everywhere and flags show on Windows, whose font has none.
+static TWEMOJI: &[u8] = include_bytes!("../assets/twemoji/Twemoji.ttf");
+
 /// Headless scenes (`--scene <name>`): fixed data, no network, no disk.
 type Scene = (&'static str, fn(&mut State));
 const SCENES: &[Scene] = &[
@@ -57,6 +62,8 @@ const SCENES: &[Scene] = &[
     ("my-card", my_card),
     ("profile-card-offline", profile_card_offline),
     ("profile-card-pending", profile_card_pending),
+    ("chat", chat_formatting),
+    ("emoji-suggest", emoji_suggest),
 ];
 
 fn main() {
@@ -78,6 +85,7 @@ fn main() {
         Settings::default()
     });
 
+    rune::text::add_static_font(TWEMOJI);
     let app = App::new(AppSpec {
         scenes: SCENES,
         min_size: Some((940.0, 560.0)),
@@ -85,6 +93,7 @@ fn main() {
         on_key: Some(|s: &mut State, event, tx| s.key(event, tx)),
         ..AppSpec::new("Fireside", (1240.0, 780.0), || unreachable!("state comes from App::init"), ui::view)
     })
+    .emoji_family("Twemoji")
     .titlebar(Titlebar::new(ui::TITLEBAR_HEIGHT));
     // Core events land on the UI thread through the app handle.
     let handle = app.handle();
@@ -545,4 +554,51 @@ fn sunset_png(w: u32, h: u32) -> Vec<u8> {
 fn privacy_settings(s: &mut State) {
     demo(s);
     s.open_user_settings(UserTab::Privacy);
+}
+
+/// Markdown, jumbo emoji and the open emoji picker.
+fn chat_formatting(s: &mut State) {
+    demo(s);
+    let message = |id, nick: &str, body: &str| TextMessage {
+        id,
+        channel: 1,
+        author_uid: format!("{nick}-uid-0000000000000000000"),
+        author_nickname: nick.into(),
+        body: body.into(),
+        sent_at: 0,
+    };
+    let history = vec![
+        message(
+            1,
+            "Juniper",
+            "**Raid night** is *on* :) bring __snacks__, and ~~don't~~ do bring your mic.\n\
+             Patch notes: <https://github.com/CubityFirst/fireside/releases> or https://example.com/notes.",
+        ),
+        message(2, "kestrel", "🔥🎉"),
+        message(3, "Moss", "> the new invite links are nice\nthey are! the fingerprint is `?fp=3f9a…` in the link"),
+        message(
+            4,
+            "ember",
+            "server config, for anyone self-hosting:\n```toml\npublic_address = \"voice.example.com:7710\"\nmin_security_level = 8\n```",
+        ),
+        message(5, "Wren", "the boss is ||a giant moth|| and it's ||**very** weak to fire|| 🦋🔥"),
+        message(6, "Juniper", "👍🏽"),
+        message(7, "kestrel", r"escapes work too: \*not italic\* and snake_case_names stay put"),
+        message(8, "Moss", "flags and friends: 🇬🇧 🇯🇵 🏳️\u{200d}🌈 ❤️ #️⃣ 👩\u{200d}💻 🫩"),
+    ];
+    s.servers[0].messages.insert(1, history);
+    // The second spoiler is open, as if pressed.
+    s.chat.revealed.insert((1, 5, 1));
+    s.draft = rune::TextEdit::new("see you there ");
+    s.chat.picker = Some(ui::emoji_picker::Picker { search: rune::TextEdit::new(""), group: 0 });
+}
+
+/// Typing a shortcode in the composer: the autocomplete popup.
+fn emoji_suggest(s: &mut State) {
+    chat_formatting(s);
+    s.chat.picker = None;
+    let mut draft = rune::TextEdit::new("that's :fi");
+    draft.set_caret(draft.text.len());
+    draft.focused = true;
+    s.draft = draft;
 }
