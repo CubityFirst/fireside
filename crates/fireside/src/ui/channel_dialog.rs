@@ -1,11 +1,11 @@
 //! The dialog behind the sidebar's right-click menus: edit a channel, create a channel or
 //! category, rename a category, confirm deleting a channel.
 
-use fireside_proto::{ChannelKind, MAX_TOPIC_CHARS, VoiceCodec, VoiceSettings};
+use fireside_proto::{ChannelKind, MAX_TOPIC_CHARS, VoiceCodec, VoiceSettings, slow_mode};
 use rune::{Color, El, TextEdit, Tx, col, el, row, spacer, text};
 
 use super::server_settings::BITRATES;
-use super::widgets::{Kind, button, field, input, segment, segments};
+use super::widgets::{Kind, button, dropdown, field, input, segment, segments};
 use crate::channel_admin::DialogKind;
 use crate::state::State;
 use crate::theme::{self, Palette};
@@ -61,7 +61,8 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                         .on_edit(|s: &mut State| &mut s.channel_dialog.topic)
                         .on_submit(|s: &mut State, _| s.submit_channel_dialog());
                     let hint = format!("Shown at the top of the channel. Up to {MAX_TOPIC_CHARS} characters.");
-                    body = body.child(field("Topic", Some(&hint), topic, p));
+                    body =
+                        body.child(field("Topic", Some(&hint), topic, p)).child(slow_mode_field(d.slow_mode_secs, p));
                 }
                 _ => body = body.child(voice_fields(d.voice, p)),
             }
@@ -115,6 +116,16 @@ fn name_field(edit: &TextEdit, title: &str, p: &Palette) -> El {
         .on_edit(|s: &mut State| &mut s.channel_dialog.name)
         .on_submit(|s: &mut State, _| s.submit_channel_dialog());
     field(title, None, name, p)
+}
+
+fn slow_mode_field(secs: u32, p: &Palette) -> El {
+    let hint = match secs {
+        0 => "Members can post as often as they like.".to_owned(),
+        _ => format!("Members wait {} between messages. Admins are exempt.", slow_mode::describe(secs)),
+    };
+    let menu = dropdown(crate::slow_mode::DIALOG_MENU, &slow_mode::label(secs), p)
+        .on_press(|s: &mut State, tx: &mut Tx| s.slow_mode_menu(tx));
+    field("Slow mode", Some(&hint), menu, p)
 }
 
 fn voice_fields(v: VoiceSettings, p: &Palette) -> El {

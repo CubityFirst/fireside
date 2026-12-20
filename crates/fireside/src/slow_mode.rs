@@ -1,0 +1,247 @@
+//! Slow mode on the client: a countdown in the composer so the app never sends a message the
+//! server would refuse.
+//!
+//! The server is the authority (see `fireside_proto::slow_mode`). The client tracks when you last
+//! posted in each channel and, when the server does refuse something, the wait it gave. The later
+//! of the two wins.
+
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use fireside_core::ServerEvent;
+use fireside_proto::slow_mode::PRESETS;
+use fireside_proto::{ChannelId, ServerMsg, TextLimit};
+use rune::{PopupItem, PopupMenu, TextEdit, Tx};
+
+use crate::state::{State, Status};
+
+/// Anchor for the dialog's slow mode menu.
+pub const DIALOG_MENU: &str = "dialog/slow-mode";
+
+/// A server bookmark id and one of its channels.
+type Key = (u64, ChannelId);
+
+/// How long until you can post, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wait {
+    pub remaining_ms: u64,
+    pub reason: TextLimit,
+}
+
+#[derive(Default)]
+pub struct Cooldowns {
+    /// When you last posted in each channel, Unix milliseconds on this machine's clock.
+    last_sent: HashMap<Key, i64>,
+    /// Waits the server asked for: until when (Unix milliseconds), and why.
+    server: HashMap<Key, (i64, TextLimit)>,
+    /// The last message sent in each channel until the server echoes it, to put back in the
+    /// composer if it's refused.
+    unsent: HashMap<Key, String>,
+}
+
+impl Cooldowns {
+    /// The wait before posting in `key`, if any. `interval_secs` is the channel's slow mode, and
+    /// `exempt` is true for admins (the server's flood limit still applies to them).
+    pub fn wait(&self, key: Key, interval_secs: u32, exempt: bool, now: i64) -> Option<Wait> {
+        let own = self
+            .last_sent
+            .get(&key)
+            .filter(|_| !exempt && interval_secs > 0)
+            .map(|at| (at.saturating_add(interval_secs as i64 * 1000), TextLimit::SlowMode));
+        let server = self.server.get(&key).copied();
+        // The later deadline wins, so a longer wait from the server overrides ours.
+        let (until, reason) = match (own, server) {
+            (Some(a), Some(b)) => {
+                if b.0 > a.0 {
+                    b
+                } else {
+                    a
+                }
+            }
+            (a, b) => a.or(b)?,
+        };
+        (until > now).then(|| Wait { remaining_ms: (until - now) as u64, reason })
+    }
+
+    /// You sent `body` in `key` just now. Counts from now until the server's echo arrives.
+    pub fn sent(&mut self, key: Key, body: String, now: i64) {
+        self.last_sent.insert(key, now);
+        self.unsent.insert(key, body);
+    }
+
+    /// The server broadcast a message of yours in `key`. It recorded the post before sending
+    /// this, so counting from here can't end before the server's wait does.
+    pub fn echoed(&mut self, key: Key, now: i64) {
+        let at = self.last_sent.entry(key).or_insert(now);
+        *at = (*at).max(now);
+        self.unsent.remove(&key);
+    }
+
+    /// History shows your latest message in `key` at `sent_at` (the server's Unix seconds).
+    pub fn posted_at(&mut self, key: Key, sent_at: i64) {
+        // Rounded up: the server only stores whole seconds.
+        let at = sent_at.saturating_mul(1000).saturating_add(999);
+        let last = self.last_sent.entry(key).or_insert(at);
+        *last = (*last).max(at);
+    }
+
+    /// The server refused a message in `key`. Returns the text to put back in the composer.
+    pub fn refused(&mut self, key: Key, retry_after_ms: u32, reason: TextLimit, now: i64) -> Option<String> {
+        let until = now.saturating_add(retry_after_ms as i64);
+        let wait = self.server.entry(key).or_insert((until, reason));
+        if until >= wait.0 {
+            *wait = (until, reason);
+        }
+        self.unsent.remove(&key)
+    }
+
+    /// The server's channel settings changed: drop the waits it gave, which may no longer apply.
+    /// Any new one comes with the next refusal.
+    pub fn channels_changed(&mut self, server: u64) {
+        self.server.retain(|(s, _), _| *s != server);
+    }
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+impl State {
+    /// The wait before you can post in the selected text channel, if any.
+    pub fn slow_mode_wait(&self, now: i64) -> Option<Wait> {
+        let server = self.current()?;
+        let channel = server.channel(server.text_channel?)?;
+        let key = (server.bookmark.id, channel.id);
+        self.slow_mode.wait(key, channel.slow_mode_secs, server.is_admin(), now)
+    }
+
+    /// Notes a message you just sent in the selected channel.
+    pub fn slow_mode_sent(&mut self, body: &str) {
+        let Some((server, Some(channel))) = self.current().map(|s| (s.bookmark.id, s.text_channel)) else { return };
+        self.slow_mode.sent((server, channel), body.to_owned(), now_ms());
+    }
+
+    /// Keeps the countdowns in step with what the server says. Runs before the event is applied.
+    pub fn slow_mode_event(&mut self, index: usize, event: &ServerEvent) {
+        let server = self.servers[index].bookmark.id;
+        let now = now_ms();
+        let ServerEvent::Message(msg) = event else { return };
+        match msg {
+            ServerMsg::Text(m) if m.author_uid == self.me.uid => self.slow_mode.echoed((server, m.channel), now),
+            ServerMsg::History { channel, messages } => {
+                if let Some(mine) = messages.iter().rev().find(|m| m.author_uid == self.me.uid) {
+                    self.slow_mode.posted_at((server, *channel), mine.sent_at);
+                }
+            }
+            ServerMsg::TextTooSoon { channel, retry_after_ms, reason } => {
+                let body = self.slow_mode.refused((server, *channel), *retry_after_ms, *reason, now);
+                let s = &self.servers[index];
+                let here =
+                    self.selected == Some(index) && s.status == Status::Online && s.text_channel == Some(*channel);
+                // Put it back rather than losing it, unless you've started typing something else.
+                if let Some(body) = body.filter(|_| here && self.draft.text.trim().is_empty()) {
+                    self.draft = TextEdit::new(&body);
+                }
+            }
+            ServerMsg::ChannelsUpdated(_) => self.slow_mode.channels_changed(server),
+            _ => {}
+        }
+    }
+
+    /// The channel dialog's slow mode menu.
+    pub fn slow_mode_menu(&mut self, tx: &mut Tx) {
+        let current = self.channel_dialog.slow_mode_secs;
+        let mut menu = PopupMenu::new();
+        for secs in PRESETS {
+            let label = fireside_proto::slow_mode::label(secs);
+            menu = menu.item(PopupItem::new(format!("{secs}"), label).checked(secs == current));
+        }
+        // A value between presets (set by another client) stays listed, so it's clear what's set.
+        if !PRESETS.contains(&current) {
+            let label = fireside_proto::slow_mode::label(current);
+            menu = menu.separator().item(PopupItem::new(format!("{current}"), label).checked(true));
+        }
+        tx.popup_menu(menu, DIALOG_MENU.to_owned(), |s: &mut State, pick, _| {
+            if let Some(secs) = pick.and_then(|p| p.parse::<u32>().ok()) {
+                s.channel_dialog.slow_mode_secs = fireside_proto::slow_mode::clamp(secs);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const K: Key = (1, 7);
+    const T: i64 = 1_700_000_000_000;
+
+    #[test]
+    fn counts_down_from_the_last_post() {
+        let mut c = Cooldowns::default();
+        assert_eq!(c.wait(K, 10, false, T), None);
+        c.sent(K, "hi".into(), T);
+        assert_eq!(c.wait(K, 10, false, T + 2_000), Some(Wait { remaining_ms: 8_000, reason: TextLimit::SlowMode }));
+        assert_eq!(c.wait(K, 10, false, T + 10_000), None);
+        // Other channels and servers are separate.
+        assert_eq!(c.wait((1, 8), 10, false, T + 1), None);
+        assert_eq!(c.wait((2, 7), 10, false, T + 1), None);
+    }
+
+    #[test]
+    fn follows_the_channel_setting_and_exempts_admins() {
+        let mut c = Cooldowns::default();
+        c.sent(K, "hi".into(), T);
+        // An admin changing the interval changes the countdown at once.
+        assert_eq!(c.wait(K, 30, false, T + 1_000).unwrap().remaining_ms, 29_000);
+        assert_eq!(c.wait(K, 0, false, T + 1_000), None);
+        assert_eq!(c.wait(K, 30, true, T + 1_000), None);
+    }
+
+    #[test]
+    fn the_echo_restarts_the_countdown() {
+        // Sent at T, the server recorded it a bit later, and its echo arrives at T + 80.
+        let mut c = Cooldowns::default();
+        c.sent(K, "hi".into(), T);
+        c.echoed(K, T + 80);
+        assert_eq!(c.wait(K, 10, false, T + 10_000).unwrap().remaining_ms, 80);
+        // Nothing left to put back once it's echoed.
+        assert_eq!(c.refused(K, 1, TextLimit::SlowMode, T), None);
+    }
+
+    #[test]
+    fn a_longer_server_wait_wins() {
+        let mut c = Cooldowns::default();
+        c.sent(K, "hi".into(), T);
+        // We thought 10s; the server says 25s (e.g. we posted from somewhere else).
+        assert_eq!(c.refused(K, 25_000, TextLimit::SlowMode, T), Some("hi".into()));
+        assert_eq!(c.wait(K, 10, false, T + 12_000).unwrap().remaining_ms, 13_000);
+        // A shorter one doesn't cut ours short.
+        let mut c = Cooldowns::default();
+        c.sent(K, "hi".into(), T);
+        c.refused(K, 1_000, TextLimit::SlowMode, T);
+        assert_eq!(c.wait(K, 10, false, T + 2_000).unwrap().remaining_ms, 8_000);
+    }
+
+    #[test]
+    fn flood_waits_apply_to_admins_too() {
+        let mut c = Cooldowns::default();
+        c.refused(K, 1_000, TextLimit::Flood, T);
+        assert_eq!(c.wait(K, 0, true, T + 400), Some(Wait { remaining_ms: 600, reason: TextLimit::Flood }));
+        // Until the channels change.
+        c.channels_changed(1);
+        assert_eq!(c.wait(K, 0, true, T + 400), None);
+    }
+
+    #[test]
+    fn history_restores_the_countdown_after_reconnecting() {
+        let mut c = Cooldowns::default();
+        // Posted at the server's second T/1000: count from the end of that second.
+        c.posted_at(K, T / 1000);
+        assert_eq!(c.wait(K, 10, false, T + 5_000).unwrap().remaining_ms, 5_999);
+        // Older history never rolls back a newer post.
+        c.sent(K, "hi".into(), T + 9_000);
+        c.posted_at(K, T / 1000);
+        assert_eq!(c.wait(K, 10, false, T + 9_000).unwrap().remaining_ms, 10_000);
+    }
+}

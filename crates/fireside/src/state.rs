@@ -239,6 +239,8 @@ pub struct State {
     pub known_users: HashMap<(u64, String), crate::profile::Lookup>,
     /// Emoji picker, autocomplete and revealed spoilers in the chat view.
     pub chat: crate::ui::emoji_picker::ChatUi,
+    /// Slow mode countdowns, by server and channel.
+    pub slow_mode: crate::slow_mode::Cooldowns,
 }
 
 /// Seconds of history the call stats graphs show.
@@ -362,6 +364,7 @@ impl State {
             profile_form: Default::default(),
             known_users: HashMap::new(),
             chat: Default::default(),
+            slow_mode: Default::default(),
         }
     }
 
@@ -594,6 +597,11 @@ impl State {
         }
         let Some(server) = self.current() else { return };
         let (Status::Online, Some(channel)) = (&server.status, server.text_channel) else { return };
+        // Slow mode: Enter does nothing until the countdown ends, and the draft stays.
+        if self.slow_mode_wait(crate::slow_mode::now_ms()).is_some() {
+            return;
+        }
+        self.slow_mode_sent(&body);
         self.send(ClientMsg::SendText { channel, body });
         self.draft.clear();
     }
@@ -1119,9 +1127,10 @@ impl State {
         let Some(channel) = form.editing_channel.take() else { return };
         let name = form.channel_name.text.clone();
         let voice = form.channel_voice;
-        // That page doesn't edit topics; keep whatever the channel has.
-        let topic = self.current().and_then(|s| s.channel(channel)).map(|c| c.topic.clone()).unwrap_or_default();
-        self.admin(AdminAction::UpdateChannel { channel, name, voice, topic });
+        // That page doesn't edit topics or slow mode; keep whatever the channel has.
+        let Some(c) = self.current().and_then(|s| s.channel(channel)) else { return };
+        let (topic, slow_mode_secs) = (c.topic.clone(), c.slow_mode_secs);
+        self.admin(AdminAction::UpdateChannel { channel, name, voice, topic, slow_mode_secs });
     }
 
     pub fn cancel_channel_edit(&mut self) {
@@ -1228,6 +1237,7 @@ impl State {
                 self.note_known_user(server, &event);
                 let Some(index) = self.servers.iter().position(|s| s.bookmark.id == server) else { return };
                 let scan = crate::ui::embeds::scan_for(&event);
+                self.slow_mode_event(index, &event);
                 self.apply_server(index, event);
                 self.scan_link_images(index, scan);
             }

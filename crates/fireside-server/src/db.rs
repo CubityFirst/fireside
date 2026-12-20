@@ -16,7 +16,7 @@ pub const HISTORY_LIMIT: i64 = 50;
 /// The group that privilege keys created on first run grant.
 pub const ADMIN_GROUP: &str = fireside_proto::ADMIN_GROUP;
 
-type ChannelRow = (i64, String, String, i64, String, i64, String, Option<i64>);
+type ChannelRow = (i64, String, String, i64, String, i64, String, Option<i64>, i64);
 
 fn kind_from_sql(kind: &str) -> ChannelKind {
     if kind == "voice" { ChannelKind::Voice } else { ChannelKind::Text }
@@ -36,11 +36,12 @@ fn codec_to_sql(codec: VoiceCodec) -> &'static str {
     }
 }
 
-fn channel_from_row((id, name, kind, position, codec, bitrate, topic, category): ChannelRow) -> Channel {
+fn channel_from_row((id, name, kind, position, codec, bitrate, topic, category, slow_mode): ChannelRow) -> Channel {
+    let kind = kind_from_sql(&kind);
     Channel {
         id,
         name,
-        kind: kind_from_sql(&kind),
+        kind,
         position: position as i32,
         voice: VoiceSettings {
             codec: if codec == "opus_music" { VoiceCodec::OpusMusic } else { VoiceCodec::OpusVoice },
@@ -49,6 +50,11 @@ fn channel_from_row((id, name, kind, position, codec, bitrate, topic, category):
         .clamped(),
         topic,
         category,
+        slow_mode_secs: if kind == ChannelKind::Text {
+            fireside_proto::slow_mode::clamp(slow_mode.clamp(0, u32::MAX as i64) as u32)
+        } else {
+            0
+        },
     }
 }
 
@@ -97,7 +103,7 @@ impl Db {
 
     pub async fn channels(&self) -> anyhow::Result<Vec<Channel>> {
         let rows: Vec<ChannelRow> = sqlx::query_as(
-            "SELECT id, name, kind, position, codec, bitrate, topic, category_id FROM channels
+            "SELECT id, name, kind, position, codec, bitrate, topic, category_id, slow_mode_secs FROM channels
                  ORDER BY category_id, position, id",
         )
         .fetch_all(&self.pool)
@@ -107,7 +113,7 @@ impl Db {
 
     pub async fn channel(&self, id: ChannelId) -> anyhow::Result<Option<Channel>> {
         let row: Option<ChannelRow> = sqlx::query_as(
-            "SELECT id, name, kind, position, codec, bitrate, topic, category_id FROM channels WHERE id = ?",
+            "SELECT id, name, kind, position, codec, bitrate, topic, category_id, slow_mode_secs FROM channels WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -146,17 +152,36 @@ impl Db {
         name: &str,
         voice: VoiceSettings,
         topic: &str,
+        slow_mode_secs: u32,
     ) -> anyhow::Result<bool> {
         let voice = voice.clamped();
-        let done = sqlx::query("UPDATE channels SET name = ?, codec = ?, bitrate = ?, topic = ? WHERE id = ?")
-            .bind(name)
-            .bind(codec_to_sql(voice.codec))
-            .bind(voice.bitrate as i64)
-            .bind(topic)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+        // Slow mode only means something for text channels.
+        let done = sqlx::query(
+            "UPDATE channels SET name = ?, codec = ?, bitrate = ?, topic = ?,
+                 slow_mode_secs = CASE kind WHEN 'text' THEN ? ELSE 0 END
+             WHERE id = ?",
+        )
+        .bind(name)
+        .bind(codec_to_sql(voice.codec))
+        .bind(voice.bitrate as i64)
+        .bind(topic)
+        .bind(fireside_proto::slow_mode::clamp(slow_mode_secs) as i64)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// When `uid` last posted in `channel` (Unix seconds), if ever.
+    pub async fn last_message_at(&self, channel: ChannelId, uid: &str) -> anyhow::Result<Option<i64>> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT sent_at FROM messages WHERE channel_id = ? AND author_uid = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(channel)
+        .bind(uid)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(at,)| at))
     }
 
     /// Moves a channel to `index` among the channels of `category` (clamped to the end), and
@@ -614,8 +639,35 @@ mod tests {
     async fn topics_are_stored() {
         let (db, _guard) = open().await;
         let general = db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap();
-        db.update_channel(general.id, "general", general.voice, "Say hi").await.unwrap();
+        db.update_channel(general.id, "general", general.voice, "Say hi", 0).await.unwrap();
         assert_eq!(db.channel(general.id).await.unwrap().unwrap().topic, "Say hi");
+    }
+
+    #[tokio::test]
+    async fn slow_mode_is_stored_clamped_and_text_only() {
+        let (db, _guard) = open().await;
+        let channels = db.channels().await.unwrap();
+        let general = channels.iter().find(|c| c.name == "general").unwrap();
+        let lounge = channels.iter().find(|c| c.name == "Lounge").unwrap();
+        assert_eq!(general.slow_mode_secs, 0);
+        db.update_channel(general.id, "general", general.voice, "", 30).await.unwrap();
+        assert_eq!(db.channel(general.id).await.unwrap().unwrap().slow_mode_secs, 30);
+        db.update_channel(general.id, "general", general.voice, "", u32::MAX).await.unwrap();
+        let max = fireside_proto::MAX_SLOW_MODE_SECS;
+        assert_eq!(db.channel(general.id).await.unwrap().unwrap().slow_mode_secs, max);
+        db.update_channel(lounge.id, "Lounge", lounge.voice, "", 30).await.unwrap();
+        assert_eq!(db.channel(lounge.id).await.unwrap().unwrap().slow_mode_secs, 0);
+    }
+
+    #[tokio::test]
+    async fn last_message_is_per_author_and_channel() {
+        let (db, _guard) = open().await;
+        let general = db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap().id;
+        assert_eq!(db.last_message_at(general, "alice").await.unwrap(), None);
+        let sent = db.insert_message(general, "alice", "alice", "hi").await.unwrap();
+        db.insert_message(general, "bob", "bob", "hey").await.unwrap();
+        assert_eq!(db.last_message_at(general, "alice").await.unwrap(), Some(sent.sent_at));
+        assert_eq!(db.last_message_at(general + 1, "alice").await.unwrap(), None);
     }
 
     #[tokio::test]

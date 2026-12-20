@@ -8,16 +8,17 @@ use anyhow::{Context, bail};
 use bytes::Bytes;
 use fireside_identity::PublicIdentity;
 use fireside_proto::{
-    AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, CategoryId, ChannelKind, ClientMsg, ImageHash, MAX_CATEGORIES,
-    MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS, MAX_MOTD_CHARS, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN,
-    PROTOCOL_VERSION, RejectReason, ServerMsg, SessionId, UserInfo, UserProfile, VoiceState, clean_name,
-    clean_nickname, clean_topic, image, profile, read_frame, voice, write_frame,
+    AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, CategoryId, ChannelId, ChannelKind, ClientMsg, ImageHash,
+    MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS, MAX_MOTD_CHARS,
+    MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, PROTOCOL_VERSION, RejectReason, ServerMsg, SessionId, TextLimit, UserInfo,
+    UserProfile, VoiceState, clean_name, clean_nickname, clean_topic, image, profile, read_frame, voice, write_frame,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::Ctx;
 use crate::hub::RegisterError;
+use crate::slow_mode::Verdict;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Messages waiting on an image upload, per connection. Older ones are dropped.
@@ -252,6 +253,8 @@ impl Client {
                 let body = body.trim();
                 if body.is_empty() || body.len() > MAX_TEXT_LEN {
                     self.error("message is empty or too long");
+                } else if !self.text_allowed(channel).await? {
+                    // Refused with the wait; nothing stored.
                 } else if ctx.db.channel_kind(channel).await? != Some(ChannelKind::Text) {
                     self.error("not a text channel");
                 } else if let Some(me) = self.me() {
@@ -371,7 +374,7 @@ impl Client {
                 ctx.db.create_channel(&name, kind, category).await?;
                 self.broadcast_channels().await?;
             }
-            AdminAction::UpdateChannel { channel, name, voice, topic } => {
+            AdminAction::UpdateChannel { channel, name, voice, topic, slow_mode_secs } => {
                 let Some(name) = clean_name(&name, MAX_CHANNEL_NAME_CHARS) else {
                     self.error("channel name is empty or too long");
                     return Ok(());
@@ -380,7 +383,7 @@ impl Client {
                     self.error("the topic is too long or has more than one line");
                     return Ok(());
                 };
-                if ctx.db.update_channel(channel, &name, voice, &topic).await? {
+                if ctx.db.update_channel(channel, &name, voice, &topic, slow_mode_secs).await? {
                     self.broadcast_channels().await?;
                 } else {
                     self.error("no such channel");
@@ -473,6 +476,31 @@ impl Client {
         Ok(())
     }
 
+    /// The flood limit and the channel's slow mode, checked in memory. Refuses with
+    /// [`ServerMsg::TextTooSoon`] and returns false when it's too soon.
+    async fn text_allowed(&self, channel: ChannelId) -> anyhow::Result<bool> {
+        let limits = &self.ctx.slow_mode;
+        let too_soon = |retry_after_ms, reason| {
+            self.send(ServerMsg::TextTooSoon { channel, retry_after_ms, reason });
+            Ok(false)
+        };
+        if let Err(wait) = limits.flood(&self.uid, std::time::Instant::now()) {
+            return too_soon(wait, TextLimit::Flood);
+        }
+        let admin = self.me().is_some_and(|u| u.is_admin());
+        let mut verdict = limits.try_send(&self.uid, channel, admin, now_ms());
+        if verdict == Verdict::Lookup {
+            // First message here since the server started: a restart mustn't reset the wait.
+            let last = self.ctx.db.last_message_at(channel, &self.uid).await?;
+            limits.seed(&self.uid, channel, last.map(|secs| secs.saturating_mul(1000)));
+            verdict = limits.try_send(&self.uid, channel, admin, now_ms());
+        }
+        match verdict {
+            Verdict::Wait(ms) => too_soon(ms, TextLimit::SlowMode),
+            Verdict::Send | Verdict::Lookup => Ok(true),
+        }
+    }
+
     /// True for no category or one that exists. Otherwise tells the client and returns false.
     async fn category_ok(&self, category: Option<CategoryId>) -> anyhow::Result<bool> {
         match category {
@@ -513,9 +541,16 @@ impl Client {
 
     async fn broadcast_channels(&self) -> anyhow::Result<()> {
         let channels = self.ctx.db.channels().await?;
+        self.ctx.slow_mode.set_channels(&channels);
         self.ctx.hub.broadcast(&ServerMsg::ChannelsUpdated(channels), None);
         Ok(())
     }
+}
+
+/// Wall-clock Unix milliseconds. Slow mode uses wall time so it can pick up from the database
+/// after a restart.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
 /// Closes a connection after a moment, so a [`ServerMsg::Kicked`] queued just before gets out.

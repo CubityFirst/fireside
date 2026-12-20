@@ -11,6 +11,7 @@ mod config;
 mod conn;
 mod db;
 mod hub;
+mod slow_mode;
 mod tls;
 
 use std::io::IsTerminal;
@@ -59,6 +60,8 @@ pub struct Ctx {
     config_path: PathBuf,
     pub db: Db,
     pub hub: Hub,
+    /// Last-post times and flood buckets for text messages, in memory.
+    pub slow_mode: slow_mode::SlowMode,
 }
 
 impl Ctx {
@@ -131,7 +134,9 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
         tracing::warn!("nobody has claimed this server yet. Admin privilege key (use it once): {token}");
     }
 
-    let ctx = Arc::new(Ctx { config: RwLock::new(config), config_path, db, hub: Hub::default() });
+    let slow_mode = slow_mode::SlowMode::default();
+    slow_mode.set_channels(&db.channels().await?);
+    let ctx = Arc::new(Ctx { config: RwLock::new(config), config_path, db, hub: Hub::default(), slow_mode });
     loop {
         tokio::select! {
             incoming = endpoint.accept() => {
