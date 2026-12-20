@@ -64,9 +64,10 @@ fn main() -> anyhow::Result<()> {
         let Ok(event) = rx.recv_timeout(wait) else { break };
         let Event::Server { event, .. } = event else { continue };
         match event {
-            ServerEvent::Connected { channels, groups, .. } => {
+            ServerEvent::Connected { channels, roles, .. } => {
                 let t = channels.into_iter().find(|c| c.kind == ChannelKind::Text).expect("no text channel");
-                println!("connected; groups {groups:?}; #{} has slow mode {}s", t.name, t.slow_mode_secs);
+                let roles: Vec<&str> = roles.iter().map(|r| r.name.as_str()).collect();
+                println!("connected; roles {roles:?}; #{} has slow mode {}s", t.name, t.slow_mode_secs);
                 if command == "set" {
                     send(ClientMsg::Admin(AdminAction::UpdateChannel {
                         channel: t.id,
@@ -78,7 +79,12 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     let sent = Instant::now();
                     for i in 1..=value {
-                        send(ClientMsg::SendText { channel: t.id, body: format!("{label}#{i}") });
+                        send(ClientMsg::SendText {
+                            channel: t.id,
+                            body: format!("{label}#{i}"),
+                            pings: Vec::new(),
+                            role_pings: Vec::new(),
+                        });
                     }
                     println!("sent {value} messages in {:?}", sent.elapsed());
                     // Replies come in order; history after the last one shows what was stored.

@@ -10,8 +10,8 @@
 //!
 //! - `PROBE_AVATAR=pic.png` sets that profile picture first.
 //! - `PROBE_ADMIN=1` also renames the first voice channel, sets it to Opus Music at 96 kbps with a
-//!   topic, moves it above every category, creates a "Probed" category, and server-mutes itself
-//!   (needs the admin group). `PROBE_VOICE=voice:64` or `music:510` picks other channel settings.
+//!   topic, moves it above every category, creates a "Probed" category, server-mutes itself and
+//!   lists the members (needs the matching permissions, e.g. the built-in administrator role).
 //! - `PROBE_STATS=5` stays in voice (self-muted) for 5 seconds printing call stats, then leaves.
 //!   With `PROBE_TALK=1` it isn't muted but holds push-to-talk instead, sending the microphone
 //!   (silence included) the whole time.
@@ -193,7 +193,11 @@ fn main() -> anyhow::Result<()> {
                     core.send(Command::WatchScreenShare { server: 1, session: share.session, output });
                 }
             }
-            ServerEvent::Connected { session, channels, .. } => {
+            ServerEvent::Connected { session, channels, roles, users, .. } => {
+                if let Some(me) = users.iter().find(|u| u.session == session) {
+                    let names: Vec<&str> = me.permissions(&roles).iter().map(|p| p.key).collect();
+                    println!("roles {:?}, permissions {names:?}", me.roles);
+                }
                 for uid in fetch_uids.split(',').filter(|u| !u.is_empty()) {
                     core.send(Command::Send { server: 1, msg: ClientMsg::FetchUser { uid: uid.to_owned() } });
                 }
@@ -229,12 +233,19 @@ fn main() -> anyhow::Result<()> {
                         core.send(Command::Send { server: 1, msg: ClientMsg::Admin(up) });
                         let mute = AdminAction::SetUserVoice { session, server_mute: true, server_deaf: false };
                         core.send(Command::Send { server: 1, msg: ClientMsg::Admin(mute) });
+                        // Needs ASSIGN_ROLES; answered with Members.
+                        core.send(Command::Send { server: 1, msg: ClientMsg::FetchMembers });
                     }
                 }
                 if let Some(t) = channels.iter().find(|c| c.kind == ChannelKind::Text) {
                     core.send(Command::Send {
                         server: 1,
-                        msg: ClientMsg::SendText { channel: t.id, body: "hello from probe".into() },
+                        msg: ClientMsg::SendText {
+                            channel: t.id,
+                            body: "hello from probe".into(),
+                            pings: Vec::new(),
+                            role_pings: Vec::new(),
+                        },
                     });
                     core.send(Command::Send { server: 1, msg: ClientMsg::FetchHistory { channel: t.id } });
                 }

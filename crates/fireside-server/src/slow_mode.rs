@@ -112,8 +112,8 @@ impl SlowMode {
     }
 
     /// Checks slow mode for `uid` posting in `channel` at `now_ms` (Unix milliseconds), and
-    /// records the post if it may go ahead. Admins are exempt.
-    pub fn try_send(&self, uid: &str, channel: ChannelId, admin: bool, now_ms: i64) -> Verdict {
+    /// records the post if it may go ahead. `exempt` (Bypass slow mode) skips the wait.
+    pub fn try_send(&self, uid: &str, channel: ChannelId, exempt: bool, now_ms: i64) -> Verdict {
         let mut inner = self.inner.lock().unwrap();
         let Some(&interval) = inner.intervals.get(&channel) else {
             // Not a text channel: the caller refuses it. Nothing to remember.
@@ -121,7 +121,7 @@ impl SlowMode {
         };
         let interval_ms = interval as i64 * 1000;
         let previous = inner.last.get(uid).and_then(|m| m.get(&channel)).copied();
-        if !admin && interval > 0 {
+        if !exempt && interval > 0 {
             let Some(previous) = previous else { return Verdict::Lookup };
             // A clock that went backwards counts as "just now", never as a longer wait.
             let elapsed = now_ms.saturating_sub(previous.min(now_ms));

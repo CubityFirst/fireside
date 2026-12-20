@@ -356,6 +356,9 @@ mod tests {
             author_nickname: "x".into(),
             body: body.into(),
             sent_at: 0,
+            pings: Vec::new(),
+            mass: None,
+            role_pings: Vec::new(),
         };
         s.servers[0]
             .messages

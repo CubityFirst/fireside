@@ -31,6 +31,16 @@ pub struct Palette {
     pub danger: Color,
     /// Links in chat messages.
     pub link: Color,
+    /// Behind an `@name` in a message.
+    pub mention: Color,
+    /// An `@name` in a message.
+    pub mention_text: Color,
+    /// Behind a whole message that pings you, with an accent bar on its left.
+    pub mention_row: Color,
+    pub mention_row_hover: Color,
+    /// Unread mention count badges.
+    pub ping: Color,
+    pub on_ping: Color,
 }
 
 pub fn palette() -> Palette {
@@ -55,6 +65,12 @@ pub fn palette() -> Palette {
         warn: oklch(0.80, 0.14, 85.0),
         danger: oklch(0.65, 0.20, 25.0),
         link: oklch(0.74, 0.12, 240.0),
+        mention: oklcha(0.70, 0.15, 45.0, 0.22),
+        mention_text: oklch(0.86, 0.09, 45.0),
+        mention_row: oklcha(0.70, 0.15, 45.0, 0.08),
+        mention_row_hover: oklcha(0.70, 0.15, 45.0, 0.12),
+        ping: oklch(0.62, 0.21, 25.0),
+        on_ping: grey(0.98),
     }
 }
 

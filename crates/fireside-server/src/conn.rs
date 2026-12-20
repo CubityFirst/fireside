@@ -7,17 +7,20 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use fireside_identity::PublicIdentity;
+use fireside_proto::perms::permission_info;
 use fireside_proto::{
-    AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, CategoryId, ChannelId, ChannelKind, ClientMsg, ImageHash,
-    MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS, MAX_MOTD_CHARS,
-    MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, PROTOCOL_VERSION, RejectReason, ServerMsg, SessionId, TextLimit, UserInfo,
-    UserProfile, VoiceState, clean_name, clean_nickname, clean_topic, emoji, image, profile, read_frame, voice,
-    write_frame,
+    AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, CategoryId, ChannelId, ChannelKind, ClientMsg, EVERYONE_NAME,
+    Hierarchy, ImageHash, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS,
+    MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PRUNE_DAYS, MAX_ROLE_NAME_CHARS, MAX_ROLES,
+    MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PRUNE_DAYS, Member, PROTOCOL_VERSION, Permissions, RejectReason, Role,
+    RoleId, ServerMsg, SessionId, TextLimit, UserInfo, UserProfile, VoiceState, clean_color, clean_name,
+    clean_nickname, clean_topic, emoji, image, mention, profile, read_frame, voice, write_frame,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::Ctx;
+use crate::db::{Pings, Redeemed, Without};
 use crate::slow_mode::Verdict;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -67,16 +70,30 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     }
 
     let uid = identity.uid().to_string();
-    if let Some(reason) = ctx.db.upsert_user(&uid, &public_key, &nickname).await? {
+    let connected = ctx.db.upsert_user(&uid, &public_key, &nickname, level).await?;
+    if let Some(reason) = connected.ban {
         reject!(RejectReason::Banned { reason });
     }
+    let first_seen = connected.first_seen;
+    // Held until the session is registered, so a role change can't land between a key granting a
+    // role, reading their roles, and the hub knowing about them.
+    let role_guard = ctx.role_lock.lock().await;
     if let Some(token) = privilege_key.filter(|t| !t.trim().is_empty()) {
-        match ctx.db.redeem_privilege_key(&token, &uid).await? {
-            Some(group) => tracing::info!(%uid, "redeemed privilege key for group '{group}'"),
+        let redeemed = ctx.db.redeem_privilege_key(&token, &uid).await?;
+        match &redeemed {
+            Some(Redeemed { group, role: Some(role) }) => {
+                tracing::info!(%uid, "redeemed privilege key for group '{group}': granted role '{}'", role.name)
+            }
+            Some(Redeemed { group, role: None }) => {
+                tracing::warn!(%uid, "redeemed privilege key for group '{group}', but no role matches it; nothing granted")
+            }
             None => tracing::info!(%uid, "privilege key was invalid or already used"),
         }
+        // A newcomer's row says "invite" until a key redeemed on this, their first, connection.
+        if let (Some(Redeemed { group, .. }), true) = (&redeemed, connected.is_new) {
+            ctx.db.record_join_key(&uid, &token, group).await?;
+        }
     }
-    let groups = ctx.db.groups(&uid).await?;
     // A bad profile shouldn't lock anyone out: connect with an empty one and say why.
     let (profile, profile_error) = match profile::clean_profile(&profile) {
         Ok(profile) => (profile, None),
@@ -84,7 +101,10 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     };
     // Stored before registering, so a failed write can't leave a member nobody removes.
     ctx.db.set_profile(&uid, &profile).await?;
-    ctx.db.set_security_level(&uid, level).await?;
+    let roles = ctx.db.member_roles(&uid).await?;
+    // A privilege key may just have granted a role: the identity's other sessions get it too,
+    // whether or not this one gets in.
+    ctx.hub.update_identity(&uid, |u| u.roles.clone_from(&roles));
 
     // An avatar the server hasn't seen is uploaded after the welcome; until then, none.
     let avatar_known = match &avatar {
@@ -97,7 +117,8 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         uid: uid.clone(),
         nickname: nickname.clone(),
         avatar: avatar.filter(|_| avatar_known),
-        groups: groups.clone(),
+        roles: roles.clone(),
+        first_seen,
         voice_channel: None,
         voice: VoiceState::default(),
         security_level: level,
@@ -110,15 +131,18 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let server = ctx.config().server_info();
     let (channels, categories) = (ctx.db.channels().await?, ctx.db.categories().await?);
     let snapshot = (channels.clone(), categories.clone());
+    let all_roles = ctx.roles().to_vec();
     // Other devices of the same identity stay connected: each connection is its own session.
     // The welcome is queued under the registration lock, so it's this session's first message.
     let welcome = |users: &[UserInfo]| {
         let users = users.to_vec();
-        Some(ServerMsg::Welcome { session, server, groups: groups.clone(), channels, users, categories })
+        Some(ServerMsg::Welcome { session, server, roles: all_roles, channels, users, categories })
     };
     if ctx.hub.register_with(me, tx.clone(), Some(conn.clone()), max_clients, welcome).is_err() {
+        drop(role_guard);
         reject!(RejectReason::ServerFull);
     }
+    drop(role_guard);
     // A ban that landed after the check above swept the sessions before this one registered.
     // Nothing has been written yet, so it's refused like any banned connection.
     let banned = ctx.db.ban_reason(&uid).await;
@@ -137,7 +161,6 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         let _ = tx.send(ServerMsg::CategoriesUpdated(categories));
         let _ = tx.send(ServerMsg::ChannelsUpdated(channels));
     }
-
     if let Some(gifs) = ctx.config().gifs.offer() {
         let _ = tx.send(ServerMsg::GifSearch(gifs));
     }
@@ -147,13 +170,12 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let _ = tx.send(ServerMsg::ScreenShareLimits(ctx.config().screen_share.limits()));
     let _ = tx.send(ServerMsg::ScreenShares(ctx.video.list()));
     crate::dm::deliver_pending(&ctx, &uid, &tx).await?;
-    // The newest connection's nickname, profile and groups (a privilege key may just have added
-    // one) are the identity's now, as they are in the database: bring its other sessions up to
-    // date. An avatar still waiting for its upload follows once it arrives.
+    // The newest connection's nickname and profile are the identity's now, as they are in the
+    // database: bring its other sessions up to date. An avatar still waiting for its upload
+    // follows once it arrives.
     ctx.hub.update_identity(&uid, |u| {
         u.nickname.clone_from(&nickname);
         u.profile.clone_from(&profile);
-        u.groups.clone_from(&groups);
         if avatar_known {
             u.avatar = avatar;
         }
@@ -177,7 +199,7 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
                 if voice::decode_outgoing(&packet).is_none() || packet.len() > 2 + voice::MAX_OPUS_PAYLOAD {
                     continue;
                 }
-                let peers = ctx.hub.voice_peers(session);
+                let peers = ctx.hub.voice_peers(session, &ctx.roles());
                 if peers.is_empty() {
                     continue;
                 }
@@ -210,6 +232,10 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         ctx.hub.broadcast(&ServerMsg::UserLeft { session }, None);
     }
     writer.abort();
+    // So the member list's last_seen is when they left. Best effort: the session is over anyway.
+    if let Err(e) = ctx.db.touch_user(&uid).await {
+        tracing::warn!(%uid, "couldn't record last seen: {e:#}");
+    }
     tracing::info!(%uid, session, "{nickname} disconnected");
     result
 }
@@ -297,7 +323,11 @@ impl Client {
     /// tells everyone, in order.
     fn join_voice(&self, channel: ChannelId) {
         let ctx = &self.ctx;
-        let change = ctx.hub.join_voice(self.session, channel);
+        // Checked again under the hub lock, with the roles as they are then: a role change reloads
+        // them before evicting under the same lock, so one of the two always sees the other.
+        let change = ctx
+            .hub
+            .join_voice_if(self.session, channel, |u| u.permissions(&ctx.roles()).has(Permissions::CONNECT_VOICE));
         for (info, _) in change.moved {
             ctx.video.moved(&ctx.hub, info.session, None);
         }
@@ -331,6 +361,9 @@ impl Client {
         match msg {
             ClientMsg::Hello { .. } => self.error("already authenticated"),
             ClientMsg::JoinVoice { channel } => {
+                if !self.require(Permissions::CONNECT_VOICE) {
+                    return Ok(());
+                }
                 if ctx.db.channel_kind(channel).await? != Some(ChannelKind::Voice) {
                     self.error("not a voice channel");
                 } else {
@@ -338,7 +371,10 @@ impl Client {
                 }
             }
             ClientMsg::LeaveVoice => self.update_me(|u| u.voice_channel = None),
-            ClientMsg::SendText { channel, body } => {
+            ClientMsg::SendText { channel, body, pings, role_pings } => {
+                if !self.require(Permissions::SEND_MESSAGES) {
+                    return Ok(());
+                }
                 let body = body.trim();
                 if body.is_empty() || body.len() > MAX_TEXT_LEN {
                     self.error("message is empty or too long");
@@ -347,7 +383,15 @@ impl Client {
                 } else if ctx.db.channel_kind(channel).await? != Some(ChannelKind::Text) {
                     self.error("not a text channel");
                 } else if let Some(me) = self.me() {
-                    let message = ctx.db.insert_message(channel, &self.uid, &me.nickname, body).await?;
+                    let roles = ctx.roles();
+                    let everyone = me.permissions(&roles).has(Permissions::MENTION_EVERYONE);
+                    let pings = Pings {
+                        people: self.checked_pings(body, pings).await?,
+                        // Without the permission `@everyone` stays plain text, as on Discord.
+                        mass: mention::mass(body).filter(|_| everyone),
+                        roles: checked_role_pings(body, role_pings, &roles, everyone),
+                    };
+                    let message = ctx.db.insert_message(channel, &self.uid, &me.nickname, body, pings).await?;
                     // Only the IRC gateway drains these; keep the app's from piling up.
                     if self.sent_texts.len() >= MAX_SENT_TEXTS {
                         self.sent_texts.remove(0);
@@ -431,12 +475,44 @@ impl Client {
             }
             ClientMsg::UnwatchScreenShare { session } => ctx.video.unwatch(&ctx.hub, self.session, session),
             ClientMsg::RequestKeyframe { session } => ctx.video.viewer_wants_keyframe(&ctx.hub, self.session, session),
-            ClientMsg::Admin(ref action) => {
-                if !self.me().is_some_and(|u| u.is_admin()) {
-                    self.error("you need to be an admin to do that");
+            ClientMsg::Admin(ref action) => self.admin(action.clone(), &msg).await?,
+            ClientMsg::FetchMembers => {
+                if !self.require(Permissions::ASSIGN_ROLES) {
                     return Ok(());
                 }
-                self.admin(action.clone(), &msg).await?;
+                let mut members: Vec<Member> = ctx.db.members(MAX_MEMBERS_LISTED).await?;
+                // Online members count as seen now, so they lead the list even if they connected
+                // long ago (and one that fell past the limit is brought back).
+                let now = crate::db::now();
+                for user in ctx.hub.users() {
+                    match members.iter_mut().find(|m| m.uid == user.uid) {
+                        Some(m) => m.last_seen = now,
+                        None => {
+                            if let Some(mut m) = ctx.db.member(&user.uid).await?.filter(|m| !m.banned) {
+                                m.last_seen = now;
+                                members.push(m);
+                            }
+                        }
+                    }
+                }
+                members.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| a.uid.cmp(&b.uid)));
+                members.truncate(MAX_MEMBERS_LISTED);
+                self.send(ServerMsg::Members(members));
+            }
+            ClientMsg::DeleteMessage { channel, message } => {
+                let Some(author) = ctx.db.message_author(channel, message).await? else {
+                    self.error("no such message");
+                    return Ok(());
+                };
+                if author != self.uid && !self.require(Permissions::DELETE_MESSAGES) {
+                    return Ok(());
+                }
+                if ctx.db.delete_message(channel, message).await? {
+                    if author != self.uid {
+                        tracing::info!(uid = %self.uid, channel, message, "deleted a message by {author}");
+                    }
+                    ctx.hub.broadcast(&ServerMsg::MessageDeleted { channel, message }, None);
+                }
             }
             ClientMsg::SendDm { to, sealed } => {
                 let sender = (self.uid.as_str(), self.public_key);
@@ -459,11 +535,38 @@ impl Client {
         Ok(())
     }
 
+    /// Runs an admin action after checking the permission and rank it needs (see
+    /// [`AdminAction`]).
     async fn admin(&mut self, action: AdminAction, msg: &ClientMsg) -> anyhow::Result<()> {
         let ctx = self.ctx.clone();
         tracing::info!(uid = %self.uid, "admin action: {action:?}");
+        // Role changes run one at a time, so each one's checks see the roles it changes.
+        let role_change = matches!(
+            action,
+            AdminAction::CreateRole { .. }
+                | AdminAction::UpdateRole { .. }
+                | AdminAction::DeleteRole { .. }
+                | AdminAction::MoveRole { .. }
+                | AdminAction::SetMemberRole { .. }
+                // Bans run the last-administrator check, so they serialise with role changes.
+                | AdminAction::Ban { .. }
+                // So is a prune, which also reads members' roles.
+                | AdminAction::PruneMembers { .. }
+        );
+        let _guard = if role_change { Some(ctx.role_lock.lock().await) } else { None };
+        let roles = ctx.roles();
+        let Some(rank) = self.me().map(|u| u.hierarchy(&roles)) else { return Ok(()) };
+        // Bails out of the action (the client has been told why) unless the check passed.
+        macro_rules! check {
+            ($ok:expr) => {
+                if !$ok {
+                    return Ok(());
+                }
+            };
+        }
         match action {
             AdminAction::UpdateServer { name, motd, icon, min_security_level } => {
+                check!(self.need(&rank, Permissions::EDIT_SERVER));
                 let Some(name) = clean_name(&name, MAX_SERVER_NAME_CHARS) else {
                     self.error("server name is empty or too long");
                     return Ok(());
@@ -485,6 +588,7 @@ impl Client {
                 ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
             }
             AdminAction::CreateChannel { name, kind, category } => {
+                check!(self.need(&rank, Permissions::CREATE_CHANNELS));
                 let Some(name) = clean_name(&name, MAX_CHANNEL_NAME_CHARS) else {
                     self.error("channel name is empty or too long");
                     return Ok(());
@@ -500,6 +604,10 @@ impl Client {
                 self.broadcast_channels().await?;
             }
             AdminAction::UpdateChannel { channel, name, voice, topic, slow_mode_secs } => {
+                let Some(current) = ctx.db.channel(channel).await? else {
+                    self.error("no such channel");
+                    return Ok(());
+                };
                 let Some(name) = clean_name(&name, MAX_CHANNEL_NAME_CHARS) else {
                     self.error("channel name is empty or too long");
                     return Ok(());
@@ -508,6 +616,15 @@ impl Client {
                     self.error("the topic is too long or has more than one line");
                     return Ok(());
                 };
+                let edits = name != current.name
+                    || voice.clamped() != current.voice
+                    || (current.kind == ChannelKind::Text && slow_mode_secs != current.slow_mode_secs);
+                let retopics = topic != current.topic;
+                check!(!edits || self.need(&rank, Permissions::EDIT_CHANNELS));
+                check!(!retopics || self.need(&rank, Permissions::SET_TOPICS));
+                if !edits && !retopics {
+                    return Ok(());
+                }
                 if ctx.db.update_channel(channel, &name, voice, &topic, slow_mode_secs).await? {
                     self.broadcast_channels().await?;
                 } else {
@@ -515,6 +632,7 @@ impl Client {
                 }
             }
             AdminAction::DeleteChannel { channel } => {
+                check!(self.need(&rank, Permissions::DELETE_CHANNELS));
                 let channels = ctx.db.channels().await?;
                 let Some(target) = channels.iter().find(|c| c.id == channel) else {
                     self.error("no such channel");
@@ -538,14 +656,23 @@ impl Client {
                     self.error("that user has left");
                     return Ok(());
                 };
+                let mutes = target.voice.server_mute != server_mute;
+                let deafens = target.voice.server_deaf != server_deaf;
+                if !mutes && !deafens {
+                    return Ok(());
+                }
+                check!(!mutes || self.need(&rank, Permissions::MUTE_MEMBERS));
+                check!(!deafens || self.need(&rank, Permissions::DEAFEN_MEMBERS));
+                check!(self.outranks_member(&rank, &target.nickname, &target.hierarchy(&roles)));
                 ctx.hub.update_identity(&target.uid, |u| {
                     u.voice.server_mute = server_mute;
                     u.voice.server_deaf = server_deaf;
                 });
             }
-            AdminAction::Kick { session, reason } => self.remove_user(session, reason, false).await?,
-            AdminAction::Ban { session, reason } => self.remove_user(session, reason, true).await?,
+            AdminAction::Kick { session, reason } => self.remove_user(&rank, &roles, session, reason, false).await?,
+            AdminAction::Ban { session, reason } => self.remove_user(&rank, &roles, session, reason, true).await?,
             AdminAction::CreateCategory { name } => {
+                check!(self.need(&rank, Permissions::MANAGE_CATEGORIES));
                 let Some(name) = clean_name(&name, MAX_CATEGORY_NAME_CHARS) else {
                     self.error("category name is empty or too long");
                     return Ok(());
@@ -558,6 +685,7 @@ impl Client {
                 self.broadcast_categories().await?;
             }
             AdminAction::RenameCategory { category, name } => {
+                check!(self.need(&rank, Permissions::MANAGE_CATEGORIES));
                 let Some(name) = clean_name(&name, MAX_CATEGORY_NAME_CHARS) else {
                     self.error("category name is empty or too long");
                     return Ok(());
@@ -569,6 +697,7 @@ impl Client {
                 }
             }
             AdminAction::DeleteCategory { category } => {
+                check!(self.need(&rank, Permissions::MANAGE_CATEGORIES));
                 if ctx.db.delete_category(category).await? {
                     self.broadcast_categories().await?;
                     self.broadcast_channels().await?;
@@ -577,6 +706,7 @@ impl Client {
                 }
             }
             AdminAction::MoveChannel { channel, category, index } => {
+                check!(self.need(&rank, Permissions::ARRANGE_CHANNELS));
                 if !self.category_ok(category).await? {
                     return Ok(());
                 }
@@ -587,6 +717,7 @@ impl Client {
                 }
             }
             AdminAction::MoveCategory { category, index } => {
+                check!(self.need(&rank, Permissions::ARRANGE_CHANNELS));
                 if ctx.db.move_category(category, index as usize).await? {
                     self.broadcast_categories().await?;
                 } else {
@@ -594,16 +725,19 @@ impl Client {
                 }
             }
             AdminAction::DisconnectVoice { session } => {
+                check!(self.need(&rank, Permissions::DISCONNECT_MEMBERS));
                 let Some(target) = ctx.hub.user(session) else {
                     self.error("that user has left");
                     return Ok(());
                 };
+                check!(self.outranks_member(&rank, &target.nickname, &target.hierarchy(&roles)));
                 // Whichever of their devices is in voice.
                 for info in ctx.hub.update_identity(&target.uid, |u| u.voice_channel = None) {
                     ctx.video.moved(&ctx.hub, info.session, None);
                 }
             }
             AdminAction::AddEmoji { name, image: hash } => {
+                check!(self.need(&rank, Permissions::MANAGE_EMOJI));
                 let Some(name) = emoji::clean_name(&name) else {
                     self.error("emoji names are 2 to 32 letters, digits or underscores");
                     return Ok(());
@@ -635,6 +769,7 @@ impl Client {
                 }
             }
             AdminAction::RenameEmoji { from, to } => {
+                check!(self.need(&rank, Permissions::MANAGE_EMOJI));
                 let Some(to) = emoji::clean_name(&to) else {
                     self.error("emoji names are 2 to 32 letters, digits or underscores");
                     return Ok(());
@@ -656,12 +791,192 @@ impl Client {
                 }
             }
             AdminAction::DeleteEmoji { name } => {
+                check!(self.need(&rank, Permissions::MANAGE_EMOJI));
                 let name = name.trim().to_ascii_lowercase();
                 if ctx.config().emoji.contains_key(&name) {
                     let info = ctx.update_config(|c| {
                         c.emoji.remove(&name);
                     })?;
                     ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
+                }
+            }
+            AdminAction::CreateRole { name, color, permissions, hoist, mentionable } => {
+                check!(self.need(&rank, Permissions::MANAGE_ROLES));
+                let Some(name) = clean_name(&name, MAX_ROLE_NAME_CHARS) else {
+                    self.error("role name is empty or too long");
+                    return Ok(());
+                };
+                let Some(color) = clean_color(color) else {
+                    self.error("that isn't a valid colour");
+                    return Ok(());
+                };
+                if roles.len() >= MAX_ROLES {
+                    self.error("this server has the most roles it can have");
+                    return Ok(());
+                }
+                // It goes in at 1, pushing yours up; with only @everyone you couldn't manage it.
+                if rank.top < 1 {
+                    self.error(format!("you need a role above {EVERYONE_NAME} to create roles"));
+                    return Ok(());
+                }
+                // Bits this version doesn't know mean nothing; don't store them.
+                let permissions = Permissions(permissions.0 & Permissions::ALL.0);
+                check!(self.may_grant(&rank, permissions));
+                let id = ctx.db.create_role(&name, color, permissions, hoist, mentionable).await?;
+                tracing::info!(uid = %self.uid, role = id, "created role '{name}'");
+                self.roles_changed().await?;
+            }
+            AdminAction::UpdateRole { role, name, color, permissions, hoist, mentionable } => {
+                check!(self.need(&rank, Permissions::MANAGE_ROLES));
+                let Some(old) = self.find_role(&roles, role) else { return Ok(()) };
+                check!(self.outranks_role(&rank, old));
+                // @everyone keeps its name, colour, hoist and mentionable; only its permissions change.
+                let (name, color, hoist, mentionable) = if old.is_everyone() {
+                    (old.name.clone(), old.color, old.hoist, old.mentionable)
+                } else {
+                    let Some(name) = clean_name(&name, MAX_ROLE_NAME_CHARS) else {
+                        self.error("role name is empty or too long");
+                        return Ok(());
+                    };
+                    let Some(color) = clean_color(color) else {
+                        self.error("that isn't a valid colour");
+                        return Ok(());
+                    };
+                    (name, color, hoist, mentionable)
+                };
+                // Known bits come from the client; unknown ones already on the role stay put.
+                let permissions =
+                    Permissions((permissions.0 & Permissions::ALL.0) | (old.permissions.0 & !Permissions::ALL.0));
+                check!(self.may_grant(&rank, permissions.difference(old.permissions)));
+                let loses_admin = old.permissions.contains(Permissions::ADMINISTRATOR)
+                    && !permissions.contains(Permissions::ADMINISTRATOR);
+                check!(!loses_admin || self.keeps_an_admin(Without { role: Some(role), ..Default::default() }).await?);
+                if ctx.db.update_role(role, &name, color, permissions, hoist, mentionable).await? {
+                    tracing::info!(uid = %self.uid, role, "updated role '{name}'");
+                    let roles = self.roles_changed().await?;
+                    self.enforce_connect_voice(&roles);
+                }
+            }
+            AdminAction::DeleteRole { role } => {
+                check!(self.need(&rank, Permissions::MANAGE_ROLES));
+                let Some(old) = self.find_role(&roles, role) else { return Ok(()) };
+                if old.is_everyone() {
+                    self.error(format!("the {EVERYONE_NAME} role can't be deleted"));
+                    return Ok(());
+                }
+                check!(self.outranks_role(&rank, old));
+                let admin = old.permissions.contains(Permissions::ADMINISTRATOR);
+                check!(!admin || self.keeps_an_admin(Without { role: Some(role), ..Default::default() }).await?);
+                if ctx.db.delete_role(role).await? {
+                    tracing::info!(uid = %self.uid, role, "deleted role '{}'", old.name);
+                    // RolesUpdated tells clients to drop it from members too.
+                    ctx.hub.strip_role(role);
+                    let roles = self.roles_changed().await?;
+                    self.enforce_connect_voice(&roles);
+                }
+            }
+            AdminAction::MoveRole { role, position } => {
+                check!(self.need(&rank, Permissions::MANAGE_ROLES));
+                let Some(old) = self.find_role(&roles, role) else { return Ok(()) };
+                if old.is_everyone() {
+                    self.error(format!("the {EVERYONE_NAME} role can't be moved"));
+                    return Ok(());
+                }
+                let top = roles.len().saturating_sub(1).max(1) as i32;
+                let position = position.clamp(1, top);
+                if position == old.position {
+                    return Ok(());
+                }
+                // Strictly below your top role, both where it is and where it goes, with no
+                // exception for administrators: otherwise an administrator could lift a role of
+                // their own above a fellow administrator's (or drop the shared top role beneath
+                // it) and then outrank them.
+                if old.position >= rank.top || position >= rank.top {
+                    self.error("you can only move roles below your highest role");
+                    return Ok(());
+                }
+                if ctx.db.move_role(role, position).await? {
+                    tracing::info!(uid = %self.uid, role, position, "moved role '{}'", old.name);
+                    self.roles_changed().await?;
+                }
+            }
+            AdminAction::SetMemberRole { uid, role, granted } => {
+                check!(self.need(&rank, Permissions::ASSIGN_ROLES));
+                if role == fireside_proto::EVERYONE_ROLE {
+                    self.error(format!("everyone has the {EVERYONE_NAME} role"));
+                    return Ok(());
+                }
+                let Some(role_info) = self.find_role(&roles, role) else { return Ok(()) };
+                check!(self.outranks_role(&rank, role_info));
+                let Some(mut member) = ctx.db.member(&uid).await? else {
+                    self.error("nobody with that UID has been here");
+                    return Ok(());
+                };
+                if member.banned {
+                    self.error(format!("{} is banned", member.nickname));
+                    return Ok(());
+                }
+                // Online, the hub has their roles; offline, the database does. Both are read under
+                // role_lock (held here, and by the handshake until a session is registered).
+                let online = ctx.hub.user_by_uid(&uid);
+                let held = online.as_ref().map_or(&member.roles, |u| &u.roles).clone();
+                // Your own roles below your top one are yours to change.
+                if uid != self.uid {
+                    let name = online.as_ref().map_or(&member.nickname, |u| &u.nickname).clone();
+                    check!(self.outranks_member(&rank, &name, &Hierarchy::of(&roles, &held)));
+                }
+                let takes_admin =
+                    !granted && held.contains(&role) && role_info.permissions.contains(Permissions::ADMINISTRATOR);
+                let without = Without { grant: Some((&uid, role)), ..Default::default() };
+                check!(!takes_admin || self.keeps_an_admin(without).await?);
+                let stored = ctx.db.set_member_role(&uid, role, granted).await?;
+                if stored {
+                    let verb = if granted { "gave" } else { "took" };
+                    tracing::info!(uid = %self.uid, target = %uid, role, "{verb} role '{}'", role_info.name);
+                }
+                // Every device they're on.
+                let live = ctx.hub.update_identity(&uid, |u| {
+                    u.roles.retain(|r| *r != role);
+                    if granted {
+                        u.roles.push(role);
+                    }
+                });
+                if stored || !live.is_empty() {
+                    member.roles = ctx.db.member_roles(&uid).await?;
+                    if online.is_some() {
+                        member.last_seen = crate::db::now();
+                    }
+                    ctx.hub.broadcast(&ServerMsg::MemberUpdated(member), None);
+                }
+                if !live.is_empty() {
+                    self.enforce_connect_voice(&roles);
+                }
+            }
+            AdminAction::PruneMembers { days, include_roles, dry_run } => {
+                check!(self.need(&rank, Permissions::PRUNE_MEMBERS));
+                let days = days.clamp(MIN_PRUNE_DAYS, MAX_PRUNE_DAYS);
+                let cutoff = crate::db::now() - i64::from(days) * 86_400;
+                // Never the pruner, nor anyone online. Members holding an administrator role are
+                // never candidates, so a prune can't leave the server without one.
+                let mut exclude: Vec<String> = ctx.hub.users().into_iter().map(|u| u.uid).collect();
+                exclude.push(self.uid.clone());
+                let uids = ctx.db.prune_candidates(cutoff, include_roles, &rank, &roles, &exclude).await?;
+                if dry_run {
+                    self.send(ServerMsg::PruneResult { count: uids.len() as u32, dry_run: true });
+                    return Ok(());
+                }
+                let removed = ctx.db.prune_members(&uids, cutoff).await?;
+                tracing::info!(
+                    uid = %self.uid,
+                    days,
+                    include_roles,
+                    "pruned {} members: {}",
+                    removed.len(),
+                    removed.join(", ")
+                );
+                self.send(ServerMsg::PruneResult { count: removed.len() as u32, dry_run: false });
+                if !removed.is_empty() {
+                    ctx.hub.broadcast(&ServerMsg::MembersRemoved { uids: removed }, None);
                 }
             }
         }
@@ -679,18 +994,122 @@ impl Client {
         if let Err(wait) = limits.flood(&self.uid, std::time::Instant::now()) {
             return too_soon(wait, TextLimit::Flood);
         }
-        let admin = self.me().is_some_and(|u| u.is_admin());
-        let mut verdict = limits.try_send(&self.uid, channel, admin, now_ms());
+        let bypass = self.me().is_some_and(|u| u.permissions(&self.ctx.roles()).has(Permissions::BYPASS_SLOW_MODE));
+        let mut verdict = limits.try_send(&self.uid, channel, bypass, now_ms());
         if verdict == Verdict::Lookup {
             // First message here since the server started: a restart mustn't reset the wait.
             let last = self.ctx.db.last_message_at(channel, &self.uid).await?;
             // The database keeps whole seconds; assume the end of that second.
             limits.seed(&self.uid, channel, last.map(|secs| secs.saturating_mul(1000).saturating_add(999)));
-            verdict = limits.try_send(&self.uid, channel, admin, now_ms());
+            verdict = limits.try_send(&self.uid, channel, bypass, now_ms());
         }
         match verdict {
             Verdict::Wait(ms) => too_soon(ms, TextLimit::SlowMode),
             Verdict::Send | Verdict::Lookup => Ok(true),
+        }
+    }
+
+    /// Of the identities a message asks to ping, those its body names: by their nickname now if
+    /// they're online, else the one they last used. Each once, at most [`MAX_PINGS`]. This keeps
+    /// anyone from pinging people the text doesn't show.
+    async fn checked_pings(&self, body: &str, asked: Vec<String>) -> anyhow::Result<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        for uid in asked.into_iter().take(MAX_PINGS) {
+            if out.contains(&uid) {
+                continue;
+            }
+            let nickname = match self.ctx.hub.user_by_uid(&uid) {
+                Some(user) => Some(user.nickname),
+                None => self.ctx.db.member(&uid).await?.filter(|m| !m.banned).map(|m| m.nickname),
+            };
+            if nickname.is_some_and(|n| mention::mentions(body, &n)) {
+                out.push(uid);
+            }
+        }
+        Ok(out)
+    }
+
+    /// True if I hold `need` under the current roles; otherwise tells the client what's missing.
+    fn require(&self, need: Permissions) -> bool {
+        let roles = self.ctx.roles();
+        self.me().is_some_and(|u| self.need(&u.hierarchy(&roles), need))
+    }
+
+    /// True if `rank` includes `need`; otherwise tells the client what's missing.
+    fn need(&self, rank: &Hierarchy, need: Permissions) -> bool {
+        if rank.perms.has(need) {
+            return true;
+        }
+        let label = permission_info(need).map_or("required", |p| p.label);
+        self.error(format!("you need the {label} permission to do that"));
+        false
+    }
+
+    /// True if `rank` may put `perms` on a role; otherwise names one they lack.
+    fn may_grant(&self, rank: &Hierarchy, perms: Permissions) -> bool {
+        if rank.may_grant(perms) {
+            return true;
+        }
+        match perms.expand().iter().find(|p| !rank.perms.has(p.perm)) {
+            Some(p) => self.error(format!("you can't grant the {} permission because you don't have it", p.label)),
+            None => self.error("you can't grant permissions you don't have"),
+        }
+        false
+    }
+
+    /// True if `rank` outranks `role`; otherwise says it doesn't.
+    fn outranks_role(&self, rank: &Hierarchy, role: &Role) -> bool {
+        if rank.outranks_role(role) {
+            return true;
+        }
+        let how = if role.position > rank.top { "above yours" } else { "level with your highest role" };
+        self.error(format!("the {} role is ranked {how}", role.name));
+        false
+    }
+
+    /// True if `rank` outranks someone called `name` ranked `theirs`; otherwise says they don't.
+    fn outranks_member(&self, rank: &Hierarchy, name: &str, theirs: &Hierarchy) -> bool {
+        if rank.outranks_member(theirs) {
+            return true;
+        }
+        let how = if theirs.top > rank.top { "above" } else { "level with" };
+        self.error(format!("{name} is ranked {how} you"));
+        false
+    }
+
+    fn find_role<'a>(&self, roles: &'a [Role], id: RoleId) -> Option<&'a Role> {
+        let role = roles.iter().find(|r| r.id == id);
+        if role.is_none() {
+            self.error("no such role");
+        }
+        role
+    }
+
+    /// True unless `without` would leave nobody (connected or not) with `ADMINISTRATOR` when
+    /// somebody has it now. Otherwise explains.
+    async fn keeps_an_admin(&self, without: Without<'_>) -> anyhow::Result<bool> {
+        let db = &self.ctx.db;
+        if db.admin_count(without).await? > 0 || db.admin_count(Without::default()).await? == 0 {
+            return Ok(true);
+        }
+        self.error(
+            "that would leave nobody with the Administrator permission, and nobody could manage the server; \
+             give it to someone else first",
+        );
+        Ok(false)
+    }
+
+    /// Reloads the role cache and sends everyone the new list.
+    async fn roles_changed(&self) -> anyhow::Result<Arc<Vec<Role>>> {
+        let roles = self.ctx.reload_roles().await?;
+        self.ctx.hub.broadcast(&ServerMsg::RolesUpdated(roles.to_vec()), None);
+        Ok(roles)
+    }
+
+    /// Takes anyone who can no longer connect to voice out of their voice channel.
+    fn enforce_connect_voice(&self, roles: &[Role]) {
+        for info in self.ctx.hub.evict_voice_unless(|u| u.permissions(roles).has(Permissions::CONNECT_VOICE)) {
+            self.ctx.video.moved(&self.ctx.hub, info.session, None);
         }
     }
 
@@ -705,15 +1124,31 @@ impl Client {
         }
     }
 
-    /// Kicks or bans a person: every session of the identity `target` belongs to, since the
-    /// member list shows each person once however many devices they're on.
-    async fn remove_user(&self, target: SessionId, reason: String, ban: bool) -> anyhow::Result<()> {
+    /// Kicks or bans a person `rank` outranks: every session of the identity `target` belongs
+    /// to, since the member list shows each person once however many devices they're on.
+    async fn remove_user(
+        &self,
+        rank: &Hierarchy,
+        roles: &[Role],
+        target: SessionId,
+        reason: String,
+        ban: bool,
+    ) -> anyhow::Result<()> {
+        if !self.need(rank, if ban { Permissions::BAN_MEMBERS } else { Permissions::KICK_MEMBERS }) {
+            return Ok(());
+        }
         let Some(info) = self.ctx.hub.user(target) else {
             self.error("that user has left");
             return Ok(());
         };
         if info.uid == self.uid {
             self.error("you can't remove yourself");
+            return Ok(());
+        }
+        if !self.outranks_member(rank, &info.nickname, &info.hierarchy(roles)) {
+            return Ok(());
+        }
+        if ban && !self.keeps_an_admin(Without { member: Some(&info.uid), ..Default::default() }).await? {
             return Ok(());
         }
         let reason = match reason.trim() {
@@ -723,6 +1158,10 @@ impl Client {
         // Banned first, so a device reconnecting meanwhile is refused.
         if ban {
             self.ctx.db.ban(&info.uid, &reason).await?;
+            // Tells member lists to drop them.
+            if let Some(member) = self.ctx.db.member(&info.uid).await? {
+                self.ctx.hub.broadcast(&ServerMsg::MemberUpdated(member), None);
+            }
         }
         for session in self.ctx.hub.sessions_of(&info.uid) {
             let _ = session.tx.send(ServerMsg::Kicked { reason: reason.clone(), banned: ban });
@@ -753,7 +1192,7 @@ fn now_ms() -> i64 {
 
 /// Closes a connection after a moment, so a [`ServerMsg::Kicked`] queued just before gets out.
 /// IRC sessions (`None`) close themselves when they see the `Kicked`.
-fn close_soon(conn: Option<quinn::Connection>, why: &'static [u8]) {
+pub(crate) fn close_soon(conn: Option<quinn::Connection>, why: &'static [u8]) {
     let Some(conn) = conn else { return };
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -770,19 +1209,32 @@ async fn reject(send: &mut quinn::SendStream, conn: &quinn::Connection, reason: 
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::RwLock;
+/// Of the roles a message asks to ping, those it may: named in the body as `@Role`, not
+/// `@everyone`, and mentionable unless the author has `MENTION_EVERYONE`. Each once, at most
+/// [`MAX_PINGS`].
+fn checked_role_pings(body: &str, asked: Vec<RoleId>, roles: &[Role], everyone: bool) -> Vec<RoleId> {
+    let mut out: Vec<RoleId> = Vec::new();
+    for id in asked.into_iter().take(MAX_PINGS) {
+        let Some(role) = roles.iter().find(|r| r.id == id && !r.is_everyone()) else { continue };
+        let named = mention::find(body, &[role.name.as_str()]).iter().any(|m| body[m.range.start..].starts_with('@'));
+        if named && (role.mentionable || everyone) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
 
-    use fireside_proto::ADMIN_GROUP;
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::RwLock;
 
     use super::*;
     use crate::config::Config;
     use crate::db::Db;
 
     /// A server with a fresh database in a temp file, removed when the guard drops.
-    struct Server {
-        ctx: Arc<Ctx>,
+    pub(crate) struct Server {
+        pub(crate) ctx: Arc<Ctx>,
         path: std::path::PathBuf,
     }
 
@@ -794,14 +1246,17 @@ mod tests {
         }
     }
 
-    async fn server() -> Server {
+    pub(crate) async fn server() -> Server {
         let mut tag = [0u8; 8];
         getrandom::fill(&mut tag).unwrap();
         let path = std::env::temp_dir().join(format!("fireside-conn-test-{}.db", hex::encode(tag)));
+        let db = Db::open(&path).await.unwrap();
         let ctx = Arc::new(Ctx {
             config: RwLock::new(Config::default()),
             config_path: path.with_extension("toml"),
-            db: Db::open(&path).await.unwrap(),
+            roles: RwLock::new(Arc::new(db.roles().await.unwrap())),
+            role_lock: Default::default(),
+            db,
             hub: Default::default(),
             slow_mode: Default::default(),
             video: Default::default(),
@@ -809,6 +1264,9 @@ mod tests {
         });
         Server { ctx, path }
     }
+
+    /// The Administrator role the first migration makes.
+    const ADMIN_ROLE: RoleId = 1;
 
     /// One device of `uid`, signed in as the handshake would leave it, with its outbound queue.
     struct Device {
@@ -818,14 +1276,18 @@ mod tests {
 
     impl Device {
         async fn connect(ctx: &Arc<Ctx>, uid: &str, admin: bool) -> Self {
-            ctx.db.upsert_user(uid, &[0; 32], uid).await.unwrap();
+            let first_seen = ctx.db.upsert_user(uid, &[0; 32], uid, 8).await.unwrap().first_seen;
+            if admin {
+                ctx.db.set_member_role(uid, ADMIN_ROLE, true).await.unwrap();
+            }
             let session = ctx.hub.next_session_id();
             let info = UserInfo {
                 session,
                 uid: uid.into(),
                 nickname: uid.into(),
                 avatar: None,
-                groups: if admin { vec![ADMIN_GROUP.into()] } else { Vec::new() },
+                roles: if admin { vec![ADMIN_ROLE] } else { Vec::new() },
+                first_seen,
                 voice_channel: None,
                 voice: VoiceState::default(),
                 security_level: 8,
@@ -897,7 +1359,7 @@ mod tests {
         assert_eq!(kicked(&irc.received()), Some(true));
         assert_eq!(kicked(&misty.received()), None);
         // A device connecting again is refused.
-        assert_eq!(s.ctx.db.upsert_user("ash", &[0; 32], "ash").await.unwrap(), Some("spam".into()));
+        assert_eq!(s.ctx.db.upsert_user("ash", &[0; 32], "ash", 8).await.unwrap().ban, Some("spam".into()));
     }
 
     #[tokio::test]

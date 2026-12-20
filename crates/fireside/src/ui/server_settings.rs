@@ -1,9 +1,10 @@
-//! Per-server settings: overview and channels for admins, local options for everyone.
+//! Per-server settings: overview, channels and roles for those allowed, local options for
+//! everyone.
 
-use fireside_proto::{ChannelKind, VoiceCodec, VoiceSettings};
+use fireside_proto::{ChannelKind, Permissions, VoiceCodec, VoiceSettings};
 use rune::{El, Tx, col, icon, row, text};
 
-use super::settings::{card, layout, nav_heading, nav_item};
+use super::settings::{card, layout, layout_width, nav_heading, nav_item};
 use super::widgets::{Kind, button, field, icon_button, input, picture, segment, segments, step_button, stepper};
 use crate::icons;
 use crate::state::{Server, ServerForm, ServerTab, State};
@@ -13,15 +14,16 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
     let (Some(server), Some(form)) = (s.current(), s.server_form.as_ref()) else {
         return super::add::page(s, p);
     };
-    let admin = server.is_admin();
     let mut nav = col().w_full().gap(2.0).child(nav_heading(&server.bookmark.name, p));
-    let mut tabs = vec![(ServerTab::Local, "This device")];
-    if admin {
-        tabs.insert(0, (ServerTab::Overview, "Overview"));
-        tabs.insert(1, (ServerTab::Channels, "Channels"));
-        tabs.insert(2, (ServerTab::Emoji, "Emoji"));
-    }
-    for (t, label) in tabs {
+    let tabs = [
+        (ServerTab::Overview, "Overview"),
+        (ServerTab::Channels, "Channels"),
+        (ServerTab::Emoji, "Emoji"),
+        (ServerTab::Roles, "Roles"),
+        (ServerTab::Members, "Members"),
+        (ServerTab::Local, "This device"),
+    ];
+    for (t, label) in tabs.into_iter().filter(|(t, _)| server.can_open_tab(*t)) {
         nav = nav.child(nav_item(format!("server-settings/tab-{label}"), label, t == tab, p).on_press(
             move |s: &mut State, tx: &mut Tx| {
                 tx.instant();
@@ -30,10 +32,16 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
         ));
     }
     let (title, content) = match tab {
-        ServerTab::Overview if admin => ("Overview", overview(s, form, p)),
-        ServerTab::Channels if admin => ("Channels", channels(server, form, p)),
-        ServerTab::Emoji if admin => ("Emoji", super::custom_emoji::settings(s, p)),
-        _ => ("This device", local(server, p)),
+        _ if !server.can_open_tab(tab) => ("This device", local(server, p)),
+        ServerTab::Overview => ("Overview", overview(s, form, p)),
+        ServerTab::Channels => ("Channels", channels(server, form, p)),
+        ServerTab::Emoji => ("Emoji", super::custom_emoji::settings(s, p)),
+        ServerTab::Roles => ("Roles", super::roles::page(server, form, p)),
+        ServerTab::Members => {
+            // The members table gets the room it needs.
+            return layout_width(nav, "Members", super::members::page(s, server, form, p), 1100.0, p);
+        }
+        ServerTab::Local => ("This device", local(server, p)),
     };
     layout(nav, title, content, p)
 }
@@ -92,6 +100,8 @@ fn overview(s: &State, form: &ServerForm, p: &Palette) -> El {
 }
 
 fn channels(server: &Server, form: &ServerForm, p: &Palette) -> El {
+    let edit = server.can(Permissions::EDIT_CHANNELS);
+    let delete = server.can(Permissions::DELETE_CHANNELS);
     let mut list = card(p).gap(6.0);
     for c in &server.channels {
         let id = c.id;
@@ -104,28 +114,34 @@ fn channels(server: &Server, form: &ServerForm, p: &Palette) -> El {
             ChannelKind::Voice => format!("{} · {} kbps", c.voice.codec.label(), c.voice.bitrate / 1000),
             ChannelKind::Text => "Text".to_owned(),
         };
-        list = list.child(
-            row()
-                .key(format!("server/channel-{id}"))
-                .w_full()
-                .h(44.0)
-                .px(10.0)
-                .gap(10.0)
-                .center_y()
-                .radius(8.0)
-                .hover_fill(p.hover)
-                .child(icon(glyph, 18.0).color(p.faint))
-                .child(text(c.name.clone()).font(theme::BODY).color(p.text).single_line().grow(1.0).shrink())
-                .child(text(detail).font(theme::LABEL).color(p.faint).single_line())
-                .child(
-                    icon_button(&format!("server/channel-{id}/edit"), &icons::EDIT, "Edit channel", p.muted, p)
-                        .on_press(move |s: &mut State| s.edit_channel(id)),
-                )
-                .child(
-                    icon_button(&format!("server/channel-{id}/delete"), &icons::TRASH, "Delete channel", p.danger, p)
-                        .on_press(move |s: &mut State| s.delete_channel(id)),
-                ),
-        );
+        let mut r = row()
+            .key(format!("server/channel-{id}"))
+            .w_full()
+            .h(44.0)
+            .px(10.0)
+            .gap(10.0)
+            .center_y()
+            .radius(8.0)
+            .hover_fill(p.hover)
+            .child(icon(glyph, 18.0).color(p.faint))
+            .child(text(c.name.clone()).font(theme::BODY).color(p.text).single_line().grow(1.0).shrink())
+            .child(text(detail).font(theme::LABEL).color(p.faint).single_line());
+        if edit {
+            r = r.child(
+                icon_button(&format!("server/channel-{id}/edit"), &icons::EDIT, "Edit channel", p.muted, p)
+                    .on_press(move |s: &mut State| s.edit_channel(id)),
+            );
+        }
+        if delete {
+            r = r.child(
+                icon_button(&format!("server/channel-{id}/delete"), &icons::TRASH, "Delete channel", p.danger, p)
+                    .on_press(move |s: &mut State| s.delete_channel(id)),
+            );
+        }
+        list = list.child(r);
+    }
+    if !server.can(Permissions::CREATE_CHANNELS) {
+        return list;
     }
 
     let kind = form.new_channel_kind;

@@ -3,7 +3,7 @@
 //! ```text
 //! fireside-server                      # run, using ./fireside-data
 //! fireside-server --data /srv/fireside # run with another data directory
-//! fireside-server token --group admin  # mint a one-time privilege key
+//! fireside-server token --group admin  # mint a one-time privilege key (or --role <name>)
 //! fireside-server icon logo.png        # set the server icon (or --clear)
 //! fireside-server irc password alice   # make an IRC password for someone (see [irc] in config.toml)
 //! ```
@@ -25,6 +25,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use fireside_proto::Role;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
@@ -45,9 +46,10 @@ struct Cli {
 enum Command {
     /// Run the server (the default).
     Run,
-    /// Create a one-time privilege key that grants a server group when redeemed.
+    /// Create a one-time privilege key that grants a role when redeemed.
     Token {
-        #[arg(long, default_value = db::ADMIN_GROUP)]
+        /// `admin` for the highest role with the Administrator permission, or a role's name.
+        #[arg(long, visible_alias = "role", default_value = db::ADMIN_GROUP)]
         group: String,
     },
     /// Set the server icon from a PNG, JPEG, WebP or GIF file (at most 512 KB).
@@ -84,6 +86,10 @@ enum IrcAction {
 pub struct Ctx {
     config: RwLock<Config>,
     config_path: PathBuf,
+    /// Every role, lowest position first. A cache of the database, reloaded after each change.
+    roles: RwLock<Arc<Vec<Role>>>,
+    /// Held across a role change, from its checks to the reload, so changes don't interleave.
+    pub role_lock: tokio::sync::Mutex<()>,
     pub db: Db,
     pub hub: Hub,
     /// Last-post times and flood buckets for text messages, in memory.
@@ -107,6 +113,18 @@ impl Ctx {
         *config = next;
         Ok(config.server_info())
     }
+
+    /// Every role, `@everyone` first, then by position.
+    pub fn roles(&self) -> Arc<Vec<Role>> {
+        self.roles.read().unwrap().clone()
+    }
+
+    /// Reloads the role cache from the database after a change, and returns it.
+    pub async fn reload_roles(&self) -> anyhow::Result<Arc<Vec<Role>>> {
+        let roles = Arc::new(self.db.roles().await?);
+        *self.roles.write().unwrap() = roles.clone();
+        Ok(roles)
+    }
 }
 
 #[tokio::main]
@@ -125,7 +143,12 @@ async fn main() -> anyhow::Result<()> {
     match cli.command.unwrap_or(Command::Run) {
         Command::Token { group } => {
             let token = db.create_privilege_key(&group).await?;
+            // tools/fireside-launcher parses this line; keep its shape.
             println!("Privilege key for group '{group}': {token}");
+            match db.role_for_group(&group).await? {
+                Some(role) => eprintln!("It grants the '{}' role.", role.name),
+                None => eprintln!("Warning: no role matches '{group}' yet, so the key would grant nothing."),
+            }
             Ok(())
         }
         Command::Icon { file, clear } => {
@@ -167,9 +190,12 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
 
     let slow_mode = slow_mode::SlowMode::default();
     slow_mode.set_channels(&db.channels().await?);
+    let roles = RwLock::new(Arc::new(db.roles().await?));
     let ctx = Arc::new(Ctx {
         config: RwLock::new(config),
         config_path,
+        roles,
+        role_lock: tokio::sync::Mutex::new(()),
         db,
         hub: Hub::default(),
         slow_mode,

@@ -212,13 +212,13 @@ async fn serve(
     let my_session;
     let welcomed;
     match read_frame::<_, ServerMsg>(&mut recv).await? {
-        ServerMsg::Welcome { session, server: info, groups, channels, users, categories } => {
+        ServerMsg::Welcome { session, server: info, roles, channels, users, categories } => {
             my_session = session;
             welcomed = (info.clone(), users.clone());
             let hashes = server_images(&info).chain(users.iter().filter_map(|u| u.avatar));
             fetches.extend(hashes.filter_map(|h| shared.images.want(h)));
             shared.audio.connected(server, conn.clone(), session, &channels, &users, shared.self_voice());
-            emit(ServerEvent::Connected { session, info, groups, channels, users, categories });
+            emit(ServerEvent::Connected { session, info, roles, channels, users, categories });
         }
         ServerMsg::Rejected(reason) => {
             let text = reason.to_string();
@@ -328,6 +328,9 @@ fn handle_images(shared: &Shared, msg: ServerMsg, out: &mpsc::UnboundedSender<Cl
         ServerMsg::UserJoined(user) | ServerMsg::UserUpdated(user) => want(user.avatar),
         ServerMsg::KnownUser(user) => want(user.avatar),
         ServerMsg::ServerUpdated(info) => server_images(info).for_each(|h| want(Some(h))),
+        // The members list shows offline people's pictures too.
+        ServerMsg::Members(members) => members.iter().for_each(|m| want(m.avatar)),
+        ServerMsg::MemberUpdated(member) => want(member.avatar),
         _ => {}
     }
     Some(msg)

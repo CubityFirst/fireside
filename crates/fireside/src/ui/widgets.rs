@@ -93,13 +93,17 @@ pub fn input(edit: &rune::TextEdit, key: &str, label: &str, placeholder: &str, p
         .fill(p.chrome)
 }
 
-/// An on/off switch with a label to its left.
-pub fn toggle(key: &str, label: &str, on: bool, p: &Palette) -> El {
-    let track = el()
-        .size(38.0, 22.0)
+/// The track and knob of an on/off switch.
+pub fn switch(on: bool, p: &Palette) -> El {
+    el().size(38.0, 22.0)
         .radius(11.0)
         .fill(if on { p.accent } else { p.raised })
-        .child(el().size(16.0, 16.0).radius(8.0).fill(p.text).absolute(if on { 19.0 } else { 3.0 }, 3.0));
+        .child(el().size(16.0, 16.0).radius(8.0).fill(p.text).absolute(if on { 19.0 } else { 3.0 }, 3.0))
+}
+
+/// An on/off switch with a label to its left.
+pub fn toggle(key: &str, label: &str, on: bool, p: &Palette) -> El {
+    let track = switch(on, p);
     row()
         .key(key.to_owned())
         .role("switch")
@@ -276,5 +280,49 @@ pub fn about(secs: f64) -> String {
 pub fn open_url(tx: &mut Tx, url: &str) {
     if let Err(e) = tx.open_url(url) {
         tracing::warn!("couldn't open {url}: {e:?}");
+    }
+}
+
+/// A red pill with an unread mention count, like Discord's (99+ past 99).
+pub fn ping_badge(count: u32, p: &Palette) -> El {
+    let label = if count > 99 { "99+".to_owned() } else { count.to_string() };
+    el().h(16.0)
+        .min_w(16.0)
+        .px(4.0)
+        .radius(8.0)
+        .center()
+        .fill(p.ping)
+        .label(if count == 1 { "1 unread mention".to_owned() } else { format!("{count} unread mentions") })
+        .child(text(label).font(theme::SECTION).color(p.on_ping).single_line())
+}
+
+/// A calendar date like "12 Mar 2026" for a Unix timestamp, in UTC.
+pub fn date(unix: i64) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    // Howard Hinnant's days-to-civil algorithm.
+    let z = unix.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{day} {} {year}", MONTHS[(month - 1) as usize])
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::date;
+
+    #[test]
+    fn dates_are_calendar_days() {
+        assert_eq!(date(0), "1 Jan 1970");
+        assert_eq!(date(951_782_400), "29 Feb 2000");
+        assert_eq!(date(1_709_251_199), "29 Feb 2024");
+        assert_eq!(date(1_709_251_200), "1 Mar 2024");
+        assert_eq!(date(1_798_675_200), "31 Dec 2026");
+        assert_eq!(date(-1), "31 Dec 1969");
     }
 }

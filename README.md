@@ -172,8 +172,8 @@ Without `tls_cert`/`tls_key` the server makes a self-signed certificate for the 
 host and logs its fingerprint, which people pin in their client. With a real certificate,
 restart the server after it renews.
 
-Every IRC user signs in as a Fireside identity, so bans, admin rights and `min_security_level`
-apply to them too. They connect once with the Fireside app (so the server learns their security
+Every IRC user signs in as a Fireside identity, so bans, roles and `min_security_level` apply to
+them too. They connect once with the Fireside app (so the server learns their security
 level), then the admin makes them an IRC password:
 
 ```sh
@@ -189,8 +189,11 @@ Over IRC:
   aren't shown, but WHOIS says who's in voice
 - nicknames are made IRC-safe and unique (`Ash Ketchum` becomes `Ash_Ketchum`, and a second one
   `Ash_Ketchum|KPLu`); `/nick` and `/setname` change your Fireside nickname
-- admins show as `@` and can set topics, KICK (from the whole server, like Fireside), and ban or
-  unban with `MODE #channel +b/-b` (`*!*@<UID>` names an identity)
+- people with the Administrator permission show as `@`; setting topics, KICK (from the whole
+  server, like Fireside) and banning or unbanning with `MODE #channel +b/-b` (`*!*@<UID>` names an
+  identity) need the Set topics, Kick members and Ban members permissions
+- `nick: hi` and `@nick` ping that person in the app, and `@Role` pings a role, as they would
+  from the app
 - markdown becomes IRC formatting and back; images are links
 - you can be on IRC and in the Fireside app (on any number of devices) at the same time; each
   person has one nickname and joins once however many devices they're on, and what you send from
@@ -263,14 +266,37 @@ font (see `crates/fireside/assets/twemoji`). Twemoji graphics are copyright 2014
 2022–present Jason Sofonia & Justine De Caires, licensed
 [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
-Servers can have their own emoji too. Admins upload them in Server settings → Emoji (PNG, JPEG,
+Servers can have their own emoji too. People with the Manage emoji permission upload them in
+Server settings → Emoji (PNG, JPEG,
 WebP or GIF, up to 256 KB, at most 100 per server), and everyone can then use them as `:name:`
 from the picker, autocomplete or by typing. Messages still carry the plain `:name:` text; clients
 draw the server's image for it, fetched once by hash like avatars. The server keeps the list under
 `[emoji]` in `config.toml` and the images in its database.
 
+Start a message with `name:` (IRC style, Tab completes it) or write `@name` anywhere to ping
+someone: their message row lights up, they hear a chime, and the channel, server and taskbar
+show a count until they look. Typing `@` lists who's online, plus roles that allow mentions;
+when two people share a name, sending asks which one you meant. `@everyone` pings the whole
+server and `@here` whoever is online, but only from someone with the Mention @everyone
+permission; from anyone else they're plain text. The server checks every ping against the
+message text, so a client can't ping people it doesn't name.
+
+Roles work like Discord's. Server settings → Roles creates them, with a colour, a place in the
+member list, whether anyone may `@mention` them, and their permissions, grouped as server,
+channel, text, voice and member management. A role can only be managed by someone ranked above
+it, and moderation (mute, kick, ban, disconnect from voice, giving roles) only reaches people
+ranked below you. Server settings → Members lists everyone who has joined, online or not, with
+their roles, and can prune people who haven't been seen in a while. Every server starts with
+an Admin role, which the first privilege key grants.
+
 While someone types in a text channel, everyone else viewing it sees "Juniper is typing…" above
 the message box, until their message arrives or eight seconds after their last keystroke.
+
+Working on several branches at once (for example one git worktree per agent)?
+`tools/fireside-launcher` lists every worktree and, for each one, builds it, runs a local dev
+server on its own port, and opens clients with their own identities, already joined to that
+server and labelled with the branch. Client 1 is made admin. Run it with
+`cargo run --release` in that directory.
 
 There's also a headless test client, and an end-to-end check of direct messages that runs two
 identities (in `<dir>/alice` and `<dir>/bob`) against a server:
@@ -336,7 +362,8 @@ notarised yet, so the first launch needs right-click → Open.
 - [x] Channel categories and topics, edited from the sidebar (right-click, drag to reorder)
 - [x] Screen sharing on Windows (H.264 over QUIC streams)
 - [ ] Screen capture on macOS and Linux, and hardware video encoding
-- [ ] Roles and per-channel permissions (admins can already manage channels and moderate)
+- [x] Roles and permissions, `@mentions` of people, roles, `@everyone` and `@here`
+- [ ] Per-channel permission overrides
 - [ ] Identity export/import screen
 - [ ] WebTransport so a browser build of the client can connect
 - [ ] Post-quantum TLS key exchange (switch rustls from ring to aws-lc-rs)

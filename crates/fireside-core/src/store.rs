@@ -160,6 +160,10 @@ pub struct Settings {
     /// Load images linked in chat automatically. Off by default: fetching a link shows its host
     /// your IP address. When off, each image is a placeholder that loads on click.
     pub show_link_images: bool,
+    /// Play a chime when someone mentions you (`@you` or `you:`) in chat.
+    pub mention_sound: bool,
+    /// Flash the taskbar button when someone mentions you while the window is in the background.
+    pub mention_flash: bool,
 }
 
 impl Default for Settings {
@@ -182,6 +186,8 @@ impl Default for Settings {
             output_volume: 1.0,
             local_users: Default::default(),
             show_link_images: false,
+            mention_sound: true,
+            mention_flash: true,
         }
     }
 }

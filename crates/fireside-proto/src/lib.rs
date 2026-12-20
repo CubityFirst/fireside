@@ -20,13 +20,15 @@ pub mod dm;
 pub mod emoji;
 pub mod gifs;
 pub mod image;
+pub mod mention;
+pub mod perms;
 pub mod profile;
 pub mod slow_mode;
 pub mod video;
 pub mod voice;
 
 /// Bumped on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 /// QUIC ALPN identifier. Stays put across protocol versions so an old client still gets a
 /// readable [`RejectReason::VersionMismatch`] instead of a TLS failure.
 pub const ALPN: &[u8] = b"fireside/1";
@@ -43,6 +45,8 @@ pub const TLS_SERVER_NAME: &str = "fireside";
 pub const MAX_FRAME: usize = 1 << 20;
 /// Longest text message body, in bytes.
 pub const MAX_TEXT_LEN: usize = 4000;
+/// Most people one message can ping by name (see [`TextMessage::pings`]).
+pub const MAX_PINGS: usize = 50;
 /// Longest nickname, in characters.
 pub const MAX_NICKNAME_CHARS: usize = 32;
 /// Longest server name, in characters.
@@ -71,8 +75,15 @@ pub type SessionId = u32;
 pub use dm::{Dm, DmRejectReason, SealedDm};
 pub use emoji::CustomEmoji;
 pub use image::{ImageFormat, ImageHash, MAX_IMAGE_BYTES};
+pub use mention::MassMention;
+pub use perms::{
+    EVERYONE_NAME, EVERYONE_ROLE, Hierarchy, MAX_ROLE_NAME_CHARS, MAX_ROLES, PERMISSIONS, PermissionInfo, Permissions,
+    Role, RoleColor, RoleId, effective_permissions,
+};
 pub use profile::{KnownUser, ProfileLink, UserProfile};
 pub use slow_mode::{MAX_SLOW_MODE_SECS, TextLimit};
+
+pub type MessageId = i64;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelKind {
@@ -236,8 +247,10 @@ pub struct UserInfo {
     pub nickname: String,
     /// Profile picture. Fetch the bytes with [`ClientMsg::FetchImage`].
     pub avatar: Option<ImageHash>,
-    /// Server groups, e.g. `"admin"`.
-    pub groups: Vec<String>,
+    /// Roles they hold, not counting `@everyone` (see [`perms`]). Order means nothing.
+    pub roles: Vec<RoleId>,
+    /// Unix seconds of their first ever connection to this server.
+    pub first_seen: i64,
     pub voice_channel: Option<ChannelId>,
     pub voice: VoiceState,
     /// Identity security level (see `fireside-identity`), worked out by the server.
@@ -250,8 +263,13 @@ pub struct UserInfo {
 }
 
 impl UserInfo {
-    pub fn is_admin(&self) -> bool {
-        self.groups.iter().any(|g| g == ADMIN_GROUP)
+    /// Their effective permissions, given the server's roles.
+    pub fn permissions(&self, roles: &[Role]) -> Permissions {
+        effective_permissions(roles, &self.roles)
+    }
+
+    pub fn hierarchy(&self, roles: &[Role]) -> Hierarchy {
+        Hierarchy::of(roles, &self.roles)
     }
 }
 
@@ -275,18 +293,80 @@ pub fn people<'a>(users: impl IntoIterator<Item = &'a UserInfo>, prefer: Option<
     out
 }
 
-/// The group that may change server settings and moderate users.
+/// Privilege key group name that grants the built-in administrator role. Servers also accept a
+/// role's name (case-insensitive) as the group.
 pub const ADMIN_GROUP: &str = "admin";
+
+/// Most members [`ServerMsg::Members`] lists.
+pub const MAX_MEMBERS_LISTED: usize = 2000;
+
+/// Someone who has connected at least once, online or not. See [`ClientMsg::FetchMembers`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub uid: String,
+    /// The nickname they last used.
+    pub nickname: String,
+    pub avatar: Option<ImageHash>,
+    /// Roles they hold, not counting `@everyone`.
+    pub roles: Vec<RoleId>,
+    /// Unix seconds of their first ever connection to this server.
+    pub first_seen: i64,
+    /// Unix seconds they were last connected (or connected at, if online now).
+    pub last_seen: i64,
+    pub banned: bool,
+    /// Identity security level (proof-of-work strength) as of their latest connection.
+    pub security_level: u8,
+    /// How they first joined.
+    pub joined_via: JoinMethod,
+}
+
+/// How a member first joined the server.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub enum JoinMethod {
+    /// They joined before the server recorded this.
+    #[default]
+    Unknown,
+    /// An invite link with no privilege key.
+    Invite,
+    /// An invite carrying a privilege key, redeemed on that first connection.
+    PrivilegeKey {
+        /// The key's first [`JOIN_KEY_PREFIX`] characters, enough to tell keys apart without
+        /// revealing a whole one.
+        key: String,
+        /// The group the key named, e.g. `"admin"`.
+        group: String,
+    },
+}
+
+/// How much of a privilege key [`JoinMethod::PrivilegeKey`] shows.
+pub const JOIN_KEY_PREFIX: usize = 8;
+/// Bounds for [`AdminAction::PruneMembers`]'s `days`.
+pub const MIN_PRUNE_DAYS: u32 = 1;
+pub const MAX_PRUNE_DAYS: u32 = 365;
+
+impl Member {
+    pub fn hierarchy(&self, roles: &[Role]) -> Hierarchy {
+        Hierarchy::of(roles, &self.roles)
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct TextMessage {
-    pub id: i64,
+    pub id: MessageId,
     pub channel: ChannelId,
     pub author_uid: String,
     pub author_nickname: String,
     pub body: String,
     /// Unix seconds.
     pub sent_at: i64,
+    /// Identities this message pings, each one named in `body` (see [`mention`]). The sender
+    /// chooses them; the server drops any whose nickname the body doesn't mention.
+    pub pings: Vec<String>,
+    /// `@everyone` or `@here`, if the body has one and the author has `MENTION_EVERYONE`.
+    pub mass: Option<MassMention>,
+    /// Roles this message pings with `@Role`: each named in `body` and either mentionable or
+    /// pinged by someone with `MENTION_EVERYONE`. Never `@everyone`.
+    pub role_pings: Vec<RoleId>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -332,7 +412,15 @@ pub enum ClientMsg {
     SendText {
         channel: ChannelId,
         body: String,
+        /// Who it pings, by UID (see [`TextMessage::pings`]). At most [`MAX_PINGS`]; the rest
+        /// are ignored.
+        pings: Vec<String>,
+        /// Roles it pings (see [`TextMessage::role_pings`]). At most [`MAX_PINGS`].
+        role_pings: Vec<RoleId>,
     },
+    /// Ask for everyone who has connected before, online or not, to manage their roles. Needs
+    /// `ASSIGN_ROLES`. Answered with [`ServerMsg::Members`].
+    FetchMembers,
     /// Ask for the most recent messages in a text channel.
     FetchHistory {
         channel: ChannelId,
@@ -358,7 +446,8 @@ pub enum ClientMsg {
         self_mute: bool,
         self_deaf: bool,
     },
-    /// Needs the admin group.
+    /// Each action needs its own permission; see [`AdminAction`]. Refused with
+    /// [`ServerMsg::Error`].
     Admin(AdminAction),
     /// Ask what the server remembers about an identity, e.g. the author of an old message.
     /// Answered with [`ServerMsg::KnownUser`] or [`ServerMsg::UserUnknown`].
@@ -398,12 +487,20 @@ pub enum ClientMsg {
     Typing {
         channel: ChannelId,
     },
+    /// Delete a message. Your own always; anyone else's needs `DELETE_MESSAGES`. Answered with
+    /// a broadcast [`ServerMsg::MessageDeleted`].
+    DeleteMessage {
+        channel: ChannelId,
+        message: MessageId,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum AdminAction {
     /// Server name, message of the day, icon and minimum security level. An icon the server
     /// doesn't have triggers [`ServerMsg::NeedImage`] first.
+    ///
+    /// Needs `EDIT_SERVER`.
     UpdateServer {
         name: String,
         motd: String,
@@ -411,11 +508,15 @@ pub enum AdminAction {
         min_security_level: u8,
     },
     /// Added at the end of `category`.
+    ///
+    /// Needs `CREATE_CHANNELS`.
     CreateChannel {
         name: String,
         kind: ChannelKind,
         category: Option<CategoryId>,
     },
+    /// Needs `EDIT_CHANNELS` if the name, voice settings or slow mode change, `SET_TOPICS` if the
+    /// topic changes.
     UpdateChannel {
         channel: ChannelId,
         name: String,
@@ -425,50 +526,87 @@ pub enum AdminAction {
         /// voice channels.
         slow_mode_secs: u32,
     },
+    /// Needs `DELETE_CHANNELS`.
     DeleteChannel {
         channel: ChannelId,
     },
     /// Server-side mute and deafen for someone else. Applies to every session of their identity.
+    ///
+    /// Needs `MUTE_MEMBERS` / `DEAFEN_MEMBERS` for whichever flag changes, and to outrank them.
     SetUserVoice {
         session: SessionId,
         server_mute: bool,
         server_deaf: bool,
     },
     /// Disconnect someone: every session of their identity. They can come back.
+    ///
+    /// Needs `KICK_MEMBERS` and to outrank them.
     Kick {
         session: SessionId,
         reason: String,
     },
     /// Disconnect every session of someone's identity and refuse it from now on.
+    ///
+    /// Needs `BAN_MEMBERS` and to outrank them.
     Ban {
         session: SessionId,
         reason: String,
     },
     /// Added after the last category.
+    ///
+    /// Needs `MANAGE_CATEGORIES`.
     CreateCategory {
         name: String,
     },
+    /// Needs `MANAGE_CATEGORIES`.
     RenameCategory {
         category: CategoryId,
         name: String,
     },
     /// Its channels move above every category rather than being deleted.
+    ///
+    /// Needs `MANAGE_CATEGORIES`.
     DeleteCategory {
         category: CategoryId,
     },
     /// Puts a channel at `index` among the channels of `category` (clamped to the end).
+    ///
+    /// Needs `ARRANGE_CHANNELS`.
     MoveChannel {
         channel: ChannelId,
         category: Option<CategoryId>,
         index: u32,
     },
     /// Puts a category at `index` among the categories (clamped to the end).
+    ///
+    /// Needs `ARRANGE_CHANNELS`.
     MoveCategory {
         category: CategoryId,
         index: u32,
     },
+    /// Added just above `@everyone`, below every other role. Needs `MANAGE_ROLES`, and
+    /// `permissions` may only hold permissions you have.
+    CreateRole {
+        name: String,
+        color: Option<RoleColor>,
+        permissions: Permissions,
+        hoist: bool,
+        mentionable: bool,
+    },
+    /// Needs `MANAGE_ROLES` and to outrank the role. For `@everyone` only `permissions` is used.
+    /// Permissions you lack can't be added (ones already on the role may stay).
+    UpdateRole {
+        role: RoleId,
+        name: String,
+        color: Option<RoleColor>,
+        permissions: Permissions,
+        hoist: bool,
+        mentionable: bool,
+    },
     /// Take someone (any session of their identity) out of their voice channel. They stay
     /// connected and can join again.
+    ///
+    /// Needs `DISCONNECT_MEMBERS` and to outrank them.
     DisconnectVoice {
         session: SessionId,
     },
@@ -485,6 +623,42 @@ pub enum AdminAction {
     RenameEmoji {
         from: String,
         to: String,
+    },
+    /// Needs `MANAGE_ROLES` and to outrank the role. Not `@everyone`.
+    DeleteRole {
+        role: RoleId,
+    },
+    /// Gives the role `position` (1 = just above `@everyone`), shifting others to keep positions
+    /// unique and contiguous. Needs `MANAGE_ROLES`, and both the role's current position and
+    /// `position` must be strictly below your highest role (no exception for administrators, so
+    /// one can't lift a role above a fellow administrator). Not `@everyone`.
+    MoveRole {
+        role: RoleId,
+        position: i32,
+    },
+    /// Give or take a role from any member who has connected before, online or not (see
+    /// [`ClientMsg::FetchMembers`]). Needs `ASSIGN_ROLES` and to outrank the role, and you must
+    /// outrank the member too, except that you may change your own roles below your top one.
+    /// Answered with a broadcast [`ServerMsg::MemberUpdated`] (plus [`ServerMsg::UserUpdated`] if
+    /// they're online).
+    SetMemberRole {
+        uid: String,
+        role: RoleId,
+        granted: bool,
+    },
+    /// Remove members not seen for at least `days` (clamped to [`MIN_PRUNE_DAYS`]..=
+    /// [`MAX_PRUNE_DAYS`]): their record and roles go, as if they'd never joined, and they can
+    /// come back as newcomers. Needs `PRUNE_MEMBERS`. Only members who are offline, not banned
+    /// (their record is what keeps them banned), not you, and ranked strictly below you; without
+    /// `include_roles`, only those holding no roles at all. Never leaves the server without an
+    /// administrator. Their messages stay.
+    ///
+    /// Answered with [`ServerMsg::PruneResult`]. With `dry_run` nothing changes and the count is
+    /// who *would* go; otherwise a [`ServerMsg::MembersRemoved`] broadcast follows.
+    PruneMembers {
+        days: u32,
+        include_roles: bool,
+        dry_run: bool,
     },
 }
 
@@ -520,8 +694,8 @@ pub enum ServerMsg {
     Welcome {
         session: SessionId,
         server: ServerInfo,
-        /// Groups granted to this identity (including any from a privilege key just redeemed).
-        groups: Vec<String>,
+        /// Every role on the server, `@everyone` included. Your own are in your entry in `users`.
+        roles: Vec<Role>,
         channels: Vec<Channel>,
         users: Vec<UserInfo>,
         categories: Vec<Category>,
@@ -627,6 +801,32 @@ pub enum ServerMsg {
     VoiceMovedElsewhere {
         session: SessionId,
     },
+    /// Answer to [`ClientMsg::FetchMembers`]: up to [`MAX_MEMBERS_LISTED`] members, most
+    /// recently seen first. Banned identities are left out.
+    Members(Vec<Member>),
+    /// A member's roles changed (or they were banned: then `banned` is set and clients drop
+    /// them from any member list). Sent to everyone; online members also get
+    /// [`ServerMsg::UserUpdated`].
+    MemberUpdated(Member),
+    /// Answer to [`AdminAction::PruneMembers`]: how many were (or, for a dry run, would be)
+    /// removed.
+    PruneResult {
+        count: u32,
+        dry_run: bool,
+    },
+    /// These members were pruned; drop them from member lists.
+    MembersRemoved {
+        uids: Vec<String>,
+    },
+    /// The full role list, after any role was created, changed, moved or deleted. Member role
+    /// changes arrive as [`ServerMsg::UserUpdated`]; deleting a role also strips it from members
+    /// without a separate update.
+    RolesUpdated(Vec<Role>),
+    /// A message was deleted.
+    MessageDeleted {
+        channel: ChannelId,
+        message: MessageId,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -694,6 +894,14 @@ pub fn clean_name(raw: &str, max: usize) -> Option<String> {
     (chars > 0 && chars <= max && !name.chars().any(char::is_control)).then(|| name.to_owned())
 }
 
+/// Checks a role colour is a valid `0xRRGGBB`.
+pub fn clean_color(color: Option<RoleColor>) -> Option<Option<RoleColor>> {
+    match color {
+        Some(c) if c > 0xFF_FF_FF => None,
+        c => Some(c),
+    }
+}
+
 /// Trims a channel topic and checks its length. Empty is fine; `None` means it's unusable.
 pub fn clean_topic(raw: &str) -> Option<String> {
     let topic = raw.trim();
@@ -706,7 +914,7 @@ mod tests {
 
     #[tokio::test]
     async fn frames_round_trip() {
-        let msg = ClientMsg::SendText { channel: 3, body: "hi".into() };
+        let msg = ClientMsg::SendText { channel: 3, body: "hi".into(), pings: vec!["uid".into()], role_pings: vec![2] };
         let mut buf = Vec::new();
         write_frame(&mut buf, &msg).await.unwrap();
         let back: ClientMsg = read_frame(&mut buf.as_slice()).await.unwrap();
@@ -721,7 +929,8 @@ mod tests {
             uid: uid.into(),
             nickname: format!("{uid}-{session}"),
             avatar: None,
-            groups: Vec::new(),
+            roles: Vec::new(),
+            first_seen: 0,
             voice_channel,
             voice: VoiceState::default(),
             security_level: 8,

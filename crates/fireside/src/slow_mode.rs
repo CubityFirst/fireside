@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use fireside_core::ServerEvent;
 use fireside_proto::slow_mode::PRESETS;
-use fireside_proto::{ChannelId, ServerMsg, TextLimit};
+use fireside_proto::{ChannelId, Permissions, ServerMsg, TextLimit};
 use rune::{PopupItem, PopupMenu, TextEdit, Tx};
 
 use crate::state::{State, Status};
@@ -45,7 +45,7 @@ pub struct Cooldowns {
 
 impl Cooldowns {
     /// The wait before posting in `key`, if any. `interval_secs` is the channel's slow mode, and
-    /// `exempt` is true for admins (the server's flood limit still applies to them).
+    /// `exempt` is true with Bypass slow mode (the server's flood limit still applies).
     pub fn wait(&self, key: Key, interval_secs: u32, exempt: bool, now: i64) -> Option<Wait> {
         let last_sent = self.posted.get(&key).copied().max(self.pending.get(&key).and_then(|q| q.back()).map(|p| p.0));
         let own = last_sent
@@ -129,7 +129,7 @@ impl State {
         let server = self.current()?;
         let channel = server.channel(server.text_channel?)?;
         let key = (server.bookmark.id, channel.id);
-        self.slow_mode.wait(key, channel.slow_mode_secs, server.is_admin(), now)
+        self.slow_mode.wait(key, channel.slow_mode_secs, server.can(Permissions::BYPASS_SLOW_MODE), now)
     }
 
     /// Notes a message you just sent in the selected channel.

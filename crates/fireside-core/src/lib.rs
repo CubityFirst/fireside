@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use fireside_identity::{Identity, SearchProgress};
 use fireside_proto::{
-    Category, Channel, ClientMsg, ImageHash, RejectReason, ServerInfo, ServerMsg, SessionId, UserInfo, UserProfile,
+    Category, Channel, ClientMsg, ImageHash, RejectReason, Role, ServerInfo, ServerMsg, SessionId, UserInfo,
+    UserProfile,
 };
 use tokio::sync::mpsc;
 
@@ -127,6 +128,8 @@ pub enum Command {
     },
     /// Answered with [`Event::AudioDevices`].
     ListAudioDevices,
+    /// Plays the chime for someone mentioning you, in or out of voice.
+    PlayMentionCue,
     /// While on, [`Event::VoiceStats`] reports the voice connection every second.
     WatchVoiceStats(bool),
     /// While on, the microphone stays open and [`Event::InputLevel`] reports its level (for a
@@ -301,7 +304,8 @@ pub enum ServerEvent {
     Connected {
         session: SessionId,
         info: ServerInfo,
-        groups: Vec<String>,
+        /// Every role on the server, `@everyone` included.
+        roles: Vec<Role>,
         channels: Vec<Channel>,
         users: Vec<UserInfo>,
         categories: Vec<Category>,
@@ -560,6 +564,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 shared.audio.audio.set_local_user(uid, voice::local_user(store::LocalUser { muted, volume }));
             }
             Command::ListAudioDevices => shared.audio.audio.list_devices(),
+            Command::PlayMentionCue => shared.audio.audio.play_cue(fireside_audio::Cue::Mention),
             Command::WatchVoiceStats(on) => {
                 if on && !watching_stats {
                     stats_ticker.reset_immediately();

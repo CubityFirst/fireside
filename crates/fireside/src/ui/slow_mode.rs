@@ -14,7 +14,7 @@ pub fn header_badge(c: &Channel, p: &Palette) -> Option<El> {
     if c.kind != ChannelKind::Text || c.slow_mode_secs == 0 {
         return None;
     }
-    let help = format!("Slow mode is on: one message every {}. Admins are exempt.", describe(c.slow_mode_secs));
+    let help = format!("Slow mode is on: one message every {}. Some roles are exempt.", describe(c.slow_mode_secs));
     Some(
         row()
             .key("chat/slow-mode")

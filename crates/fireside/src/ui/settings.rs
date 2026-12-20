@@ -16,6 +16,11 @@ use crate::theme::{self, Palette};
 
 /// Shared by user and server settings: a nav column, the page, and a close button.
 pub(super) fn layout(nav: El, title: &str, content: El, p: &Palette) -> El {
+    layout_width(nav, title, content, 660.0, p)
+}
+
+/// [`layout`] with the page up to `max_w` wide, for tables.
+pub(super) fn layout_width(nav: El, title: &str, content: El, max_w: f32, p: &Palette) -> El {
     row()
         .key("settings")
         .w_full()
@@ -30,7 +35,7 @@ pub(super) fn layout(nav: El, title: &str, content: El, p: &Palette) -> El {
                         .key(format!("settings/page-{title}"))
                         .grow(1.0)
                         .shrink()
-                        .max_w(660.0)
+                        .max_w(max_w)
                         .gap(22.0)
                         .child(text(title.to_owned()).font(theme::HERO).color(p.text))
                         .child(content),
@@ -141,7 +146,7 @@ fn profile(s: &State, p: &Palette) -> El {
                 .on_submit(|s: &mut State, _| s.save_nickname()),
         )
         .child(button("profile/save", "Save", Kind::Primary, p).h(40.0).on_press(|s: &mut State| s.save_nickname()));
-    card(p)
+    let profile = card(p)
         .child(preview)
         .child(field(
             "Nickname",
@@ -155,7 +160,41 @@ fn profile(s: &State, p: &Palette) -> El {
                 .color(p.faint)
                 .w_full()
                 .wrap(),
+        );
+    let mentions = card(p)
+        .child(text("Mentions").font(theme::TITLE).color(p.text))
+        .child(
+            text(format!(
+                "People ping you with @{0} anywhere in a message, or {0}: at the start of one. In the message box, \
+                 type @ to pick someone, or press Tab to finish a name.",
+                s.me.nickname
+            ))
+            .font(theme::LABEL)
+            .color(p.faint)
+            .w_full()
+            .wrap(),
         )
+        .child(
+            toggle("mentions/sound", "Play a sound when someone mentions you", s.settings.mention_sound, p).on_press(
+                |s: &mut State| {
+                    let on = !s.settings.mention_sound;
+                    s.set_mention_sound(on)
+                },
+            ),
+        )
+        .child(
+            toggle(
+                "mentions/flash",
+                "Flash the taskbar when someone mentions you while Fireside is in the background",
+                s.settings.mention_flash,
+                p,
+            )
+            .on_press(|s: &mut State| {
+                let on = !s.settings.mention_flash;
+                s.set_mention_flash(on)
+            }),
+        );
+    col().w_full().gap(16.0).child(profile).child(mentions)
 }
 
 fn identity(s: &State, p: &Palette) -> El {

@@ -46,8 +46,8 @@ pub struct KnownUser {
     /// The nickname they last used here.
     pub nickname: String,
     pub avatar: Option<crate::ImageHash>,
-    /// Server groups, e.g. `"admin"`.
-    pub groups: Vec<String>,
+    /// The roles they hold here, not counting `@everyone`.
+    pub roles: Vec<crate::RoleId>,
     /// Security level when they last connected.
     pub security_level: u8,
     pub profile: UserProfile,
