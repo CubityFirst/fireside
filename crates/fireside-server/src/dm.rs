@@ -27,12 +27,17 @@ const PURGE_EVERY: Duration = Duration::from_secs(60 * 60);
 pub struct Settings {
     pub enabled: bool,
     pub max_queued: u32,
+    pub max_per_sender: u32,
 }
 
 impl Settings {
     pub fn of(ctx: &Ctx) -> Self {
         let config = ctx.config();
-        Self { enabled: config.direct_messages, max_queued: config.dm_max_queued }
+        Self {
+            enabled: config.direct_messages,
+            max_queued: config.dm_max_queued,
+            max_per_sender: config.dm_max_per_sender,
+        }
     }
 }
 
@@ -96,6 +101,17 @@ impl Db {
             .bind(recipient)
             .fetch_one(&self.pool)
             .await?;
+        Ok(n)
+    }
+
+    /// How many undelivered DMs `sender` has left for `recipient`.
+    pub async fn dm_queued_from(&self, recipient: &str, sender: &str) -> anyhow::Result<i64> {
+        let (n,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM direct_messages WHERE recipient_uid = ? AND sender_uid = ?")
+                .bind(recipient)
+                .bind(sender)
+                .fetch_one(&self.pool)
+                .await?;
         Ok(n)
     }
 
@@ -183,6 +199,9 @@ pub async fn accept(
     }
     if !db.dm_recipient_known(to).await? {
         return Ok(Err(DmRejectReason::UnknownRecipient));
+    }
+    if db.dm_queued_from(to, sender_uid).await? >= settings.max_per_sender as i64 {
+        return Ok(Err(DmRejectReason::TooManyFromYou));
     }
     if db.dm_queued(to).await? >= settings.max_queued as i64 {
         return Ok(Err(DmRejectReason::InboxFull));
@@ -277,7 +296,7 @@ mod tests {
         SealedDm { format: 1, nonce: [byte; 24], ciphertext: vec![byte; 64] }
     }
 
-    const ON: Settings = Settings { enabled: true, max_queued: 500 };
+    const ON: Settings = Settings { enabled: true, max_queued: 500, max_per_sender: 100 };
 
     #[tokio::test]
     async fn stores_delivers_and_deletes_on_ack() {
@@ -355,7 +374,7 @@ mod tests {
         let alice = user(&t.db, "alice").await;
         let bob = user(&t.db, "bob").await;
         let carol = user(&t.db, "carol").await;
-        let small = Settings { enabled: true, max_queued: 3 };
+        let small = Settings { max_queued: 3, ..ON };
         let mut limiter = Limiter::default();
         for i in 0..3 {
             accept(&t.db, small, &mut limiter, (&alice.0, alice.1), &bob.0, sealed(i)).await.unwrap().unwrap();
@@ -367,6 +386,30 @@ mod tests {
         let ids: Vec<i64> = t.db.pending_dms(&bob.0).await.unwrap().iter().map(|d| d.id).collect();
         t.db.ack_dms(&bob.0, &ids).await.unwrap();
         accept(&t.db, small, &mut limiter, (&alice.0, alice.1), &bob.0, sealed(9)).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn caps_the_queue_per_sender() {
+        let t = temp_db().await;
+        let alice = user(&t.db, "alice").await;
+        let bob = user(&t.db, "bob").await;
+        let carol = user(&t.db, "carol").await;
+        let capped = Settings { max_queued: 5, max_per_sender: 2, ..ON };
+        let mut limiter = Limiter::default();
+        let mut send = async |from: &(String, [u8; 32]), to: &str, byte| {
+            accept(&t.db, capped, &mut limiter, (&from.0, from.1), to, sealed(byte)).await.unwrap()
+        };
+        send(&alice, &bob.0, 1).await.unwrap();
+        send(&alice, &bob.0, 2).await.unwrap();
+        assert_eq!(send(&alice, &bob.0, 3).await, Err(DmRejectReason::TooManyFromYou));
+        // Alice's share is used up, but there's still room for Carol, and Alice can still reach Carol.
+        send(&carol, &bob.0, 1).await.unwrap();
+        send(&alice, &carol.0, 1).await.unwrap();
+        // Bob collecting Alice's messages frees her share.
+        let ids: Vec<i64> =
+            t.db.pending_dms(&bob.0).await.unwrap().iter().filter(|d| d.from_uid == alice.0).map(|d| d.id).collect();
+        t.db.ack_dms(&bob.0, &ids).await.unwrap();
+        send(&alice, &bob.0, 3).await.unwrap();
     }
 
     #[test]

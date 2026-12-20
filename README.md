@@ -69,8 +69,9 @@ under the button at the top of the server rail.
   server can't swap in its own key without changing who you're talking to.
 - **Store and forward.** There's no central service, so messages travel through servers you both
   use. The client sends each message to every connected server where the other person is online
-  or has been seen. Each server keeps it for them (up to `dm_retention_days`, default 30, and
-  `dm_max_queued` per recipient, default 500), delivers it live or when they next connect, and
+  or has been seen. Each server keeps it for them (up to `dm_retention_days`, default 30;
+  `dm_max_queued` per recipient, default 500; and `dm_max_per_sender` from any one person to one
+  recipient, default 100), delivers it live or when they next connect, and
   deletes it once their client confirms it's saved. The same message arriving through two
   servers is kept once. If no shared server is connected, the message waits on your machine and
   goes out when one is.

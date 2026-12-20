@@ -56,6 +56,8 @@ pub enum DmRejectReason {
     RateLimited,
     /// Too big, empty, or addressed to yourself.
     Invalid,
+    /// You already have the most undelivered messages one person may leave for the recipient.
+    TooManyFromYou,
 }
 
 impl std::fmt::Display for DmRejectReason {
@@ -66,6 +68,7 @@ impl std::fmt::Display for DmRejectReason {
             Self::InboxFull => "their inbox on this server is full",
             Self::RateLimited => "sending too fast",
             Self::Invalid => "the server refused the message",
+            Self::TooManyFromYou => "too many of your messages are already waiting for them here",
         })
     }
 }

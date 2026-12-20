@@ -601,7 +601,10 @@ impl Dms {
                     self.commit(&conv.data, out);
                 }
             }
-            DmRejectReason::InboxFull | DmRejectReason::RateLimited | DmRejectReason::Invalid => {}
+            DmRejectReason::InboxFull
+            | DmRejectReason::TooManyFromYou
+            | DmRejectReason::RateLimited
+            | DmRejectReason::Invalid => {}
         }
         let still_queued = inner
             .conversations

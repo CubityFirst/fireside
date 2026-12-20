@@ -40,6 +40,9 @@ pub struct Config {
     /// Most undelivered direct messages kept for one recipient. Further ones are refused until
     /// they connect and collect them.
     pub dm_max_queued: u32,
+    /// Most undelivered direct messages one person can have waiting for one recipient, so a
+    /// single sender can't fill someone's whole inbox.
+    pub dm_max_per_sender: u32,
 }
 
 /// `[irc]` in `config.toml`: lets ordinary IRC clients read and write the text channels.
@@ -97,6 +100,7 @@ impl Default for Config {
             direct_messages: true,
             dm_retention_days: 30,
             dm_max_queued: 500,
+            dm_max_per_sender: 100,
         }
     }
 }

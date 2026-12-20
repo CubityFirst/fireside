@@ -12,4 +12,5 @@ CREATE TABLE direct_messages (
 );
 
 CREATE INDEX direct_messages_by_recipient ON direct_messages(recipient_uid, id);
+CREATE INDEX direct_messages_by_pair ON direct_messages(recipient_uid, sender_uid);
 CREATE INDEX direct_messages_by_age ON direct_messages(stored_at);
