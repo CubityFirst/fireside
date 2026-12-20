@@ -559,6 +559,7 @@ fn privacy_settings(s: &mut State) {
 /// Markdown, jumbo emoji and the open emoji picker.
 fn chat_formatting(s: &mut State) {
     demo(s);
+    s.select_text_channel(1);
     let message = |id, nick: &str, body: &str| TextMessage {
         id,
         channel: 1,
