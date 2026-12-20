@@ -107,17 +107,26 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
     // Config guards are taken into locals so none is held across an await.
     let max_clients = ctx.config().max_clients;
-    // Other devices of the same identity stay connected: each connection is its own session.
-    let Ok(users) = ctx.hub.register(me.clone(), tx.clone(), Some(conn.clone()), max_clients) else {
-        reject!(RejectReason::ServerFull);
-    };
-    let me = users.iter().find(|u| u.session == session).cloned().unwrap_or(me);
-
     let server = ctx.config().server_info();
     let (channels, categories) = (ctx.db.channels().await?, ctx.db.categories().await?);
-    let welcome = ServerMsg::Welcome { session, server, groups: groups.clone(), channels, users, categories };
-    // Welcome goes through the queue so it's guaranteed to precede any broadcast.
-    let _ = tx.send(welcome);
+    // Other devices of the same identity stay connected: each connection is its own session.
+    // The welcome is queued under the registration lock, so it's this session's first message.
+    let welcome = |users: &[UserInfo]| {
+        let users = users.to_vec();
+        Some(ServerMsg::Welcome { session, server, groups: groups.clone(), channels, users, categories })
+    };
+    if ctx.hub.register_with(me, tx.clone(), Some(conn.clone()), max_clients, welcome).is_err() {
+        reject!(RejectReason::ServerFull);
+    }
+    // A ban that landed after the check above swept the sessions before this one registered.
+    // Nothing has been written yet, so it's refused like any banned connection.
+    if let Some(reason) = ctx.db.ban_reason(&uid).await? {
+        if ctx.hub.remove(session).is_some() {
+            ctx.hub.broadcast(&ServerMsg::UserLeft { session }, None);
+        }
+        reject!(RejectReason::Banned { reason });
+    }
+
     if let Some(gifs) = ctx.config().gifs.offer() {
         let _ = tx.send(ServerMsg::GifSearch(gifs));
     }
@@ -127,11 +136,10 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let _ = tx.send(ServerMsg::ScreenShareLimits(ctx.config().screen_share.limits()));
     let _ = tx.send(ServerMsg::ScreenShares(ctx.video.list()));
     crate::dm::deliver_pending(&ctx, &uid, &tx).await?;
-    ctx.hub.broadcast(&ServerMsg::UserJoined(me), Some(session));
     // The newest connection's nickname, profile and groups (a privilege key may just have added
     // one) are the identity's now, as they are in the database: bring its other sessions up to
     // date. An avatar still waiting for its upload follows once it arrives.
-    let synced = ctx.hub.update_identity(&uid, |u| {
+    ctx.hub.update_identity(&uid, |u| {
         u.nickname.clone_from(&nickname);
         u.profile.clone_from(&profile);
         u.groups.clone_from(&groups);
@@ -139,9 +147,6 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
             u.avatar = avatar;
         }
     });
-    for info in synced {
-        ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None);
-    }
     ctx.db.set_avatar(&uid, &nickname, avatar.as_ref().filter(|_| avatar_known)).await?;
     tracing::info!(%remote, %uid, session, "{nickname} connected (security level {level})");
 
@@ -267,7 +272,6 @@ impl Client {
 
     fn update_me(&self, change: impl FnOnce(&mut UserInfo)) {
         if let Some(info) = self.ctx.hub.update(self.session, change) {
-            self.ctx.hub.broadcast(&ServerMsg::UserUpdated(info.clone()), None);
             self.ctx.video.moved(&self.ctx.hub, self.session, info.voice_channel);
         }
     }
@@ -275,24 +279,18 @@ impl Client {
     /// Changes what belongs to the identity (nickname, avatar, profile) on every one of its
     /// sessions, so its other devices and everyone watching them see it too.
     fn update_identity(&self, change: impl Fn(&mut UserInfo)) {
-        for info in self.ctx.hub.update_identity(&self.uid, change) {
-            self.ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None);
-        }
+        self.ctx.hub.update_identity(&self.uid, change);
     }
 
-    /// Joins a voice channel, taking this identity's other devices out of voice first.
+    /// Joins a voice channel, taking this identity's other devices out of voice first. The hub
+    /// tells everyone, in order.
     fn join_voice(&self, channel: ChannelId) {
         let ctx = &self.ctx;
         let change = ctx.hub.join_voice(self.session, channel);
-        // Their leaving goes out before this session's joining, so nobody sees the identity in
-        // voice twice.
-        for (info, tx) in change.moved {
-            let _ = tx.send(ServerMsg::VoiceMovedElsewhere { session: self.session });
+        for (info, _) in change.moved {
             ctx.video.moved(&ctx.hub, info.session, None);
-            ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None);
         }
-        if let Some(info) = change.joined {
-            ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None);
+        if change.joined.is_some() {
             ctx.video.moved(&ctx.hub, self.session, Some(channel));
         }
     }
@@ -520,7 +518,6 @@ impl Client {
                 ctx.db.delete_channel(channel).await?;
                 for info in ctx.hub.evict_channel(channel) {
                     ctx.video.moved(&ctx.hub, info.session, None);
-                    ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None);
                 }
                 self.broadcast_channels().await?;
             }
@@ -530,12 +527,10 @@ impl Client {
                     self.error("that user has left");
                     return Ok(());
                 };
-                for info in ctx.hub.update_identity(&target.uid, |u| {
+                ctx.hub.update_identity(&target.uid, |u| {
                     u.voice.server_mute = server_mute;
                     u.voice.server_deaf = server_deaf;
-                }) {
-                    ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None);
-                }
+                });
             }
             AdminAction::Kick { session, reason } => self.remove_user(session, reason, false).await?,
             AdminAction::Ban { session, reason } => self.remove_user(session, reason, true).await?,
@@ -595,7 +590,6 @@ impl Client {
                 // Whichever of their devices is in voice.
                 for info in ctx.hub.update_identity(&target.uid, |u| u.voice_channel = None) {
                     ctx.video.moved(&ctx.hub, info.session, None);
-                    ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None);
                 }
             }
             AdminAction::AddEmoji { name, image: hash } => {

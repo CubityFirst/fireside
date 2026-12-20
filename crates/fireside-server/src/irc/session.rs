@@ -547,22 +547,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let max_clients = ctx.config().max_clients;
+        // Announces the session to everyone too.
         let Ok(users) = ctx.hub.register(me.clone(), tx.clone(), None, max_clients) else {
             self.fatal("This server is full");
             return Ok(None);
         };
+        // A ban that landed after the check above swept the sessions before this one registered.
+        if let Some(reason) = ctx.db.ban_reason(&uid).await? {
+            if ctx.hub.remove(session).is_some() {
+                ctx.hub.broadcast(&ServerMsg::UserLeft { session }, None);
+            }
+            self.reply("465", &[], &format!("You are banned from this server: {reason}"));
+            self.fatal("Banned");
+            return Ok(None);
+        }
         self.session = session;
         self.uid = uid.clone();
         // Our view starts from the registration snapshot. Anything that changed since is already
         // queued and is applied on top, so nothing is lost or applied twice.
         self.users = users.into_iter().map(|u| (u.session, u)).collect();
         self.nicks = self.assign_nicks();
-        let me = self.users.get(&session).cloned().unwrap_or(me);
         let channels = ctx.db.channels().await?;
         self.chan_names = names::channel_names(&channels);
         self.channels = channels;
         let server = ctx.config().server_info();
-        ctx.hub.broadcast(&ServerMsg::UserJoined(me), Some(session));
         ctx.db.touch_user(&uid).await?;
         self.client = Some(Client::new(session, uid.clone(), tx, ctx.clone()));
         tracing::info!(peer = %self.peer, %uid, session, "{} connected over IRC", known.nickname);

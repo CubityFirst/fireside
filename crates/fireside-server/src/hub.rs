@@ -61,10 +61,24 @@ impl Hub {
     /// sessions, so connecting again doesn't lift them.
     pub fn register(
         &self,
+        info: UserInfo,
+        tx: UnboundedSender<ServerMsg>,
+        conn: Option<quinn::Connection>,
+        max_clients: usize,
+    ) -> Result<Vec<UserInfo>, Full> {
+        self.register_with(info, tx, conn, max_clients, |_| None)
+    }
+
+    /// [`Hub::register`], queueing `first(users)` (the welcome) on the new session and announcing
+    /// it to everyone else under the same lock, so the welcome is its first message and nobody
+    /// hears about the session before it's announced.
+    pub fn register_with(
+        &self,
         mut info: UserInfo,
         tx: UnboundedSender<ServerMsg>,
         conn: Option<quinn::Connection>,
         max_clients: usize,
+        first: impl FnOnce(&[UserInfo]) -> Option<ServerMsg>,
     ) -> Result<Vec<UserInfo>, Full> {
         let mut sessions = self.sessions.lock().unwrap();
         if sessions.len() >= max_clients {
@@ -74,9 +88,14 @@ impl Hub {
             info.voice.server_mute = other.info.voice.server_mute;
             info.voice.server_deaf = other.info.voice.server_deaf;
         }
-        sessions.insert(info.session, Session { info, tx, conn });
+        send_all(&sessions, &ServerMsg::UserJoined(info.clone()), None);
+        let session = info.session;
+        sessions.insert(session, Session { info, tx, conn });
         let mut users: Vec<UserInfo> = sessions.values().map(|s| s.info.clone()).collect();
         users.sort_by_key(|u| u.session);
+        if let Some(msg) = first(&users) {
+            let _ = sessions[&session].tx.send(msg);
+        }
         Ok(users)
     }
 
@@ -88,17 +107,24 @@ impl Hub {
         self.sessions.lock().unwrap().get(&session).map(|s| s.info.clone())
     }
 
-    /// Applies `change` to a session's info. Returns the new info if anything changed.
+    /// Applies `change` to a session's info and, if anything changed, tells everyone. Returns the
+    /// new info if anything changed.
+    ///
+    /// Changes are announced under the lock that made them, so everyone hears them in the order
+    /// they happened, even when another device's session changes this one.
     pub fn update(&self, session: SessionId, change: impl FnOnce(&mut UserInfo)) -> Option<UserInfo> {
         let mut sessions = self.sessions.lock().unwrap();
         let s = sessions.get_mut(&session)?;
         let before = s.info.clone();
         change(&mut s.info);
-        (s.info != before).then(|| s.info.clone())
+        let info = (s.info != before).then(|| s.info.clone())?;
+        send_all(&sessions, &ServerMsg::UserUpdated(info.clone()), None);
+        Some(info)
     }
 
     /// Applies `change` to every session of `uid`, for what belongs to the identity rather than
-    /// to one device. Returns the new info of the sessions that changed, sorted by session.
+    /// to one device, and tells everyone. Returns the new info of the sessions that changed,
+    /// sorted by session.
     pub fn update_identity(&self, uid: &str, change: impl Fn(&mut UserInfo)) -> Vec<UserInfo> {
         let mut sessions = self.sessions.lock().unwrap();
         let mut changed: Vec<UserInfo> = sessions
@@ -111,12 +137,17 @@ impl Hub {
             })
             .collect();
         changed.sort_by_key(|u| u.session);
+        for info in &changed {
+            send_all(&sessions, &ServerMsg::UserUpdated(info.clone()), None);
+        }
         changed
     }
 
     /// Puts `session` in `channel`, first taking any other session of the same identity out of
-    /// voice: an identity is in voice from one device at a time. Done under one lock, so two
-    /// devices joining at once can't both end up in voice.
+    /// voice: an identity is in voice from one device at a time. Done and announced under one
+    /// lock, so two devices joining at once can't both end up in voice, for the server or for
+    /// anyone watching. A device taken out hears why first, then everyone hears it leave before
+    /// this session joins.
     pub fn join_voice(&self, session: SessionId, channel: ChannelId) -> VoiceJoin {
         let mut sessions = self.sessions.lock().unwrap();
         let Some(uid) = sessions.get(&session).map(|s| s.info.uid.clone()) else { return VoiceJoin::default() };
@@ -134,20 +165,32 @@ impl Hub {
             me.voice_channel = Some(channel);
             me.clone()
         });
+        for (info, tx) in &moved {
+            let _ = tx.send(ServerMsg::VoiceMovedElsewhere { session });
+            send_all(&sessions, &ServerMsg::UserUpdated(info.clone()), None);
+        }
+        if let Some(info) = &joined {
+            send_all(&sessions, &ServerMsg::UserUpdated(info.clone()), None);
+        }
         VoiceJoin { joined, moved }
     }
 
-    /// Takes everyone out of `channel` (it was deleted). Returns their new info.
+    /// Takes everyone out of `channel` (it was deleted) and tells everyone. Returns their new
+    /// info.
     pub fn evict_channel(&self, channel: ChannelId) -> Vec<UserInfo> {
         let mut sessions = self.sessions.lock().unwrap();
-        sessions
+        let evicted: Vec<UserInfo> = sessions
             .values_mut()
             .filter(|s| s.info.voice_channel == Some(channel))
             .map(|s| {
                 s.info.voice_channel = None;
                 s.info.clone()
             })
-            .collect()
+            .collect();
+        for info in &evicted {
+            send_all(&sessions, &ServerMsg::UserUpdated(info.clone()), None);
+        }
+        evicted
     }
 
     /// True if the session came in over IRC.
@@ -184,12 +227,7 @@ impl Hub {
 
     /// Sends a message to every session except `except`.
     pub fn broadcast(&self, msg: &ServerMsg, except: Option<SessionId>) {
-        let sessions = self.sessions.lock().unwrap();
-        for (id, s) in sessions.iter() {
-            if Some(*id) != except {
-                let _ = s.tx.send(msg.clone());
-            }
-        }
+        send_all(&self.sessions.lock().unwrap(), msg, except);
     }
 
     /// Connections that should hear `session`: everyone else in its voice channel who isn't
@@ -207,6 +245,15 @@ impl Hub {
             .filter(|(id, s)| **id != session && s.info.voice_channel == Some(channel) && !s.info.voice.deafened())
             .filter_map(|(_, s)| s.conn.clone())
             .collect()
+    }
+}
+
+/// Sends `msg` to every session except `except`, with the sessions lock already held.
+fn send_all(sessions: &HashMap<SessionId, Session>, msg: &ServerMsg, except: Option<SessionId>) {
+    for (id, s) in sessions {
+        if Some(*id) != except {
+            let _ = s.tx.send(msg.clone());
+        }
     }
 }
 
@@ -319,5 +366,49 @@ mod tests {
         assert!(again.joined.is_none() && again.moved.is_empty());
         // Unknown sessions do nothing.
         assert!(hub.join_voice(999, 8).joined.is_none());
+    }
+
+    fn drain(rx: &mut mpsc::UnboundedReceiver<ServerMsg>) -> Vec<ServerMsg> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    /// The hub announces registrations and changes itself, under the lock that made them, so
+    /// nothing goes out stale or out of order.
+    #[test]
+    fn the_hub_announces_changes_in_order() {
+        let hub = Hub::default();
+        let (misty, mut watcher) = join(&hub, "misty", "Misty");
+        let (phone, mut phone_rx) = join(&hub, "ash", "Ash");
+        assert!(matches!(&drain(&mut watcher)[..], [ServerMsg::UserJoined(u)] if u.session == phone));
+
+        // The welcome is the new session's first message, before anything else queued for it.
+        let pc_info = info(&hub, "ash", "Ash");
+        let pc = pc_info.session;
+        let (tx, mut pc_rx) = mpsc::unbounded_channel();
+        hub.register_with(pc_info, tx, None, 100, |users| {
+            Some(ServerMsg::Error { message: format!("welcome {}", users.len()) })
+        })
+        .unwrap();
+        hub.update(misty, |u| u.nickname = "Misty W".into());
+        let got = drain(&mut pc_rx);
+        assert!(
+            matches!(&got[..], [ServerMsg::Error { message }, ServerMsg::UserUpdated(_)] if message == "welcome 3")
+        );
+
+        // Voice hand-off: the phone hears why, then everyone sees it leave before the PC joins.
+        hub.join_voice(phone, 7);
+        drain(&mut watcher);
+        drain(&mut phone_rx);
+        hub.join_voice(pc, 7);
+        assert!(matches!(
+            &drain(&mut phone_rx)[..],
+            [ServerMsg::VoiceMovedElsewhere { session }, ServerMsg::UserUpdated(a), ServerMsg::UserUpdated(b)]
+                if *session == pc && a.session == phone && a.voice_channel.is_none()
+                    && b.session == pc && b.voice_channel == Some(7)
+        ));
+        assert!(matches!(
+            &drain(&mut watcher)[..],
+            [ServerMsg::UserUpdated(a), ServerMsg::UserUpdated(b)] if a.session == phone && b.session == pc
+        ));
     }
 }
