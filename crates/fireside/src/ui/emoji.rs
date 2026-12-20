@@ -142,9 +142,12 @@ pub fn closing_shortcode(text: &str, caret: usize) -> Option<(usize, &str)> {
     let before = text.get(..caret)?;
     let start = before.rfind(|c: char| !is_shortcode_char(c)).map_or(0, |i| i + 1);
     let colon = start.checked_sub(1)?;
+    // Not a `:` (so maybe inside a wider character): nothing to slice at `start`.
+    if before.as_bytes()[colon] != b':' {
+        return None;
+    }
     let name = &before[start..];
-    let ok = before.as_bytes()[colon] == b':'
-        && !name.is_empty()
+    let ok = !name.is_empty()
         && !before[..colon].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
         && !in_code(text, colon);
     ok.then_some((colon, name))
@@ -319,6 +322,7 @@ mod tests {
         assert_eq!(closing_shortcode("```\n:fire", 9), None);
         assert_eq!(closing_shortcode("`a` :fire", 9), Some((4, "fire")), "after code that's closed");
         assert_eq!(closing_shortcode("hot :", 5), None);
+        assert_eq!(closing_shortcode("🔥", 4), None, "right after a glyph");
     }
 
     #[test]
