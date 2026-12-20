@@ -5,11 +5,12 @@
 //! that image when clicked. The core does the fetching ([`Command::FetchLinkImage`]); this module
 //! keeps track of each URL and draws it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use fireside_core::Command;
 use fireside_core::link_images::{ImageLink, image_links};
+use fireside_core::{Command, ServerEvent};
+use fireside_proto::ServerMsg;
 use rune::{El, Icon, ImageLimits, SurfaceFit, Tx, col, el, icon, row, text};
 
 use super::widgets;
@@ -40,15 +41,22 @@ pub enum LinkImage {
     Failed(String),
 }
 
-/// Every linked image asked for this run, by URL. A URL that isn't here hasn't been allowed.
+/// Linked images asked for, by URL. A URL that isn't here hasn't been allowed.
 #[derive(Default)]
 pub struct Embeds {
     pub images: HashMap<String, LinkImage>,
+    /// URLs loaded by a click, which stay shown when automatic loading is turned off.
+    clicked: HashSet<String>,
 }
 
 impl State {
-    /// Fetches one linked image (a click on its placeholder, or automatically when allowed).
+    /// Loads one linked image because the user clicked its placeholder.
     pub fn load_link_image(&mut self, url: &str) {
+        self.embeds.clicked.insert(url.to_owned());
+        self.request_link_image(url);
+    }
+
+    fn request_link_image(&mut self, url: &str) {
         if matches!(self.embeds.images.get(url), Some(LinkImage::Loading | LinkImage::Ready(_))) {
             return;
         }
@@ -56,27 +64,61 @@ impl State {
         self.command(Command::FetchLinkImage { url: url.to_owned() });
     }
 
-    /// With "Show images from links" on, fetches every image linked in the messages loaded so far
-    /// that hasn't been asked for yet. Runs when messages arrive and when the setting turns on.
+    /// After a server event that [`scan_for`] picked out.
+    pub fn scan_link_images(&mut self, server: usize, scan: Scan) {
+        match scan {
+            Scan::Nothing => {}
+            Scan::Message { channel, id, body } => {
+                // Only if it was kept: messages for channels without loaded history are dropped.
+                let kept = self
+                    .servers
+                    .get(server)
+                    .and_then(|s| s.messages.get(&channel))
+                    .and_then(|list| list.last())
+                    .is_some_and(|m| m.id == id);
+                if kept && self.settings.show_link_images {
+                    for link in image_links(&body) {
+                        if !self.embeds.images.contains_key(&link.url) {
+                            self.request_link_image(&link.url);
+                        }
+                    }
+                }
+            }
+            Scan::All => self.want_link_images(),
+        }
+    }
+
+    /// Goes over every loaded message: forgets images no message links to any more, and with
+    /// "Show images from links" on, fetches the ones not asked for yet.
     pub fn want_link_images(&mut self) {
+        if !self.settings.show_link_images && self.embeds.images.is_empty() {
+            return;
+        }
+        let linked: HashSet<String> = self
+            .servers
+            .iter()
+            .flat_map(|s| s.messages.values())
+            .flatten()
+            .flat_map(|m| image_links(&m.body))
+            .map(|l| l.url)
+            .collect();
+        self.forget_link_images(|url| linked.contains(url));
+        self.embeds.clicked.retain(|url| linked.contains(url));
         if !self.settings.show_link_images {
             return;
         }
-        let mut wanted: Vec<String> = Vec::new();
-        for message in self.servers.iter().flat_map(|s| s.messages.values()).flatten() {
-            for link in image_links(&message.body) {
-                if !self.embeds.images.contains_key(&link.url) && !wanted.contains(&link.url) {
-                    wanted.push(link.url);
-                }
-            }
-        }
+        let wanted: Vec<String> = linked.into_iter().filter(|u| !self.embeds.images.contains_key(u)).collect();
         for url in wanted {
-            self.load_link_image(&url);
+            self.request_link_image(&url);
         }
     }
 
     /// The core's answer to [`Command::FetchLinkImage`].
     pub fn link_image_ready(&mut self, url: String, result: Result<Arc<[u8]>, String>) {
+        // Not waiting for it any more (automatic loading was turned off, or its message is gone).
+        if !matches!(self.embeds.images.get(&url), Some(LinkImage::Loading)) {
+            return;
+        }
         let entry = match (result, &self.image_cache) {
             (Ok(bytes), Some(cache)) => LinkImage::Ready(cache.load_with_limits(bytes, DECODE_LIMITS)),
             (Ok(_), None) => LinkImage::Failed("images aren't available yet".into()),
@@ -92,7 +134,54 @@ impl State {
         {
             tracing::error!("saving settings: {e:#}");
         }
+        if !on {
+            // Back to placeholders, except for images loaded by a click.
+            let clicked = std::mem::take(&mut self.embeds.clicked);
+            self.forget_link_images(|url| clicked.contains(url));
+            self.embeds.clicked = clicked;
+        }
         self.want_link_images();
+    }
+
+    /// Forgets every linked image `keep` rejects, cancelling fetches for them that haven't
+    /// started, so nothing goes out for an image that won't be shown.
+    fn forget_link_images(&mut self, keep: impl Fn(&str) -> bool) {
+        let mut queued = Vec::new();
+        self.embeds.images.retain(|url, image| {
+            let kept = keep(url);
+            if !kept && matches!(image, LinkImage::Loading) {
+                queued.push(url.clone());
+            }
+            kept
+        });
+        if !queued.is_empty() {
+            self.command(Command::CancelLinkImages { urls: queued });
+        }
+    }
+}
+
+/// What a server event means for linked images.
+pub enum Scan {
+    Nothing,
+    /// One new message: look at just that one.
+    Message {
+        channel: fireside_proto::ChannelId,
+        id: i64,
+        body: String,
+    },
+    /// Messages were replaced or removed: go over all of them.
+    All,
+}
+
+/// Decided before the event is applied, since applying it moves it.
+pub fn scan_for(event: &ServerEvent) -> Scan {
+    match event {
+        ServerEvent::Message(ServerMsg::Text(m)) => {
+            Scan::Message { channel: m.channel, id: m.id, body: m.body.clone() }
+        }
+        ServerEvent::Message(ServerMsg::History { .. } | ServerMsg::ChannelsUpdated(_))
+        | ServerEvent::Connected { .. } => Scan::All,
+        _ => Scan::Nothing,
     }
 }
 
@@ -232,6 +321,55 @@ mod tests {
         }
         gif.push(0x3b);
         gif
+    }
+
+    #[test]
+    fn turning_it_off_keeps_only_clicked_images() {
+        use fireside_core::IdentitySummary;
+        use fireside_core::store::{Bookmark, Settings};
+
+        let me = IdentitySummary { uid: "u".into(), nickname: "me".into(), security_level: 0, avatar: None };
+        let mut s = State::new(me, Vec::new(), Settings::default(), None, None, None);
+        let bookmark = Bookmark { id: 1, name: "s".into(), address: "a".into(), fingerprint: None };
+        s.servers.push(crate::state::Server::new(bookmark));
+        let message = |id, body: &str| fireside_proto::TextMessage {
+            id,
+            channel: 1,
+            author_uid: "x".into(),
+            author_nickname: "x".into(),
+            body: body.into(),
+            sent_at: 0,
+        };
+        s.servers[0]
+            .messages
+            .insert(1, vec![message(1, "https://a.test/auto.png"), message(2, "https://a.test/click.png")]);
+
+        // Off: nothing loads by itself; a click loads that one.
+        s.want_link_images();
+        assert!(s.embeds.images.is_empty());
+        s.load_link_image("https://a.test/click.png");
+        // On: the rest load.
+        s.set_show_link_images(true);
+        assert!(matches!(s.embeds.images.get("https://a.test/auto.png"), Some(LinkImage::Loading)));
+        // Off again: back to a placeholder, and a late answer for it is ignored.
+        s.set_show_link_images(false);
+        s.link_image_ready("https://a.test/auto.png".into(), Err("late".into()));
+        assert!(!s.embeds.images.contains_key("https://a.test/auto.png"));
+        assert!(s.embeds.images.contains_key("https://a.test/click.png"));
+        // A message that's gone takes its image with it.
+        s.servers[0].messages.clear();
+        s.want_link_images();
+        assert!(s.embeds.images.is_empty());
+
+        // With it on, a new message loads its images, but not one the app drops (its channel's
+        // history isn't loaded).
+        s.set_show_link_images(true);
+        s.servers[0].messages.insert(1, Vec::new());
+        let text = |m| fireside_core::Event::Server { server: 1, event: ServerEvent::Message(ServerMsg::Text(m)) };
+        s.apply(text(message(3, "https://a.test/new.png")));
+        assert!(s.embeds.images.contains_key("https://a.test/new.png"));
+        s.apply(text(fireside_proto::TextMessage { channel: 2, ..message(4, "https://a.test/elsewhere.png") }));
+        assert!(!s.embeds.images.contains_key("https://a.test/elsewhere.png"));
     }
 
     #[test]

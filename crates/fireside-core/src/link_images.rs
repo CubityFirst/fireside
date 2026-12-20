@@ -10,18 +10,18 @@
 //!   the check and the connection (DNS rebinding) isn't caught; the size and type checks below
 //!   still apply to whatever answers.
 //! - at most [`MAX_REDIRECTS`] redirects, each one checked like the first URL
-//! - [`TIMEOUT`] for the whole fetch, and at most [`MAX_BYTES`]
+//! - [`TIMEOUT`] for the whole fetch (lookups, redirects and body), and at most [`MAX_BYTES`]
 //! - the bytes must really be a PNG, JPEG, WebP or GIF (by magic bytes, whatever the server says)
 //! - no cookies, no referrer, and a generic User-Agent without version or platform
 //!
 //! Fetched bytes are kept in memory (bounded by [`CACHE_BYTES`]) for the rest of the run. Nothing
 //! is written to disk, so the app's data directory doesn't become a record of what you've seen.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fireside_proto::image;
 use tokio::sync::Semaphore;
@@ -137,7 +137,7 @@ impl Default for Limits {
 }
 
 /// Checks a URL before fetching it (the first one and every redirect target).
-fn check_url(url: &Url, limits: &Limits) -> Result<(), String> {
+fn check_url(url: &Url, limits: &Limits, deadline: Instant) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("{} links aren't fetched", url.scheme()));
     }
@@ -157,17 +157,33 @@ fn check_url(url: &Url, limits: &Limits) -> Result<(), String> {
             if name == "localhost" || name.ends_with(".localhost") {
                 return blocked();
             }
-            // If the name doesn't resolve here, let the request fail (or go through a proxy).
             let port = url.port_or_known_default().unwrap_or(80);
-            if let Ok(addrs) = (name.as_str(), port).to_socket_addrs()
-                && addrs.into_iter().any(|a| !is_public(a.ip()))
-            {
+            let addrs = resolve(name, port, deadline)?;
+            if addrs.is_empty() {
+                return Err("host not found".into());
+            }
+            if addrs.iter().any(|ip| !is_public(*ip)) {
                 return blocked();
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+/// Looks `name` up, giving up at `deadline`. The system resolver can't be interrupted, so a slow
+/// lookup finishes on its own thread and is ignored.
+fn resolve(name: String, port: u16, deadline: Instant) -> Result<Vec<IpAddr>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let addrs = (name.as_str(), port).to_socket_addrs().map(|a| a.map(|a| a.ip()).collect::<Vec<_>>());
+        let _ = tx.send(addrs);
+    });
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(addrs)) => Ok(addrs),
+        Ok(Err(_)) => Err("host not found".into()),
+        Err(_) => Err("timed out".into()),
+    }
 }
 
 /// Whether `ip` is on the public internet (not loopback, private, link-local, CGNAT, multicast,
@@ -227,10 +243,17 @@ fn agent(limits: &Limits) -> ureq::Agent {
 pub fn fetch(url: &str, limits: &Limits) -> Result<Vec<u8>, String> {
     let agent = agent(limits);
     let mut url = Url::parse(url).map_err(|e| format!("not a valid link: {e}"))?;
+    let deadline = Instant::now() + limits.timeout;
     let mut redirects = 0;
     loop {
-        check_url(&url, limits)?;
-        let mut response = agent.get(url.as_str()).call().map_err(describe)?;
+        check_url(&url, limits, deadline)?;
+        // One deadline for the whole fetch, however many hops it takes.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("timed out".into());
+        }
+        let mut response =
+            agent.get(url.as_str()).config().timeout_global(Some(left)).build().call().map_err(describe)?;
         let status = response.status();
         if status.is_redirection() {
             if redirects == limits.max_redirects {
@@ -314,30 +337,48 @@ impl Cache {
 /// Answers [`crate::Command::FetchLinkImage`] with [`Event::LinkImage`].
 pub(crate) struct LinkImages {
     cache: Arc<Mutex<Cache>>,
-    in_flight: Arc<Mutex<HashSet<String>>>,
+    /// URLs queued or being fetched, with the id of the request that owns each.
+    in_flight: Arc<Mutex<HashMap<String, u64>>>,
+    next_id: u64,
     permits: Arc<Semaphore>,
     sink: Sink,
 }
 
 impl LinkImages {
     pub fn new(sink: Sink) -> Self {
-        Self { cache: Arc::default(), in_flight: Arc::default(), permits: Arc::new(Semaphore::new(CONCURRENT)), sink }
+        Self {
+            cache: Arc::default(),
+            in_flight: Arc::default(),
+            next_id: 0,
+            permits: Arc::new(Semaphore::new(CONCURRENT)),
+            sink,
+        }
     }
 
     /// Fetches `url` in the background (or answers from the cache). Asking again while a fetch
     /// runs does nothing; the one answer covers both.
-    pub fn fetch(&self, url: String) {
+    pub fn fetch(&mut self, url: String) {
         if let Some(bytes) = self.cache.lock().unwrap().bytes.get(&url).cloned() {
             (self.sink)(Event::LinkImage { url, result: Ok(bytes) });
             return;
         }
-        if !self.in_flight.lock().unwrap().insert(url.clone()) {
-            return;
+        let id = self.next_id;
+        {
+            let mut in_flight = self.in_flight.lock().unwrap();
+            if in_flight.contains_key(&url) {
+                return;
+            }
+            in_flight.insert(url.clone(), id);
         }
+        self.next_id += 1;
         let (cache, in_flight, permits, sink) =
             (self.cache.clone(), self.in_flight.clone(), self.permits.clone(), self.sink.clone());
         tokio::spawn(async move {
             let _permit = permits.acquire_owned().await;
+            // Cancelled while it waited: never contact the host, and say nothing.
+            if in_flight.lock().unwrap().get(&url) != Some(&id) {
+                return;
+            }
             let fetched = {
                 let url = url.clone();
                 tokio::task::spawn_blocking(move || fetch(&url, &Limits::default())).await
@@ -354,9 +395,22 @@ impl LinkImages {
                 }
                 Err(e) => Err(format!("fetch crashed: {e}")),
             };
-            in_flight.lock().unwrap().remove(&url);
+            {
+                let mut in_flight = in_flight.lock().unwrap();
+                if in_flight.get(&url) == Some(&id) {
+                    in_flight.remove(&url);
+                }
+            }
             sink(Event::LinkImage { url, result });
         });
+    }
+
+    /// Drops queued fetches for `urls` that haven't started. Ones already running finish.
+    pub fn cancel(&self, urls: &[String]) {
+        let mut in_flight = self.in_flight.lock().unwrap();
+        for url in urls {
+            in_flight.remove(url);
+        }
     }
 }
 
@@ -406,7 +460,8 @@ mod tests {
     #[test]
     fn refuses_local_and_odd_urls() {
         let strict = Limits::default();
-        let check = |u: &str| check_url(&Url::parse(u).unwrap(), &strict);
+        let deadline = Instant::now() + strict.timeout;
+        let check = |u: &str| check_url(&Url::parse(u).unwrap(), &strict, deadline);
         for bad in [
             "http://127.0.0.1/a.png",
             "http://localhost:8080/a.png",
@@ -423,6 +478,7 @@ mod tests {
             "https://user:pw@example.com/a.png",
             "ftp://example.com/a.png",
             "file:///etc/a.png",
+            "http://no-such-host.invalid/a.png",
         ] {
             assert!(check(bad).is_err(), "{bad} should be refused");
         }
@@ -432,6 +488,11 @@ mod tests {
 
     /// Serves each canned response once, on a local port. Returns the base URL.
     fn serve(responses: Vec<Vec<u8>>) -> String {
+        serve_after(responses, Duration::ZERO)
+    }
+
+    /// Like [`serve`], waiting `delay` before each response.
+    fn serve_after(responses: Vec<Vec<u8>>, delay: Duration) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -439,6 +500,7 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept() else { return };
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf);
+                std::thread::sleep(delay);
                 let _ = stream.write_all(&response);
             }
         });
@@ -503,6 +565,16 @@ mod tests {
     }
 
     #[test]
+    fn one_deadline_covers_every_redirect() {
+        let hop = |to: &str| response(&format!("302 Found\r\nLocation: {to}\r\nContent-Length: 0"), b"");
+        let ok = response(&format!("200 OK\r\nContent-Length: {}", PNG.len()), PNG);
+        // Each hop is quicker than the timeout; all three together aren't.
+        let base = serve_after(vec![hop("/b"), hop("/c"), ok], Duration::from_millis(250));
+        let limits = Limits { timeout: Duration::from_millis(600), ..local() };
+        assert!(fetch(&format!("{base}/a.png"), &limits).is_err());
+    }
+
+    #[test]
     fn times_out() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -516,6 +588,33 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(fetch(&format!("{base}/a.png"), &limits).is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn cancelled_fetches_never_start() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink: Sink = {
+            let events = events.clone();
+            Arc::new(move |e| events.lock().unwrap().push(e))
+        };
+        let mut links = LinkImages::new(sink);
+        // Hold every slot so both requests queue.
+        let held = links.permits.clone().acquire_many_owned(CONCURRENT as u32).await.unwrap();
+        links.fetch("http://127.0.0.1/kept.png".into());
+        links.fetch("http://127.0.0.1/dropped.png".into());
+        links.cancel(&["http://127.0.0.1/dropped.png".into()]);
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let urls: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                Event::LinkImage { url, .. } => Some(url.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(urls, ["http://127.0.0.1/kept.png"]);
     }
 
     #[test]

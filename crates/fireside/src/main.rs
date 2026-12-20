@@ -405,6 +405,8 @@ fn chat_embeds(s: &mut State) {
         s.image_cache = Some(ImageCache::new(std::sync::Arc::new(|| {})));
     }
     let png = sunset_png(640, 360);
+    // As if clicked: no core here, so this only marks it as loading.
+    s.load_link_image(photo);
     s.link_image_ready(photo.into(), Ok(png.into()));
     if let Some(ui::embeds::LinkImage::Ready(image)) = s.embeds.images.get(photo) {
         let _ = image.wait();

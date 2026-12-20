@@ -1207,11 +1207,9 @@ impl State {
             }
             Event::Server { server, event } => {
                 let Some(index) = self.servers.iter().position(|s| s.bookmark.id == server) else { return };
-                let new_text = matches!(&event, ServerEvent::Message(ServerMsg::Text(_) | ServerMsg::History { .. }));
+                let scan = crate::ui::embeds::scan_for(&event);
                 self.apply_server(index, event);
-                if new_text {
-                    self.want_link_images();
-                }
+                self.scan_link_images(index, scan);
             }
             Event::Update(event) => self.update = Some(event),
             Event::Improve(ImproveEvent::Progress { target, tried, rate, expected_secs, .. }) => {

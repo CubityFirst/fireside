@@ -138,6 +138,11 @@ pub enum Command {
     FetchLinkImage {
         url: String,
     },
+    /// Drops queued [`Command::FetchLinkImage`]s for these URLs that haven't started (e.g. when
+    /// automatic loading is turned off). They're never answered.
+    CancelLinkImages {
+        urls: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -358,7 +363,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut watching_stats = false;
     let mut stats_ticker = tokio::time::interval(voice::STATS_EVERY);
-    let link_images = link_images::LinkImages::new(sink.clone());
+    let mut link_images = link_images::LinkImages::new(sink.clone());
 
     loop {
         let command = tokio::select! {
@@ -499,6 +504,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 });
             }
             Command::FetchLinkImage { url } => link_images.fetch(url),
+            Command::CancelLinkImages { urls } => link_images.cancel(&urls),
         }
     }
     if let Some(progress) = improving.lock().unwrap().as_ref() {
