@@ -19,6 +19,9 @@ pub struct Config {
     /// Minimum identity security level. Each level doubles the work needed to make an identity.
     pub min_security_level: u8,
     pub max_clients: usize,
+    /// SHA-256 (hex) of the server icon in the database. Set it with
+    /// `fireside-server icon <file>` or from a client's server settings.
+    pub icon: Option<String>,
 }
 
 impl Default for Config {
@@ -30,6 +33,7 @@ impl Default for Config {
             public_address: String::new(),
             min_security_level: fireside_identity::DEFAULT_SECURITY_LEVEL,
             max_clients: 64,
+            icon: None,
         }
     }
 }
@@ -45,6 +49,28 @@ impl Config {
             .with_context(|| format!("writing {}", path.display()))?;
         tracing::info!("wrote default config to {}", path.display());
         Ok(config)
+    }
+
+    /// Rewrites the file. Admins change settings from their client, so this is the source of truth
+    /// for both hand edits (while the server is stopped) and live edits.
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, toml::to_string_pretty(self)?).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn icon_hash(&self) -> Option<fireside_proto::ImageHash> {
+        self.icon.as_deref().and_then(fireside_proto::image::from_hex)
+    }
+
+    pub fn server_info(&self) -> fireside_proto::ServerInfo {
+        fireside_proto::ServerInfo {
+            name: self.name.clone(),
+            motd: self.motd.clone(),
+            min_security_level: self.min_security_level,
+            icon: self.icon_hash(),
+        }
     }
 
     pub fn invite_address(&self) -> String {

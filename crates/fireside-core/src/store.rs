@@ -1,4 +1,4 @@
-//! On-disk client state: the identity and the server list.
+//! On-disk client state: the identity, profile, settings, server list and image cache.
 //!
 //! Lives in the platform config directory (e.g. `%APPDATA%\Fireside` on Windows). Set
 //! `FIRESIDE_HOME` to use another directory, e.g. to run two clients with different identities
@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use fireside_identity::Identity;
+use fireside_proto::{ImageHash, image};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone)]
 pub struct Paths {
     pub dir: PathBuf,
 }
@@ -29,6 +31,178 @@ impl Paths {
 
     pub fn servers(&self) -> PathBuf {
         self.dir.join("servers.toml")
+    }
+
+    /// Owned by the core: avatar and identity search position.
+    pub fn profile(&self) -> PathBuf {
+        self.dir.join("profile.toml")
+    }
+
+    /// Owned by the UI: preferences.
+    pub fn settings(&self) -> PathBuf {
+        self.dir.join("settings.toml")
+    }
+
+    /// Avatars and server icons, one file per SHA-256.
+    pub fn images(&self) -> PathBuf {
+        self.dir.join("images")
+    }
+}
+
+/// Writes `text` to `path` via a temporary file, so a crash never leaves half a file.
+fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
+fn load_toml<T: serde::de::DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
+    if !path.exists() {
+        return Ok(T::default());
+    }
+    let text = std::fs::read_to_string(path)?;
+    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// What the core remembers about the local user besides the identity itself.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct Profile {
+    /// SHA-256 (hex) of the profile picture in the image cache.
+    pub avatar: Option<String>,
+    /// Next counter the identity search tries, so stopping and restarting doesn't redo work.
+    pub search_from: u64,
+}
+
+impl Profile {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        load_toml(path)
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        write_atomic(path, &toml::to_string_pretty(self)?)
+    }
+
+    pub fn avatar_hash(&self) -> Option<ImageHash> {
+        self.avatar.as_deref().and_then(image::from_hex)
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VoiceMode {
+    /// Transmit when the microphone level crosses a threshold.
+    #[default]
+    VoiceActivity,
+    /// Transmit only while a key is held.
+    PushToTalk,
+}
+
+/// How this client treats one person, whatever server they're on. Keyed by UID.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(default)]
+pub struct LocalUser {
+    pub muted: bool,
+    /// Playback volume, 0.0 to 2.0.
+    pub volume: f32,
+}
+
+impl Default for LocalUser {
+    fn default() -> Self {
+        Self { muted: false, volume: 1.0 }
+    }
+}
+
+/// User preferences, edited on the settings page.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    /// Check GitHub for a new release at startup and every hour.
+    pub auto_update_check: bool,
+    pub voice_mode: VoiceMode,
+    /// Push-to-talk key, as a key name (e.g. `"V"`, `"F13"`, `"Mouse4"`).
+    pub push_to_talk_key: String,
+    /// Voice activity threshold in dBFS (-80 to 0). Lower is more sensitive.
+    pub voice_activity_threshold: f32,
+    /// Identity security level the improve button aims for.
+    pub target_security_level: u8,
+    pub self_mute: bool,
+    pub self_deaf: bool,
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub local_users: std::collections::BTreeMap<String, LocalUser>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            auto_update_check: true,
+            voice_mode: VoiceMode::VoiceActivity,
+            push_to_talk_key: "V".into(),
+            voice_activity_threshold: -50.0,
+            target_security_level: 24,
+            self_mute: false,
+            self_deaf: false,
+            input_device: None,
+            output_device: None,
+            local_users: Default::default(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        load_toml(path)
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        write_atomic(path, &toml::to_string_pretty(self)?)
+    }
+
+    pub fn local_user(&self, uid: &str) -> LocalUser {
+        self.local_users.get(uid).copied().unwrap_or_default()
+    }
+}
+
+/// Content-addressed image cache on disk.
+#[derive(Debug, Clone)]
+pub struct ImageStore {
+    dir: PathBuf,
+}
+
+impl ImageStore {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    fn path(&self, hash: &ImageHash) -> PathBuf {
+        self.dir.join(image::to_hex(hash))
+    }
+
+    /// The bytes for `hash`, if cached and intact.
+    pub fn get(&self, hash: &ImageHash) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(self.path(hash)).ok()?;
+        (image::hash(&bytes) == *hash).then_some(bytes)
+    }
+
+    pub fn contains(&self, hash: &ImageHash) -> bool {
+        self.path(hash).exists()
+    }
+
+    /// Validates and stores an image. Returns its hash.
+    pub fn put(&self, bytes: &[u8]) -> anyhow::Result<ImageHash> {
+        let hash = image::validate(bytes).map_err(anyhow::Error::msg)?;
+        let path = self.path(&hash);
+        if !path.exists() {
+            std::fs::create_dir_all(&self.dir)?;
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, bytes)?;
+            std::fs::rename(tmp, &path)?;
+        }
+        Ok(hash)
     }
 }
 
@@ -75,12 +249,5 @@ pub fn load_bookmarks(path: &Path) -> anyhow::Result<Vec<Bookmark>> {
 }
 
 pub fn save_bookmarks(path: &Path, servers: &[Bookmark]) -> anyhow::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let text = toml::to_string_pretty(&BookmarkFile { servers: servers.to_vec() })?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
+    write_atomic(path, &toml::to_string_pretty(&BookmarkFile { servers: servers.to_vec() })?)
 }

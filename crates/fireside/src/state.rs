@@ -106,7 +106,7 @@ impl State {
 
     pub fn check_for_update(&mut self) {
         if !matches!(self.update, Some(UpdateEvent::Checking | UpdateEvent::Installing { .. })) {
-            self.command(Command::CheckForUpdate);
+            self.command(Command::CheckForUpdate { manual: true });
         }
     }
 
@@ -278,6 +278,7 @@ impl State {
                 self.apply_server(index, event);
             }
             Event::Update(event) => self.update = Some(event),
+            _ => {}
         }
     }
 
@@ -316,9 +317,9 @@ impl State {
                         s.users.push(user);
                     }
                     ServerMsg::UserLeft { session } => s.users.retain(|u| u.session != session),
-                    ServerMsg::UserMoved { session, voice_channel } => {
-                        if let Some(u) = s.users.iter_mut().find(|u| u.session == session) {
-                            u.voice_channel = voice_channel;
+                    ServerMsg::UserUpdated(user) => {
+                        if let Some(u) = s.users.iter_mut().find(|u| u.session == user.session) {
+                            *u = user;
                         }
                     }
                     ServerMsg::Text(message) => {
@@ -330,8 +331,9 @@ impl State {
                         s.messages.insert(channel, messages);
                     }
                     ServerMsg::Error { message } => s.notice = Some(message),
-                    ServerMsg::Welcome { .. } | ServerMsg::Rejected(_) => {}
+                    _ => {}
                 },
+                ServerEvent::Speaking { .. } => {}
                 ServerEvent::Rejected(reason) => s.status = Status::Failed(reason.to_string()),
                 ServerEvent::Disconnected { reason } => {
                     if !matches!(s.status, Status::Failed(_)) {

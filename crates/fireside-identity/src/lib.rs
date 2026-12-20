@@ -16,7 +16,8 @@
 
 use std::fmt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -97,11 +98,16 @@ impl fmt::Debug for Uid {
 
 /// Security level of `public_key` at `counter`: leading zero bits of the level hash.
 pub fn security_level(public_key: &[u8; 32], counter: u64) -> u8 {
-    let digest = Sha256::new()
-        .chain_update(LEVEL_DOMAIN)
-        .chain_update(public_key)
-        .chain_update(counter.to_le_bytes())
-        .finalize();
+    level_with(&level_hasher(public_key), counter)
+}
+
+/// The level hash with the fixed prefix already absorbed, so a search only hashes the counter.
+fn level_hasher(public_key: &[u8; 32]) -> Sha256 {
+    Sha256::new().chain_update(LEVEL_DOMAIN).chain_update(public_key)
+}
+
+fn level_with(prefix: &Sha256, counter: u64) -> u8 {
+    let digest = prefix.clone().chain_update(counter.to_le_bytes()).finalize();
     let mut bits = 0u8;
     for byte in digest.iter() {
         if *byte == 0 {
@@ -112,6 +118,77 @@ pub fn security_level(public_key: &[u8; 32], counter: u64) -> u8 {
         }
     }
     bits
+}
+
+/// Counters each search thread claims at a time.
+const SEARCH_CHUNK: u64 = 1 << 16;
+
+/// Shared state of a running [`search`], readable from other threads for progress display.
+#[derive(Debug, Default)]
+pub struct SearchProgress {
+    /// Counters hashed so far.
+    pub tried: AtomicU64,
+    /// Set to stop early.
+    pub stop: AtomicBool,
+}
+
+/// Result of a [`search`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchOutcome {
+    /// Best level found (at least the level the search started with).
+    pub level: u8,
+    /// Counter for `level`. Equal to the starting counter if nothing better turned up.
+    pub counter: u64,
+    /// Where to continue from next time. Counters below this have been tried (give or take the
+    /// chunks in flight when it stopped, which doesn't matter for a random search).
+    pub resume_from: u64,
+}
+
+/// Multi-threaded proof-of-work search for a counter reaching `target`, starting at counter
+/// `from`. `best` is the identity's current `(level, counter)`. Calls `on_improve` from a worker
+/// thread each time a better counter turns up, so callers can save progress as it goes. Returns
+/// when the target is reached or `progress.stop` is set.
+pub fn search(
+    public_key: &[u8; 32],
+    best: (u8, u64),
+    from: u64,
+    target: u8,
+    threads: usize,
+    progress: &SearchProgress,
+    on_improve: impl Fn(u8, u64) + Sync,
+) -> SearchOutcome {
+    let prefix = level_hasher(public_key);
+    let next = AtomicU64::new(from);
+    let best = Mutex::new(best);
+    let done = AtomicBool::new(best.lock().unwrap().0 >= target);
+    std::thread::scope(|scope| {
+        for _ in 0..threads.max(1) {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) && !progress.stop.load(Ordering::Relaxed) {
+                    let start = next.fetch_add(SEARCH_CHUNK, Ordering::Relaxed);
+                    // Track the best within the chunk locally; only touch the mutex on improvement.
+                    let mut floor = best.lock().unwrap().0;
+                    for counter in start..start.saturating_add(SEARCH_CHUNK) {
+                        let level = level_with(&prefix, counter);
+                        if level > floor {
+                            let mut b = best.lock().unwrap();
+                            if level > b.0 {
+                                *b = (level, counter);
+                                on_improve(level, counter);
+                                if level >= target {
+                                    done.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            floor = b.0;
+                        }
+                    }
+                    progress.tried.fetch_add(SEARCH_CHUNK, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let (level, counter) = *best.lock().unwrap();
+    SearchOutcome { level, counter, resume_from: next.load(Ordering::Relaxed) }
 }
 
 /// The public half of an identity, as a server sees it.
@@ -223,6 +300,15 @@ impl Identity {
     /// Signs TLS exported keying material for this connection, proving key ownership without a
     /// separate challenge round trip. The server derives the same bytes from its side of the
     /// session, so a signature is useless on any other connection.
+    /// Switches to `counter` if it gives a higher security level. Returns whether it did.
+    pub fn adopt_counter(&mut self, counter: u64) -> bool {
+        let better = security_level(&self.public_key(), counter) > self.security_level();
+        if better {
+            self.counter = counter;
+        }
+        better
+    }
+
     pub fn sign_session(&self, keying_material: &[u8]) -> [u8; 64] {
         self.key.sign(&session_message(keying_material)).to_bytes()
     }
@@ -318,5 +404,21 @@ mod tests {
         let after = id.improve_to(before + 2, &AtomicBool::new(false));
         assert!(after >= before + 2);
         assert_eq!(after, id.security_level());
+    }
+
+    #[test]
+    fn parallel_search_reaches_target_and_resumes() {
+        let id = Identity::generate("ash").unwrap();
+        let progress = SearchProgress::default();
+        let found = std::sync::Mutex::new(Vec::new());
+        let start = (id.security_level(), id.counter());
+        let out = search(&id.public_key(), start, 0, 14, 4, &progress, |l, c| found.lock().unwrap().push((l, c)));
+        assert!(out.level >= 14);
+        assert_eq!(security_level(&id.public_key(), out.counter), out.level);
+        assert!(out.resume_from > 0);
+        assert!(progress.tried.load(Ordering::Relaxed) > 0);
+        let mut better = id.clone();
+        assert!(better.adopt_counter(out.counter));
+        assert!(!better.adopt_counter(0) || security_level(&id.public_key(), 0) > out.level);
     }
 }

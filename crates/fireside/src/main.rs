@@ -36,7 +36,7 @@ fn main() {
 
     let paths = store::Paths::locate().expect("no config directory");
     let identity = store::load_or_create_identity(&paths.identity()).expect("couldn't load or create the identity");
-    let me = IdentitySummary::of(&identity);
+    let me = IdentitySummary::of(&identity, None);
     let bookmarks = store::load_bookmarks(&paths.servers()).unwrap_or_else(|e| {
         tracing::error!("couldn't read the server list: {e:#}");
         Vec::new()
@@ -48,7 +48,14 @@ fn main() {
     });
     // Core events land on the UI thread through the app handle.
     let handle = app.handle();
-    let core = fireside_core::start(identity, paths.identity(), move |event| {
+    let config = fireside_core::CoreConfig {
+        identity,
+        paths: paths.clone(),
+        auto_update_check: fireside_core::update::auto_check_enabled(),
+        self_mute: false,
+        self_deaf: false,
+    };
+    let core = fireside_core::start(config, move |event| {
         handle.update(move |s: &mut State, _| s.apply(event));
     });
     let servers_path = paths.servers();
@@ -67,8 +74,12 @@ fn main() {
 // Headless scenes
 
 fn offline_state() -> State {
-    let me =
-        IdentitySummary { uid: "q3Xv9LmT2kPa7RfZ0bNc4eYwHs1".into(), nickname: "ember".into(), security_level: 12 };
+    let me = IdentitySummary {
+        uid: "q3Xv9LmT2kPa7RfZ0bNc4eYwHs1".into(),
+        nickname: "ember".into(),
+        security_level: 12,
+        avatar: None,
+    };
     State::new(me, Vec::new(), None, None)
 }
 
@@ -103,16 +114,18 @@ fn demo(s: &mut State) {
     s.servers[2].status = Status::Failed("timed out".into());
 
     let channels = vec![
-        Channel { id: 1, name: "general".into(), kind: ChannelKind::Text, position: 0 },
-        Channel { id: 2, name: "screenshots".into(), kind: ChannelKind::Text, position: 1 },
-        Channel { id: 3, name: "Lounge".into(), kind: ChannelKind::Voice, position: 2 },
-        Channel { id: 4, name: "Gaming".into(), kind: ChannelKind::Voice, position: 3 },
-        Channel { id: 5, name: "AFK".into(), kind: ChannelKind::Voice, position: 4 },
+        Channel { id: 1, name: "general".into(), kind: ChannelKind::Text, position: 0, voice: Default::default() },
+        Channel { id: 2, name: "screenshots".into(), kind: ChannelKind::Text, position: 1, voice: Default::default() },
+        Channel { id: 3, name: "Lounge".into(), kind: ChannelKind::Voice, position: 2, voice: Default::default() },
+        Channel { id: 4, name: "Gaming".into(), kind: ChannelKind::Voice, position: 3, voice: Default::default() },
+        Channel { id: 5, name: "AFK".into(), kind: ChannelKind::Voice, position: 4, voice: Default::default() },
     ];
     let user = |session, nick: &str, voice, admin: bool| UserInfo {
         session,
         uid: format!("{nick}-uid-0000000000000000000"),
         nickname: nick.into(),
+        avatar: None,
+        voice: Default::default(),
         groups: if admin { vec!["admin".into()] } else { vec![] },
         voice_channel: voice,
     };
@@ -133,7 +146,12 @@ fn demo(s: &mut State) {
     };
     let event = ServerEvent::Connected {
         session: 1,
-        info: ServerInfo { name: "Night Owls".into(), motd: "Pull up a chair.".into(), min_security_level: 8 },
+        info: ServerInfo {
+            name: "Night Owls".into(),
+            motd: "Pull up a chair.".into(),
+            min_security_level: 8,
+            icon: None,
+        },
         groups: vec!["admin".into()],
         channels,
         users,

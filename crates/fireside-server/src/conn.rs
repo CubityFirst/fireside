@@ -1,5 +1,6 @@
 //! One client connection: handshake, then control messages and voice relay.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,8 +8,9 @@ use anyhow::{Context, bail};
 use bytes::Bytes;
 use fireside_identity::PublicIdentity;
 use fireside_proto::{
-    AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, ChannelKind, ClientMsg, MAX_TEXT_LEN, PROTOCOL_VERSION, RejectReason,
-    ServerInfo, ServerMsg, SessionId, UserInfo, clean_nickname, read_frame, voice, write_frame,
+    AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, ChannelKind, ClientMsg, ImageHash, MAX_CHANNEL_NAME_CHARS,
+    MAX_CHANNELS, MAX_MOTD_CHARS, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, PROTOCOL_VERSION, RejectReason, ServerMsg,
+    SessionId, UserInfo, VoiceState, clean_name, clean_nickname, image, read_frame, voice, write_frame,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -17,13 +19,15 @@ use crate::Ctx;
 use crate::hub::RegisterError;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Messages waiting on an image upload, per connection. Older ones are dropped.
+const MAX_AWAITING: usize = 4;
 
 pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<()> {
     let conn = incoming.await.context("QUIC handshake")?;
     let remote = conn.remote_address();
     let (mut send, mut recv) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await.context("no control stream")??;
     let hello: ClientMsg = timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv)).await.context("no hello")??;
-    let ClientMsg::Hello { version, public_key, counter, nickname, signature, privilege_key } = hello else {
+    let ClientMsg::Hello { version, public_key, counter, nickname, avatar, signature, privilege_key } = hello else {
         bail!("first message wasn't Hello");
     };
 
@@ -50,8 +54,9 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         reject!(RejectReason::BadSignature);
     }
     let level = identity.security_level();
-    if level < ctx.config.min_security_level {
-        reject!(RejectReason::SecurityLevelTooLow { required: ctx.config.min_security_level, have: level });
+    let min_level = ctx.config().min_security_level;
+    if level < min_level {
+        reject!(RejectReason::SecurityLevelTooLow { required: min_level, have: level });
     }
 
     let uid = identity.uid().to_string();
@@ -66,30 +71,36 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     }
     let groups = ctx.db.groups(&uid).await?;
 
+    // An avatar the server hasn't seen is uploaded after the welcome; until then, none.
+    let avatar_known = match &avatar {
+        Some(hash) => ctx.db.has_image(hash).await?,
+        None => true,
+    };
     let session = ctx.hub.next_session_id();
-    let me =
-        UserInfo { session, uid: uid.clone(), nickname: nickname.clone(), groups: groups.clone(), voice_channel: None };
+    let me = UserInfo {
+        session,
+        uid: uid.clone(),
+        nickname: nickname.clone(),
+        avatar: avatar.filter(|_| avatar_known),
+        groups: groups.clone(),
+        voice_channel: None,
+        voice: VoiceState::default(),
+    };
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
-    let users = match ctx.hub.register(me.clone(), tx.clone(), conn.clone(), ctx.config.max_clients) {
+    // Config guards are taken into locals so none is held across an await.
+    let max_clients = ctx.config().max_clients;
+    let users = match ctx.hub.register(me.clone(), tx.clone(), conn.clone(), max_clients) {
         Ok(users) => users,
         Err(RegisterError::AlreadyConnected) => reject!(RejectReason::AlreadyConnected),
         Err(RegisterError::Full) => reject!(RejectReason::ServerFull),
     };
 
-    let welcome = ServerMsg::Welcome {
-        session,
-        server: ServerInfo {
-            name: ctx.config.name.clone(),
-            motd: ctx.config.motd.clone(),
-            min_security_level: ctx.config.min_security_level,
-        },
-        groups,
-        channels: ctx.db.channels().await?,
-        users,
-    };
+    let server = ctx.config().server_info();
+    let welcome = ServerMsg::Welcome { session, server, groups, channels: ctx.db.channels().await?, users };
     // Welcome goes through the queue so it's guaranteed to precede any broadcast.
     let _ = tx.send(welcome);
     ctx.hub.broadcast(&ServerMsg::UserJoined(me), Some(session));
+    ctx.db.set_avatar(&uid, &nickname, avatar.as_ref().filter(|_| avatar_known)).await?;
     tracing::info!(%remote, %uid, session, "{nickname} connected (security level {level})");
 
     // Writer: drains the outbound queue into the control stream.
@@ -108,8 +119,12 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
                 if voice::decode_outgoing(&packet).is_none() || packet.len() > 2 + voice::MAX_OPUS_PAYLOAD {
                     continue;
                 }
+                let peers = ctx.hub.voice_peers(session);
+                if peers.is_empty() {
+                    continue;
+                }
                 let relayed = Bytes::from(voice::relay(session, &packet));
-                for peer in ctx.hub.voice_peers(session) {
+                for peer in peers {
                     // Datagrams are fire-and-forget: a full buffer just drops the packet.
                     let _ = peer.send_datagram(relayed.clone());
                 }
@@ -117,9 +132,14 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         }
     });
 
-    let result = control_loop(&mut recv, session, &uid, &nickname, &tx, &ctx).await;
+    let mut client = Client { session, uid: uid.clone(), tx: tx.clone(), ctx: ctx.clone(), awaiting: VecDeque::new() };
+    if let (Some(hash), false) = (avatar, avatar_known) {
+        client.await_image(hash, ClientMsg::SetProfile { nickname: nickname.clone(), avatar: Some(hash) });
+    }
+    let result = client.run(&mut recv).await;
 
     voice_task.abort();
+    drop(client);
     drop(tx);
     if ctx.hub.remove(session).is_some() {
         ctx.hub.broadcast(&ServerMsg::UserLeft { session }, None);
@@ -129,53 +149,259 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     result
 }
 
-async fn control_loop(
-    recv: &mut quinn::RecvStream,
+/// A connected, authenticated client.
+struct Client {
     session: SessionId,
-    uid: &str,
-    nickname: &str,
-    tx: &mpsc::UnboundedSender<ServerMsg>,
-    ctx: &Ctx,
-) -> anyhow::Result<()> {
-    let error = |message: &str| {
-        let _ = tx.send(ServerMsg::Error { message: message.to_owned() });
-    };
-    loop {
-        let msg: ClientMsg = match read_frame(recv).await {
-            Ok(msg) => msg,
-            Err(fireside_proto::FrameError::Closed) => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
+    uid: String,
+    tx: mpsc::UnboundedSender<ServerMsg>,
+    ctx: Arc<Ctx>,
+    /// Messages parked until the client uploads the image they refer to.
+    awaiting: VecDeque<(ImageHash, ClientMsg)>,
+}
+
+impl Client {
+    async fn run(&mut self, recv: &mut quinn::RecvStream) -> anyhow::Result<()> {
+        loop {
+            let msg: ClientMsg = match read_frame(recv).await {
+                Ok(msg) => msg,
+                Err(fireside_proto::FrameError::Closed) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            };
+            // An upload can release parked messages, which are handled in order after it.
+            let mut queue = VecDeque::from([msg]);
+            while let Some(msg) = queue.pop_front() {
+                self.handle(msg, &mut queue).await?;
+            }
+        }
+    }
+
+    fn send(&self, msg: ServerMsg) {
+        let _ = self.tx.send(msg);
+    }
+
+    fn error(&self, message: impl Into<String>) {
+        self.send(ServerMsg::Error { message: message.into() });
+    }
+
+    fn me(&self) -> Option<UserInfo> {
+        self.ctx.hub.user(self.session)
+    }
+
+    fn update_me(&self, change: impl FnOnce(&mut UserInfo)) {
+        if let Some(info) = self.ctx.hub.update(self.session, change) {
+            self.ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None);
+        }
+    }
+
+    /// Parks `msg` until the client uploads `hash`, and asks for it.
+    fn await_image(&mut self, hash: ImageHash, msg: ClientMsg) {
+        if self.awaiting.len() >= MAX_AWAITING {
+            self.awaiting.pop_front();
+        }
+        self.awaiting.push_back((hash, msg));
+        self.send(ServerMsg::NeedImage { hash });
+    }
+
+    /// True if the image is stored (or there's no image). Otherwise parks `msg` and returns false.
+    async fn have_image(&mut self, hash: Option<ImageHash>, msg: &ClientMsg) -> anyhow::Result<bool> {
+        match hash {
+            Some(hash) if !self.ctx.db.has_image(&hash).await? => {
+                self.await_image(hash, msg.clone());
+                Ok(false)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    async fn handle(&mut self, msg: ClientMsg, queue: &mut VecDeque<ClientMsg>) -> anyhow::Result<()> {
+        let ctx = self.ctx.clone();
         match msg {
-            ClientMsg::Hello { .. } => error("already authenticated"),
+            ClientMsg::Hello { .. } => self.error("already authenticated"),
             ClientMsg::JoinVoice { channel } => {
                 if ctx.db.channel_kind(channel).await? != Some(ChannelKind::Voice) {
-                    error("not a voice channel");
-                } else if ctx.hub.set_voice(session, Some(channel)) {
-                    ctx.hub.broadcast(&ServerMsg::UserMoved { session, voice_channel: Some(channel) }, None);
+                    self.error("not a voice channel");
+                } else {
+                    self.update_me(|u| u.voice_channel = Some(channel));
                 }
             }
-            ClientMsg::LeaveVoice => {
-                if ctx.hub.set_voice(session, None) {
-                    ctx.hub.broadcast(&ServerMsg::UserMoved { session, voice_channel: None }, None);
-                }
-            }
+            ClientMsg::LeaveVoice => self.update_me(|u| u.voice_channel = None),
             ClientMsg::SendText { channel, body } => {
                 let body = body.trim();
                 if body.is_empty() || body.len() > MAX_TEXT_LEN {
-                    error("message is empty or too long");
+                    self.error("message is empty or too long");
                 } else if ctx.db.channel_kind(channel).await? != Some(ChannelKind::Text) {
-                    error("not a text channel");
-                } else {
-                    let message = ctx.db.insert_message(channel, uid, nickname, body).await?;
+                    self.error("not a text channel");
+                } else if let Some(me) = self.me() {
+                    let message = ctx.db.insert_message(channel, &self.uid, &me.nickname, body).await?;
                     ctx.hub.broadcast(&ServerMsg::Text(message), None);
                 }
             }
             ClientMsg::FetchHistory { channel } => {
                 let messages = ctx.db.history(channel).await?;
-                let _ = tx.send(ServerMsg::History { channel, messages });
+                self.send(ServerMsg::History { channel, messages });
+            }
+            ClientMsg::SetProfile { ref nickname, avatar } => {
+                let Some(nickname) = clean_nickname(nickname) else {
+                    self.error("nickname is empty or too long");
+                    return Ok(());
+                };
+                if self.have_image(avatar, &msg).await? {
+                    ctx.db.set_avatar(&self.uid, &nickname, avatar.as_ref()).await?;
+                    self.update_me(|u| {
+                        u.nickname = nickname;
+                        u.avatar = avatar;
+                    });
+                }
+            }
+            ClientMsg::UploadImage { bytes } => {
+                let hash = match image::validate(&bytes) {
+                    Ok(hash) => hash,
+                    Err(why) => {
+                        // Forget whatever was waiting on it, or it would sit there forever.
+                        self.awaiting.clear();
+                        self.error(why);
+                        return Ok(());
+                    }
+                };
+                if !self.awaiting.iter().any(|(h, _)| *h == hash) {
+                    return Ok(()); // Nobody asked for it.
+                }
+                ctx.db.put_image(&hash, &bytes).await?;
+                let (ready, rest): (Vec<_>, Vec<_>) = self.awaiting.drain(..).partition(|(h, _)| *h == hash);
+                self.awaiting = rest.into();
+                queue.extend(ready.into_iter().map(|(_, m)| m));
+            }
+            ClientMsg::FetchImage { hash } => match ctx.db.image(&hash).await? {
+                Some(bytes) => self.send(ServerMsg::Image { hash, bytes }),
+                None => self.send(ServerMsg::ImageUnavailable { hash }),
+            },
+            ClientMsg::SetVoiceState { self_mute, self_deaf } => self.update_me(|u| {
+                u.voice.self_deaf = self_deaf;
+                // Deafening also mutes, like every other voice app.
+                u.voice.self_mute = self_mute || self_deaf;
+            }),
+            ClientMsg::Admin(ref action) => {
+                if !self.me().is_some_and(|u| u.is_admin()) {
+                    self.error("you need to be an admin to do that");
+                    return Ok(());
+                }
+                self.admin(action.clone(), &msg).await?;
             }
         }
+        Ok(())
+    }
+
+    async fn admin(&mut self, action: AdminAction, msg: &ClientMsg) -> anyhow::Result<()> {
+        let ctx = self.ctx.clone();
+        tracing::info!(uid = %self.uid, "admin action: {action:?}");
+        match action {
+            AdminAction::UpdateServer { name, motd, icon, min_security_level } => {
+                let Some(name) = clean_name(&name, MAX_SERVER_NAME_CHARS) else {
+                    self.error("server name is empty or too long");
+                    return Ok(());
+                };
+                let motd = motd.trim().to_owned();
+                if motd.chars().count() > MAX_MOTD_CHARS {
+                    self.error("message of the day is too long");
+                    return Ok(());
+                }
+                if !self.have_image(icon, msg).await? {
+                    return Ok(());
+                }
+                let info = ctx.update_config(|c| {
+                    c.name = name;
+                    c.motd = motd;
+                    c.icon = icon.as_ref().map(image::to_hex);
+                    c.min_security_level = min_security_level.min(64);
+                })?;
+                ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
+            }
+            AdminAction::CreateChannel { name, kind } => {
+                let Some(name) = clean_name(&name, MAX_CHANNEL_NAME_CHARS) else {
+                    self.error("channel name is empty or too long");
+                    return Ok(());
+                };
+                if ctx.db.channels().await?.len() >= MAX_CHANNELS {
+                    self.error("this server has the most channels it can have");
+                    return Ok(());
+                }
+                ctx.db.create_channel(&name, kind).await?;
+                self.broadcast_channels().await?;
+            }
+            AdminAction::UpdateChannel { channel, name, voice } => {
+                let Some(name) = clean_name(&name, MAX_CHANNEL_NAME_CHARS) else {
+                    self.error("channel name is empty or too long");
+                    return Ok(());
+                };
+                if ctx.db.update_channel(channel, &name, voice).await? {
+                    self.broadcast_channels().await?;
+                } else {
+                    self.error("no such channel");
+                }
+            }
+            AdminAction::DeleteChannel { channel } => {
+                let channels = ctx.db.channels().await?;
+                let Some(target) = channels.iter().find(|c| c.id == channel) else {
+                    self.error("no such channel");
+                    return Ok(());
+                };
+                if target.kind == ChannelKind::Text
+                    && channels.iter().filter(|c| c.kind == ChannelKind::Text).count() == 1
+                {
+                    self.error("a server needs at least one text channel");
+                    return Ok(());
+                }
+                ctx.db.delete_channel(channel).await?;
+                for info in ctx.hub.evict_channel(channel) {
+                    ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None);
+                }
+                self.broadcast_channels().await?;
+            }
+            AdminAction::SetUserVoice { session, server_mute, server_deaf } => {
+                match ctx.hub.update(session, |u| {
+                    u.voice.server_mute = server_mute;
+                    u.voice.server_deaf = server_deaf;
+                }) {
+                    Some(info) => ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None),
+                    None if ctx.hub.user(session).is_none() => self.error("that user has left"),
+                    None => {}
+                }
+            }
+            AdminAction::Kick { session, reason } => self.remove_user(session, reason, false).await?,
+            AdminAction::Ban { session, reason } => self.remove_user(session, reason, true).await?,
+        }
+        Ok(())
+    }
+
+    async fn remove_user(&self, target: SessionId, reason: String, ban: bool) -> anyhow::Result<()> {
+        if target == self.session {
+            self.error("you can't remove yourself");
+            return Ok(());
+        }
+        let Some((tx, conn, info)) = self.ctx.hub.handle(target) else {
+            self.error("that user has left");
+            return Ok(());
+        };
+        let reason = match reason.trim() {
+            "" => if ban { "banned by an admin" } else { "kicked by an admin" }.to_owned(),
+            r => r.chars().take(200).collect(),
+        };
+        if ban {
+            self.ctx.db.ban(&info.uid, &reason).await?;
+        }
+        let _ = tx.send(ServerMsg::Kicked { reason, banned: ban });
+        // Close after a moment so the Kicked frame gets out first.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            conn.close(1u32.into(), b"removed by an admin");
+        });
+        Ok(())
+    }
+
+    async fn broadcast_channels(&self) -> anyhow::Result<()> {
+        let channels = self.ctx.db.channels().await?;
+        self.ctx.hub.broadcast(&ServerMsg::ChannelsUpdated(channels), None);
+        Ok(())
     }
 }
 

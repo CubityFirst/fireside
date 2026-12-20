@@ -61,15 +61,32 @@ impl Hub {
         self.sessions.lock().unwrap().get(&session).map(|s| s.info.clone())
     }
 
-    pub fn set_voice(&self, session: SessionId, channel: Option<ChannelId>) -> bool {
+    /// Applies `change` to a session's info. Returns the new info if anything changed.
+    pub fn update(&self, session: SessionId, change: impl FnOnce(&mut UserInfo)) -> Option<UserInfo> {
         let mut sessions = self.sessions.lock().unwrap();
-        match sessions.get_mut(&session) {
-            Some(s) if s.info.voice_channel != channel => {
-                s.info.voice_channel = channel;
-                true
-            }
-            _ => false,
-        }
+        let s = sessions.get_mut(&session)?;
+        let before = s.info.clone();
+        change(&mut s.info);
+        (s.info != before).then(|| s.info.clone())
+    }
+
+    /// Takes everyone out of `channel` (it was deleted). Returns their new info.
+    pub fn evict_channel(&self, channel: ChannelId) -> Vec<UserInfo> {
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions
+            .values_mut()
+            .filter(|s| s.info.voice_channel == Some(channel))
+            .map(|s| {
+                s.info.voice_channel = None;
+                s.info.clone()
+            })
+            .collect()
+    }
+
+    /// How to reach a session, for kicking it.
+    pub fn handle(&self, session: SessionId) -> Option<(UnboundedSender<ServerMsg>, quinn::Connection, UserInfo)> {
+        let sessions = self.sessions.lock().unwrap();
+        sessions.get(&session).map(|s| (s.tx.clone(), s.conn.clone(), s.info.clone()))
     }
 
     /// Sends a message to every session except `except`.
@@ -82,15 +99,19 @@ impl Hub {
         }
     }
 
-    /// Connections of everyone else in `session`'s voice channel.
+    /// Connections that should hear `session`: everyone else in its voice channel who isn't
+    /// deafened. Empty when the sender is muted (by themselves or an admin), so a muted client
+    /// can't talk by sending packets anyway.
     pub fn voice_peers(&self, session: SessionId) -> Vec<quinn::Connection> {
         let sessions = self.sessions.lock().unwrap();
-        let Some(channel) = sessions.get(&session).and_then(|s| s.info.voice_channel) else {
+        let Some(sender) = sessions.get(&session) else { return Vec::new() };
+        let Some(channel) = sender.info.voice_channel else { return Vec::new() };
+        if sender.info.voice.silenced() {
             return Vec::new();
-        };
+        }
         sessions
             .iter()
-            .filter(|(id, s)| **id != session && s.info.voice_channel == Some(channel))
+            .filter(|(id, s)| **id != session && s.info.voice_channel == Some(channel) && !s.info.voice.deafened())
             .map(|(_, s)| s.conn.clone())
             .collect()
     }

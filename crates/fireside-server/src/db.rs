@@ -5,13 +5,47 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use fireside_proto::{Channel, ChannelId, ChannelKind, TextMessage};
+use fireside_proto::{Channel, ChannelId, ChannelKind, ImageHash, TextMessage, VoiceCodec, VoiceSettings};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 /// How many recent messages `FetchHistory` returns.
 pub const HISTORY_LIMIT: i64 = 50;
 /// The group that privilege keys created on first run grant.
-pub const ADMIN_GROUP: &str = "admin";
+pub const ADMIN_GROUP: &str = fireside_proto::ADMIN_GROUP;
+
+type ChannelRow = (i64, String, String, i64, String, i64);
+
+fn kind_from_sql(kind: &str) -> ChannelKind {
+    if kind == "voice" { ChannelKind::Voice } else { ChannelKind::Text }
+}
+
+fn kind_to_sql(kind: ChannelKind) -> &'static str {
+    match kind {
+        ChannelKind::Text => "text",
+        ChannelKind::Voice => "voice",
+    }
+}
+
+fn codec_to_sql(codec: VoiceCodec) -> &'static str {
+    match codec {
+        VoiceCodec::OpusVoice => "opus_voice",
+        VoiceCodec::OpusMusic => "opus_music",
+    }
+}
+
+fn channel_from_row((id, name, kind, position, codec, bitrate): ChannelRow) -> Channel {
+    Channel {
+        id,
+        name,
+        kind: kind_from_sql(&kind),
+        position: position as i32,
+        voice: VoiceSettings {
+            codec: if codec == "opus_music" { VoiceCodec::OpusMusic } else { VoiceCodec::OpusVoice },
+            bitrate: bitrate.clamp(0, u32::MAX as i64) as u32,
+        }
+        .clamped(),
+    }
+}
 
 #[derive(Clone)]
 pub struct Db {
@@ -54,25 +88,94 @@ impl Db {
     }
 
     pub async fn channels(&self) -> anyhow::Result<Vec<Channel>> {
-        let rows: Vec<(i64, String, String, i64)> =
-            sqlx::query_as("SELECT id, name, kind, position FROM channels ORDER BY position, id")
+        let rows: Vec<ChannelRow> =
+            sqlx::query_as("SELECT id, name, kind, position, codec, bitrate FROM channels ORDER BY position, id")
                 .fetch_all(&self.pool)
                 .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, name, kind, position)| Channel {
-                id,
-                name,
-                kind: if kind == "voice" { ChannelKind::Voice } else { ChannelKind::Text },
-                position: position as i32,
-            })
-            .collect())
+        Ok(rows.into_iter().map(channel_from_row).collect())
+    }
+
+    pub async fn channel(&self, id: ChannelId) -> anyhow::Result<Option<Channel>> {
+        let row: Option<ChannelRow> =
+            sqlx::query_as("SELECT id, name, kind, position, codec, bitrate FROM channels WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(channel_from_row))
     }
 
     pub async fn channel_kind(&self, id: ChannelId) -> anyhow::Result<Option<ChannelKind>> {
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT kind FROM channels WHERE id = ?").bind(id).fetch_optional(&self.pool).await?;
-        Ok(row.map(|(k,)| if k == "voice" { ChannelKind::Voice } else { ChannelKind::Text }))
+        Ok(self.channel(id).await?.map(|c| c.kind))
+    }
+
+    pub async fn create_channel(&self, name: &str, kind: ChannelKind) -> anyhow::Result<ChannelId> {
+        let id = sqlx::query(
+            "INSERT INTO channels (name, kind, position)
+             VALUES (?, ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM channels))",
+        )
+        .bind(name)
+        .bind(kind_to_sql(kind))
+        .execute(&self.pool)
+        .await?
+        .last_insert_rowid();
+        Ok(id)
+    }
+
+    pub async fn update_channel(&self, id: ChannelId, name: &str, voice: VoiceSettings) -> anyhow::Result<bool> {
+        let voice = voice.clamped();
+        let done = sqlx::query("UPDATE channels SET name = ?, codec = ?, bitrate = ? WHERE id = ?")
+            .bind(name)
+            .bind(codec_to_sql(voice.codec))
+            .bind(voice.bitrate as i64)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    pub async fn delete_channel(&self, id: ChannelId) -> anyhow::Result<bool> {
+        let done = sqlx::query("DELETE FROM channels WHERE id = ?").bind(id).execute(&self.pool).await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    pub async fn has_image(&self, hash: &ImageHash) -> anyhow::Result<bool> {
+        let row: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM images WHERE hash = ?").bind(&hash[..]).fetch_optional(&self.pool).await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn image(&self, hash: &ImageHash) -> anyhow::Result<Option<Vec<u8>>> {
+        let row: Option<(Vec<u8>,)> = sqlx::query_as("SELECT bytes FROM images WHERE hash = ?")
+            .bind(&hash[..])
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|(b,)| b))
+    }
+
+    /// Stores image bytes under their hash. The caller validates them first.
+    pub async fn put_image(&self, hash: &ImageHash, bytes: &[u8]) -> anyhow::Result<()> {
+        sqlx::query("INSERT OR IGNORE INTO images (hash, bytes, created_at) VALUES (?, ?, ?)")
+            .bind(&hash[..])
+            .bind(bytes)
+            .bind(now())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_avatar(&self, uid: &str, nickname: &str, avatar: Option<&ImageHash>) -> anyhow::Result<()> {
+        sqlx::query("UPDATE users SET nickname = ?, avatar = ? WHERE uid = ?")
+            .bind(nickname)
+            .bind(avatar.map(|h| h.to_vec()))
+            .bind(uid)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn ban(&self, uid: &str, reason: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE users SET ban_reason = ? WHERE uid = ?").bind(reason).bind(uid).execute(&self.pool).await?;
+        Ok(())
     }
 
     /// Records a connection and returns the ban reason, if the identity is banned.

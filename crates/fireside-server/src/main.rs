@@ -4,6 +4,7 @@
 //! fireside-server                      # run, using ./fireside-data
 //! fireside-server --data /srv/fireside # run with another data directory
 //! fireside-server token --group admin  # mint a one-time privilege key
+//! fireside-server icon logo.png        # set the server icon (or --clear)
 //! ```
 
 mod config;
@@ -14,7 +15,7 @@ mod tls;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -43,13 +44,37 @@ enum Command {
         #[arg(long, default_value = db::ADMIN_GROUP)]
         group: String,
     },
+    /// Set the server icon from a PNG, JPEG, WebP or GIF file (at most 512 KB).
+    Icon {
+        /// Image file. Omit with --clear to remove the icon.
+        file: Option<PathBuf>,
+        #[arg(long, conflicts_with = "file")]
+        clear: bool,
+    },
 }
 
 /// Shared by every connection.
 pub struct Ctx {
-    pub config: Config,
+    config: RwLock<Config>,
+    config_path: PathBuf,
     pub db: Db,
     pub hub: Hub,
+}
+
+impl Ctx {
+    pub fn config(&self) -> RwLockReadGuard<'_, Config> {
+        self.config.read().unwrap()
+    }
+
+    /// Changes the live config, saves it to disk, and returns what clients should now see.
+    pub fn update_config(&self, change: impl FnOnce(&mut Config)) -> anyhow::Result<fireside_proto::ServerInfo> {
+        let mut config = self.config.write().unwrap();
+        let mut next = config.clone();
+        change(&mut next);
+        next.save(&self.config_path)?;
+        *config = next;
+        Ok(config.server_info())
+    }
 }
 
 #[tokio::main]
@@ -61,7 +86,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
     std::fs::create_dir_all(&cli.data).with_context(|| format!("creating {}", cli.data.display()))?;
-    let config = Config::load_or_create(&cli.data.join("config.toml"))?;
+    let config_path = cli.data.join("config.toml");
+    let mut config = Config::load_or_create(&config_path)?;
     let db = Db::open(&cli.data.join("fireside.db")).await?;
 
     match cli.command.unwrap_or(Command::Run) {
@@ -70,11 +96,26 @@ async fn main() -> anyhow::Result<()> {
             println!("Privilege key for group '{group}': {token}");
             Ok(())
         }
-        Command::Run => run(cli.data, config, db).await,
+        Command::Icon { file, clear } => {
+            match (file, clear) {
+                (Some(file), _) => {
+                    let bytes = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+                    let hash = fireside_proto::image::validate(&bytes).map_err(anyhow::Error::msg)?;
+                    db.put_image(&hash, &bytes).await?;
+                    config.icon = Some(fireside_proto::image::to_hex(&hash));
+                }
+                (None, true) => config.icon = None,
+                (None, false) => anyhow::bail!("give an image file, or --clear"),
+            }
+            config.save(&config_path)?;
+            println!("Server icon updated. Restart the server for connected clients to see it.");
+            Ok(())
+        }
+        Command::Run => run(cli.data, config_path, config, db).await,
     }
 }
 
-async fn run(data: PathBuf, config: Config, db: Db) -> anyhow::Result<()> {
+async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> anyhow::Result<()> {
     let tls = tls::load_or_create(&data)?;
     let endpoint = quinn::Endpoint::server(tls::quic_server_config(&tls)?, config.bind)
         .with_context(|| format!("binding {}", config.bind))?;
@@ -90,7 +131,7 @@ async fn run(data: PathBuf, config: Config, db: Db) -> anyhow::Result<()> {
         tracing::warn!("nobody has claimed this server yet. Admin privilege key (use it once): {token}");
     }
 
-    let ctx = Arc::new(Ctx { config, db, hub: Hub::default() });
+    let ctx = Arc::new(Ctx { config: RwLock::new(config), config_path, db, hub: Hub::default() });
     loop {
         tokio::select! {
             incoming = endpoint.accept() => {

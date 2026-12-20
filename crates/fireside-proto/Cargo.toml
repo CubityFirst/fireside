@@ -12,6 +12,7 @@ serde = { workspace = true }
 postcard = { workspace = true }
 tokio = { workspace = true, features = ["io-util"] }
 thiserror = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

@@ -7,12 +7,16 @@
 //! Connects with the identity in `FIRESIDE_HOME` (or the normal config dir), prints every event,
 //! joins the first voice channel, posts a message in the first text channel, fetches history
 //! and disconnects.
+//!
+//! - `PROBE_AVATAR=pic.png` sets that profile picture first.
+//! - `PROBE_ADMIN=1` also renames the first voice channel, sets it to Opus Music at 96 kbps, and
+//!   server-mutes itself (needs the admin group).
 
 use std::sync::mpsc;
 use std::time::Duration;
 
 use fireside_core::{Command, Event, ServerEvent, invite, store};
-use fireside_proto::{ChannelKind, ClientMsg, ServerMsg};
+use fireside_proto::{AdminAction, ChannelKind, ClientMsg, ServerMsg, VoiceCodec, VoiceSettings};
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -27,9 +31,15 @@ fn main() -> anyhow::Result<()> {
     println!("identity {} (level {}) as {:?}", identity.uid(), identity.security_level(), identity.nickname);
 
     let (tx, rx) = mpsc::channel();
-    let core = fireside_core::start(identity, paths.identity(), move |e| {
+    let config =
+        fireside_core::CoreConfig { identity, paths, auto_update_check: false, self_mute: false, self_deaf: false };
+    let core = fireside_core::start(config, move |e| {
         let _ = tx.send(e);
     });
+    if let Some(path) = std::env::var_os("PROBE_AVATAR") {
+        core.send(Command::SetAvatar(Some(std::fs::read(path)?)));
+    }
+    let admin = std::env::var_os("PROBE_ADMIN").is_some();
     core.send(Command::Connect {
         server: 1,
         address: invite.address,
@@ -39,12 +49,26 @@ fn main() -> anyhow::Result<()> {
 
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while let Ok(event) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-        println!("{event:?}");
+        match &event {
+            Event::ImageReady { hash, bytes } => {
+                println!("ImageReady {} ({} bytes)", fireside_proto::image::to_hex(hash), bytes.len());
+                continue;
+            }
+            _ => println!("{event:?}"),
+        }
         let Event::Server { event, .. } = event else { continue };
         match event {
-            ServerEvent::Connected { channels, .. } => {
+            ServerEvent::Connected { session, channels, .. } => {
                 if let Some(v) = channels.iter().find(|c| c.kind == ChannelKind::Voice) {
                     core.send(Command::Send { server: 1, msg: ClientMsg::JoinVoice { channel: v.id } });
+                    if admin {
+                        let voice = VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 96_000 };
+                        let rename =
+                            AdminAction::UpdateChannel { channel: v.id, name: format!("{} (probed)", v.name), voice };
+                        core.send(Command::Send { server: 1, msg: ClientMsg::Admin(rename) });
+                        let mute = AdminAction::SetUserVoice { session, server_mute: true, server_deaf: false };
+                        core.send(Command::Send { server: 1, msg: ClientMsg::Admin(mute) });
+                    }
                 }
                 if let Some(t) = channels.iter().find(|c| c.kind == ChannelKind::Text) {
                     core.send(Command::Send {

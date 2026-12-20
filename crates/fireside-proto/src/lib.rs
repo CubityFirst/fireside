@@ -15,11 +15,13 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub mod image;
 pub mod voice;
 
 /// Bumped on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 1;
-/// QUIC ALPN identifier.
+pub const PROTOCOL_VERSION: u32 = 2;
+/// QUIC ALPN identifier. Stays put across protocol versions so an old client still gets a
+/// readable [`RejectReason::VersionMismatch`] instead of a TLS failure.
 pub const ALPN: &[u8] = b"fireside/1";
 /// Default UDP port for servers.
 pub const DEFAULT_PORT: u16 = 7710;
@@ -36,14 +38,68 @@ pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_TEXT_LEN: usize = 4000;
 /// Longest nickname, in characters.
 pub const MAX_NICKNAME_CHARS: usize = 32;
+/// Longest server name, in characters.
+pub const MAX_SERVER_NAME_CHARS: usize = 48;
+/// Longest message of the day, in characters.
+pub const MAX_MOTD_CHARS: usize = 500;
+/// Longest channel name, in characters.
+pub const MAX_CHANNEL_NAME_CHARS: usize = 32;
+/// Most channels a server can have.
+pub const MAX_CHANNELS: usize = 100;
 
 pub type ChannelId = i64;
 pub type SessionId = u32;
+pub use image::{ImageFormat, ImageHash, MAX_IMAGE_BYTES};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelKind {
     Text,
     Voice,
+}
+
+/// Opus tuning for a voice channel, like TeamSpeak's "Opus Voice" and "Opus Music".
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VoiceCodec {
+    /// Tuned for speech (Opus `VOIP` application).
+    #[default]
+    OpusVoice,
+    /// Full band, tuned for music and streams (Opus `AUDIO` application).
+    OpusMusic,
+}
+
+impl VoiceCodec {
+    pub const ALL: [Self; 2] = [Self::OpusVoice, Self::OpusMusic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpusVoice => "Opus Voice",
+            Self::OpusMusic => "Opus Music",
+        }
+    }
+}
+
+/// Audio settings for a voice channel. Everyone in the channel encodes with these.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceSettings {
+    pub codec: VoiceCodec,
+    /// Target bitrate in bits per second, within [`Self::MIN_BITRATE`]..=[`Self::MAX_BITRATE`].
+    pub bitrate: u32,
+}
+
+impl VoiceSettings {
+    pub const MIN_BITRATE: u32 = 8_000;
+    pub const MAX_BITRATE: u32 = 192_000;
+    pub const DEFAULT_BITRATE: u32 = 64_000;
+
+    pub fn clamped(self) -> Self {
+        Self { codec: self.codec, bitrate: self.bitrate.clamp(Self::MIN_BITRATE, Self::MAX_BITRATE) }
+    }
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self { codec: VoiceCodec::OpusVoice, bitrate: Self::DEFAULT_BITRATE }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -52,6 +108,33 @@ pub struct Channel {
     pub name: String,
     pub kind: ChannelKind,
     pub position: i32,
+    /// Audio settings. Only meaningful for voice channels.
+    pub voice: VoiceSettings,
+}
+
+/// Mute and deafen flags others can see, like the icons next to someone in Discord.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VoiceState {
+    /// Muted their own microphone.
+    pub self_mute: bool,
+    /// Turned off their own speakers (implies muted).
+    pub self_deaf: bool,
+    /// Muted by a server admin. The server drops their voice.
+    pub server_mute: bool,
+    /// Deafened by a server admin. The server stops sending them voice.
+    pub server_deaf: bool,
+}
+
+impl VoiceState {
+    /// True when the server should not forward this user's voice.
+    pub fn silenced(self) -> bool {
+        self.self_mute || self.self_deaf || self.server_mute || self.server_deaf
+    }
+
+    /// True when the server should not send this user anyone's voice.
+    pub fn deafened(self) -> bool {
+        self.self_deaf || self.server_deaf
+    }
 }
 
 /// A connected user, as other users see them.
@@ -61,10 +144,22 @@ pub struct UserInfo {
     /// Stable identity UID (see `fireside-identity`).
     pub uid: String,
     pub nickname: String,
+    /// Profile picture. Fetch the bytes with [`ClientMsg::FetchImage`].
+    pub avatar: Option<ImageHash>,
     /// Server groups, e.g. `"admin"`.
     pub groups: Vec<String>,
     pub voice_channel: Option<ChannelId>,
+    pub voice: VoiceState,
 }
+
+impl UserInfo {
+    pub fn is_admin(&self) -> bool {
+        self.groups.iter().any(|g| g == ADMIN_GROUP)
+    }
+}
+
+/// The group that may change server settings and moderate users.
+pub const ADMIN_GROUP: &str = "admin";
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct TextMessage {
@@ -83,6 +178,8 @@ pub struct ServerInfo {
     pub motd: String,
     /// Minimum identity security level this server accepts.
     pub min_security_level: u8,
+    /// Server icon. Fetch the bytes with [`ClientMsg::FetchImage`].
+    pub icon: Option<ImageHash>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -94,6 +191,9 @@ pub enum ClientMsg {
         /// Proof-of-work counter for the security level.
         counter: u64,
         nickname: String,
+        /// Profile picture. If the server doesn't have it, it answers with
+        /// [`ServerMsg::NeedImage`] after the welcome.
+        avatar: Option<ImageHash>,
         /// ed25519 signature over the TLS exported keying material. 64 bytes.
         signature: Vec<u8>,
         /// One-time privilege key (like a TeamSpeak token) that grants a server group.
@@ -110,6 +210,67 @@ pub enum ClientMsg {
     /// Ask for the most recent messages in a text channel.
     FetchHistory {
         channel: ChannelId,
+    },
+    /// Change nickname and profile picture. If the server lacks the image it replies with
+    /// [`ServerMsg::NeedImage`] and applies the change once [`ClientMsg::UploadImage`] arrives.
+    SetProfile {
+        nickname: String,
+        avatar: Option<ImageHash>,
+    },
+    /// Image bytes the server asked for with [`ServerMsg::NeedImage`]. Unrequested uploads are
+    /// ignored. At most [`MAX_IMAGE_BYTES`], PNG, JPEG, WebP or GIF.
+    UploadImage {
+        bytes: Vec<u8>,
+    },
+    /// Ask for an avatar or server icon by hash.
+    FetchImage {
+        hash: ImageHash,
+    },
+    SetVoiceState {
+        self_mute: bool,
+        self_deaf: bool,
+    },
+    /// Needs the admin group.
+    Admin(AdminAction),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum AdminAction {
+    /// Server name, message of the day, icon and minimum security level. An icon the server
+    /// doesn't have triggers [`ServerMsg::NeedImage`] first.
+    UpdateServer {
+        name: String,
+        motd: String,
+        icon: Option<ImageHash>,
+        min_security_level: u8,
+    },
+    CreateChannel {
+        name: String,
+        kind: ChannelKind,
+    },
+    UpdateChannel {
+        channel: ChannelId,
+        name: String,
+        voice: VoiceSettings,
+    },
+    DeleteChannel {
+        channel: ChannelId,
+    },
+    /// Server-side mute and deafen for someone else.
+    SetUserVoice {
+        session: SessionId,
+        server_mute: bool,
+        server_deaf: bool,
+    },
+    /// Disconnect someone. They can come back.
+    Kick {
+        session: SessionId,
+        reason: String,
+    },
+    /// Disconnect someone and refuse their identity from now on.
+    Ban {
+        session: SessionId,
+        reason: String,
     },
 }
 
@@ -165,14 +326,33 @@ pub enum ServerMsg {
     UserLeft {
         session: SessionId,
     },
-    UserMoved {
-        session: SessionId,
-        voice_channel: Option<ChannelId>,
-    },
+    /// Anything about a connected user changed: nickname, avatar, voice channel, mute state.
+    UserUpdated(UserInfo),
     Text(TextMessage),
     History {
         channel: ChannelId,
         messages: Vec<TextMessage>,
+    },
+    /// The server wants these image bytes; answer with [`ClientMsg::UploadImage`].
+    NeedImage {
+        hash: ImageHash,
+    },
+    /// Answer to [`ClientMsg::FetchImage`].
+    Image {
+        hash: ImageHash,
+        bytes: Vec<u8>,
+    },
+    /// Answer to [`ClientMsg::FetchImage`] for an image the server doesn't have.
+    ImageUnavailable {
+        hash: ImageHash,
+    },
+    ServerUpdated(ServerInfo),
+    /// The full channel list, after any channel was created, changed or deleted.
+    ChannelsUpdated(Vec<Channel>),
+    /// You were removed by an admin. The connection closes right after.
+    Kicked {
+        reason: String,
+        banned: bool,
     },
     /// A request failed; the connection stays up.
     Error {
@@ -238,6 +418,13 @@ pub fn clean_nickname(raw: &str) -> Option<String> {
     (chars > 0 && chars <= MAX_NICKNAME_CHARS && !nick.chars().any(char::is_control)).then(|| nick.to_owned())
 }
 
+/// Trims a single-line name (server or channel) and checks it's 1..=`max` characters.
+pub fn clean_name(raw: &str, max: usize) -> Option<String> {
+    let name = raw.trim();
+    let chars = name.chars().count();
+    (chars > 0 && chars <= max && !name.chars().any(char::is_control)).then(|| name.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +445,13 @@ mod tests {
         assert_eq!(clean_nickname("  ash "), Some("ash".into()));
         assert_eq!(clean_nickname("   "), None);
         assert_eq!(clean_nickname(&"x".repeat(MAX_NICKNAME_CHARS + 1)), None);
+    }
+
+    #[test]
+    fn voice_settings_clamp() {
+        let s = VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 1 }.clamped();
+        assert_eq!(s.bitrate, VoiceSettings::MIN_BITRATE);
+        assert!(VoiceState { self_deaf: true, ..Default::default() }.silenced());
+        assert!(!VoiceState { self_mute: true, ..Default::default() }.deafened());
     }
 }
