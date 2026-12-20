@@ -26,7 +26,7 @@ pub mod video;
 pub mod voice;
 
 /// Bumped on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 /// QUIC ALPN identifier. Stays put across protocol versions so an old client still gets a
 /// readable [`RejectReason::VersionMismatch`] instead of a TLS failure.
 pub const ALPN: &[u8] = b"fireside/1";
@@ -59,6 +59,11 @@ pub const MAX_TOPIC_CHARS: usize = 300;
 pub const MAX_CATEGORY_NAME_CHARS: usize = 32;
 /// Most categories a server can have.
 pub const MAX_CATEGORIES: usize = 50;
+/// While someone keeps typing, their client sends [`ClientMsg::Typing`] at most this often.
+pub const TYPING_RESEND_MS: u64 = 5_000;
+/// How long a [`ServerMsg::Typing`] shows "is typing…" unless another one renews it. Longer than
+/// [`TYPING_RESEND_MS`] so the indicator doesn't flicker between them.
+pub const TYPING_SHOWN_MS: u64 = 8_000;
 
 pub type ChannelId = i64;
 pub type CategoryId = i64;
@@ -364,6 +369,11 @@ pub enum ClientMsg {
     AckDms {
         ids: Vec<i64>,
     },
+    /// You're typing in a text channel. Send it as typing starts, then at most every
+    /// [`TYPING_RESEND_MS`] while it goes on. Everyone else gets [`ServerMsg::Typing`].
+    Typing {
+        channel: ChannelId,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -590,6 +600,12 @@ pub enum ServerMsg {
         to: String,
         nonce: [u8; 24],
         reason: DmRejectReason,
+    },
+    /// `session` is typing in `channel`. Show it for [`TYPING_SHOWN_MS`], or until their message
+    /// arrives or they leave.
+    Typing {
+        channel: ChannelId,
+        session: SessionId,
     },
 }
 

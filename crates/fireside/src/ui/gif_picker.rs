@@ -310,6 +310,8 @@ impl State {
         }
         self.slow_mode_sent(&gif.full.url);
         self.command(Command::Send { server, msg: ClientMsg::SendText { channel, body: gif.full.url.clone() } });
+        // Like a typed message, it ends the indicator others see.
+        self.typing_sent = None;
         if let Some(search) = self.gifs.offers.get(&server).cloned() {
             self.command(Command::GifSent { search, slug: gif.slug, query });
         }

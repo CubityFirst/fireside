@@ -46,6 +46,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let page = match s.page {
         Page::Server if s.current().is_some() => {
             slow_mode::wake(s, cx);
+            crate::typing::wake(s, cx);
             server::page(s, &p)
         }
         Page::Server | Page::Add => add::page(s, &p),

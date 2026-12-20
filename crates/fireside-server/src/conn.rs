@@ -24,6 +24,8 @@ use crate::slow_mode::Verdict;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Messages waiting on an image upload, per connection. Older ones are dropped.
 const MAX_AWAITING: usize = 4;
+/// Typing notices are passed on at most this often per connection.
+const TYPING_MIN_GAP: Duration = Duration::from_secs(1);
 
 pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<()> {
     let conn = incoming.await.context("QUIC handshake")?;
@@ -200,12 +202,23 @@ pub(crate) struct Client {
     awaiting: VecDeque<(ImageHash, ClientMsg)>,
     public_key: [u8; 32],
     dm_limiter: crate::dm::Limiter,
+    /// When the last typing notice was passed on.
+    last_typing: Option<std::time::Instant>,
 }
 
 impl Client {
     pub(crate) fn new(session: SessionId, uid: String, tx: mpsc::UnboundedSender<ServerMsg>, ctx: Arc<Ctx>) -> Self {
         // The handshake sets `public_key`; IRC sessions can't send DMs, so never need it.
-        Self { session, uid, tx, ctx, awaiting: VecDeque::new(), public_key: [0; 32], dm_limiter: Default::default() }
+        Self {
+            session,
+            uid,
+            tx,
+            ctx,
+            awaiting: VecDeque::new(),
+            public_key: [0; 32],
+            dm_limiter: Default::default(),
+            last_typing: None,
+        }
     }
 
     async fn run(&mut self, recv: &mut quinn::RecvStream) -> anyhow::Result<()> {
@@ -375,6 +388,16 @@ impl Client {
             }
             ClientMsg::AckDms { ids } => {
                 ctx.db.ack_dms(&self.uid, &ids).await?;
+            }
+            ClientMsg::Typing { channel } => {
+                let now = std::time::Instant::now();
+                if self.last_typing.is_some_and(|at| now.duration_since(at) < TYPING_MIN_GAP) {
+                    return Ok(());
+                }
+                if ctx.db.channel_kind(channel).await? == Some(ChannelKind::Text) {
+                    self.last_typing = Some(now);
+                    ctx.hub.broadcast(&ServerMsg::Typing { channel, session: self.session }, Some(self.session));
+                }
             }
         }
         Ok(())

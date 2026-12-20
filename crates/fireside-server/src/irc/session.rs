@@ -782,7 +782,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             // queued until it connects.
             | ServerMsg::DirectMessages(_)
             | ServerMsg::DmStored { .. }
-            | ServerMsg::DmRejected { .. } => {}
+            | ServerMsg::DmRejected { .. }
+            // Typing notices only show in the app.
+            | ServerMsg::Typing { .. } => {}
         }
         Ok(Flow::Continue)
     }
