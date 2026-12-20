@@ -160,7 +160,7 @@ fn profile(s: &State, p: &Palette) -> El {
 
 fn identity(s: &State, p: &Palette) -> El {
     let level = s.me.security_level;
-    let target = s.settings.target_security_level.max(level.saturating_add(1)).min(40);
+    let target = s.settings.target_security_level.max(level.saturating_add(1)).min(fireside_core::MAX_SECURITY_LEVEL);
     let running = s.improve.as_ref().is_some_and(|i| i.running);
 
     let uid = card(p)
@@ -201,7 +201,7 @@ fn identity(s: &State, p: &Palette) -> El {
         button("identity/stop", "Stop", Kind::Secondary, p).on_press(|s: &mut State| s.stop_improving())
     } else {
         button("identity/start", "Start improving", Kind::Primary, p)
-            .disabled(level >= 40)
+            .disabled(level >= fireside_core::MAX_SECURITY_LEVEL)
             .on_press(|s: &mut State| s.start_improving())
     };
     let mut improve = card(p).child(field(

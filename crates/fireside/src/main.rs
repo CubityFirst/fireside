@@ -47,6 +47,7 @@ const SCENES: &[Scene] = &[
     ("update", update_available),
     ("profile", profile_settings),
     ("identity", identity_settings),
+    ("identity-high", identity_settings_high),
     ("voice-settings", voice_settings),
     ("mic-test", mic_test),
     ("voice-ptt", voice_ptt),
@@ -400,6 +401,13 @@ fn identity_settings(s: &mut State) {
         rate: 41_500_000.0,
         expected_secs: Some(404.0),
     }));
+}
+
+/// An identity already past the CPU search's old cap of 40, as made with the GPU tool.
+fn identity_settings_high(s: &mut State) {
+    demo(s);
+    s.me.security_level = 45;
+    s.open_user_settings(UserTab::Identity);
 }
 
 fn voice_settings(s: &mut State) {

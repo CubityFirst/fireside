@@ -41,6 +41,8 @@ pub type ServerId = u64;
 const UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How often a running identity search reports progress.
 const IMPROVE_REPORT_INTERVAL: Duration = Duration::from_millis(500);
+/// The highest security level the identity search will aim for.
+pub const MAX_SECURITY_LEVEL: u8 = 64;
 
 /// What the UI needs to show about the local identity. Never includes the secret key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -677,7 +679,7 @@ fn broadcast(connections: &HashMap<ServerId, conn::Handle>, msg: ClientMsg) {
 /// Runs the multi-threaded identity search, saving each improvement as it's found and
 /// reporting progress twice a second.
 fn start_improving(shared: &Arc<Shared>, slot: &Arc<Mutex<Option<Arc<SearchProgress>>>>, target: u8) {
-    let target = target.min(64);
+    let target = target.min(MAX_SECURITY_LEVEL);
     let progress = {
         let mut slot = slot.lock().unwrap();
         if slot.is_some() {
