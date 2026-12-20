@@ -1,0 +1,304 @@
+//! Direct messages: conversation list | chat.
+//!
+//! Message rows follow the channel chat's look (`ui/server.rs`). They're drawn here rather than
+//! shared because channel chat rendering is being reworked (markdown, embeds); fold them
+//! together once that settles.
+
+use fireside_core::dm::{Conversation, DmMessage};
+use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, spacer, text, text_input};
+
+use super::server::user_panel;
+use super::widgets::{self, separator};
+use crate::icons;
+use crate::state::State;
+use crate::theme::{self, Palette};
+
+pub fn page(s: &State, p: &Palette) -> El {
+    row().w_full().h_full().child(sidebar(s, p)).child(chat(s, p))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Conversation list
+
+fn sidebar(s: &State, p: &Palette) -> El {
+    let header = row()
+        .key("dms/header")
+        .h(48.0)
+        .w_full()
+        .px(16.0)
+        .center_y()
+        .child(text("Direct messages").font(theme::TITLE).color(p.text).single_line());
+    let mut list = col().key("dms/list").w_full().py(6.0).px(8.0).gap(1.0);
+    let conversations = s.dms.sorted();
+    if conversations.is_empty() {
+        list = list.child(
+            text("No conversations yet. Right-click someone on a server and choose Message.")
+                .font(theme::LABEL)
+                .color(p.faint)
+                .w_full()
+                .wrap()
+                .padding(8.0),
+        );
+    }
+    for c in conversations {
+        let selected = s.dms.selected.as_deref() == Some(c.contact.uid.as_str());
+        list = list.child(conversation_row(s, c, selected, p));
+    }
+    col()
+        .key("dms/sidebar")
+        .w(248.0)
+        .h_full()
+        .fill(p.sidebar)
+        .child(header)
+        .child(separator(p))
+        .child(col().w_full().grow(1.0).shrink().scroll(ScrollSpec::default()).child(list))
+        .child(user_panel(s, p))
+}
+
+/// The last message, as a one-line preview.
+fn preview(c: &Conversation) -> String {
+    let Some(m) = c.messages.last() else { return "No messages yet".into() };
+    let body: String = m.body.split_whitespace().collect::<Vec<_>>().join(" ");
+    match (m.outgoing, m.queued()) {
+        (true, true) => format!("Queued: {body}"),
+        (true, false) => format!("You: {body}"),
+        (false, _) => body,
+    }
+}
+
+fn conversation_row(s: &State, c: &Conversation, selected: bool, p: &Palette) -> El {
+    let uid = c.contact.uid.clone();
+    let unread = c.unread > 0;
+    let mut r = row()
+        .key(format!("dms/conversation-{uid}"))
+        .role("button")
+        .label(format!("Conversation with {}", c.contact.nickname))
+        .w_full()
+        .h(48.0)
+        .px(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if selected { p.selected } else { Color::TRANSPARENT })
+        .hover_fill(if selected { p.selected } else { p.hover })
+        .child(widgets::picture(s, c.contact.avatar, &c.contact.nickname, &uid, 32.0, false, p))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(1.0)
+                .child(
+                    text(c.contact.nickname.clone())
+                        .font(if unread { theme::TITLE } else { theme::BODY })
+                        .color(if selected || unread { p.text } else { p.muted })
+                        .single_line(),
+                )
+                .child(
+                    text(preview(c))
+                        .font(theme::LABEL)
+                        .color(if unread { p.muted } else { p.faint })
+                        .single_line()
+                        .truncate_fade(),
+                ),
+        );
+    if unread {
+        r = r.child(unread_pill(c.unread, p));
+    }
+    r.on_press(move |s: &mut State, tx: &mut Tx| {
+        tx.instant();
+        s.select_dm(&uid)
+    })
+}
+
+/// A red count, like the badge on the rail's direct messages button.
+pub fn unread_pill(count: u32, p: &Palette) -> El {
+    let label = if count > 99 { "99+".to_owned() } else { count.to_string() };
+    el().h(18.0)
+        .min_w(18.0)
+        .px(5.0)
+        .radius(9.0)
+        .center()
+        .fill(p.danger)
+        .child(text(label).font(theme::SECTION).color(rune::oklch(0.99, 0.0, 0.0)).single_line())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chat
+
+fn chat(s: &State, p: &Palette) -> El {
+    let Some(c) = s.dms.current() else {
+        return col()
+            .key("dms/chat")
+            .grow(1.0)
+            .shrink()
+            .h_full()
+            .fill(p.bg)
+            .center()
+            .gap(10.0)
+            .child(icon(&icons::CHAT, 40.0).color(p.faint))
+            .child(
+                text("Pick a conversation, or start one from someone's right-click menu.")
+                    .font(theme::BODY)
+                    .color(p.faint),
+            );
+    };
+    let uid = &c.contact.uid;
+    let reachable = s.dms.reachable.contains(uid);
+    let routes = s.dm_routes(uid);
+
+    let reach = if reachable {
+        let via = if routes.is_empty() { "a connected server".to_owned() } else { routes.join(", ") };
+        text(format!("Delivered through {via}")).font(theme::LABEL).color(p.faint).single_line().shrink()
+    } else {
+        text("Not on any server you're connected to").font(theme::LABEL).color(p.warn).single_line().shrink()
+    };
+    let header = row()
+        .key("dms/chat-header")
+        .h(48.0)
+        .w_full()
+        .px(16.0)
+        .gap(10.0)
+        .center_y()
+        .child(widgets::picture(s, c.contact.avatar, &c.contact.nickname, uid, 26.0, false, p))
+        .child(text(c.contact.nickname.clone()).font(theme::TITLE).color(p.text).single_line())
+        .child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .help(format!(
+                    "End-to-end encrypted to the identity {uid}. Servers pass messages along but can't read them."
+                ))
+                .child(icon(&icons::LOCK, 14.0).color(p.faint))
+                .child(text(short_uid(uid)).font(theme::MONO).color(p.faint).single_line()),
+        )
+        .child(el().w(1.0).h(20.0).fill(p.separator))
+        .child(reach)
+        .child(spacer());
+
+    let mut body = col().key("dms/chat").grow(1.0).shrink().h_full().fill(p.bg).child(header).child(separator(p));
+    if !reachable {
+        body = body.child(unreachable_banner(&c.contact.nickname, c.has_queued(), p));
+    }
+    if let Some(problem) = s.dms.problems.get(uid) {
+        body = body.child(
+            text(format!("Not sent yet. {problem}")).font(theme::LABEL).color(p.warn).px(16.0).py(6.0).w_full().wrap(),
+        );
+    }
+
+    let mut messages = col().w_full().gap(16.0).px(16.0).py(16.0).child(conversation_start(s, c, p));
+    for m in &c.messages {
+        messages = messages.child(message_row(s, c, m, p));
+    }
+
+    let composer = text_input(&s.dms.draft, theme::BODY)
+        .key("dms/composer")
+        .label("Message")
+        .placeholder(format!("Message @{}", c.contact.nickname), p.faint)
+        .color(p.text)
+        .grow(1.0)
+        .h(44.0)
+        .padding(12.0)
+        .radius(10.0)
+        .fill(p.surface)
+        .on_edit(|s: &mut State| &mut s.dms.draft)
+        .on_submit(|s: &mut State, _| s.send_dm());
+
+    body.child(
+        col()
+            .key("dms/messages")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .scroll(ScrollSpec { stick_bottom: true })
+            .scroll_edge_fade(16.0)
+            .child(messages),
+    )
+    .child(row().w_full().px(16.0).pb(16.0).child(composer))
+}
+
+fn short_uid(uid: &str) -> String {
+    uid.chars().take(8).collect()
+}
+
+fn unreachable_banner(nickname: &str, queued: bool, p: &Palette) -> El {
+    let what = if queued { "Your queued messages" } else { "Messages you send" };
+    row()
+        .key("dms/unreachable")
+        .w_full()
+        .px(16.0)
+        .py(10.0)
+        .gap(10.0)
+        .center_y()
+        .fill(rune::oklcha(0.80, 0.14, 85.0, 0.10))
+        .child(icon(&icons::CLOCK, 18.0).color(p.warn))
+        .child(
+            text(format!(
+                "{nickname} isn't on any server you're connected to. {what} wait on this device and go out when you \
+                 connect to a server you share."
+            ))
+            .font(theme::LABEL)
+            .color(p.text)
+            .grow(1.0)
+            .shrink()
+            .wrap(),
+        )
+}
+
+/// The top of the history: who this is and what protects it.
+fn conversation_start(s: &State, c: &Conversation, p: &Palette) -> El {
+    col()
+        .w_full()
+        .gap(8.0)
+        .pb(8.0)
+        .child(widgets::picture(s, c.contact.avatar, &c.contact.nickname, &c.contact.uid, 64.0, false, p))
+        .child(text(c.contact.nickname.clone()).font(theme::HERO).color(p.text))
+        .child(
+            text(format!(
+                "This is the start of your direct messages with {}. They're end-to-end encrypted: the servers you \
+                 share store and pass them along but can't read them.",
+                c.contact.nickname
+            ))
+            .font(theme::BODY)
+            .color(p.muted)
+            .w_full()
+            .wrap(),
+        )
+        .child(text(format!("UID {}", c.contact.uid)).font(theme::MONO).color(p.faint).selectable(true))
+}
+
+fn message_row(s: &State, c: &Conversation, m: &DmMessage, p: &Palette) -> El {
+    let (avatar, name, seed) = if m.outgoing {
+        (s.me.avatar, s.me.nickname.clone(), s.me.uid.clone())
+    } else {
+        (c.contact.avatar, c.contact.nickname.clone(), c.contact.uid.clone())
+    };
+    let mut content =
+        col().grow(1.0).shrink().gap(3.0).child(text(name.clone()).font(theme::TITLE).color(p.text)).child(
+            text(m.body.clone())
+                .font(theme::BODY)
+                .color(if m.queued() { p.muted } else { p.text })
+                .w_full()
+                .wrap()
+                .selectable(true),
+        );
+    if m.queued() {
+        content = content.child(
+            row()
+                .gap(5.0)
+                .center_y()
+                .help("Not on any server yet. It goes out when you connect to a server you share.")
+                .child(icon(&icons::CLOCK, 13.0).color(p.warn))
+                .child(text("Queued on this device").font(theme::LABEL).color(p.warn)),
+        );
+    }
+    row()
+        .key(format!("dms/msg-{}", hex_id(&m.id)))
+        .w_full()
+        .gap(12.0)
+        .child(widgets::picture(s, avatar, &name, &seed, 38.0, false, p))
+        .child(content)
+}
+
+fn hex_id(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}

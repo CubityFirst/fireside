@@ -47,10 +47,15 @@ impl Paths {
     pub fn images(&self) -> PathBuf {
         self.dir.join("images")
     }
+
+    /// Direct message history, one file per conversation.
+    pub fn dms(&self) -> PathBuf {
+        self.dir.join("dms")
+    }
 }
 
 /// Writes `text` to `path` via a temporary file, so a crash never leaves half a file.
-fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

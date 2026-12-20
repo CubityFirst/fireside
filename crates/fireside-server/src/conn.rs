@@ -99,6 +99,7 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         voice: VoiceState::default(),
         security_level: level,
         profile: profile.clone(),
+        public_key,
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
     // Config guards are taken into locals so none is held across an await.
@@ -130,6 +131,7 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     }
     let _ = tx.send(ServerMsg::ScreenShareLimits(ctx.config().screen_share.limits()));
     let _ = tx.send(ServerMsg::ScreenShares(ctx.video.list()));
+    crate::dm::deliver_pending(&ctx, &uid, &tx).await?;
     ctx.hub.broadcast(&ServerMsg::UserJoined(me), Some(session));
     ctx.db.set_avatar(&uid, &nickname, avatar.as_ref().filter(|_| avatar_known)).await?;
     tracing::info!(%remote, %uid, session, "{nickname} connected (security level {level})");
@@ -167,6 +169,7 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let video_task = tokio::spawn(crate::video::receive(conn.clone(), session, ctx.clone()));
 
     let mut client = Client::new(session, uid.clone(), tx.clone(), ctx.clone());
+    client.public_key = public_key;
     if let (Some(hash), false) = (avatar, avatar_known) {
         let msg = ClientMsg::SetProfile { nickname: nickname.clone(), avatar: Some(hash), profile };
         client.await_image(hash, msg);
@@ -195,11 +198,14 @@ pub(crate) struct Client {
     ctx: Arc<Ctx>,
     /// Messages parked until the client uploads the image they refer to.
     awaiting: VecDeque<(ImageHash, ClientMsg)>,
+    public_key: [u8; 32],
+    dm_limiter: crate::dm::Limiter,
 }
 
 impl Client {
     pub(crate) fn new(session: SessionId, uid: String, tx: mpsc::UnboundedSender<ServerMsg>, ctx: Arc<Ctx>) -> Self {
-        Self { session, uid, tx, ctx, awaiting: VecDeque::new() }
+        // The handshake sets `public_key`; IRC sessions can't send DMs, so never need it.
+        Self { session, uid, tx, ctx, awaiting: VecDeque::new(), public_key: [0; 32], dm_limiter: Default::default() }
     }
 
     async fn run(&mut self, recv: &mut quinn::RecvStream) -> anyhow::Result<()> {
@@ -362,6 +368,13 @@ impl Client {
                     return Ok(());
                 }
                 self.admin(action.clone(), &msg).await?;
+            }
+            ClientMsg::SendDm { to, sealed } => {
+                let sender = (self.uid.as_str(), self.public_key);
+                crate::dm::send(&ctx, &mut self.dm_limiter, sender, &self.tx, to, sealed).await?;
+            }
+            ClientMsg::AckDms { ids } => {
+                ctx.db.ack_dms(&self.uid, &ids).await?;
             }
         }
         Ok(())

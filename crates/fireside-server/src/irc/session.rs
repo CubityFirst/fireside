@@ -516,6 +516,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             voice: VoiceState::default(),
             security_level: level,
             profile: known.profile,
+            public_key: ctx.db.user_public_key(&uid).await?.unwrap_or_default(),
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let max_clients = ctx.config().max_clients;
@@ -776,7 +777,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::ScreenShareAccepted { .. }
             | ServerMsg::ScreenShareStopped { .. }
             | ServerMsg::KeyframeRequested
-            | ServerMsg::ScreenShareLimits(_) => {}
+            | ServerMsg::ScreenShareLimits(_)
+            // Direct messages are end-to-end encrypted, so only the app can read them. They stay
+            // queued until it connects.
+            | ServerMsg::DirectMessages(_)
+            | ServerMsg::DmStored { .. }
+            | ServerMsg::DmRejected { .. } => {}
         }
         Ok(Flow::Continue)
     }

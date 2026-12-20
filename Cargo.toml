@@ -52,6 +52,11 @@ sha2 = "0.11"
 getrandom = "0.4"
 base64 = "0.23"
 hex = "0.4"
+# Direct messages: X25519 from the identity key, HKDF-SHA256, XChaCha20-Poly1305.
+curve25519-dalek = "5"
+hkdf = "0.13"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+zeroize = "1"
 
 # Data.
 serde = { version = "1", features = ["derive"] }

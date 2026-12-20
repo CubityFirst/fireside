@@ -38,6 +38,8 @@ pub enum Page {
     ServerSettings(ServerTab),
     /// Numbers for the voice connection.
     CallStats,
+    /// Direct messages.
+    Dms,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +253,8 @@ pub struct State {
     pub gifs: crate::ui::gif_picker::GifUi,
     /// Screen sharing: the picker, your share, and the one you watch.
     pub screen: crate::screen_share::ScreenState,
+    /// Direct message conversations.
+    pub dms: crate::dms::Dms,
 }
 
 /// Seconds of history the call stats graphs show.
@@ -379,6 +383,7 @@ impl State {
             emoji_admin: Default::default(),
             gifs: Default::default(),
             screen: Default::default(),
+            dms: Default::default(),
         }
     }
 
@@ -1266,6 +1271,7 @@ impl State {
         let local = self.local_user(&user.uid);
         let mut menu = PopupMenu::new();
         if !is_me {
+            menu = menu.item(PopupItem::new("message", "Message")).separator();
             menu = menu.item(PopupItem::new("local-mute", "Mute for me").checked(local.muted));
             let volumes = [25, 50, 75, 100, 150, 200].map(|pct| {
                 let checked = (local.volume * 100.0).round() as i32 == pct;
@@ -1289,6 +1295,7 @@ impl State {
         menu = menu.separator().item(PopupItem::new("copy-uid", "Copy identity UID"));
         let uid = user.uid.clone();
         let voice = user.voice;
+        let server_id = server.bookmark.id;
         tx.popup_menu(menu, at, move |s: &mut State, pick, tx| {
             let Some(pick) = pick else { return };
             let mut local = s.local_user(&uid);
@@ -1311,6 +1318,7 @@ impl State {
                 "kick" => s.admin(AdminAction::Kick { session, reason: String::new() }),
                 "ban" => s.admin(AdminAction::Ban { session, reason: String::new() }),
                 "copy-uid" => tx.copy(uid.clone()),
+                "message" => s.message_user(server_id, uid.clone()),
                 other => {
                     if let Some(pct) = other.strip_prefix("volume-").and_then(|p| p.parse::<f32>().ok()) {
                         local.volume = pct / 100.0;
@@ -1381,6 +1389,7 @@ impl State {
             | Event::Sharing(_)
             | Event::ShareEnded { .. }
             | Event::WatchStats { .. }) => self.apply_screen(event),
+            Event::Dm(event) => self.apply_dm(event),
         }
     }
 

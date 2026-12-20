@@ -6,6 +6,7 @@
 //! headless bot as easily as by the Rune app.
 
 mod conn;
+pub mod dm;
 pub mod gifs;
 mod images;
 pub mod invite;
@@ -185,6 +186,8 @@ pub enum Command {
         server: ServerId,
         session: SessionId,
     },
+    /// Direct messages.
+    Dm(dm::DmCommand),
 }
 
 #[derive(Debug, Clone)]
@@ -251,6 +254,8 @@ pub enum Event {
         session: SessionId,
         stats: video::WatchStats,
     },
+    /// Direct messages.
+    Dm(dm::DmEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,6 +358,8 @@ pub(crate) struct Shared {
     pub audio: voice::Voice,
     /// Screen sharing: your share and the ones you watch.
     pub video: Arc<video::Video>,
+    /// Direct message history and delivery.
+    pub dms: dm::Dms,
 }
 
 impl Shared {
@@ -420,8 +427,9 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
         voice: RwLock::new((config.self_mute, config.self_deaf)),
         images: Images::new(store::ImageStore::new(config.paths.images()), sink.clone()),
         profile: Mutex::new(profile),
-        paths: config.paths,
         audio: voice::Voice::start(&config.audio, sink.clone()),
+        dms: dm::Dms::load(config.paths.dms(), sink.clone()),
+        paths: config.paths,
         video: video::Video::new(sink.clone()),
         sink: sink.clone(),
     });
@@ -429,6 +437,8 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
         shared.images.announce_local(avatar);
     }
     sink(Event::Identity(shared.summary()));
+    shared.dms.startup(&shared.images);
+    dm::spawn_retry(shared.clone());
 
     let mut connections: HashMap<ServerId, conn::Handle> = HashMap::new();
     let available: Arc<Mutex<Option<update::Release>>> = Arc::default();
@@ -634,6 +644,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 let customer = gifs::customer_id(&shared.identity.read().unwrap(), &search.app_key);
                 gif_search.shared(&search, &slug, &query, customer);
             }
+            Command::Dm(command) => shared.dms.command(command, &shared.identity.read().unwrap()),
         }
     }
     if let Some(progress) = improving.lock().unwrap().as_ref() {

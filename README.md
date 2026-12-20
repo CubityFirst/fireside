@@ -6,8 +6,9 @@ Fireside works like Discord (servers with text and voice channels) but has no ce
 It takes its identity model from TeamSpeak: your identity is a keypair made on your own device.
 You add servers by invite link, and each server decides who gets in.
 
-> **Status:** early. Identity, channels, text chat, profiles and voice (Opus over QUIC datagrams,
-> voice activity or push-to-talk) work end to end. Expect rough edges.
+> **Status:** early. Identity, channels, text chat, profiles, voice (Opus over QUIC datagrams,
+> voice activity or push-to-talk) and end-to-end encrypted direct messages work end to end.
+> Expect rough edges.
 
 ## How it fits together
 
@@ -48,6 +49,48 @@ crates/
 - **Privilege keys:** one-time tokens that grant a server group, like TeamSpeak's. On first start
   the server prints an admin key; paste an invite with `&key=<token>` to claim the server.
 - **Backups:** your identity *is* your account, so back up `identity.toml` and keep it secret.
+
+## Direct messages
+
+Direct messages are end-to-end encrypted and need no account or extra key: they use the identity
+you already have. Right-click someone on a server and choose **Message**; conversations live
+under the button at the top of the server rail.
+
+- **Keys.** Each identity's ed25519 key converts to an X25519 key (the standard birational map,
+  as libsodium's `crypto_sign_ed25519_*_to_curve25519`). Two people share one key:
+  `HKDF-SHA256(salt "fireside/dm/kdf/v1", X25519(mine, theirs), "fireside/dm/key/v1" ‖ both UIDs
+  in byte order)`.
+- **Messages** are sealed with XChaCha20-Poly1305 under that key, with a random 24-byte nonce
+  and the sender and recipient UIDs as associated data (so a server can't bounce your own
+  message back to you as theirs). The plaintext holds a random 16-byte message id, the send time
+  and the body, padded to a multiple of 256 bytes.
+- **Never trusting the server for a key.** Servers hand out public keys (in `UserInfo` and with
+  each delivered message), and the client uses one only if it hashes to the person's UID. A
+  server can't swap in its own key without changing who you're talking to.
+- **Store and forward.** There's no central service, so messages travel through servers you both
+  use. The client sends each message to every connected server where the other person is online
+  or has been seen. Each server keeps it for them (up to `dm_retention_days`, default 30, and
+  `dm_max_queued` per recipient, default 500), delivers it live or when they next connect, and
+  deletes it once their client confirms it's saved. The same message arriving through two
+  servers is kept once. If no shared server is connected, the message waits on your machine and
+  goes out when one is.
+- **What servers see:** who messaged whom, when, and roughly how long it was. Not the contents.
+  Sending is rate-limited per connection. Server owners can turn DMs off with
+  `direct_messages = false` in `config.toml`.
+- **On your machine** history is kept in plain text under `dms/` next to `identity.toml`.
+  Encrypting it with a key from the identity wouldn't help, since the identity is in the same
+  folder; protect that folder with your OS account and disk encryption.
+
+**Known limitations**
+
+- **No forward secrecy.** The key for a pair of people never changes, so someone who later gets
+  either identity file can decrypt every message between them that they recorded or that a
+  server still holds. A ratchet (like Signal's) would fix this and is possible future work.
+- **Deniable, not signed.** Either person could have produced any message in the conversation,
+  so a message proves nothing to a third party.
+- **Metadata is visible** to the servers that carry messages, as above.
+- **Reachability is limited** to servers you share. If you have none in common, messages wait
+  until you do.
 
 ## Running a server
 
@@ -203,10 +246,12 @@ from the picker, autocomplete or by typing. Messages still carry the plain `:nam
 draw the server's image for it, fetched once by hash like avatars. The server keeps the list under
 `[emoji]` in `config.toml` and the images in its database.
 
-There's also a headless test client:
+There's also a headless test client, and an end-to-end check of direct messages that runs two
+identities (in `<dir>/alice` and `<dir>/bob`) against a server:
 
 ```sh
 cargo run -p fireside-core --example probe -- "fireside://localhost:7710?fp=…"
+cargo run -p fireside-core --example dm_e2e -- "fireside://localhost:7710?fp=…" ./dm-test
 ```
 
 For screen sharing, `PROBE_SHARE=pattern` shares a generated test picture and `PROBE_WATCH=1`
@@ -227,7 +272,8 @@ Scenes include `demo`, `add`, `failed`, `update`, `chat` (formatted messages, ju
 emoji picker), `emoji-suggest` (`:shortcode` autocomplete), `custom-emoji` (a server's own emoji
 in messages and the picker), `server-emoji` (managing them), the GIF picker (`gifs`,
 `gifs-search`, `gifs-empty`, `gifs-error`, `gifs-privacy`, `gifs-sent`) and screen sharing with
-generated pictures (`share-picker`, `watching`, `watching-full`); see `SCENES` in
+generated pictures (`share-picker`, `watching`, `watching-full`) and direct messages (`dms`,
+`dms-queued`, `dms-empty`); see `SCENES` in
 `crates/fireside/src/main.rs` for the rest.
 
 ## Releases and updates
@@ -267,6 +313,8 @@ notarised yet, so the first launch needs right-click → Open.
 - [ ] Identity export/import screen
 - [ ] WebTransport so a browser build of the client can connect
 - [ ] Post-quantum TLS key exchange (switch rustls from ring to aws-lc-rs)
+- [x] End-to-end encrypted direct messages
+- [ ] Forward secrecy for direct messages (a ratchet)
 - [ ] End-to-end encrypted voice (SFrame/MLS)
 - [ ] Signed releases (minisign) verified by the updater
 - [ ] Installers (MSI, .app/.dmg, AppImage) and a packaged server (deb, Docker image)

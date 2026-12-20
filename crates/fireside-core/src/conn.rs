@@ -210,9 +210,11 @@ async fn serve(
     write_frame(&mut send, &hello).await?;
     let mut fetches = Vec::new();
     let my_session;
+    let welcomed;
     match read_frame::<_, ServerMsg>(&mut recv).await? {
         ServerMsg::Welcome { session, server: info, groups, channels, users, categories } => {
             my_session = session;
+            welcomed = (info.clone(), users.clone());
             let hashes = server_images(&info).chain(users.iter().filter_map(|u| u.avatar));
             fetches.extend(hashes.filter_map(|h| shared.images.want(h)));
             shared.audio.connected(server, conn.clone(), session, &channels, &users, shared.self_voice());
@@ -243,6 +245,16 @@ async fn serve(
     // Screen sharing: registered for this connection's life, frames on their own task.
     let _video = shared.video.connected(server, conn.clone(), my_session, internal_tx.clone());
     let video_rx = tokio::spawn(crate::video::receive(conn.clone(), shared.video.clone(), server));
+    // Direct messages: send what's queued for people here, and stop when this connection ends.
+    shared.dms.connected(
+        server,
+        conn.stable_id(),
+        &welcomed.0,
+        &welcomed.1,
+        internal_tx.clone(),
+        &shared.identity.read().unwrap(),
+    );
+    let _dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: conn.stable_id() };
     // Control messages from the server, on their own task so reads are never cancelled midway.
     let mut reader = tokio::spawn({
         let shared = shared.clone();
@@ -252,7 +264,9 @@ async fn serve(
                     Ok(msg) => {
                         shared.audio.message(server, &msg, shared.self_voice());
                         shared.video.message(server, &msg);
-                        if let Some(msg) = handle_images(&shared, msg, &internal_tx) {
+                        let msg = handle_images(&shared, msg, &internal_tx)
+                            .and_then(|msg| shared.dms.observe(server, msg, &shared.identity.read().unwrap()));
+                        if let Some(msg) = msg {
                             (shared.sink)(Event::Server { server, event: ServerEvent::Message(msg) });
                         }
                     }

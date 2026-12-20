@@ -11,6 +11,7 @@
 mod config;
 mod conn;
 mod db;
+mod dm;
 mod gifs;
 mod hub;
 mod irc;
@@ -173,6 +174,7 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
         video: Default::default(),
     });
     irc::start(&ctx, &data).await?;
+    tokio::spawn(dm::purge_loop(ctx.clone()));
     loop {
         tokio::select! {
             incoming = endpoint.accept() => {

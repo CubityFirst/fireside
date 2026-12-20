@@ -119,6 +119,12 @@ impl Hub {
         sessions.get(&session).map(|s| (s.tx.clone(), s.conn.clone(), s.info.clone()))
     }
 
+    /// Outbound queues of every session signed in as `uid` (for direct messages).
+    pub fn senders_for_uid(&self, uid: &str) -> Vec<UnboundedSender<ServerMsg>> {
+        let sessions = self.sessions.lock().unwrap();
+        sessions.values().filter(|s| s.info.uid == uid).map(|s| s.tx.clone()).collect()
+    }
+
     /// Sends a message to every session except `except`.
     pub fn broadcast(&self, msg: &ServerMsg, except: Option<SessionId>) {
         let sessions = self.sessions.lock().unwrap();
