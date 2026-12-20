@@ -237,6 +237,8 @@ pub struct State {
     pub profile_form: crate::profile::ProfileForm,
     /// What servers said about people who aren't connected, by (server, UID).
     pub known_users: HashMap<(u64, String), crate::profile::Lookup>,
+    /// Emoji picker, autocomplete and revealed spoilers in the chat view.
+    pub chat: crate::ui::emoji_picker::ChatUi,
 }
 
 /// Seconds of history the call stats graphs show.
@@ -359,6 +361,7 @@ impl State {
             profile_card: None,
             profile_form: Default::default(),
             known_users: HashMap::new(),
+            chat: Default::default(),
         }
     }
 
@@ -584,7 +587,8 @@ impl State {
     }
 
     pub fn send_draft(&mut self) {
-        let body = self.draft.text.trim().to_owned();
+        // `:fire:` → 🔥 as it's sent; the body stays plain text on the wire.
+        let body = crate::ui::emoji::replace_shortcodes(self.draft.text.trim());
         if body.is_empty() {
             return;
         }

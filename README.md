@@ -86,6 +86,15 @@ directory:
 FIRESIDE_HOME=./alt-identity cargo run -p fireside
 ```
 
+Text chat understands Discord-style markdown: `**bold**`, `*italic*`, `__underline__`,
+`~~strikethrough~~`, `` `code` ``, fenced code blocks, `> ` quotes, `||spoilers||` and links. The
+client formats messages when it draws them, so they travel as plain text. Type `:fire:` (with
+autocomplete after `:fi`) or use the emoji button to add emoji. Messages of one to three emoji
+show large. Emoji are drawn with [Twemoji](https://github.com/discord/twemoji), bundled as a colour
+font (see `crates/fireside/assets/twemoji`). Twemoji graphics are copyright 2014–2021 Twitter and
+2022–present Jason Sofonia & Justine De Caires, licensed
+[CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
 There's also a headless test client:
 
 ```sh
@@ -102,7 +111,9 @@ cargo run -p fireside -- --snap snaps/demo.png --scene demo
 cargo run -p fireside -- --tree snaps/demo.json --scene demo
 ```
 
-Scenes: `demo`, `add`, `failed`, `update`.
+Scenes include `demo`, `add`, `failed`, `update`, `chat` (formatted messages, jumbo emoji and the
+emoji picker) and `emoji-suggest` (`:shortcode` autocomplete); see `SCENES` in
+`crates/fireside/src/main.rs` for the rest.
 
 ## Releases and updates
 

@@ -29,6 +29,8 @@ pub struct Palette {
     pub warn: Color,
     /// Errors, destructive actions, server-enforced mute and deafen.
     pub danger: Color,
+    /// Links in chat messages.
+    pub link: Color,
 }
 
 pub fn palette() -> Palette {
@@ -52,6 +54,7 @@ pub fn palette() -> Palette {
         live: oklch(0.76, 0.16, 150.0),
         warn: oklch(0.80, 0.14, 85.0),
         danger: oklch(0.65, 0.20, 25.0),
+        link: oklch(0.74, 0.12, 240.0),
     }
 }
 
