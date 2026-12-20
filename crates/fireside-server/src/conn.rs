@@ -109,6 +109,7 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let max_clients = ctx.config().max_clients;
     let server = ctx.config().server_info();
     let (channels, categories) = (ctx.db.channels().await?, ctx.db.categories().await?);
+    let snapshot = (channels.clone(), categories.clone());
     // Other devices of the same identity stay connected: each connection is its own session.
     // The welcome is queued under the registration lock, so it's this session's first message.
     let welcome = |users: &[UserInfo]| {
@@ -120,11 +121,21 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     }
     // A ban that landed after the check above swept the sessions before this one registered.
     // Nothing has been written yet, so it's refused like any banned connection.
-    if let Some(reason) = ctx.db.ban_reason(&uid).await? {
+    let banned = ctx.db.ban_reason(&uid).await;
+    if !matches!(banned, Ok(None)) {
         if ctx.hub.remove(session).is_some() {
             ctx.hub.broadcast(&ServerMsg::UserLeft { session }, None);
         }
-        reject!(RejectReason::Banned { reason });
+        if let Some(reason) = banned? {
+            reject!(RejectReason::Banned { reason });
+        }
+    }
+    // A channel change between reading the snapshot and registering reached neither the welcome
+    // nor this session's broadcasts, so it's sent now. Later changes arrive by broadcast.
+    let (channels, categories) = (ctx.db.channels().await?, ctx.db.categories().await?);
+    if (&channels, &categories) != (&snapshot.0, &snapshot.1) {
+        let _ = tx.send(ServerMsg::CategoriesUpdated(categories));
+        let _ = tx.send(ServerMsg::ChannelsUpdated(channels));
     }
 
     if let Some(gifs) = ctx.config().gifs.offer() {

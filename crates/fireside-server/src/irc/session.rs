@@ -553,12 +553,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             return Ok(None);
         };
         // A ban that landed after the check above swept the sessions before this one registered.
-        if let Some(reason) = ctx.db.ban_reason(&uid).await? {
+        let banned = ctx.db.ban_reason(&uid).await;
+        if !matches!(banned, Ok(None)) {
             if ctx.hub.remove(session).is_some() {
                 ctx.hub.broadcast(&ServerMsg::UserLeft { session }, None);
             }
-            self.reply("465", &[], &format!("You are banned from this server: {reason}"));
-            self.fatal("Banned");
+            if let Some(reason) = banned? {
+                self.reply("465", &[], &format!("You are banned from this server: {reason}"));
+                self.fatal("Banned");
+            }
             return Ok(None);
         }
         self.session = session;
