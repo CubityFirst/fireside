@@ -133,6 +133,37 @@ pub fn shortcode_query(text: &str, caret: usize) -> Option<(usize, &str)> {
     (open && query.chars().count() >= 2).then_some((colon, query))
 }
 
+/// The `:shortcode` that a `:` typed at `caret` would close: `(byte offset of its ':', name)`.
+///
+/// Unlike [`shortcode_query`] it may follow another emoji (`:fire::fire:`), but not a letter,
+/// digit or `_` (`12:30:`), and not inside `code`, including code whose closing backticks
+/// aren't typed yet.
+pub fn closing_shortcode(text: &str, caret: usize) -> Option<(usize, &str)> {
+    let before = text.get(..caret)?;
+    let start = before.rfind(|c: char| !is_shortcode_char(c)).map_or(0, |i| i + 1);
+    let colon = start.checked_sub(1)?;
+    let name = &before[start..];
+    let ok = before.as_bytes()[colon] == b':'
+        && !name.is_empty()
+        && !before[..colon].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && !in_code(text, colon);
+    ok.then_some((colon, name))
+}
+
+/// Whether byte `at` of `text` is inside a code span or block (backticks paired as
+/// [`replace_shortcodes`] pairs them), or after an opening run that isn't closed.
+fn in_code(text: &str, at: usize) -> bool {
+    let mut i = 0;
+    while let Some(tick) = text[i..at].find('`').map(|t| i + t) {
+        let ticks = text[tick..].len() - text[tick..].trim_start_matches('`').len();
+        match super::markdown::find_ticks(&text[tick..], ticks, ticks) {
+            Some(close) if tick + close < at => i = tick + close + ticks,
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Up to `limit` emoji whose shortcode matches `query`: shortcodes starting with it first (shorter
 /// ones before longer), then ones containing it, the server's own (`custom`) ahead of the rest.
 /// Each comes with the shortcode that matched.
@@ -275,6 +306,19 @@ mod tests {
         assert_eq!(shortcode_query("(:th", 4), Some((1, "th")));
         assert_eq!(shortcode_query(":fire: and", 10), None);
         assert_eq!(shortcode_query(":fire", 2), None, "caret inside the colon run");
+    }
+
+    #[test]
+    fn finds_the_shortcode_a_colon_closes() {
+        assert_eq!(closing_shortcode("hot :fire", 9), Some((4, "fire")));
+        assert_eq!(closing_shortcode(":fire::fire", 11), Some((6, "fire")), "right after another");
+        assert_eq!(closing_shortcode("🔥:x", 6), Some((4, "x")));
+        assert_eq!(closing_shortcode("at 12:30", 8), None);
+        assert_eq!(closing_shortcode(":_wave_:fire", 12), None, "a name's closing colon isn't an opening one");
+        assert_eq!(closing_shortcode("see `a :fire", 12), None, "code being typed");
+        assert_eq!(closing_shortcode("```\n:fire", 9), None);
+        assert_eq!(closing_shortcode("`a` :fire", 9), Some((4, "fire")), "after code that's closed");
+        assert_eq!(closing_shortcode("hot :", 5), None);
     }
 
     #[test]

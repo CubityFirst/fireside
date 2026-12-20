@@ -104,7 +104,7 @@ impl State {
         if self.draft.anchor != caret {
             return false;
         }
-        let Some((colon, query)) = emoji::shortcode_query(&self.draft.text, caret) else { return false };
+        let Some((colon, query)) = emoji::closing_shortcode(&self.draft.text, caret) else { return false };
         // Like sending, which turns `:Fire:` into 🔥 too.
         let name = query.to_ascii_lowercase();
         let choice = match custom_emoji::find(custom_emoji::current(self), &name) {
@@ -467,15 +467,28 @@ mod tests {
         assert_eq!(rt.state.draft.pills().count(), 3);
         press(&mut rt, Key::Backspace);
         assert_eq!(rt.state.draft.text, ":campfire: :gold_star: 🎉 ");
+        // One straight after another converts too.
+        for c in ":campfire::campfire:".split_inclusive(|_| true) {
+            press(&mut rt, Key::Text(c.into()));
+        }
+        assert_eq!(rt.state.draft.pills().count(), 4);
+        press(&mut rt, Key::Backspace);
+        assert_eq!(rt.state.draft.text, ":campfire: :gold_star: 🎉 :campfire:");
+        press(&mut rt, Key::Backspace);
+        // Inside code it stays as typed, as sending leaves it.
+        for c in "`x :tada:` ".split_inclusive(|_| true) {
+            press(&mut rt, Key::Text(c.into()));
+        }
+        assert_eq!(rt.state.draft.text, ":campfire: :gold_star: 🎉 `x :tada:` ");
         // Unknown names stay as typed.
         for c in [":", "n", "o", "p", "e", ":"] {
             press(&mut rt, Key::Text(c.into()));
         }
-        assert_eq!(rt.state.draft.text, ":campfire: :gold_star: 🎉 :nope:");
+        assert_eq!(rt.state.draft.text, ":campfire: :gold_star: 🎉 `x :tada:` :nope:");
         let custom = crate::ui::custom_emoji::current(&rt.state);
         let sent = crate::ui::emoji::replace_shortcodes(rt.state.draft.text.trim(), |name| {
             crate::ui::custom_emoji::find(custom, name).is_some()
         });
-        assert_eq!(sent, ":campfire: :gold_star: 🎉 :nope:");
+        assert_eq!(sent, ":campfire: :gold_star: 🎉 `x :tada:` :nope:");
     }
 }
