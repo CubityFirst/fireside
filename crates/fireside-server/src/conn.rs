@@ -492,7 +492,8 @@ impl Client {
         if verdict == Verdict::Lookup {
             // First message here since the server started: a restart mustn't reset the wait.
             let last = self.ctx.db.last_message_at(channel, &self.uid).await?;
-            limits.seed(&self.uid, channel, last.map(|secs| secs.saturating_mul(1000)));
+            // The database keeps whole seconds; assume the end of that second.
+            limits.seed(&self.uid, channel, last.map(|secs| secs.saturating_mul(1000).saturating_add(999)));
             verdict = limits.try_send(&self.uid, channel, admin, now_ms());
         }
         match verdict {

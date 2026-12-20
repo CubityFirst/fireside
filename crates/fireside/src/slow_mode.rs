@@ -5,7 +5,7 @@
 //! posted in each channel and, when the server does refuse something, the wait it gave. The later
 //! of the two wins.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fireside_core::ServerEvent;
@@ -30,22 +30,22 @@ pub struct Wait {
 
 #[derive(Default)]
 pub struct Cooldowns {
-    /// When you last posted in each channel, Unix milliseconds on this machine's clock.
-    last_sent: HashMap<Key, i64>,
+    /// When the server last accepted a post of yours in each channel, Unix milliseconds on this
+    /// machine's clock.
+    posted: HashMap<Key, i64>,
+    /// Messages sent and not yet answered, oldest first: when, and the text to put back in the
+    /// composer if it's refused. The server answers each with an echo or a refusal, in order.
+    pending: HashMap<Key, VecDeque<(i64, String)>>,
     /// Waits the server asked for: until when (Unix milliseconds), and why.
     server: HashMap<Key, (i64, TextLimit)>,
-    /// The last message sent in each channel until the server echoes it, to put back in the
-    /// composer if it's refused.
-    unsent: HashMap<Key, String>,
 }
 
 impl Cooldowns {
     /// The wait before posting in `key`, if any. `interval_secs` is the channel's slow mode, and
     /// `exempt` is true for admins (the server's flood limit still applies to them).
     pub fn wait(&self, key: Key, interval_secs: u32, exempt: bool, now: i64) -> Option<Wait> {
-        let own = self
-            .last_sent
-            .get(&key)
+        let last_sent = self.posted.get(&key).copied().max(self.pending.get(&key).and_then(|q| q.back()).map(|p| p.0));
+        let own = last_sent
             .filter(|_| !exempt && interval_secs > 0)
             .map(|at| (at.saturating_add(interval_secs as i64 * 1000), TextLimit::SlowMode));
         let server = self.server.get(&key).copied();
@@ -63,36 +63,50 @@ impl Cooldowns {
         (until > now).then(|| Wait { remaining_ms: (until - now) as u64, reason })
     }
 
-    /// You sent `body` in `key` just now. Counts from now until the server's echo arrives.
+    /// You sent `body` in `key` just now. Counts from now until the server answers.
     pub fn sent(&mut self, key: Key, body: String, now: i64) {
-        self.last_sent.insert(key, now);
-        self.unsent.insert(key, body);
+        self.pending.entry(key).or_default().push_back((now, body));
     }
 
     /// The server broadcast a message of yours in `key`. It recorded the post before sending
     /// this, so counting from here can't end before the server's wait does.
     pub fn echoed(&mut self, key: Key, now: i64) {
-        let at = self.last_sent.entry(key).or_insert(now);
+        let at = self.posted.entry(key).or_insert(now);
         *at = (*at).max(now);
-        self.unsent.remove(&key);
+        self.answered(key);
     }
 
     /// History shows your latest message in `key` at `sent_at` (the server's Unix seconds).
     pub fn posted_at(&mut self, key: Key, sent_at: i64) {
         // Rounded up: the server only stores whole seconds.
         let at = sent_at.saturating_mul(1000).saturating_add(999);
-        let last = self.last_sent.entry(key).or_insert(at);
+        let last = self.posted.entry(key).or_insert(at);
         *last = (*last).max(at);
     }
 
-    /// The server refused a message in `key`. Returns the text to put back in the composer.
+    /// The server refused a message in `key`. It doesn't count as a post. Returns the text to put
+    /// back in the composer.
     pub fn refused(&mut self, key: Key, retry_after_ms: u32, reason: TextLimit, now: i64) -> Option<String> {
         let until = now.saturating_add(retry_after_ms as i64);
         let wait = self.server.entry(key).or_insert((until, reason));
         if until >= wait.0 {
             *wait = (until, reason);
         }
-        self.unsent.remove(&key)
+        self.answered(key)
+    }
+
+    fn answered(&mut self, key: Key) -> Option<String> {
+        let queue = self.pending.get_mut(&key)?;
+        let (_, body) = queue.pop_front()?;
+        if queue.is_empty() {
+            self.pending.remove(&key);
+        }
+        Some(body)
+    }
+
+    /// The connection to `server` ended or restarted: nothing in flight will be answered.
+    pub fn reconnected(&mut self, server: u64) {
+        self.pending.retain(|(s, _), _| *s != server);
     }
 
     /// The server's channel settings changed: drop the waits it gave, which may no longer apply.
@@ -125,7 +139,13 @@ impl State {
     pub fn slow_mode_event(&mut self, index: usize, event: &ServerEvent) {
         let server = self.servers[index].bookmark.id;
         let now = now_ms();
-        let ServerEvent::Message(msg) = event else { return };
+        let msg = match event {
+            ServerEvent::Message(msg) => msg,
+            ServerEvent::Connected { .. } | ServerEvent::Disconnected { .. } => {
+                return self.slow_mode.reconnected(server);
+            }
+            _ => return,
+        };
         match msg {
             ServerMsg::Text(m) if m.author_uid == self.me.uid => self.slow_mode.echoed((server, m.channel), now),
             ServerMsg::History { channel, messages } => {
@@ -210,16 +230,41 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_send_does_not_count_as_a_post() {
+        // A one second flood refusal in a slow channel mustn't start the whole slow mode wait.
+        let mut c = Cooldowns::default();
+        c.sent(K, "hi".into(), T);
+        assert_eq!(c.refused(K, 1_000, TextLimit::Flood, T + 50), Some("hi".into()));
+        assert_eq!(c.wait(K, 21_600, false, T + 1_100), None);
+    }
+
+    #[test]
+    fn answers_match_sends_in_order() {
+        // Admins (or a channel without slow mode) can have several in flight.
+        let mut c = Cooldowns::default();
+        c.sent(K, "one".into(), T);
+        c.sent(K, "two".into(), T + 1);
+        c.echoed(K, T + 50);
+        assert_eq!(c.refused(K, 900, TextLimit::Flood, T + 51), Some("two".into()));
+        // Sends that a dropped connection never answered are forgotten.
+        c.sent(K, "three".into(), T + 100);
+        c.reconnected(1);
+        assert_eq!(c.refused(K, 900, TextLimit::Flood, T + 200), None);
+    }
+
+    #[test]
     fn a_longer_server_wait_wins() {
         let mut c = Cooldowns::default();
         c.sent(K, "hi".into(), T);
         // We thought 10s; the server says 25s (e.g. we posted from somewhere else).
         assert_eq!(c.refused(K, 25_000, TextLimit::SlowMode, T), Some("hi".into()));
         assert_eq!(c.wait(K, 10, false, T + 12_000).unwrap().remaining_ms, 13_000);
-        // A shorter one doesn't cut ours short.
+        // A shorter one doesn't cut short the wait from a post the server accepted.
         let mut c = Cooldowns::default();
         c.sent(K, "hi".into(), T);
-        c.refused(K, 1_000, TextLimit::SlowMode, T);
+        c.echoed(K, T);
+        c.sent(K, "again".into(), T + 1);
+        c.refused(K, 1_000, TextLimit::SlowMode, T + 1);
         assert_eq!(c.wait(K, 10, false, T + 2_000).unwrap().remaining_ms, 8_000);
     }
 
