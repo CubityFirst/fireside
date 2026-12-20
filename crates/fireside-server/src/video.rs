@@ -232,6 +232,15 @@ impl Budget {
         Self { bytes: byte_rate * BUDGET_BURST_SECS, frames: frame_rate, byte_rate, frame_rate, last: now }
     }
 
+    /// New limits for a running share: the rates change, but tokens already spent stay spent.
+    pub fn update(&mut self, limits: &VideoLimits, fps: u32) {
+        let fresh = Budget::new(limits, fps, self.last);
+        self.byte_rate = fresh.byte_rate;
+        self.frame_rate = fresh.frame_rate;
+        self.bytes = self.bytes.min(fresh.bytes);
+        self.frames = self.frames.min(fresh.frames);
+    }
+
     /// Takes one frame of `len` bytes if the budget allows it.
     pub fn take(&mut self, len: usize, now: Instant) -> bool {
         let secs = now.saturating_duration_since(self.last).as_secs_f64();
@@ -291,9 +300,10 @@ impl Video {
         request: ShareRequest,
         limits: VideoLimits,
     ) -> Result<(), ShareError> {
-        let channel = hub.user(sharer).and_then(|u| u.voice_channel);
         let accepted = {
             let mut state = self.state.lock().unwrap();
+            // Read under the lock, so a voice change can't slip in between and miss this share.
+            let channel = hub.user(sharer).and_then(|u| u.voice_channel);
             let accepted = state.registry.start(sharer, channel, request, &limits)?;
             let now = Instant::now();
             let live = state.live.entry(sharer).or_insert_with(|| Live {
@@ -301,7 +311,7 @@ impl Video {
                 links: HashMap::new(),
                 last_key_request: None,
             });
-            live.budget = Budget::new(&limits, accepted.fps, now);
+            live.budget.update(&limits, accepted.fps);
             // A restarted encoder begins with a keyframe; until then nobody can decode.
             for link in live.links.values() {
                 link.need_key.store(true, Ordering::Relaxed);
@@ -332,11 +342,12 @@ impl Video {
 
     pub fn watch(&self, ctx: &Arc<crate::Ctx>, viewer: SessionId, sharer: SessionId) -> Result<(), ShareError> {
         let hub = &ctx.hub;
-        let channel = hub.user(viewer).and_then(|u| u.voice_channel);
         // IRC sessions have no QUIC connection to send video on.
         let Some((_, Some(conn), _)) = hub.handle(viewer) else { return Ok(()) };
         let added = {
             let mut state = self.state.lock().unwrap();
+            // Read under the lock, so a voice change can't slip in between and miss this viewer.
+            let channel = hub.user(viewer).and_then(|u| u.voice_channel);
             let added = state.registry.watch(viewer, channel, sharer)?;
             if added {
                 let (tx, rx) = mpsc::channel(VIEWER_QUEUE);
@@ -386,7 +397,6 @@ impl Video {
             moved
         };
         if moved.stopped_share
-            && channel.is_some()
             && let Some((tx, _, _)) = hub.handle(session)
         {
             let _ = tx.send(ServerMsg::ScreenShareStopped { reason: "you left the voice channel".into() });
@@ -425,9 +435,11 @@ impl Video {
         self.state.lock().unwrap().live.contains_key(&sharer)
     }
 
-    /// Sends the share list to everyone.
+    /// Sends the share list to everyone. Holds the lock while broadcasting so concurrent
+    /// announcements can't arrive out of order.
     pub fn announce(&self, hub: &Hub) {
-        hub.broadcast(&ServerMsg::ScreenShares(self.list()), None);
+        let state = self.state.lock().unwrap();
+        hub.broadcast(&ServerMsg::ScreenShares(state.registry.list()), None);
     }
 
     pub fn list(&self) -> Vec<ScreenShare> {
@@ -507,11 +519,24 @@ async fn forward(
     conn: quinn::Connection,
     mut rx: mpsc::Receiver<Arc<RelayFrame>>,
     need_key: Arc<AtomicBool>,
-    want_keyframe: impl Fn() + Send + 'static,
+    want_keyframe: impl Fn() + Send + Sync + 'static,
 ) {
+    let want_keyframe = Arc::new(want_keyframe);
     // Send time of each frame not yet acknowledged, oldest first.
     let mut in_flight: VecDeque<(Instant, Arc<AtomicBool>)> = VecDeque::new();
-    while let Some(frame) = rx.recv().await {
+    loop {
+        // Wakes up now and then while the screen is still, so a keyframe request that was
+        // throttled or whose keyframe had to be skipped is retried instead of freezing the viewer.
+        let frame = match tokio::time::timeout(KEYFRAME_REQUEST_INTERVAL, rx.recv()).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(_) => {
+                if need_key.load(Ordering::Relaxed) {
+                    want_keyframe();
+                }
+                continue;
+            }
+        };
         while in_flight.front().is_some_and(|(_, done)| done.load(Ordering::Relaxed)) {
             in_flight.pop_front();
         }
@@ -528,7 +553,16 @@ async fn forward(
             }
             need_key.store(false, Ordering::Relaxed);
         }
-        let Ok(mut send) = conn.open_uni().await else { break };
+        // A viewer that stops granting streams mustn't pin this task (and its queue) forever.
+        let mut send = match tokio::time::timeout(STALE_AFTER, conn.open_uni()).await {
+            Ok(Ok(send)) => send,
+            Ok(Err(_)) => break,
+            Err(_) => {
+                need_key.store(true, Ordering::Relaxed);
+                want_keyframe();
+                continue;
+            }
+        };
         // Below the control stream, so chat and moderation never wait behind video.
         let _ = send.set_priority(-1);
         let written = async {
@@ -540,13 +574,20 @@ async fn forward(
         if tokio::time::timeout(STALE_AFTER, written).await.map_or(true, |r| r.is_err()) {
             let _ = send.reset(0u32.into());
             need_key.store(true, Ordering::Relaxed);
+            want_keyframe();
             continue;
         }
         let done = Arc::new(AtomicBool::new(false));
         in_flight.push_back((Instant::now(), done.clone()));
+        let (need_key, want_keyframe) = (need_key.clone(), want_keyframe.clone());
         tokio::spawn(async move {
-            if tokio::time::timeout(STALE_AFTER, send.stopped()).await.is_err() {
+            // Acknowledged in full is `Ok(None)`; a timeout or the viewer stopping the stream
+            // means the frame never made it, and if the screen then stays still nothing else
+            // would replace it.
+            if !matches!(tokio::time::timeout(STALE_AFTER, send.stopped()).await, Ok(Ok(None))) {
                 let _ = send.reset(0u32.into());
+                need_key.store(true, Ordering::Relaxed);
+                want_keyframe();
             }
             done.store(true, Ordering::Relaxed);
         });
@@ -563,6 +604,16 @@ mod tests {
 
     fn request(width: u32, height: u32, fps: u32) -> ShareRequest {
         ShareRequest { source: ShareSource::Screen, width, height, fps }
+    }
+
+    #[test]
+    fn updating_a_share_does_not_refill_its_budget() {
+        let now = Instant::now();
+        let mut budget = Budget::new(&LIMITS, 30, now);
+        while budget.take(10_000, now) {}
+        // A resize (or a client re-sending Start) mustn't buy more bandwidth.
+        budget.update(&LIMITS, 30);
+        assert!(!budget.take(10_000, now));
     }
 
     #[test]

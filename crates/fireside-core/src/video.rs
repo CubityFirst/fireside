@@ -144,7 +144,7 @@ impl Reorder {
                 self.gap_since.get_or_insert(now);
             }
             if self.pending.len() > MAX_PENDING {
-                self.lose(&mut ready, now);
+                self.lose();
             }
         }
         ready.request_keyframe = self.should_request(now);
@@ -155,7 +155,7 @@ impl Reorder {
     pub fn tick(&mut self, now: Instant) -> Ready {
         let mut ready = Ready::default();
         if self.gap_since.is_some_and(|t| now.duration_since(t) >= GAP_TIMEOUT) {
-            self.lose(&mut ready, now);
+            self.lose();
         }
         ready.request_keyframe = self.should_request(now);
         ready
@@ -191,25 +191,12 @@ impl Reorder {
         self.gap_since = if self.pending.is_empty() { None } else { Some(self.gap_since.unwrap_or(now)) };
     }
 
-    /// Gives up on the gap: jump to a held keyframe if there is one, otherwise wait for one.
-    fn lose(&mut self, ready: &mut Ready, _now: Instant) {
+    /// Gives up on the gap and waits for a keyframe. (Held frames are never keyframes: `push`
+    /// jumps to each one as it arrives.)
+    fn lose(&mut self) {
         self.gap_since = None;
-        let key = self
-            .pending
-            .iter()
-            .filter(|f| f.header.keyframe)
-            .max_by_key(|f| ahead(f.header.seq, self.next.unwrap_or(0)))
-            .map(|f| f.header.seq);
-        match key.and_then(|seq| self.pending.iter().position(|f| f.header.seq == seq)) {
-            Some(i) => {
-                let key = self.pending.swap_remove(i);
-                self.jump(key, ready);
-            }
-            None => {
-                self.waiting_key = true;
-                self.pending.clear();
-            }
-        }
+        self.waiting_key = true;
+        self.pending.clear();
     }
 
     fn should_request(&mut self, now: Instant) -> bool {
@@ -240,6 +227,8 @@ struct UploadState {
     queued: AtomicU64,
     /// Send time of each frame not yet acknowledged, oldest first.
     in_flight: Mutex<VecDeque<(Instant, Arc<AtomicBool>)>>,
+    /// A frame was abandoned since the sharer last asked.
+    lost: AtomicBool,
 }
 
 impl FrameSink for Uploader {
@@ -259,6 +248,10 @@ impl FrameSink for Uploader {
         self.queued.fetch_add(1, Ordering::Relaxed);
         let _ = self.tx.send(frame);
     }
+
+    fn take_lost(&mut self) -> bool {
+        self.lost.swap(false, Ordering::Relaxed)
+    }
 }
 
 impl std::ops::Deref for Uploader {
@@ -277,7 +270,15 @@ impl Uploader {
             async move {
                 while let Some(frame) = rx.recv().await {
                     state.queued.fetch_sub(1, Ordering::Relaxed);
-                    let Ok(mut send) = conn.open_uni().await else { break };
+                    // A server that stops granting streams mustn't pin this task forever.
+                    let mut send = match tokio::time::timeout(UPLOAD_STALE, conn.open_uni()).await {
+                        Ok(Ok(send)) => send,
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            state.lost.store(true, Ordering::Relaxed);
+                            continue;
+                        }
+                    };
                     // Below the control stream.
                     let _ = send.set_priority(-1);
                     let prefix = video::outgoing_prefix(&frame.header);
@@ -285,13 +286,17 @@ impl Uploader {
                         && send.write_all(&frame.data).await.is_ok()
                         && send.finish().is_ok();
                     if !ok {
+                        state.lost.store(true, Ordering::Relaxed);
                         continue;
                     }
                     let done = Arc::new(AtomicBool::new(false));
                     state.in_flight.lock().unwrap().push_back((Instant::now(), done.clone()));
+                    let state = state.clone();
                     tokio::spawn(async move {
-                        if tokio::time::timeout(UPLOAD_STALE, send.stopped()).await.is_err() {
+                        // Anything but a full acknowledgement (`Ok(None)`) lost the frame.
+                        if !matches!(tokio::time::timeout(UPLOAD_STALE, send.stopped()).await, Ok(Ok(None))) {
                             let _ = send.reset(0u32.into());
+                            state.lost.store(true, Ordering::Relaxed);
                         }
                         done.store(true, Ordering::Relaxed);
                     });
@@ -349,6 +354,9 @@ pub(crate) struct Video {
     servers: Mutex<HashMap<ServerId, ServerVideo>>,
     share: Mutex<Option<ActiveShare>>,
     sink: Sink,
+    /// Starting, stopping, watching and unwatching block (capture setup, joining threads), so
+    /// they run on one worker, in the order they were asked for.
+    jobs: std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>,
 }
 
 /// Limits to plan with before a server has said anything.
@@ -358,7 +366,18 @@ fn default_limits() -> VideoLimits {
 
 impl Video {
     pub fn new(sink: Sink) -> Arc<Self> {
-        let video = Arc::new(Self { servers: Mutex::default(), share: Mutex::default(), sink });
+        let (jobs, queue) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::Builder::new()
+            .name("fireside-video".into())
+            .spawn(move || {
+                let _runtime = runtime.enter();
+                for job in queue {
+                    job();
+                }
+            })
+            .expect("spawn video thread");
+        let video = Arc::new(Self { servers: Mutex::default(), share: Mutex::default(), sink, jobs });
         // One ticker for gap timeouts and stats; it ends with the engine.
         let weak = Arc::downgrade(&video);
         tokio::spawn(async move {
@@ -377,6 +396,11 @@ impl Video {
             }
         });
         video
+    }
+
+    /// Runs `job` on the video worker, after everything queued before it.
+    pub fn in_order(&self, job: impl FnOnce() + Send + 'static) {
+        let _ = self.jobs.send(Box::new(job));
     }
 
     /// A connection was established. Dropping the guard unregisters it.
@@ -454,7 +478,8 @@ impl Video {
         resolution: Resolution,
         source_size: (u32, u32),
     ) -> Result<(), String> {
-        self.stop_share();
+        // Replacing a share on the same server: the UI already shows the new one.
+        self.end_own_share(Some(server));
         let (conn, control, limits) = {
             let servers = self.servers.lock().unwrap();
             let s = servers.get(&server).ok_or("not connected to that server")?;
@@ -467,6 +492,7 @@ impl Video {
             _ => ShareSource::Screen,
         };
         let request = ShareRequest { source, width, height, fps: config.fps };
+        let conn_id = conn.stable_id();
         let uploader = Uploader::start(conn, &tokio::runtime::Handle::current());
         let on_event = {
             let (video, control) = (Arc::downgrade(self), control.clone());
@@ -496,20 +522,33 @@ impl Video {
                 Sharer::test_pattern(width, height, config, uploader, on_event)
             }
         };
-        let _ = control.send(ClientMsg::StartScreenShare(request));
+        // Registered before asking, so the server's answer always finds it.
         *self.share.lock().unwrap() = Some(ActiveShare { server, sharer, request, accepted: None });
+        let _ = control.send(ClientMsg::StartScreenShare(request));
+        // Disconnected (or reconnected) while the capture started: nothing would end it otherwise.
+        let live = self.servers.lock().unwrap().get(&server).is_some_and(|s| s.conn.stable_id() == conn_id);
+        if !live {
+            self.end_share_on(server, Some("disconnected from the server".into()));
+        }
         Ok(())
     }
 
     /// Stops your share, if any, and tells its server.
     pub fn stop_share(&self) {
+        self.end_own_share(None);
+    }
+
+    /// Stops your share and tells its server; reports it ended unless it was on `replacing`.
+    fn end_own_share(&self, replacing: Option<ServerId>) {
         let Some(share) = self.share.lock().unwrap().take() else { return };
         if let Some(s) = self.servers.lock().unwrap().get(&share.server) {
             let _ = s.control.send(ClientMsg::StopScreenShare);
         }
         let server = share.server;
         drop(share);
-        (self.sink)(Event::ShareEnded { server, reason: None });
+        if replacing != Some(server) {
+            (self.sink)(Event::ShareEnded { server, reason: None });
+        }
     }
 
     /// Ends the share on `server` without asking it (it already knows, or is gone).

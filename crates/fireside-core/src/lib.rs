@@ -586,23 +586,28 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 let sink = sink.clone();
                 tokio::task::spawn_blocking(move || list_screen_sources(&sink));
             }
+            // In order on the video worker, so a quick Stop can't overtake its Start (or an
+            // Unwatch a later Watch).
             Command::StartScreenShare { server, target, fps, resolution, source_size } => {
-                let (shared, sink) = (shared.clone(), sink.clone());
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) = shared.video.start_share(server, target, fps, resolution, source_size) {
+                let (video, sink) = (shared.video.clone(), sink.clone());
+                shared.video.in_order(move || {
+                    if let Err(e) = video.start_share(server, target, fps, resolution, source_size) {
                         sink(Event::Error(format!("couldn't share your screen: {e}")));
                         sink(Event::ShareEnded { server, reason: Some(e) });
                     }
                 });
             }
             Command::StopScreenShare => {
-                let shared = shared.clone();
-                tokio::task::spawn_blocking(move || shared.video.stop_share());
+                let video = shared.video.clone();
+                shared.video.in_order(move || video.stop_share());
             }
-            Command::WatchScreenShare { server, session, output } => shared.video.watch(server, session, output),
+            Command::WatchScreenShare { server, session, output } => {
+                let video = shared.video.clone();
+                shared.video.in_order(move || video.watch(server, session, output));
+            }
             Command::UnwatchScreenShare { server, session } => {
-                let shared = shared.clone();
-                tokio::task::spawn_blocking(move || shared.video.unwatch(server, session));
+                let video = shared.video.clone();
+                shared.video.in_order(move || video.unwatch(server, session));
             }
             Command::InstallUpdate => {
                 let Some(release) = available.lock().unwrap().clone() else { continue };

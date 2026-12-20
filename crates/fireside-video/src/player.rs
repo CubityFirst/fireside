@@ -88,10 +88,11 @@ fn run(rx: mpsc::Receiver<Input>, mut sink: impl PictureSink) {
         if batch.len() > MAX_BACKLOG {
             // Too far behind to catch up: keep only from the newest keyframe on.
             match batch.iter().rposition(|f| f.keyframe) {
-                Some(key) => {
+                // Still too much from that keyframe on: decoding it all would only add delay.
+                Some(key) if batch.len() - key <= MAX_BACKLOG => {
                     batch.drain(..key);
                 }
-                None => {
+                _ => {
                     batch.clear();
                     broken = true;
                     sink.need_keyframe();

@@ -148,7 +148,8 @@ pub fn theater(s: &State, trailing: f32, p: &Palette) -> Option<El> {
 /// View function of the pop-out window.
 pub fn popout_view(s: &State, cx: &mut Cx<State>) -> El {
     let p = palette();
-    match &s.screen.watching {
+    // Only while popped out: brought back or switched, the main window shows it instead.
+    match s.screen.watching.as_ref().filter(|w| w.popped_out) {
         Some(w) => stage(s, w, cx.is_full_screen(), true, 0.0, &p),
         None => col()
             .w_full()
@@ -156,7 +157,7 @@ pub fn popout_view(s: &State, cx: &mut Cx<State>) -> El {
             .center()
             .gap(14.0)
             .fill(p.bg)
-            .child(text("The stream has ended.").font(theme::TITLE).color(p.muted))
+            .child(text("Nothing to show here.").font(theme::TITLE).color(p.muted))
             .child(
                 button("popout/close", "Close", Kind::Secondary, &p)
                     .on_press(|_: &mut State, tx: &mut Tx| tx.close_window()),

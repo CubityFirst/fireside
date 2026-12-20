@@ -84,6 +84,9 @@ pub struct Watching {
     pub popped_out: bool,
     /// The server has listed you as a viewer, so dropping off its list means you were removed.
     pub confirmed: bool,
+    /// The watch request has gone out. Held back while joining the share's voice channel, since
+    /// the server refuses viewers from other channels.
+    pub requested: bool,
 }
 
 impl ScreenState {
@@ -188,7 +191,8 @@ impl State {
         if server.session == Some(session) {
             return;
         }
-        if server.my_voice_channel() != Some(channel) {
+        let in_channel = server.my_voice_channel() == Some(channel);
+        if !in_channel {
             self.toggle_voice(channel);
         }
         if let Some(w) = &mut self.screen.watching
@@ -202,14 +206,18 @@ impl State {
         }
         self.stop_watching();
         let pixels = Pixels::new();
-        let target = pixels.clone();
-        let output = VideoOutput(Arc::new(move |picture: Picture| {
-            // Hand the previous buffer back to the decoder to reuse.
-            Some(target.replace(picture.width, picture.height, picture.rgba))
-        }));
-        self.command(Command::WatchScreenShare { server: id, session, output });
-        self.screen.watching =
-            Some(Watching { server: id, session, pixels, stats: None, popped_out: false, confirmed: false });
+        if in_channel {
+            self.command(Command::WatchScreenShare { server: id, session, output: output_to(&pixels) });
+        }
+        self.screen.watching = Some(Watching {
+            server: id,
+            session,
+            pixels,
+            stats: None,
+            popped_out: false,
+            confirmed: false,
+            requested: in_channel,
+        });
         self.page = Page::Server;
     }
 
@@ -242,13 +250,12 @@ impl State {
                     share.status = Some(status);
                 }
             }
-            Event::ShareEnded { server, reason } => {
-                // Only news if you didn't end it yourself (stopping, or leaving voice).
+            // Without a reason it's the echo of your own Stop, already reflected here (and maybe
+            // already replaced by a new share). Otherwise it's news, unless you left voice.
+            Event::ShareEnded { server, reason: Some(reason) } => {
                 if self.screen.sharing.as_ref().is_some_and(|sh| sh.server == server) {
                     self.screen.sharing = None;
-                    if let Some(reason) = reason {
-                        self.error = Some(format!("Your screen share ended: {reason}"));
-                    }
+                    self.error = Some(format!("Your screen share ended: {reason}"));
                 }
             }
             Event::WatchStats { server, session, stats } => {
@@ -271,7 +278,20 @@ impl State {
                 self.check_watching(server);
             }
             // Leaving or switching voice channels ends your share; the server says so next.
+            // Arriving in a share's channel sends the watch request held back for it.
             ServerMsg::UserUpdated(user) => {
+                let me = self.servers.iter().any(|s| s.bookmark.id == server && s.session == Some(user.session));
+                if me
+                    && let Some(w) = self.screen.watching.as_mut().filter(|w| w.server == server && !w.requested)
+                    && let Some(share) =
+                        self.screen.shares.get(&server).and_then(|l| l.iter().find(|sh| sh.session == w.session))
+                    && user.voice_channel == Some(share.channel)
+                {
+                    w.requested = true;
+                    let output = output_to(&w.pixels);
+                    let session = w.session;
+                    self.command(Command::WatchScreenShare { server, session, output });
+                }
                 let mine = self.servers.iter().any(|s| s.bookmark.id == server && s.session == Some(user.session));
                 let moved = self.servers.iter().find(|s| s.bookmark.id == server).and_then(|s| s.my_voice_channel())
                     != user.voice_channel;
@@ -311,4 +331,10 @@ impl State {
             _ => self.stop_watching(),
         }
     }
+}
+
+/// Decoded pictures go straight into `pixels`, handing the previous buffer back to the decoder.
+fn output_to(pixels: &Pixels) -> VideoOutput {
+    let target = pixels.clone();
+    VideoOutput(Arc::new(move |picture: Picture| Some(target.replace(picture.width, picture.height, picture.rgba))))
 }

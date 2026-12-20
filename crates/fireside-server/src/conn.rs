@@ -345,7 +345,7 @@ impl Client {
             ClientMsg::StartScreenShare(request) => {
                 let limits = ctx.config().screen_share.limits();
                 if let Err(e) = ctx.video.start(&ctx.hub, self.session, request, limits) {
-                    self.error(e.to_string());
+                    self.send(ServerMsg::ScreenShareStopped { reason: e.to_string() });
                 }
             }
             ClientMsg::StopScreenShare => ctx.video.stop(&ctx.hub, self.session, None),
@@ -502,7 +502,10 @@ impl Client {
                 }
             }
             AdminAction::DisconnectVoice { session } => match ctx.hub.update(session, |u| u.voice_channel = None) {
-                Some(info) => ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None),
+                Some(info) => {
+                    ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None);
+                    ctx.video.moved(&ctx.hub, session, None);
+                }
                 None if ctx.hub.user(session).is_none() => self.error("that user has left"),
                 None => {} // Already out of voice.
             },

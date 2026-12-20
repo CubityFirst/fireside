@@ -5,7 +5,7 @@
 //! ([`FrameSink::ready`]) the frame isn't encoded at all. That lowers the frame rate instead of
 //! adding delay, and the encoder's references stay intact, so no keyframe is needed afterwards.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -21,6 +21,9 @@ use crate::{Resolution, output_size};
 /// Keyframes are forced at most this often, however many viewers ask.
 const MIN_KEYFRAME_INTERVAL: Duration = Duration::from_millis(300);
 /// How long to wait for a changed frame before checking for stop and keyframe requests.
+/// Sequence number of the next frame any share sends.
+static NEXT_SEQ: AtomicU32 = AtomicU32::new(0);
+
 const IDLE_WAIT: Duration = Duration::from_millis(100);
 
 /// Size and frame rate choices for a share.
@@ -44,6 +47,11 @@ pub trait FrameSink: Send + 'static {
     /// `false` while the network is backed up. The frame is then skipped before encoding.
     fn ready(&mut self) -> bool;
     fn send(&mut self, frame: EncodedFrame);
+    /// A frame sent earlier was abandoned. The sharer then sends a keyframe, so viewers recover
+    /// even if nothing on screen changes again.
+    fn take_lost(&mut self) -> bool {
+        false
+    }
 }
 
 /// The share's numbers, for the sharer's stats.
@@ -215,7 +223,10 @@ fn run(mut source: Source, control: &Control, mut sink: impl FrameSink, mut on_e
     // The last converted picture, re-encoded as a keyframe if someone asks while the screen is
     // still (capture only delivers frames when something changes).
     let mut last: Option<(u32, u32, u64)> = None;
-    let mut seq = 0u32;
+    // A capture that arrived while the upload was backed up. Kept (replaced by newer ones) so the
+    // final picture still goes out if the screen then stays still.
+    let mut held: Option<CapturedFrame> = None;
+
     let mut last_key: Option<Instant> = None;
     let mut next_at = Instant::now();
     let mut window = Window::default();
@@ -233,23 +244,30 @@ fn run(mut source: Source, control: &Control, mut sink: impl FrameSink, mut on_e
         next_at = (next_at + interval).max(Instant::now() - interval);
 
         let frame = match source.next(config.fps) {
-            Next::Frame(frame) => Some(frame),
-            Next::Idle => None,
+            Next::Frame(frame) => {
+                if let Some(old) = held.take() {
+                    // Never sent: the network stayed backed up until something newer came.
+                    source.recycle(old.bgra);
+                    stats.skipped += 1;
+                    control.stats.lock().unwrap().skipped = stats.skipped;
+                }
+                Some(frame)
+            }
+            Next::Idle => held.take(),
             Next::Closed => {
                 on_event(SharerEvent::Ended("the shared window or screen went away".into()));
                 return;
             }
         };
+        if sink.take_lost() {
+            control.keyframe.store(true, Ordering::Relaxed);
+        }
         let want_key = control.keyframe.load(Ordering::Relaxed);
         if frame.is_none() && !(want_key && last.is_some()) {
             continue;
         }
         if !sink.ready() {
-            stats.skipped += 1;
-            control.stats.lock().unwrap().skipped = stats.skipped;
-            if let Some(frame) = frame {
-                source.recycle(frame.bgra);
-            }
+            held = frame;
             continue;
         }
         let t0 = Instant::now();
@@ -315,12 +333,13 @@ fn run(mut source: Source, control: &Control, mut sink: impl FrameSink, mut on_e
                 stats.frames += 1;
                 let header = FrameHeader {
                     keyframe: out.keyframe,
-                    seq,
+                    // One counter for every share in this process, so a later share is always
+                    // ahead of an earlier one and viewers never take its frames for stale ones.
+                    seq: NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
                     captured_us,
                     width: ow.min(u16::MAX as u32) as u16,
                     height: oh.min(u16::MAX as u32) as u16,
                 };
-                seq = seq.wrapping_add(1);
                 sink.send(EncodedFrame { header, data: out.data });
             }
             Ok(None) => {}
@@ -385,13 +404,12 @@ mod tests {
         let sharer = Sharer::test_pattern(1600, 900, config(), Collect { tx, ready: ready.clone() }, |_| {});
         let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(first.header.keyframe);
-        assert_eq!(first.header.seq, 0);
         // Scaled to fit 720p, keeping the aspect ratio.
         assert_eq!((first.header.width, first.header.height), (1280, 720));
         // Wait out the keyframe interval, then ask for one.
         std::thread::sleep(MIN_KEYFRAME_INTERVAL);
         sharer.request_keyframe();
-        let mut seqs = vec![0];
+        let mut seqs = vec![first.header.seq];
         let got_key = (0..30).any(|_| {
             let f = rx.recv_timeout(Duration::from_secs(5)).unwrap();
             seqs.push(f.header.seq);
@@ -399,7 +417,7 @@ mod tests {
         });
         assert!(got_key, "no keyframe after a request");
         // Sequence numbers run without gaps.
-        assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
+        assert!(seqs.windows(2).all(|w| w[1] == w[0].wrapping_add(1)), "{seqs:?}");
 
         // A backed-up network gets no frames, and nothing piles up for later.
         ready.store(false, Ordering::Relaxed);
