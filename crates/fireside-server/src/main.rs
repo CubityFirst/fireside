@@ -10,6 +10,7 @@
 mod config;
 mod conn;
 mod db;
+mod gifs;
 mod hub;
 mod slow_mode;
 mod tls;
@@ -126,6 +127,7 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
     let invite = format!("fireside://{}?fp={}", config.invite_address(), tls.fingerprint);
     tracing::info!("'{}' listening on udp/{}", config.name, config.bind);
     tracing::info!("invite link: {invite}");
+    tracing::info!("{}", config.gifs.describe());
     if config.public_address.trim().is_empty() {
         tracing::info!("set public_address in config.toml so the invite link works for other people");
     }

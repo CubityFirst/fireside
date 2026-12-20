@@ -72,6 +72,28 @@ record. Clients look up `_fireside._udp.<domain>` for links without a port and f
 _fireside._udp.example.com. 3600 IN SRV 10 0 7710 voice.example.com.
 ```
 
+### GIF search (optional)
+
+Servers can offer GIF search through [KLIPY](https://klipy.com). Get an app key from KLIPY's
+partner panel (see [their getting-started guide](https://docs.klipy.com/getting-started)) and add
+it to `config.toml`:
+
+```toml
+[gifs]
+klipy_app_key = "YOUR_KLIPY_APP_KEY"
+# Optional: "off", "low", "medium" or "high". Unset uses your partner panel settings.
+content_filter = "medium"
+```
+
+Restart the server. Clients then show a **GIF** button next to the emoji button on this server.
+Without a key the button doesn't appear.
+
+KLIPY's terms require API calls and GIF loads to come from the user's app, not through a
+partner's server. So the server doesn't proxy anything: it hands the key to signed-in members, and
+each client searches KLIPY itself. **Anyone who can join your server can read the key**, and their
+searches count against it. Keep `config.toml` private, because it holds the key. A test key allows
+100 requests an hour; ask KLIPY for production access before opening the server up.
+
 ## Running the client
 
 ```sh
@@ -90,7 +112,11 @@ Text chat understands Discord-style markdown: `**bold**`, `*italic*`, `__underli
 `~~strikethrough~~`, `` `code` ``, fenced code blocks, `> ` quotes, `||spoilers||` and links. The
 client formats messages when it draws them, so they travel as plain text. Type `:fire:` (with
 autocomplete after `:fi`) or use the emoji button to add emoji. Messages of one to three emoji
-show large. Emoji are drawn with [Twemoji](https://github.com/discord/twemoji), bundled as a colour
+show large. On servers that offer it, the **GIF** button searches
+[KLIPY](https://klipy.com) and sends the GIF you pick as a link, which shows inline like any other
+image link. Searching sends what you type to KLIPY and loading GIFs shows KLIPY your IP address,
+so the picker only searches when **Settings → Privacy → Show images from links** is on, or after
+you allow it for the session. Emoji are drawn with [Twemoji](https://github.com/discord/twemoji), bundled as a colour
 font (see `crates/fireside/assets/twemoji`). Twemoji graphics are copyright 2014–2021 Twitter and
 2022–present Jason Sofonia & Justine De Caires, licensed
 [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/).
@@ -119,7 +145,8 @@ cargo run -p fireside -- --tree snaps/demo.json --scene demo
 
 Scenes include `demo`, `add`, `failed`, `update`, `chat` (formatted messages, jumbo emoji and the
 emoji picker), `emoji-suggest` (`:shortcode` autocomplete), `custom-emoji` (a server's own emoji
-in messages and the picker) and `server-emoji` (managing them); see `SCENES` in
+in messages and the picker), `server-emoji` (managing them) and the GIF picker (`gifs`,
+`gifs-search`, `gifs-empty`, `gifs-error`, `gifs-privacy`, `gifs-sent`); see `SCENES` in
 `crates/fireside/src/main.rs` for the rest.
 
 ## Releases and updates

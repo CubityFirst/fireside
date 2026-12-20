@@ -9,7 +9,7 @@ use rune::{
 };
 
 use super::widgets::{self, Kind, button, icon_button, section, separator, user_picture, voice_badges};
-use super::{emoji, emoji_picker, markdown};
+use super::{emoji, emoji_picker, gif_picker, markdown};
 use crate::channel_admin::{CategoryDrag, ChannelDrag, DialogKind, Dragged, DropSlot};
 use crate::icons;
 use crate::state::{Server, ServerTab, State, Status, UserTab};
@@ -497,7 +497,10 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                     Some(1..=3) => markdown::jumbo(s, server.bookmark.id, &m.body),
                     _ => markdown::message(s, (server.bookmark.id, m.id), &m.body, p),
                 };
-                let mut content = col().grow(1.0).shrink().gap(3.0).child(row().child(name)).child(body);
+                let mut content = col().grow(1.0).shrink().gap(3.0).child(row().child(name));
+                if !super::embeds::image_only(s, &m.body) {
+                    content = content.child(body);
+                }
                 if let Some(embeds) = super::embeds::under_message(s, m.id, &m.body, p) {
                     content = content.child(embeds);
                 }
@@ -535,6 +538,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         .radius(10.0)
         .fill(p.surface)
         .child(col().grow(1.0).shrink().child(rune::auto_grow(field, 1, 10)))
+        .children(gif_picker::button(s, online, p).map(|b| col().h_full().pt(5.0).child(b)))
         .child(col().h_full().pt(5.0).child(emoji_picker::button(s, online, p)));
 
     let mut body = col().key("chat").grow(1.0).shrink().h_full().fill(p.bg).child(header).child(separator(p));
@@ -562,7 +566,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
     if let Some(popup) = emoji_picker::autocomplete(s, p) {
         body = body.child(popup);
     }
-    body.children(emoji_picker::picker(s, p))
+    body.children(emoji_picker::picker(s, p)).children(gif_picker::picker(s, p))
 }
 
 // ---------------------------------------------------------------------------------------------

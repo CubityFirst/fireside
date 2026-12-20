@@ -789,6 +789,7 @@ name = "fireside-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "directories",
  "fireside-audio",
  "fireside-identity",
@@ -800,6 +801,7 @@ dependencies = [
  "self-replace",
  "semver",
  "serde",
+ "serde_json",
  "sha2",
  "tokio",
  "toml",

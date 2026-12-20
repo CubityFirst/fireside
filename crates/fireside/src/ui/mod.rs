@@ -7,6 +7,7 @@ pub mod custom_emoji;
 pub(crate) mod embeds;
 pub mod emoji;
 pub mod emoji_picker;
+pub mod gif_picker;
 mod markdown;
 mod profile_card;
 mod profile_edit;

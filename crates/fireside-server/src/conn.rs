@@ -120,6 +120,9 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let welcome = ServerMsg::Welcome { session, server, groups, channels, users, categories };
     // Welcome goes through the queue so it's guaranteed to precede any broadcast.
     let _ = tx.send(welcome);
+    if let Some(gifs) = ctx.config().gifs.offer() {
+        let _ = tx.send(ServerMsg::GifSearch(gifs));
+    }
     if let Some(message) = profile_error {
         let _ = tx.send(ServerMsg::Error { message });
     }

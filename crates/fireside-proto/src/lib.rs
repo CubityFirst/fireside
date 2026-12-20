@@ -16,13 +16,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod emoji;
+pub mod gifs;
 pub mod image;
 pub mod profile;
 pub mod slow_mode;
 pub mod voice;
 
 /// Bumped on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 /// QUIC ALPN identifier. Stays put across protocol versions so an old client still gets a
 /// readable [`RejectReason::VersionMismatch`] instead of a TLS failure.
 pub const ALPN: &[u8] = b"fireside/1";
@@ -472,6 +473,9 @@ pub enum ServerMsg {
         retry_after_ms: u32,
         reason: TextLimit,
     },
+    /// Sent once after the welcome by servers that offer GIF search (see [`gifs`]). Servers
+    /// without it never send this.
+    GifSearch(gifs::GifSearch),
 }
 
 #[derive(Debug, thiserror::Error)]

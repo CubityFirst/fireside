@@ -6,6 +6,7 @@
 //! headless bot as easily as by the Rune app.
 
 mod conn;
+pub mod gifs;
 mod images;
 pub mod invite;
 pub mod link_images;
@@ -150,6 +151,16 @@ pub enum Command {
     /// Sets the bio, links and banner colour everywhere, including servers you're connected to.
     /// Refused with [`Event::Error`] unless it passes `fireside_proto::profile::clean_profile`.
     SetProfileDetails(UserProfile),
+    /// A page of GIFs from KLIPY, for a server that offered GIF search. Answered with
+    /// [`Event::Gifs`], unless a newer request supersedes it first. Searching shows KLIPY your IP
+    /// address and the search text, so only send this when the user allows it.
+    SearchGifs(gifs::Request),
+    /// Tells KLIPY a GIF from a search was sent (`query` empty for trending).
+    GifSent {
+        search: fireside_proto::gifs::GifSearch,
+        slug: String,
+        query: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -189,6 +200,12 @@ pub enum Event {
     LinkImage {
         url: String,
         result: Result<Arc<[u8]>, String>,
+    },
+    /// Answer to [`Command::SearchGifs`] with the same `seq`.
+    Gifs {
+        server: ServerId,
+        seq: u64,
+        result: Result<gifs::GifPage, String>,
     },
 }
 
@@ -377,6 +394,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
     let mut watching_stats = false;
     let mut stats_ticker = tokio::time::interval(voice::STATS_EVERY);
     let mut link_images = link_images::LinkImages::new(sink.clone());
+    let gif_search = gifs::Gifs::new(sink.clone());
 
     loop {
         let command = tokio::select! {
@@ -534,6 +552,14 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
             }
             Command::FetchLinkImage { url } => link_images.fetch(url),
             Command::CancelLinkImages { urls } => link_images.cancel(&urls),
+            Command::SearchGifs(request) => {
+                let customer = gifs::customer_id(&shared.identity.read().unwrap(), &request.search.app_key);
+                gif_search.search(request, customer);
+            }
+            Command::GifSent { search, slug, query } => {
+                let customer = gifs::customer_id(&shared.identity.read().unwrap(), &search.app_key);
+                gif_search.shared(&search, &slug, &query, customer);
+            }
         }
     }
     if let Some(progress) = improving.lock().unwrap().as_ref() {
