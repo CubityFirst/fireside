@@ -3,9 +3,10 @@
 ## Don't open the desktop client
 
 Don't run `cargo run -p fireside` (or a built `fireside.exe`) to check your work. Without
-`FIRESIDE_HOME` it signs in with the user's own identity, and a new connection from an identity
-replaces the old one, so you would disconnect the user's real client and every other agent's. A
-client started from your shell also dies when your command times out.
+`FIRESIDE_HOME` it signs in with the user's own identity: it shows up as them, and joining voice
+moves their real client out of voice (only one device per identity can be in voice). Older servers
+still disconnect the existing connection outright. A client started from your shell also dies when
+your command times out.
 
 Instead:
 
