@@ -1,35 +1,41 @@
 //! Per-sender jitter buffer.
 //!
-//! Voice datagrams arrive late, early, out of order or not at all. The buffer holds a few frames
-//! keyed by the sender's wrapping `u16` sequence number and plays them out one per 20 ms tick of
-//! the playback clock:
+//! Voice datagrams arrive late, early, out of order or not at all. The buffer holds a few packets
+//! keyed by the sender's wrapping `u16` sequence number (one per packet) and hands them out in
+//! order, one per [`JitterBuffer::pop`]. Packets are 20 ms, or 10 ms at the highest Opus Music
+//! bitrates, and the length can change mid-stream, so the mixer pops until it has a 20 ms tick's
+//! worth of audio, and every limit below is a duration: the buffered packets' lengths (read from
+//! their Opus TOC bytes) summed, with the latest packet's length standing in for gaps:
 //!
-//! - **Priming:** playout starts once [`PRIME_FRAMES`] frames are buffered (or after waiting that
+//! - **Priming:** playout starts once [`PRIME_MS`] of audio is buffered (or after waiting that
 //!   long), which absorbs normal network jitter.
 //! - **Reordering:** packets are slotted by sequence number; late ones (already played) are
 //!   dropped.
-//! - **Loss:** a missing frame is concealed. If the next frame is already here its in-band FEC
+//! - **Loss:** a missing packet is concealed. If the next packet is already here its in-band FEC
 //!   can rebuild the lost one ([`Playout::Recover`]); otherwise Opus PLC fills in
 //!   ([`Playout::Conceal`]).
-//! - **Latency cap:** if more than [`MAX_FRAMES`] frames pile up (the sender's clock runs fast,
-//!   or a burst arrived at once) the oldest are dropped down to [`TARGET_FRAMES`].
+//! - **Latency cap:** if more than [`MAX_MS`] piles up (the sender's clock runs fast, or a burst
+//!   arrived at once) the oldest packets are dropped down to [`TARGET_MS`].
 //! - **End of burst:** an empty payload ends playout until the next burst primes again. A sender
-//!   that vanishes without one is concealed for [`MAX_CONCEALED`] frames, then goes idle.
+//!   that vanishes without one is concealed for [`MAX_CONCEALED_MS`], then goes idle.
 
 use std::collections::BTreeMap;
 
-/// Frames buffered before playout starts (40 ms).
-pub const PRIME_FRAMES: u16 = 2;
-/// Frames the latency cap trims back to (60 ms).
-pub const TARGET_FRAMES: u16 = 3;
-/// Most frames held before trimming (100 ms).
-pub const MAX_FRAMES: u16 = 5;
-/// Consecutive concealed frames with nothing buffered before giving up on a talk burst (100 ms).
-pub const MAX_CONCEALED: u32 = 5;
+use crate::codec::packet_samples;
+use crate::{FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE};
+
+/// Audio buffered before playout starts.
+pub const PRIME_MS: u32 = 40;
+/// What the latency cap trims back to.
+pub const TARGET_MS: u32 = 60;
+/// Most audio held before trimming.
+pub const MAX_MS: u32 = 100;
+/// Concealment in a row with nothing buffered before giving up on a talk burst.
+pub const MAX_CONCEALED_MS: u32 = 100;
 /// A sequence jump bigger than this means the sender restarted; start over rather than wait.
 const RESET_DISTANCE: i32 = 250;
 
-/// What to play for one 20 ms tick.
+/// What to play for the next packet slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Playout {
     /// Nothing to play: idle, priming, or just after the end of a burst.
@@ -47,12 +53,15 @@ pub struct JitterBuffer {
     /// Sequence number of the next frame to play. `None` while idle.
     head: Option<u16>,
     playing: bool,
-    /// Ticks spent priming.
-    waited: u16,
-    /// Concealed frames in a row with an empty buffer.
-    concealed: u32,
-    /// Buffered frames by distance from `head`.
+    /// Pops spent priming. Each is one 20 ms mixer tick, since the mixer stops asking for the
+    /// tick when it gets [`Playout::Silent`].
+    waited: u32,
+    /// Samples concealed in a row with an empty buffer.
+    concealed: usize,
+    /// Buffered packets by distance from `head`.
     frames: BTreeMap<u16, Vec<u8>>,
+    /// Length of the latest packet in samples per channel; 0 until one arrives.
+    packet_samples: usize,
     /// Frames dropped as late or by the latency cap, for diagnostics.
     pub dropped: u64,
 }
@@ -71,18 +80,34 @@ impl JitterBuffer {
         self.playing
     }
 
-    /// Frames currently buffered (from the head to the newest, gaps included).
+    /// Packets currently buffered (from the head to the newest, gaps included).
     pub fn depth(&self) -> u16 {
         self.frames.keys().next_back().map_or(0, |&d| d + 1)
     }
 
-    pub fn reset(&mut self) {
-        let dropped = self.dropped;
-        *self = Self { dropped, ..Self::default() };
+    /// Length of the sender's latest packet, in samples per channel at 48 kHz.
+    pub fn packet_samples(&self) -> usize {
+        if self.packet_samples == 0 { FRAME_SAMPLES } else { self.packet_samples }
     }
 
-    /// Adds a received frame. An empty `opus` marks the end of a talk burst.
+    /// Audio buffered from the head to the newest packet, in samples per channel. A gap (or an
+    /// unreadable packet) counts as long as the latest packet.
+    fn buffered(&self) -> usize {
+        let latest = self.packet_samples();
+        (0..self.depth()).map(|d| self.frames.get(&d).and_then(|f| packet_samples(f)).unwrap_or(latest)).sum()
+    }
+
+    pub fn reset(&mut self) {
+        let dropped = self.dropped;
+        let packet_samples = self.packet_samples;
+        *self = Self { dropped, packet_samples, ..Self::default() };
+    }
+
+    /// Adds a received packet. An empty `opus` marks the end of a talk burst.
     pub fn push(&mut self, seq: u16, opus: Vec<u8>) {
+        if let Some(samples) = packet_samples(&opus) {
+            self.packet_samples = samples;
+        }
         let Some(head) = self.head else {
             self.head = Some(seq);
             self.frames.insert(0, opus);
@@ -108,8 +133,8 @@ impl JitterBuffer {
             return;
         }
         self.frames.entry(distance as u16).or_insert(opus);
-        if self.playing && self.depth() > MAX_FRAMES {
-            while self.depth() > TARGET_FRAMES {
+        if self.playing && self.buffered() > samples(MAX_MS) {
+            while self.buffered() > samples(TARGET_MS) {
                 if self.frames.contains_key(&0) {
                     self.dropped += 1;
                 }
@@ -126,7 +151,8 @@ impl JitterBuffer {
         frame
     }
 
-    /// What to play for the next 20 ms tick.
+    /// What to play next. Called once per packet slot: [`Playout::Silent`] means nothing more
+    /// this tick.
     pub fn pop(&mut self) -> Playout {
         if self.head.is_none() {
             return Playout::Silent;
@@ -134,7 +160,7 @@ impl JitterBuffer {
         if !self.playing {
             self.waited += 1;
             let has_end = self.frames.values().any(Vec::is_empty);
-            if self.depth() >= PRIME_FRAMES || self.waited >= PRIME_FRAMES || has_end {
+            if self.buffered() >= samples(PRIME_MS) || self.waited >= PRIME_MS / FRAME_MS || has_end {
                 self.playing = true;
                 self.waited = 0;
             } else {
@@ -156,8 +182,8 @@ impl JitterBuffer {
                 Playout::Packet(frame)
             }
             None if self.frames.is_empty() => {
-                self.concealed += 1;
-                if self.concealed > MAX_CONCEALED {
+                self.concealed += self.packet_samples();
+                if self.concealed > samples(MAX_CONCEALED_MS) {
                     self.reset();
                     Playout::Silent
                 } else {
@@ -175,13 +201,28 @@ impl JitterBuffer {
     }
 }
 
+/// Samples per channel at 48 kHz in `ms`.
+fn samples(ms: u32) -> usize {
+    (SAMPLE_RATE / 1000 * ms) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A 20 ms packet (CELT fullband TOC) tagged `n`.
     fn frame(n: u8) -> Vec<u8> {
-        vec![n]
+        vec![31 << 3, n]
     }
+
+    /// A 10 ms packet tagged `n`.
+    fn short(n: u8) -> Vec<u8> {
+        vec![30 << 3, n]
+    }
+
+    /// The limits in 20 ms packets.
+    const MAX_FRAMES: u16 = (MAX_MS / FRAME_MS) as u16;
+    const MAX_CONCEALED: u32 = MAX_CONCEALED_MS / FRAME_MS;
 
     fn drain(jb: &mut JitterBuffer, ticks: usize) -> Vec<Playout> {
         (0..ticks).map(|_| jb.pop()).collect()
@@ -327,5 +368,86 @@ mod tests {
         assert!(!jb.is_playing());
         assert_eq!(jb.pop(), Playout::Silent);
         assert_eq!(jb.pop(), Playout::Packet(frame(9)));
+    }
+
+    #[test]
+    fn ten_ms_packets_prime_and_cap_by_duration() {
+        let mut jb = JitterBuffer::new();
+        // 40 ms of priming is four 10 ms packets.
+        for n in 0..3 {
+            jb.push(n, short(n as u8));
+        }
+        assert_eq!(jb.packet_samples(), 480);
+        assert!(!jb.is_playing() && jb.depth() == 3);
+        jb.push(3, short(3));
+        assert_eq!(jb.pop(), Playout::Packet(short(0)));
+        // The cap is 100 ms (ten packets); trimming goes back to 60 ms (six).
+        for n in 4..=10 {
+            jb.push(n, short(n as u8));
+        }
+        assert_eq!(jb.depth(), 10); // 1..=10: at the cap, not over it.
+        jb.push(11, short(11));
+        assert_eq!(jb.depth(), 6);
+        assert_eq!(jb.pop(), Playout::Packet(short(6)));
+    }
+
+    #[test]
+    fn plays_mixed_lengths_in_order() {
+        let mut jb = JitterBuffer::new();
+        jb.push(0, frame(0));
+        jb.push(1, short(1));
+        jb.push(2, short(2));
+        jb.push(4, frame(4));
+        assert_eq!(
+            drain(&mut jb, 5),
+            vec![
+                Playout::Packet(frame(0)),
+                Playout::Packet(short(1)),
+                Playout::Packet(short(2)),
+                Playout::Recover(frame(4)),
+                Playout::Packet(frame(4)),
+            ]
+        );
+        assert_eq!(jb.packet_samples(), 960);
+    }
+
+    #[test]
+    fn gives_up_after_100_ms_of_ten_ms_concealment() {
+        let mut jb = JitterBuffer::new();
+        for n in 0..4 {
+            jb.push(n, short(n as u8));
+        }
+        let out = drain(&mut jb, 4 + 10 + 1);
+        assert!(out[4..14].iter().all(|p| *p == Playout::Conceal), "{out:?}");
+        assert_eq!(out[14], Playout::Silent);
+        assert!(jb.is_idle());
+    }
+
+    /// The limits count what's actually buffered across a change of packet length, in both
+    /// directions.
+    #[test]
+    fn limits_follow_mixed_lengths() {
+        // 10 ms then 20 ms: four short and two long packets are 80 ms, under the 100 ms cap.
+        let mut jb = JitterBuffer::new();
+        jb.push(0, frame(0));
+        jb.push(1, frame(1));
+        assert_eq!(jb.pop(), Playout::Packet(frame(0)));
+        for n in 2..6 {
+            jb.push(n, short(n as u8));
+        }
+        jb.push(6, frame(6));
+        assert_eq!((jb.buffered(), jb.depth()), (3840, 6)); // 1 long + 4 short + 1 long.
+        jb.push(7, frame(7));
+        assert_eq!((jb.buffered(), jb.depth(), jb.dropped), (4800, 7, 0)); // At the cap, not over.
+        jb.push(8, frame(8));
+        assert_eq!(jb.buffered(), 2880); // Over: trimmed back to 60 ms.
+
+        // 20 ms then 10 ms: priming waits for 40 ms, not four packets' worth of the latest.
+        let mut jb = JitterBuffer::new();
+        jb.push(0, frame(0));
+        jb.push(1, short(1));
+        assert_eq!(jb.buffered(), 1440);
+        jb.push(2, short(2));
+        assert_eq!(jb.pop(), Playout::Packet(frame(0)));
     }
 }

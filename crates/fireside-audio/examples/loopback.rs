@@ -2,10 +2,11 @@
 //! → datagram → jitter buffer → decode → mix → speakers. Use headphones, or you'll hear feedback.
 //!
 //! ```text
-//! cargo run -p fireside-audio --example loopback -- [seconds] [threshold-dB] [music]
+//! cargo run -p fireside-audio --example loopback -- [seconds] [threshold-dB] [music] [kbps]
 //! ```
 //!
-//! Defaults: 10 seconds, -50 dBFS, Opus Voice at 64 kbps, the system default devices
+//! Defaults: 10 seconds, -50 dBFS, Opus Voice (or stereo Opus Music) at 64 kbps, the system
+//! default devices
 //! (`LOOPBACK_INPUT` / `LOOPBACK_OUTPUT` pick others by name). Speak and you should hear yourself about
 //! 60-100 ms late. Prints the devices, the input level, talk bursts and packet counts.
 
@@ -21,6 +22,15 @@ fn main() {
     let seconds: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(10);
     let threshold: f32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(-50.0);
     let codec = if args.next().as_deref() == Some("music") { VoiceCodec::OpusMusic } else { VoiceCodec::OpusVoice };
+    let kbps: u32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(64);
+    let voice_settings = VoiceSettings { codec, bitrate: kbps * 1000 }.clamped();
+    println!(
+        "{} at {} kbps, {} ch, {} ms packets",
+        codec.label(),
+        voice_settings.bitrate / 1000,
+        codec.channels(),
+        voice_settings.frame_ms()
+    );
 
     let (inputs, outputs) = fireside_audio::list_devices();
     println!("inputs:  {inputs:?}");
@@ -29,6 +39,7 @@ fn main() {
     let audio: Arc<OnceLock<Audio>> = Arc::default();
     let packets = Arc::new(AtomicU64::new(0));
     let bytes = Arc::new(AtomicU64::new(0));
+    let largest = Arc::new(AtomicU64::new(0));
     let settings = AudioSettings {
         mode: TransmitMode::VoiceActivity,
         vad_threshold_db: threshold,
@@ -47,19 +58,20 @@ fn main() {
             other => println!("{:6.2}s {other:?}", started.elapsed().as_secs_f32()),
         },
         {
-            let (audio, packets, bytes) = (audio.clone(), packets.clone(), bytes.clone());
+            let (audio, packets, bytes, largest) = (audio.clone(), packets.clone(), bytes.clone(), largest.clone());
             // Pretend to be the server: relay our own packets straight back as session 1.
             move |datagram: Vec<u8>| {
                 let Some((seq, opus)) = voice::decode_outgoing(&datagram) else { return };
                 packets.fetch_add(1, Ordering::Relaxed);
                 bytes.fetch_add(opus.len() as u64, Ordering::Relaxed);
+                largest.fetch_max(opus.len() as u64, Ordering::Relaxed);
                 if let Some(audio) = audio.get() {
                     audio.push(Source { server: 0, session: 1 }, seq, opus);
                 }
             }
         },
     );
-    engine.set_codec(VoiceSettings { codec, bitrate: 64_000 });
+    engine.set_codec(voice_settings);
     engine.set_transmit(true);
     engine.set_playback(true);
     engine.set_monitor(true);
@@ -68,8 +80,10 @@ fn main() {
     std::thread::sleep(Duration::from_secs(seconds));
     let n = packets.load(Ordering::Relaxed);
     let b = bytes.load(Ordering::Relaxed);
+    let per_second = 1000 / voice_settings.frame_ms() as u64;
     println!(
-        "sent {n} packets, {b} bytes of Opus ({} kbps while talking)",
-        (b * 8 * 50).checked_div(n).unwrap_or(0) / 1000
+        "sent {n} packets, {b} bytes of Opus ({} kbps while talking, largest packet {} bytes)",
+        (b * 8 * per_second).checked_div(n).unwrap_or(0) / 1000,
+        largest.load(Ordering::Relaxed)
     );
 }

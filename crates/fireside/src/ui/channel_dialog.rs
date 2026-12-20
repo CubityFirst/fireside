@@ -4,7 +4,6 @@
 use fireside_proto::{ChannelKind, MAX_TOPIC_CHARS, VoiceCodec, VoiceSettings, slow_mode};
 use rune::{Color, El, TextEdit, Tx, col, el, row, spacer, text};
 
-use super::server_settings::BITRATES;
 use super::widgets::{Kind, button, dropdown, field, input, segment, segments};
 use crate::channel_admin::DialogKind;
 use crate::state::State;
@@ -133,10 +132,10 @@ fn voice_fields(v: VoiceSettings, p: &Palette) -> El {
         .iter()
         .map(|&codec| {
             segment(format!("dialog/codec-{codec:?}"), codec.label(), v.codec == codec, p)
-                .on_press(move |s: &mut State| s.set_dialog_voice(VoiceSettings { codec, ..v }))
+                .on_press(move |s: &mut State| s.set_dialog_voice(VoiceSettings { codec, ..v }.snapped()))
         })
         .collect();
-    let rates = BITRATES
+    let rates = VoiceSettings::bitrate_choices(v.codec)
         .iter()
         .map(|&kbps| {
             segment(format!("dialog/bitrate-{kbps}"), &format!("{kbps}"), v.bitrate == kbps * 1000, p)
@@ -148,7 +147,7 @@ fn voice_fields(v: VoiceSettings, p: &Palette) -> El {
         .gap(16.0)
         .child(field(
             "Codec",
-            Some("Opus Voice is tuned for speech. Opus Music keeps the full range."),
+            Some("Opus Voice is tuned for speech. Opus Music keeps the full range, in stereo."),
             segments(codecs, p),
             p,
         ))

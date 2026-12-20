@@ -9,12 +9,15 @@
 //! server -> client:  [session: u32 LE][seq: u16 LE][opus frame ...]
 //! ```
 //!
-//! `seq` increments per frame, wrapping, so receivers can reorder and spot loss in the jitter
-//! buffer. An empty Opus payload marks the end of a talk burst.
+//! `seq` increments per packet, wrapping, so receivers can reorder and spot loss in the jitter
+//! buffer. A packet is 20 ms of audio, or 10 ms at the highest Opus Music bitrates; receivers read
+//! the length and channel count from the Opus TOC byte. An empty Opus payload marks the end of a
+//! talk burst.
 
 use crate::SessionId;
 
-/// Largest Opus payload we send in one datagram. Well under typical QUIC datagram limits.
+/// Largest Opus payload we send in one datagram. Well under typical QUIC datagram limits, and
+/// the reason the highest bitrates use 10 ms packets (see `VoiceSettings::MAX_20MS_BITRATE`).
 pub const MAX_OPUS_PAYLOAD: usize = 1000;
 
 /// Builds a client-to-server packet.

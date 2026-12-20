@@ -22,6 +22,27 @@ pub fn level_db(samples: &[f32]) -> f32 {
     if mean_square <= 0.0 { SILENCE_DB } else { (10.0 * mean_square.log10()).max(SILENCE_DB) }
 }
 
+/// [`level_db`] of interleaved audio: the louder channel's level, so a source panned to one side
+/// reads as loud as it sounds.
+pub fn level_db_interleaved(samples: &[f32], channels: usize) -> f32 {
+    if channels <= 1 {
+        return level_db(samples);
+    }
+    let frames = samples.len() / channels;
+    if frames == 0 {
+        return SILENCE_DB;
+    }
+    let mut sums = [0.0f32; 8];
+    let channels = channels.min(sums.len());
+    for frame in samples.chunks_exact(channels) {
+        for (sum, s) in sums.iter_mut().zip(frame) {
+            *sum += s * s;
+        }
+    }
+    let loudest = sums[..channels].iter().fold(0.0f32, |m, &s| m.max(s)) / frames as f32;
+    if loudest <= 0.0 { SILENCE_DB } else { (10.0 * loudest.log10()).max(SILENCE_DB) }
+}
+
 #[derive(Debug, Clone)]
 pub struct Vad {
     threshold_db: f32,
@@ -80,6 +101,17 @@ mod tests {
         assert!((level_db(&[0.1; 960]) + 20.0).abs() < 0.01);
         // A full-scale sine is 3 dB below a full-scale square.
         assert!((level_db(&tone(1.0)) + 3.01).abs() < 0.1);
+    }
+
+    #[test]
+    fn stereo_level_is_the_louder_side() {
+        let left: Vec<f32> = tone(0.1).iter().flat_map(|&s| [s, 0.0]).collect();
+        let right: Vec<f32> = tone(0.1).iter().flat_map(|&s| [0.0, s]).collect();
+        let mono = level_db(&tone(0.1));
+        assert!((level_db_interleaved(&left, 2) - mono).abs() < 0.01);
+        assert!((level_db_interleaved(&right, 2) - mono).abs() < 0.01);
+        assert_eq!(level_db_interleaved(&[0.0; 8], 2), SILENCE_DB);
+        assert_eq!(level_db_interleaved(&tone(0.1), 1), mono);
     }
 
     #[test]

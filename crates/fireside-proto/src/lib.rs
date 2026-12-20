@@ -23,7 +23,7 @@ pub mod slow_mode;
 pub mod voice;
 
 /// Bumped on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 /// QUIC ALPN identifier. Stays put across protocol versions so an old client still gets a
 /// readable [`RejectReason::VersionMismatch`] instead of a TLS failure.
 pub const ALPN: &[u8] = b"fireside/1";
@@ -77,7 +77,7 @@ pub enum VoiceCodec {
     /// Tuned for speech (Opus `VOIP` application).
     #[default]
     OpusVoice,
-    /// Full band, tuned for music and streams (Opus `AUDIO` application).
+    /// Full band stereo, tuned for music and streams (Opus `AUDIO` application).
     OpusMusic,
 }
 
@@ -90,23 +90,68 @@ impl VoiceCodec {
             Self::OpusMusic => "Opus Music",
         }
     }
+
+    /// Channels encoded: 1 for Opus Voice, 2 for Opus Music. Receivers don't need this, since
+    /// every Opus packet says how many channels it carries.
+    pub fn channels(self) -> usize {
+        match self {
+            Self::OpusVoice => 1,
+            Self::OpusMusic => 2,
+        }
+    }
 }
 
 /// Audio settings for a voice channel. Everyone in the channel encodes with these.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoiceSettings {
     pub codec: VoiceCodec,
-    /// Target bitrate in bits per second, within [`Self::MIN_BITRATE`]..=[`Self::MAX_BITRATE`].
+    /// Target bitrate in bits per second, within [`Self::MIN_BITRATE`]..=[`Self::max_bitrate`]
+    /// for the codec.
     pub bitrate: u32,
 }
 
 impl VoiceSettings {
     pub const MIN_BITRATE: u32 = 8_000;
-    pub const MAX_BITRATE: u32 = 192_000;
+    /// Highest bitrate of any codec (Opus's own limit, reached by Opus Music).
+    pub const MAX_BITRATE: u32 = 510_000;
     pub const DEFAULT_BITRATE: u32 = 64_000;
+    /// Highest bitrate sent in 20 ms frames. Above it frames are 10 ms, so a packet stays under
+    /// [`voice::MAX_OPUS_PAYLOAD`] (384 kbps × 20 ms is 960 bytes; 510 kbps × 10 ms is 638).
+    pub const MAX_20MS_BITRATE: u32 = 384_000;
+
+    /// Highest bitrate for a codec. Mono Opus stops improving around 128 to 192 kbps, so only
+    /// the stereo codec goes higher.
+    pub fn max_bitrate(codec: VoiceCodec) -> u32 {
+        match codec {
+            VoiceCodec::OpusVoice => 192_000,
+            VoiceCodec::OpusMusic => Self::MAX_BITRATE,
+        }
+    }
+
+    /// The bitrate presets a channel editor offers for a codec, in kbps, ascending.
+    pub fn bitrate_choices(codec: VoiceCodec) -> &'static [u32] {
+        match codec {
+            VoiceCodec::OpusVoice => &[16, 24, 32, 48, 64, 96, 128, 192],
+            VoiceCodec::OpusMusic => &[64, 96, 128, 192, 256, 320, 384, 510],
+        }
+    }
 
     pub fn clamped(self) -> Self {
-        Self { codec: self.codec, bitrate: self.bitrate.clamp(Self::MIN_BITRATE, Self::MAX_BITRATE) }
+        Self { codec: self.codec, bitrate: self.bitrate.clamp(Self::MIN_BITRATE, Self::max_bitrate(self.codec)) }
+    }
+
+    /// The same codec with the bitrate moved to the nearest of its [`Self::bitrate_choices`]
+    /// (the lower one on a tie). For a codec switch in an editor.
+    pub fn snapped(self) -> Self {
+        let choices = Self::bitrate_choices(self.codec);
+        let nearest = choices.iter().map(|&c| c * 1000).min_by_key(|&c| c.abs_diff(self.bitrate));
+        Self { codec: self.codec, bitrate: nearest.unwrap_or(self.bitrate) }
+    }
+
+    /// Opus frame length the sender uses, in milliseconds: 20, or 10 above
+    /// [`Self::MAX_20MS_BITRATE`].
+    pub fn frame_ms(self) -> u32 {
+        if self.clamped().bitrate > Self::MAX_20MS_BITRATE { 10 } else { 20 }
     }
 }
 
@@ -583,7 +628,54 @@ mod tests {
     fn voice_settings_clamp() {
         let s = VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 1 }.clamped();
         assert_eq!(s.bitrate, VoiceSettings::MIN_BITRATE);
+        let high = |codec| VoiceSettings { codec, bitrate: 1_000_000 }.clamped().bitrate;
+        assert_eq!(high(VoiceCodec::OpusVoice), 192_000);
+        assert_eq!(high(VoiceCodec::OpusMusic), VoiceSettings::MAX_BITRATE);
         assert!(VoiceState { self_deaf: true, ..Default::default() }.silenced());
         assert!(!VoiceState { self_mute: true, ..Default::default() }.deafened());
+    }
+}
+
+#[cfg(test)]
+mod voice_settings_tests {
+    use super::*;
+
+    #[test]
+    fn choices_fit_each_codec() {
+        for codec in VoiceCodec::ALL {
+            let choices = VoiceSettings::bitrate_choices(codec);
+            assert!(choices.windows(2).all(|w| w[0] < w[1]), "{codec:?} not ascending");
+            for &kbps in choices {
+                let s = VoiceSettings { codec, bitrate: kbps * 1000 };
+                assert_eq!(s.clamped(), s, "{codec:?} {kbps} kbps out of range");
+            }
+            assert_eq!(*choices.last().unwrap() * 1000, VoiceSettings::max_bitrate(codec));
+        }
+        assert_eq!(VoiceCodec::OpusVoice.channels(), 1);
+        assert_eq!(VoiceCodec::OpusMusic.channels(), 2);
+    }
+
+    #[test]
+    fn frame_length_follows_bitrate() {
+        let music = |kbps: u32| VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: kbps * 1000 };
+        assert_eq!(VoiceSettings::default().frame_ms(), 20);
+        assert_eq!(music(384).frame_ms(), 20);
+        assert_eq!(music(385).frame_ms(), 10);
+        assert_eq!(music(510).frame_ms(), 10);
+        // Voice is capped at 192 kbps, so it never needs short frames.
+        assert_eq!(VoiceSettings { codec: VoiceCodec::OpusVoice, bitrate: 510_000 }.frame_ms(), 20);
+    }
+
+    #[test]
+    fn switching_codec_snaps_to_a_preset() {
+        let snap = |codec, kbps: u32| VoiceSettings { codec, bitrate: kbps * 1000 }.snapped().bitrate / 1000;
+        assert_eq!(snap(VoiceCodec::OpusMusic, 16), 64);
+        assert_eq!(snap(VoiceCodec::OpusMusic, 96), 96);
+        assert_eq!(snap(VoiceCodec::OpusVoice, 510), 192);
+        assert_eq!(snap(VoiceCodec::OpusVoice, 256), 192);
+        assert_eq!(snap(VoiceCodec::OpusMusic, 160), 128); // Tie between 128 and 192: the lower.
+        assert_eq!(snap(VoiceCodec::OpusVoice, 40), 32);
+        let bps = VoiceSettings { codec: VoiceCodec::OpusVoice, bitrate: 40_999 }.snapped();
+        assert_eq!(bps.bitrate, 48_000);
     }
 }

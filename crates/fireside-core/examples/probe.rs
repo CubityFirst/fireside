@@ -11,8 +11,10 @@
 //! - `PROBE_AVATAR=pic.png` sets that profile picture first.
 //! - `PROBE_ADMIN=1` also renames the first voice channel, sets it to Opus Music at 96 kbps with a
 //!   topic, moves it above every category, creates a "Probed" category, and server-mutes itself
-//!   (needs the admin group).
+//!   (needs the admin group). `PROBE_VOICE=voice:64` or `music:510` picks other channel settings.
 //! - `PROBE_STATS=5` stays in voice (self-muted) for 5 seconds printing call stats, then leaves.
+//!   With `PROBE_TALK=1` it isn't muted but holds push-to-talk instead, sending the microphone
+//!   (silence included) the whole time.
 //! - `PROBE_BIO="..."`, `PROBE_LINKS="label|https://a.example;|https://b.example"` and
 //!   `PROBE_BANNER=e07a3b` set the profile details first.
 //! - `PROBE_WAIT=5` stays connected 5 seconds after the history arrives, printing what others do.
@@ -46,18 +48,32 @@ fn main() -> anyhow::Result<()> {
     println!("identity {} (level {}) as {:?}", identity.uid(), identity.security_level(), identity.nickname);
 
     let stats_secs: Option<u64> = std::env::var("PROBE_STATS").ok().and_then(|s| s.parse().ok());
+    let talk = stats_secs.is_some() && std::env::var_os("PROBE_TALK").is_some();
+    let voice = match std::env::var("PROBE_VOICE").ok().as_deref().and_then(|v| v.split_once(':')) {
+        Some((codec, kbps)) => VoiceSettings {
+            codec: if codec == "voice" { VoiceCodec::OpusVoice } else { VoiceCodec::OpusMusic },
+            bitrate: kbps.parse::<u32>()? * 1000,
+        },
+        None => VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 96_000 },
+    };
     let (tx, rx) = mpsc::channel();
     let config = fireside_core::CoreConfig {
         identity,
         paths,
         auto_update_check: false,
-        self_mute: stats_secs.is_some(),
+        self_mute: stats_secs.is_some() && !talk,
         self_deaf: false,
-        audio: Default::default(),
+        audio: fireside_core::AudioConfig {
+            mode: if talk { store::VoiceMode::PushToTalk } else { store::VoiceMode::VoiceActivity },
+            ..Default::default()
+        },
     };
     let core = fireside_core::start(config, move |e| {
         let _ = tx.send(e);
     });
+    if talk {
+        core.send(Command::PushToTalk(true));
+    }
     if let Some(path) = std::env::var_os("PROBE_AVATAR") {
         core.send(Command::SetAvatar(Some(std::fs::read(path)?)));
     }
@@ -109,7 +125,6 @@ fn main() -> anyhow::Result<()> {
                         core.send(Command::WatchVoiceStats(true));
                     }
                     if admin {
-                        let voice = VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 96_000 };
                         let rename = AdminAction::UpdateChannel {
                             channel: v.id,
                             name: format!("{} (probed)", v.name),

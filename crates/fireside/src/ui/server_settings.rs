@@ -9,9 +9,6 @@ use crate::icons;
 use crate::state::{Server, ServerForm, ServerTab, State};
 use crate::theme::{self, Palette};
 
-/// Bitrate presets offered for voice channels, in kbps.
-pub(super) const BITRATES: [u32; 8] = [16, 24, 32, 48, 64, 96, 128, 192];
-
 pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
     let (Some(server), Some(form)) = (s.current(), s.server_form.as_ref()) else {
         return super::add::page(s, p);
@@ -185,10 +182,10 @@ fn channel_editor(kind: ChannelKind, form: &ServerForm, p: &Palette) -> El {
             .iter()
             .map(|&codec| {
                 segment(format!("server/codec-{codec:?}"), codec.label(), v.codec == codec, p)
-                    .on_press(move |s: &mut State| s.set_channel_voice(VoiceSettings { codec, ..v }))
+                    .on_press(move |s: &mut State| s.set_channel_voice(VoiceSettings { codec, ..v }.snapped()))
             })
             .collect();
-        let rates = BITRATES
+        let rates = VoiceSettings::bitrate_choices(v.codec)
             .iter()
             .map(|&kbps| {
                 segment(format!("server/bitrate-{kbps}"), &format!("{kbps}"), v.bitrate == kbps * 1000, p)
@@ -199,7 +196,7 @@ fn channel_editor(kind: ChannelKind, form: &ServerForm, p: &Palette) -> El {
             .child(field(
                 "Codec",
                 Some(
-                    "Opus Voice is tuned for speech. Opus Music keeps the full frequency range, for music and streams.",
+                    "Opus Voice is tuned for speech. Opus Music keeps the full frequency range in stereo, for music and streams.",
                 ),
                 segments(codecs, p),
                 p,
