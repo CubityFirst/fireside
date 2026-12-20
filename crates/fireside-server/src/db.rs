@@ -5,7 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use fireside_proto::{Channel, ChannelId, ChannelKind, ImageHash, TextMessage, VoiceCodec, VoiceSettings};
+use fireside_proto::{
+    Category, CategoryId, Channel, ChannelId, ChannelKind, ImageHash, TextMessage, VoiceCodec, VoiceSettings,
+};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 /// How many recent messages `FetchHistory` returns.
@@ -13,7 +15,7 @@ pub const HISTORY_LIMIT: i64 = 50;
 /// The group that privilege keys created on first run grant.
 pub const ADMIN_GROUP: &str = fireside_proto::ADMIN_GROUP;
 
-type ChannelRow = (i64, String, String, i64, String, i64);
+type ChannelRow = (i64, String, String, i64, String, i64, String, Option<i64>);
 
 fn kind_from_sql(kind: &str) -> ChannelKind {
     if kind == "voice" { ChannelKind::Voice } else { ChannelKind::Text }
@@ -33,7 +35,7 @@ fn codec_to_sql(codec: VoiceCodec) -> &'static str {
     }
 }
 
-fn channel_from_row((id, name, kind, position, codec, bitrate): ChannelRow) -> Channel {
+fn channel_from_row((id, name, kind, position, codec, bitrate, topic, category): ChannelRow) -> Channel {
     Channel {
         id,
         name,
@@ -44,6 +46,8 @@ fn channel_from_row((id, name, kind, position, codec, bitrate): ChannelRow) -> C
             bitrate: bitrate.clamp(0, u32::MAX as i64) as u32,
         }
         .clamped(),
+        topic,
+        category,
     }
 }
 
@@ -75,32 +79,38 @@ impl Db {
         if count > 0 {
             return Ok(());
         }
-        let defaults = [("general", "text"), ("Lounge", "voice"), ("Gaming", "voice"), ("AFK", "voice")];
-        for (position, (name, kind)) in defaults.iter().enumerate() {
-            sqlx::query("INSERT INTO channels (name, kind, position) VALUES (?, ?, ?)")
-                .bind(name)
-                .bind(kind)
-                .bind(position as i64)
-                .execute(&self.pool)
-                .await?;
+        let text = self.create_category("Text channels").await?;
+        let voice = self.create_category("Voice channels").await?;
+        let defaults = [
+            ("general", ChannelKind::Text),
+            ("Lounge", ChannelKind::Voice),
+            ("Gaming", ChannelKind::Voice),
+            ("AFK", ChannelKind::Voice),
+        ];
+        for (name, kind) in defaults {
+            let category = if kind == ChannelKind::Text { text } else { voice };
+            self.create_channel(name, kind, Some(category)).await?;
         }
         Ok(())
     }
 
     pub async fn channels(&self) -> anyhow::Result<Vec<Channel>> {
-        let rows: Vec<ChannelRow> =
-            sqlx::query_as("SELECT id, name, kind, position, codec, bitrate FROM channels ORDER BY position, id")
-                .fetch_all(&self.pool)
-                .await?;
+        let rows: Vec<ChannelRow> = sqlx::query_as(
+            "SELECT id, name, kind, position, codec, bitrate, topic, category_id FROM channels
+                 ORDER BY category_id, position, id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows.into_iter().map(channel_from_row).collect())
     }
 
     pub async fn channel(&self, id: ChannelId) -> anyhow::Result<Option<Channel>> {
-        let row: Option<ChannelRow> =
-            sqlx::query_as("SELECT id, name, kind, position, codec, bitrate FROM channels WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await?;
+        let row: Option<ChannelRow> = sqlx::query_as(
+            "SELECT id, name, kind, position, codec, bitrate, topic, category_id FROM channels WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row.map(channel_from_row))
     }
 
@@ -108,29 +118,157 @@ impl Db {
         Ok(self.channel(id).await?.map(|c| c.kind))
     }
 
-    pub async fn create_channel(&self, name: &str, kind: ChannelKind) -> anyhow::Result<ChannelId> {
+    /// Adds a channel at the end of `category`. The caller checks the category exists.
+    pub async fn create_channel(
+        &self,
+        name: &str,
+        kind: ChannelKind,
+        category: Option<CategoryId>,
+    ) -> anyhow::Result<ChannelId> {
         let id = sqlx::query(
-            "INSERT INTO channels (name, kind, position)
-             VALUES (?, ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM channels))",
+            "INSERT INTO channels (name, kind, category_id, position)
+             VALUES (?, ?, ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM channels WHERE category_id IS ?))",
         )
         .bind(name)
         .bind(kind_to_sql(kind))
+        .bind(category)
+        .bind(category)
         .execute(&self.pool)
         .await?
         .last_insert_rowid();
         Ok(id)
     }
 
-    pub async fn update_channel(&self, id: ChannelId, name: &str, voice: VoiceSettings) -> anyhow::Result<bool> {
+    pub async fn update_channel(
+        &self,
+        id: ChannelId,
+        name: &str,
+        voice: VoiceSettings,
+        topic: &str,
+    ) -> anyhow::Result<bool> {
         let voice = voice.clamped();
-        let done = sqlx::query("UPDATE channels SET name = ?, codec = ?, bitrate = ? WHERE id = ?")
+        let done = sqlx::query("UPDATE channels SET name = ?, codec = ?, bitrate = ?, topic = ? WHERE id = ?")
             .bind(name)
             .bind(codec_to_sql(voice.codec))
             .bind(voice.bitrate as i64)
+            .bind(topic)
             .bind(id)
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// Moves a channel to `index` among the channels of `category` (clamped to the end), and
+    /// renumbers the positions there. The caller checks the category exists.
+    pub async fn move_channel(
+        &self,
+        id: ChannelId,
+        category: Option<CategoryId>,
+        index: usize,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let exists: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM channels WHERE id = ?").bind(id).fetch_optional(&mut *tx).await?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        let mut order: Vec<i64> = sqlx::query_as::<_, (i64,)>(
+            "SELECT id FROM channels WHERE category_id IS ? AND id != ? ORDER BY position, id",
+        )
+        .bind(category)
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|(id,)| id)
+        .collect();
+        order.insert(index.min(order.len()), id);
+        sqlx::query("UPDATE channels SET category_id = ? WHERE id = ?")
+            .bind(category)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        for (position, channel) in order.iter().enumerate() {
+            sqlx::query("UPDATE channels SET position = ? WHERE id = ?")
+                .bind(position as i64)
+                .bind(channel)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn categories(&self) -> anyhow::Result<Vec<Category>> {
+        let rows: Vec<(i64, String, i64)> =
+            sqlx::query_as("SELECT id, name, position FROM categories ORDER BY position, id")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows.into_iter().map(|(id, name, position)| Category { id, name, position: position as i32 }).collect())
+    }
+
+    pub async fn category_exists(&self, id: CategoryId) -> anyhow::Result<bool> {
+        let row: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM categories WHERE id = ?").bind(id).fetch_optional(&self.pool).await?;
+        Ok(row.is_some())
+    }
+
+    /// Adds a category after the last one.
+    pub async fn create_category(&self, name: &str) -> anyhow::Result<CategoryId> {
+        let id = sqlx::query(
+            "INSERT INTO categories (name, position) VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM categories))",
+        )
+        .bind(name)
+        .execute(&self.pool)
+        .await?
+        .last_insert_rowid();
+        Ok(id)
+    }
+
+    pub async fn rename_category(&self, id: CategoryId, name: &str) -> anyhow::Result<bool> {
+        let done =
+            sqlx::query("UPDATE categories SET name = ? WHERE id = ?").bind(name).bind(id).execute(&self.pool).await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Deletes a category. Its channels move to the end of the uncategorized ones, in order.
+    pub async fn delete_category(&self, id: CategoryId) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let (top,): (i64,) =
+            sqlx::query_as("SELECT COALESCE(MAX(position), -1) + 1 FROM channels WHERE category_id IS NULL")
+                .fetch_one(&mut *tx)
+                .await?;
+        sqlx::query("UPDATE channels SET category_id = NULL, position = position + ? WHERE category_id = ?")
+            .bind(top)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let done = sqlx::query("DELETE FROM categories WHERE id = ?").bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Moves a category to `index` among the categories (clamped to the end).
+    pub async fn move_category(&self, id: CategoryId, index: usize) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let mut order: Vec<i64> = sqlx::query_as::<_, (i64,)>("SELECT id FROM categories ORDER BY position, id")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .map(|(id,)| id)
+            .collect();
+        let Some(from) = order.iter().position(|c| *c == id) else { return Ok(false) };
+        order.remove(from);
+        order.insert(index.min(order.len()), id);
+        for (position, category) in order.iter().enumerate() {
+            sqlx::query("UPDATE categories SET position = ? WHERE id = ?")
+                .bind(position as i64)
+                .bind(category)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn delete_channel(&self, id: ChannelId) -> anyhow::Result<bool> {
@@ -308,5 +446,109 @@ impl Db {
                 sent_at,
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh database in its own temp file, removed when the guard drops.
+    struct TempDb(std::path::PathBuf);
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            for ext in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{ext}", self.0.display()));
+            }
+        }
+    }
+
+    async fn open() -> (Db, TempDb) {
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).unwrap();
+        let path = std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw)));
+        (Db::open(&path).await.unwrap(), TempDb(path))
+    }
+
+    /// Channel names per category, in sidebar order.
+    async fn layout(db: &Db) -> Vec<(Option<String>, Vec<String>)> {
+        let channels = db.channels().await.unwrap();
+        let mut out = vec![(None, Vec::new())];
+        out.extend(db.categories().await.unwrap().into_iter().map(|c| (Some(c.name), Vec::new())));
+        let ids: Vec<Option<CategoryId>> =
+            std::iter::once(None).chain(db.categories().await.unwrap().iter().map(|c| Some(c.id))).collect();
+        let mut sorted = channels;
+        sorted.sort_by_key(|c| (c.position, c.id));
+        for c in sorted {
+            let at = ids.iter().position(|id| *id == c.category).unwrap();
+            out[at].1.push(c.name);
+        }
+        out
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn new_servers_get_text_and_voice_categories() {
+        let (db, _guard) = open().await;
+        assert_eq!(
+            layout(&db).await,
+            vec![
+                (None, vec![]),
+                (Some("Text channels".into()), names(&["general"])),
+                (Some("Voice channels".into()), names(&["Lounge", "Gaming", "AFK"])),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn channels_move_within_and_between_categories() {
+        let (db, _guard) = open().await;
+        let cats = db.categories().await.unwrap();
+        let (text, voice) = (cats[0].id, cats[1].id);
+        let info = db.create_category("Info").await.unwrap();
+        db.move_category(info, 0).await.unwrap();
+        let rules = db.create_channel("rules", ChannelKind::Text, Some(info)).await.unwrap();
+        let channels = db.channels().await.unwrap();
+        let id = |name: &str| channels.iter().find(|c| c.name == name).unwrap().id;
+
+        // Reorder inside a category, then move a voice channel into the text category.
+        db.move_channel(id("AFK"), Some(voice), 0).await.unwrap();
+        db.move_channel(id("Gaming"), Some(text), 99).await.unwrap();
+        // And one above every category.
+        db.move_channel(rules, None, 0).await.unwrap();
+        assert_eq!(
+            layout(&db).await,
+            vec![
+                (None, names(&["rules"])),
+                (Some("Info".into()), vec![]),
+                (Some("Text channels".into()), names(&["general", "Gaming"])),
+                (Some("Voice channels".into()), names(&["AFK", "Lounge"])),
+            ]
+        );
+
+        // Deleting a category keeps its channels, after the uncategorized ones.
+        assert!(db.delete_category(voice).await.unwrap());
+        assert_eq!(
+            layout(&db).await,
+            vec![
+                (None, names(&["rules", "AFK", "Lounge"])),
+                (Some("Info".into()), vec![]),
+                (Some("Text channels".into()), names(&["general", "Gaming"])),
+            ]
+        );
+        assert!(!db.move_channel(12345, None, 0).await.unwrap());
+        assert!(!db.move_category(voice, 0).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn topics_are_stored() {
+        let (db, _guard) = open().await;
+        let general = db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap();
+        db.update_channel(general.id, "general", general.voice, "Say hi").await.unwrap();
+        assert_eq!(db.channel(general.id).await.unwrap().unwrap().topic, "Say hi");
     }
 }

@@ -2,6 +2,7 @@
 
 mod add;
 mod call_stats;
+mod channel_dialog;
 mod server;
 mod server_settings;
 mod settings;
@@ -37,12 +38,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         body = body.child(error_bar(err, &p));
     }
     body = body.child(page);
-    col()
+    let mut root = col()
         .w_full()
         .h_full()
         .fill(p.bg)
         .child(titlebar(s, insets.leading, insets.trailing, &p))
-        .child(row().w_full().grow(1.0).shrink().child(rail(s, &p)).child(body))
+        .child(row().w_full().grow(1.0).shrink().child(rail(s, &p)).child(body));
+    if let Some(dialog) = channel_dialog::overlay(s, &p) {
+        root = root.child(dialog);
+    }
+    root
 }
 
 fn status_color(status: &Status, p: &Palette) -> Color {

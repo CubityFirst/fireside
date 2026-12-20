@@ -19,7 +19,7 @@ pub mod image;
 pub mod voice;
 
 /// Bumped on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 /// QUIC ALPN identifier. Stays put across protocol versions so an old client still gets a
 /// readable [`RejectReason::VersionMismatch`] instead of a TLS failure.
 pub const ALPN: &[u8] = b"fireside/1";
@@ -46,8 +46,15 @@ pub const MAX_MOTD_CHARS: usize = 500;
 pub const MAX_CHANNEL_NAME_CHARS: usize = 32;
 /// Most channels a server can have.
 pub const MAX_CHANNELS: usize = 100;
+/// Longest channel topic, in characters.
+pub const MAX_TOPIC_CHARS: usize = 300;
+/// Longest category name, in characters.
+pub const MAX_CATEGORY_NAME_CHARS: usize = 32;
+/// Most categories a server can have.
+pub const MAX_CATEGORIES: usize = 50;
 
 pub type ChannelId = i64;
+pub type CategoryId = i64;
 pub type SessionId = u32;
 pub use image::{ImageFormat, ImageHash, MAX_IMAGE_BYTES};
 
@@ -110,6 +117,19 @@ pub struct Channel {
     pub position: i32,
     /// Audio settings. Only meaningful for voice channels.
     pub voice: VoiceSettings,
+    /// One line shown in the channel header. May be empty.
+    pub topic: String,
+    /// The category it's listed under. `None` sits above every category. `position` orders
+    /// channels within their category.
+    pub category: Option<CategoryId>,
+}
+
+/// A named group of channels in the sidebar. Text and voice channels mix freely inside one.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Category {
+    pub id: CategoryId,
+    pub name: String,
+    pub position: i32,
 }
 
 /// Mute and deafen flags others can see, like the icons next to someone in Discord.
@@ -248,14 +268,17 @@ pub enum AdminAction {
         icon: Option<ImageHash>,
         min_security_level: u8,
     },
+    /// Added at the end of `category`.
     CreateChannel {
         name: String,
         kind: ChannelKind,
+        category: Option<CategoryId>,
     },
     UpdateChannel {
         channel: ChannelId,
         name: String,
         voice: VoiceSettings,
+        topic: String,
     },
     DeleteChannel {
         channel: ChannelId,
@@ -275,6 +298,29 @@ pub enum AdminAction {
     Ban {
         session: SessionId,
         reason: String,
+    },
+    /// Added after the last category.
+    CreateCategory {
+        name: String,
+    },
+    RenameCategory {
+        category: CategoryId,
+        name: String,
+    },
+    /// Its channels move above every category rather than being deleted.
+    DeleteCategory {
+        category: CategoryId,
+    },
+    /// Puts a channel at `index` among the channels of `category` (clamped to the end).
+    MoveChannel {
+        channel: ChannelId,
+        category: Option<CategoryId>,
+        index: u32,
+    },
+    /// Puts a category at `index` among the categories (clamped to the end).
+    MoveCategory {
+        category: CategoryId,
+        index: u32,
     },
 }
 
@@ -325,6 +371,7 @@ pub enum ServerMsg {
         groups: Vec<String>,
         channels: Vec<Channel>,
         users: Vec<UserInfo>,
+        categories: Vec<Category>,
     },
     Rejected(RejectReason),
     UserJoined(UserInfo),
@@ -363,6 +410,9 @@ pub enum ServerMsg {
     Error {
         message: String,
     },
+    /// The full category list, after any category was created, renamed, moved or deleted.
+    /// Sent before the [`ServerMsg::ChannelsUpdated`] that goes with it.
+    CategoriesUpdated(Vec<Category>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -430,6 +480,12 @@ pub fn clean_name(raw: &str, max: usize) -> Option<String> {
     (chars > 0 && chars <= max && !name.chars().any(char::is_control)).then(|| name.to_owned())
 }
 
+/// Trims a channel topic and checks its length. Empty is fine; `None` means it's unusable.
+pub fn clean_topic(raw: &str) -> Option<String> {
+    let topic = raw.trim();
+    (topic.chars().count() <= MAX_TOPIC_CHARS && !topic.chars().any(char::is_control)).then(|| topic.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,6 +506,14 @@ mod tests {
         assert_eq!(clean_nickname("  ash "), Some("ash".into()));
         assert_eq!(clean_nickname("   "), None);
         assert_eq!(clean_nickname(&"x".repeat(MAX_NICKNAME_CHARS + 1)), None);
+    }
+
+    #[test]
+    fn topics_may_be_empty_but_not_long() {
+        assert_eq!(clean_topic("  "), Some(String::new()));
+        assert_eq!(clean_topic(" rules: be nice "), Some("rules: be nice".into()));
+        assert_eq!(clean_topic("two\nlines"), None);
+        assert_eq!(clean_topic(&"x".repeat(MAX_TOPIC_CHARS + 1)), None);
     }
 
     #[test]

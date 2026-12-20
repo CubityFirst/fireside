@@ -8,9 +8,10 @@ use anyhow::{Context, bail};
 use bytes::Bytes;
 use fireside_identity::PublicIdentity;
 use fireside_proto::{
-    AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, ChannelKind, ClientMsg, ImageHash, MAX_CHANNEL_NAME_CHARS,
-    MAX_CHANNELS, MAX_MOTD_CHARS, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, PROTOCOL_VERSION, RejectReason, ServerMsg,
-    SessionId, UserInfo, VoiceState, clean_name, clean_nickname, image, read_frame, voice, write_frame,
+    AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, CategoryId, ChannelKind, ClientMsg, ImageHash, MAX_CATEGORIES,
+    MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS, MAX_MOTD_CHARS, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN,
+    PROTOCOL_VERSION, RejectReason, ServerMsg, SessionId, UserInfo, VoiceState, clean_name, clean_nickname,
+    clean_topic, image, read_frame, voice, write_frame,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -102,7 +103,8 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     }
 
     let server = ctx.config().server_info();
-    let welcome = ServerMsg::Welcome { session, server, groups, channels: ctx.db.channels().await?, users };
+    let (channels, categories) = (ctx.db.channels().await?, ctx.db.categories().await?);
+    let welcome = ServerMsg::Welcome { session, server, groups, channels, users, categories };
     // Welcome goes through the queue so it's guaranteed to precede any broadcast.
     let _ = tx.send(welcome);
     ctx.hub.broadcast(&ServerMsg::UserJoined(me), Some(session));
@@ -322,7 +324,7 @@ impl Client {
                 })?;
                 ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
             }
-            AdminAction::CreateChannel { name, kind } => {
+            AdminAction::CreateChannel { name, kind, category } => {
                 let Some(name) = clean_name(&name, MAX_CHANNEL_NAME_CHARS) else {
                     self.error("channel name is empty or too long");
                     return Ok(());
@@ -331,15 +333,22 @@ impl Client {
                     self.error("this server has the most channels it can have");
                     return Ok(());
                 }
-                ctx.db.create_channel(&name, kind).await?;
+                if !self.category_ok(category).await? {
+                    return Ok(());
+                }
+                ctx.db.create_channel(&name, kind, category).await?;
                 self.broadcast_channels().await?;
             }
-            AdminAction::UpdateChannel { channel, name, voice } => {
+            AdminAction::UpdateChannel { channel, name, voice, topic } => {
                 let Some(name) = clean_name(&name, MAX_CHANNEL_NAME_CHARS) else {
                     self.error("channel name is empty or too long");
                     return Ok(());
                 };
-                if ctx.db.update_channel(channel, &name, voice).await? {
+                let Some(topic) = clean_topic(&topic) else {
+                    self.error("the topic is too long or has more than one line");
+                    return Ok(());
+                };
+                if ctx.db.update_channel(channel, &name, voice, &topic).await? {
                     self.broadcast_channels().await?;
                 } else {
                     self.error("no such channel");
@@ -375,8 +384,67 @@ impl Client {
             }
             AdminAction::Kick { session, reason } => self.remove_user(session, reason, false).await?,
             AdminAction::Ban { session, reason } => self.remove_user(session, reason, true).await?,
+            AdminAction::CreateCategory { name } => {
+                let Some(name) = clean_name(&name, MAX_CATEGORY_NAME_CHARS) else {
+                    self.error("category name is empty or too long");
+                    return Ok(());
+                };
+                if ctx.db.categories().await?.len() >= MAX_CATEGORIES {
+                    self.error("this server has the most categories it can have");
+                    return Ok(());
+                }
+                ctx.db.create_category(&name).await?;
+                self.broadcast_categories().await?;
+            }
+            AdminAction::RenameCategory { category, name } => {
+                let Some(name) = clean_name(&name, MAX_CATEGORY_NAME_CHARS) else {
+                    self.error("category name is empty or too long");
+                    return Ok(());
+                };
+                if ctx.db.rename_category(category, &name).await? {
+                    self.broadcast_categories().await?;
+                } else {
+                    self.error("no such category");
+                }
+            }
+            AdminAction::DeleteCategory { category } => {
+                if ctx.db.delete_category(category).await? {
+                    self.broadcast_categories().await?;
+                    self.broadcast_channels().await?;
+                } else {
+                    self.error("no such category");
+                }
+            }
+            AdminAction::MoveChannel { channel, category, index } => {
+                if !self.category_ok(category).await? {
+                    return Ok(());
+                }
+                if ctx.db.move_channel(channel, category, index as usize).await? {
+                    self.broadcast_channels().await?;
+                } else {
+                    self.error("no such channel");
+                }
+            }
+            AdminAction::MoveCategory { category, index } => {
+                if ctx.db.move_category(category, index as usize).await? {
+                    self.broadcast_categories().await?;
+                } else {
+                    self.error("no such category");
+                }
+            }
         }
         Ok(())
+    }
+
+    /// True for no category or one that exists. Otherwise tells the client and returns false.
+    async fn category_ok(&self, category: Option<CategoryId>) -> anyhow::Result<bool> {
+        match category {
+            Some(id) if !self.ctx.db.category_exists(id).await? => {
+                self.error("no such category");
+                Ok(false)
+            }
+            _ => Ok(true),
+        }
     }
 
     async fn remove_user(&self, target: SessionId, reason: String, ban: bool) -> anyhow::Result<()> {
@@ -397,6 +465,12 @@ impl Client {
         }
         let _ = tx.send(ServerMsg::Kicked { reason, banned: ban });
         close_soon(conn, b"removed by an admin");
+        Ok(())
+    }
+
+    async fn broadcast_categories(&self) -> anyhow::Result<()> {
+        let categories = self.ctx.db.categories().await?;
+        self.ctx.hub.broadcast(&ServerMsg::CategoriesUpdated(categories), None);
         Ok(())
     }
 

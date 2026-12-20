@@ -10,7 +10,7 @@ use crate::state::{Server, ServerForm, ServerTab, State};
 use crate::theme::{self, Palette};
 
 /// Bitrate presets offered for voice channels, in kbps.
-const BITRATES: [u32; 8] = [16, 24, 32, 48, 64, 96, 128, 192];
+pub(super) const BITRATES: [u32; 8] = [16, 24, 32, 48, 64, 96, 128, 192];
 
 pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
     let (Some(server), Some(form)) = (s.current(), s.server_form.as_ref()) else {

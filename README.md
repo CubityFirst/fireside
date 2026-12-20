@@ -134,6 +134,7 @@ notarised yet, so the first launch needs right-click → Open.
 - [x] Audio: `cpal` capture/playback, Opus encode/decode, jitter buffer, voice activity and push-to-talk
 - [ ] Noise suppression (`nnnoiseless`) and echo cancellation
 - [x] Speaking indicators, per-user volume
+- [x] Channel categories and topics, edited from the sidebar (right-click, drag to reorder)
 - [ ] Roles and per-channel permissions (admins can already manage channels and moderate)
 - [ ] Identity export/import screen
 - [ ] WebTransport so a browser build of the client can connect

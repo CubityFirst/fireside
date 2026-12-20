@@ -9,8 +9,9 @@
 //! and disconnects.
 //!
 //! - `PROBE_AVATAR=pic.png` sets that profile picture first.
-//! - `PROBE_ADMIN=1` also renames the first voice channel, sets it to Opus Music at 96 kbps, and
-//!   server-mutes itself (needs the admin group).
+//! - `PROBE_ADMIN=1` also renames the first voice channel, sets it to Opus Music at 96 kbps with a
+//!   topic, moves it above every category, creates a "Probed" category, and server-mutes itself
+//!   (needs the admin group).
 //! - `PROBE_STATS=5` stays in voice (self-muted) for 5 seconds printing call stats, then leaves.
 
 use std::sync::mpsc;
@@ -77,9 +78,17 @@ fn main() -> anyhow::Result<()> {
                     }
                     if admin {
                         let voice = VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 96_000 };
-                        let rename =
-                            AdminAction::UpdateChannel { channel: v.id, name: format!("{} (probed)", v.name), voice };
+                        let rename = AdminAction::UpdateChannel {
+                            channel: v.id,
+                            name: format!("{} (probed)", v.name),
+                            voice,
+                            topic: "set by probe".into(),
+                        };
                         core.send(Command::Send { server: 1, msg: ClientMsg::Admin(rename) });
+                        let category = AdminAction::CreateCategory { name: "Probed".into() };
+                        core.send(Command::Send { server: 1, msg: ClientMsg::Admin(category) });
+                        let up = AdminAction::MoveChannel { channel: v.id, category: None, index: 0 };
+                        core.send(Command::Send { server: 1, msg: ClientMsg::Admin(up) });
                         let mute = AdminAction::SetUserVoice { session, server_mute: true, server_deaf: false };
                         core.send(Command::Send { server: 1, msg: ClientMsg::Admin(mute) });
                     }

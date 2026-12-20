@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use fireside_identity::{Identity, SearchProgress};
-use fireside_proto::{Channel, ClientMsg, ImageHash, RejectReason, ServerInfo, ServerMsg, SessionId, UserInfo};
+use fireside_proto::{
+    Category, Channel, ClientMsg, ImageHash, RejectReason, ServerInfo, ServerMsg, SessionId, UserInfo,
+};
 use tokio::sync::mpsc;
 
 pub use fireside_identity::{DEFAULT_SECURITY_LEVEL, Uid};
@@ -209,6 +211,7 @@ pub enum ServerEvent {
         groups: Vec<String>,
         channels: Vec<Channel>,
         users: Vec<UserInfo>,
+        categories: Vec<Category>,
     },
     /// No fingerprint was pinned, so this one was trusted on first use. Save it.
     FingerprintLearned(String),

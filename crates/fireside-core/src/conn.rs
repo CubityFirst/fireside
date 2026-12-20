@@ -206,11 +206,11 @@ async fn serve(
     write_frame(&mut send, &hello).await?;
     let mut fetches = Vec::new();
     match read_frame::<_, ServerMsg>(&mut recv).await? {
-        ServerMsg::Welcome { session, server: info, groups, channels, users } => {
+        ServerMsg::Welcome { session, server: info, groups, channels, users, categories } => {
             let hashes = info.icon.into_iter().chain(users.iter().filter_map(|u| u.avatar));
             fetches.extend(hashes.filter_map(|h| shared.images.want(h)));
             shared.audio.connected(server, conn.clone(), session, &channels, &users, shared.self_voice());
-            emit(ServerEvent::Connected { session, info, groups, channels, users });
+            emit(ServerEvent::Connected { session, info, groups, channels, users, categories });
         }
         ServerMsg::Rejected(reason) => {
             let text = reason.to_string();

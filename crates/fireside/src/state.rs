@@ -9,14 +9,15 @@ use fireside_core::{
     Command, CoreHandle, Event, IdentitySummary, ImproveEvent, ServerEvent, UpdateEvent, VoiceStats, invite,
 };
 use fireside_proto::{
-    AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, ImageHash, ServerInfo, ServerMsg, SessionId, TextMessage,
-    UserInfo, VoiceSettings,
+    AdminAction, Category, CategoryId, Channel, ChannelId, ChannelKind, ClientMsg, ImageHash, ServerInfo, ServerMsg,
+    SessionId, TextMessage, UserInfo, VoiceSettings,
 };
 use rune::{
     AppHandle, FileDialogOptions, GlobalShortcutEvent, ImageCache, Key, KeyEvent, PointerPress, PopupItem, PopupMenu,
     Shortcut, ShortcutId, ShortcutPhase, TextEdit, Tx,
 };
 
+use crate::channel_admin::{ChannelDialog, Dragged, DropSlot};
 use crate::keybinds::{self, Action, key_label};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +65,9 @@ pub struct Server {
     pub info: Option<ServerInfo>,
     pub session: Option<SessionId>,
     pub channels: Vec<Channel>,
+    pub categories: Vec<Category>,
+    /// Categories folded shut in the sidebar, on this device only.
+    pub collapsed: HashSet<CategoryId>,
     pub users: Vec<UserInfo>,
     pub messages: HashMap<ChannelId, Vec<TextMessage>>,
     pub text_channel: Option<ChannelId>,
@@ -82,6 +86,8 @@ impl Server {
             info: None,
             session: None,
             channels: Vec::new(),
+            categories: Vec::new(),
+            collapsed: HashSet::new(),
             users: Vec::new(),
             messages: HashMap::new(),
             text_channel: None,
@@ -118,7 +124,11 @@ impl Server {
     fn fix_text_channel(&mut self) {
         let keep =
             self.text_channel.filter(|id| self.channels.iter().any(|c| c.id == *id && c.kind == ChannelKind::Text));
-        self.text_channel = keep.or_else(|| self.channels.iter().find(|c| c.kind == ChannelKind::Text).map(|c| c.id));
+        // Otherwise the first text channel in sidebar order.
+        let first = || {
+            self.sections().iter().flat_map(|s| s.channels.iter()).find(|c| c.kind == ChannelKind::Text).map(|c| c.id)
+        };
+        self.text_channel = keep.or_else(first);
     }
 }
 
@@ -213,6 +223,11 @@ pub struct State {
     /// Latest voice connection numbers and their recent history, while the call stats page is
     /// open.
     pub call_stats: CallStats,
+    /// Channel and category dialog, opened from the sidebar's right-click menus.
+    pub channel_dialog: ChannelDialog,
+    /// Sidebar drag in progress, and where dropping it would put it.
+    pub dragging: Option<Dragged>,
+    pub drop_slot: Option<DropSlot>,
 }
 
 /// Seconds of history the call stats graphs show.
@@ -328,6 +343,9 @@ impl State {
             uid_copied: false,
             audio_devices: None,
             call_stats: CallStats::default(),
+            channel_dialog: ChannelDialog::default(),
+            dragging: None,
+            drop_slot: None,
         }
     }
 
@@ -341,7 +359,7 @@ impl State {
         self.selected.and_then(|i| self.servers.get(i))
     }
 
-    fn current_mut(&mut self) -> Option<&mut Server> {
+    pub(crate) fn current_mut(&mut self) -> Option<&mut Server> {
         self.selected.and_then(|i| self.servers.get_mut(i))
     }
 
@@ -1081,9 +1099,11 @@ impl State {
     pub fn save_channel(&mut self) {
         let Some(form) = &mut self.server_form else { return };
         let Some(channel) = form.editing_channel.take() else { return };
-        let action =
-            AdminAction::UpdateChannel { channel, name: form.channel_name.text.clone(), voice: form.channel_voice };
-        self.admin(action);
+        let name = form.channel_name.text.clone();
+        let voice = form.channel_voice;
+        // That page doesn't edit topics; keep whatever the channel has.
+        let topic = self.current().and_then(|s| s.channel(channel)).map(|c| c.topic.clone()).unwrap_or_default();
+        self.admin(AdminAction::UpdateChannel { channel, name, voice, topic });
     }
 
     pub fn cancel_channel_edit(&mut self) {
@@ -1109,7 +1129,7 @@ impl State {
         }
         let kind = form.new_channel_kind;
         form.new_channel.clear();
-        self.admin(AdminAction::CreateChannel { name, kind });
+        self.admin(AdminAction::CreateChannel { name, kind, category: None });
     }
 
     /// Right-click menu on a person: local mute and volume for everyone, moderation for admins.
@@ -1228,7 +1248,7 @@ impl State {
             let s = &mut self.servers[index];
             match event {
                 ServerEvent::Connecting => s.status = Status::Connecting,
-                ServerEvent::Connected { session, info, channels, users, .. } => {
+                ServerEvent::Connected { session, info, channels, users, categories, .. } => {
                     if s.bookmark.name != info.name {
                         s.bookmark.name = info.name.clone();
                         save = true;
@@ -1240,6 +1260,7 @@ impl State {
                     s.messages.clear();
                     s.speaking.clear();
                     s.channels = channels;
+                    s.categories = categories;
                     s.fix_text_channel();
                     s.notice = None;
                     fetch = true;
@@ -1278,6 +1299,11 @@ impl State {
                             save = true;
                         }
                         s.info = Some(info);
+                    }
+                    ServerMsg::CategoriesUpdated(categories) => {
+                        s.collapsed.retain(|id| categories.iter().any(|c| c.id == *id));
+                        s.categories = categories;
+                        s.fix_text_channel();
                     }
                     ServerMsg::ChannelsUpdated(channels) => {
                         s.channels = channels;

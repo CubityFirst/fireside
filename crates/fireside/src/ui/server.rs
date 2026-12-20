@@ -1,9 +1,14 @@
 //! A server: channel sidebar | chat | member list.
 
-use fireside_proto::{ChannelKind, UserInfo};
-use rune::{Color, El, PointerPress, ScrollSpec, Tx, col, el, icon, row, spacer, text, text_input};
+use std::f32::consts::FRAC_PI_2;
+
+use fireside_proto::{Category, CategoryId, Channel, ChannelKind, UserInfo};
+use rune::{
+    Color, DragPayload, El, PayloadHover, PointerPress, ScrollSpec, Tx, col, el, icon, row, spacer, text, text_input,
+};
 
 use super::widgets::{self, Kind, button, icon_button, section, separator, user_picture, voice_badges};
+use crate::channel_admin::{CategoryDrag, ChannelDrag, DialogKind, Dragged, DropSlot};
 use crate::icons;
 use crate::state::{Server, ServerTab, State, Status, UserTab};
 use crate::theme::{self, Palette};
@@ -72,7 +77,16 @@ fn sidebar(s: &State, server: &Server, p: &Palette) -> El {
         .fill(p.sidebar)
         .child(header)
         .child(separator(p))
-        .child(col().w_full().grow(1.0).shrink().scroll(ScrollSpec::default()).child(list))
+        .child(
+            col()
+                .key("channels/scroll")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .scroll(ScrollSpec::default())
+                .child(list)
+                .on_secondary_press(|s: &mut State, at, tx: &mut Tx| s.sidebar_menu(at, tx)),
+        )
         .child(user_panel(s, p))
 }
 
@@ -98,21 +112,146 @@ fn channel_row(key: String, glyph: &'static rune::Icon, name: &str, active: bool
 }
 
 fn channel_list(s: &State, mut list: El, server: &Server, p: &Palette) -> El {
-    let my_voice = server.my_voice_channel();
-    list = list.child(section("Text channels", p));
-    for c in server.channels.iter().filter(|c| c.kind == ChannelKind::Text) {
-        let id = c.id;
-        list = list.child(
+    let admin = server.is_admin();
+    let dragged_channel = match s.dragging {
+        Some(Dragged::Channel(id)) => Some(id),
+        _ => None,
+    };
+    let dragged_category = match s.dragging {
+        Some(Dragged::Category(id)) => Some(id),
+        _ => None,
+    };
+    // Categories in order without the one being dragged: what `DropSlot::Category` indexes.
+    let category_order: Vec<CategoryId> =
+        server.sorted_categories().iter().map(|c| c.id).filter(|id| Some(*id) != dragged_category).collect();
+    let category_line = |index: usize| s.drop_slot == Some(DropSlot::Category { index });
+
+    for section in server.sections() {
+        let category = section.category.map(|c| c.id);
+        let collapsed = category.is_some_and(|id| server.collapsed.contains(&id));
+        let mut block = col().key(format!("section-{}", category.map_or("top".into(), |id| id.to_string()))).w_full();
+        if let Some(index) = category.and_then(|id| category_order.iter().position(|c| *c == id))
+            && category_line(index)
+        {
+            block = block.child(drop_line(p));
+        }
+        // Channels in order without the dragged one: what `DropSlot::Channel` indexes.
+        let others = section.channels.iter().filter(|c| Some(c.id) != dragged_channel).count();
+        let channel_line = |index: usize| s.drop_slot == Some(DropSlot::Channel { category, index });
+        if let Some(c) = section.category {
+            // Dropping on the header of an empty (or folded) category puts the channel in it.
+            let into = channel_line(0) && (others == 0 || collapsed);
+            block = block.child(category_header(c, collapsed, admin, into, p));
+        }
+
+        let mut index = 0;
+        for c in &section.channels {
+            let is_dragged = Some(c.id) == dragged_channel;
+            let shown = !collapsed || server.text_channel == Some(c.id) || server.my_voice_channel() == Some(c.id);
+            if shown {
+                if !is_dragged && channel_line(index) {
+                    block = block.child(drop_line(p));
+                }
+                let mut item = channel_item(s, server, c, admin, p);
+                if is_dragged {
+                    item = item.dim(0.4);
+                }
+                block = block.child(item);
+            }
+            if !is_dragged {
+                index += 1;
+            }
+        }
+        if others > 0 && channel_line(others) && !collapsed {
+            block = block.child(drop_line(p));
+        }
+        // Somewhere to drop into the uncategorized spot when it's empty.
+        if category.is_none() && others == 0 && dragged_channel.is_some() {
+            let mut zone = el().key("drop-top").w_full().h(14.0).radius(4.0);
+            if channel_line(0) {
+                zone = zone.child(drop_line(p));
+            }
+            block = block.child(
+                zone.accepts_payload(|_: &State, d: &DragPayload| d.is::<ChannelDrag>())
+                    .on_payload_hover(|s: &mut State, h: &PayloadHover, _: &mut Tx| s.hover_category(None, h, true))
+                    .on_payload_drop(|s: &mut State, _: &DragPayload, _, _: &mut Tx| s.drop_dragged()),
+            );
+        }
+        if admin && let Some(id) = category {
+            block = block
+                .accepts_payload(|_: &State, d: &DragPayload| d.is::<CategoryDrag>())
+                .on_payload_hover(move |s: &mut State, h: &PayloadHover, _: &mut Tx| {
+                    s.hover_category(Some(id), h, false)
+                })
+                .on_payload_drop(|s: &mut State, _: &DragPayload, _, _: &mut Tx| s.drop_dragged());
+            if dragged_category == Some(id) {
+                block = block.dim(0.4);
+            }
+        }
+        list = list.child(block);
+    }
+    if category_line(category_order.len()) && !category_order.is_empty() {
+        list = list.child(drop_line(p));
+    }
+    list
+}
+
+/// Where a dragged channel or category would land.
+fn drop_line(p: &Palette) -> El {
+    el().w_full().h(2.0).my(1.0).radius(1.0).fill(p.accent)
+}
+
+/// A category's header: fold it, right-click for options, drag it (admins).
+fn category_header(c: &Category, collapsed: bool, admin: bool, highlight: bool, p: &Palette) -> El {
+    let id = c.id;
+    let mut header = row()
+        .key(format!("category-{id}"))
+        .role("button")
+        .label(format!("{} category", c.name))
+        .w_full()
+        .h(28.0)
+        .mt(10.0)
+        .pl(2.0)
+        .gap(2.0)
+        .center_y()
+        .radius(4.0)
+        .child(icon(&icons::CHEVRON_DOWN, 14.0).color(p.faint).rotate(if collapsed { -FRAC_PI_2 } else { 0.0 }))
+        .child(text(c.name.to_uppercase()).font(theme::SECTION).color(p.faint).single_line().grow(1.0).shrink())
+        .on_press(move |s: &mut State| s.toggle_category(id))
+        .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| s.category_menu(id, at, tx));
+    if admin {
+        header = header
+            .child(
+                icon_button(&format!("category-{id}/new"), &icons::PLUS, "Create channel", p.faint, p)
+                    .size(22.0, 22.0)
+                    .on_press(move |s: &mut State| s.open_channel_dialog(DialogKind::NewChannel(Some(id)))),
+            )
+            .drag_payload(CategoryDrag(id))
+            .on_payload_drag_start(move |s: &mut State, _: &DragPayload, _: &mut Tx| {
+                s.drag_started(Dragged::Category(id))
+            })
+            .on_payload_drag_end(|s: &mut State, _, _: &mut Tx| s.drag_ended())
+            .accepts_payload(|_: &State, d: &DragPayload| d.is::<ChannelDrag>())
+            .on_payload_hover(move |s: &mut State, h: &PayloadHover, _: &mut Tx| s.hover_category(Some(id), h, false))
+            .on_payload_drop(|s: &mut State, _: &DragPayload, _, _: &mut Tx| s.drop_dragged());
+        if highlight {
+            header = header.fill(p.selected);
+        }
+    }
+    header
+}
+
+/// A channel row, plus who's in it for voice channels. Right-click for options; admins drag it.
+fn channel_item(s: &State, server: &Server, c: &Channel, admin: bool, p: &Palette) -> El {
+    let id = c.id;
+    let mut row_el = match c.kind {
+        ChannelKind::Text => {
             channel_row(format!("channel-{id}"), &icons::HASH, &c.name, false, server.text_channel == Some(id), p)
                 .label(format!("{} text channel", c.name))
-                .on_press(move |s: &mut State| s.select_text_channel(id)),
-        );
-    }
-    list = list.child(section("Voice channels", p));
-    for c in server.channels.iter().filter(|c| c.kind == ChannelKind::Voice) {
-        let here = my_voice == Some(c.id);
-        let id = c.id;
-        list = list.child(
+                .on_press(move |s: &mut State| s.select_text_channel(id))
+        }
+        ChannelKind::Voice => {
+            let here = server.my_voice_channel() == Some(id);
             channel_row(format!("channel-{id}"), &icons::SPEAKER, &c.name, here, false, p)
                 .label(format!("{} voice channel", c.name))
                 .help(format!(
@@ -121,9 +260,21 @@ fn channel_list(s: &State, mut list: El, server: &Server, p: &Palette) -> El {
                     c.voice.bitrate / 1000,
                     if here { "Press to leave" } else { "Press to join" }
                 ))
-                .on_press(move |s: &mut State| s.toggle_voice(id)),
-        );
-        for u in server.users.iter().filter(|u| u.voice_channel == Some(c.id)) {
+                .on_press(move |s: &mut State| s.toggle_voice(id))
+        }
+    };
+    row_el = row_el.on_secondary_press(move |s: &mut State, at, tx: &mut Tx| s.channel_menu(id, at, tx));
+    if admin {
+        row_el = row_el
+            .drag_payload(ChannelDrag(id))
+            .on_payload_drag_start(move |s: &mut State, _: &DragPayload, _: &mut Tx| {
+                s.drag_started(Dragged::Channel(id))
+            })
+            .on_payload_drag_end(|s: &mut State, _, _: &mut Tx| s.drag_ended());
+    }
+    let mut item = col().key(format!("channel-item-{id}")).w_full().gap(1.0).child(row_el);
+    if c.kind == ChannelKind::Voice {
+        for u in server.users.iter().filter(|u| u.voice_channel == Some(id)) {
             let mut r = row()
                 .key(format!("voice-user-{}", u.session))
                 .w_full()
@@ -139,10 +290,16 @@ fn channel_list(s: &State, mut list: El, server: &Server, p: &Palette) -> El {
             if let Some(badges) = voice_badges(u.voice, p) {
                 r = r.child(badges);
             }
-            list = list.child(r.on_secondary_press(on_user_menu(u.session)));
+            item = item.child(r.on_secondary_press(on_user_menu(u.session)));
         }
     }
-    list
+    if admin {
+        item = item
+            .accepts_payload(|_: &State, d: &DragPayload| d.is::<ChannelDrag>())
+            .on_payload_hover(move |s: &mut State, h: &PayloadHover, _: &mut Tx| s.hover_channel(id, h))
+            .on_payload_drop(|s: &mut State, _: &DragPayload, _, _: &mut Tx| s.drop_dragged());
+    }
+    item
 }
 
 /// Bottom of the sidebar: voice connection, then you, with mute, deafen and settings.
@@ -266,7 +423,11 @@ fn user_panel(s: &State, p: &Palette) -> El {
 
 fn chat(s: &State, server: &Server, p: &Palette) -> El {
     let channel = server.text_channel.and_then(|id| server.channel(id));
-    let motd = server.info.as_ref().map(|i| i.motd.clone()).unwrap_or_default();
+    // The channel's topic, or the server's message of the day when it has none.
+    let motd = match channel.map(|c| c.topic.clone()).filter(|t| !t.is_empty()) {
+        Some(topic) => topic,
+        None => server.info.as_ref().map(|i| i.motd.clone()).unwrap_or_default(),
+    };
 
     let mut header = row().key("chat/header").h(48.0).w_full().px(16.0).gap(10.0).center_y();
     if let Some(c) = channel {

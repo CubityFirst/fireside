@@ -10,6 +10,7 @@
 // No console window behind the app in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod channel_admin;
 mod icons;
 mod keybinds;
 mod state;
@@ -20,7 +21,9 @@ use std::collections::HashMap;
 
 use fireside_core::store::{self, Bookmark, Settings};
 use fireside_core::{IdentitySummary, ImproveEvent, ServerEvent};
-use fireside_proto::{Channel, ChannelKind, ServerInfo, TextMessage, UserInfo, VoiceCodec, VoiceSettings, VoiceState};
+use fireside_proto::{
+    Category, Channel, ChannelKind, ServerInfo, TextMessage, UserInfo, VoiceCodec, VoiceSettings, VoiceState,
+};
 use rune::{App, AppSpec, ImageCache, Titlebar};
 
 use crate::state::{Page, ServerTab, State, Status, UserTab};
@@ -41,6 +44,10 @@ const SCENES: &[Scene] = &[
     ("call-stats", call_stats),
     ("server-overview", server_overview),
     ("channels", channel_settings),
+    ("channel-edit", channel_edit),
+    ("channel-edit-voice", channel_edit_voice),
+    ("channel-new", channel_new),
+    ("channel-drag", channel_drag),
 ];
 
 fn main() {
@@ -149,15 +156,29 @@ fn demo(s: &mut State) {
     s.servers[1].status = Status::Connecting;
     s.servers[2].status = Status::Failed("timed out".into());
 
-    let channel = |id, name: &str, kind, voice| Channel { id, name: name.into(), kind, position: id as i32, voice };
+    let channel = |id, name: &str, kind, voice, category: i64, position| Channel {
+        id,
+        name: name.into(),
+        kind,
+        position,
+        voice,
+        topic: String::new(),
+        category: Some(category),
+    };
     let music = VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 128_000 };
-    let channels = vec![
-        channel(1, "general", ChannelKind::Text, VoiceSettings::default()),
-        channel(2, "screenshots", ChannelKind::Text, VoiceSettings::default()),
-        channel(3, "Lounge", ChannelKind::Voice, VoiceSettings::default()),
-        channel(4, "Listening Party", ChannelKind::Voice, music),
-        channel(5, "AFK", ChannelKind::Voice, VoiceSettings { bitrate: 16_000, ..Default::default() }),
+    let plain = VoiceSettings::default();
+    let mut channels = vec![
+        channel(6, "rules", ChannelKind::Text, plain, 10, 0),
+        channel(7, "announcements", ChannelKind::Text, plain, 10, 1),
+        channel(1, "general", ChannelKind::Text, plain, 11, 0),
+        channel(2, "screenshots", ChannelKind::Text, plain, 11, 1),
+        channel(3, "Lounge", ChannelKind::Voice, plain, 12, 0),
+        channel(4, "Listening Party", ChannelKind::Voice, music, 12, 1),
+        channel(5, "AFK", ChannelKind::Voice, VoiceSettings { bitrate: 16_000, ..plain }, 12, 2),
     ];
+    channels[2].topic = "Anything goes. Be kind.".into();
+    let category = |id, name: &str, position| Category { id, name: name.into(), position };
+    let categories = vec![category(10, "Info", 0), category(11, "Chat", 1), category(12, "Voice", 2)];
     let user = |session, nick: &str, voice_channel, admin: bool, voice: VoiceState| UserInfo {
         session,
         uid: format!("{nick}-uid-0000000000000000000"),
@@ -195,6 +216,7 @@ fn demo(s: &mut State) {
         groups: vec!["admin".into()],
         channels,
         users,
+        categories,
     };
     s.apply(fireside_core::Event::Server { server: 1, event });
     s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Speaking { session: 2, speaking: true } });
@@ -333,4 +355,28 @@ fn channel_settings(s: &mut State) {
     s.open_server_settings(ServerTab::Channels);
     s.edit_channel(4);
     debug_assert_eq!(s.page, Page::ServerSettings(ServerTab::Channels));
+}
+
+fn channel_edit(s: &mut State) {
+    demo(s);
+    s.open_channel_dialog(channel_admin::DialogKind::EditChannel(1));
+}
+
+fn channel_edit_voice(s: &mut State) {
+    demo(s);
+    s.open_channel_dialog(channel_admin::DialogKind::EditChannel(4));
+}
+
+fn channel_new(s: &mut State) {
+    demo(s);
+    s.open_channel_dialog(channel_admin::DialogKind::NewChannel(Some(11)));
+    s.channel_dialog.kind = fireside_proto::ChannelKind::Voice;
+}
+
+/// AFK being dragged above Lounge, and the Chat category folded.
+fn channel_drag(s: &mut State) {
+    demo(s);
+    s.toggle_category(11);
+    s.dragging = Some(channel_admin::Dragged::Channel(5));
+    s.drop_slot = Some(channel_admin::DropSlot::Channel { category: Some(12), index: 0 });
 }
