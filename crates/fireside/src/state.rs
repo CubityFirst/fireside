@@ -1120,8 +1120,10 @@ impl State {
     }
 
     pub fn nudge_target_level(&mut self, delta: i32) {
-        let min = (self.me.security_level as i32 + 1).min(40);
-        self.settings.target_security_level = (self.settings.target_security_level as i32 + delta).clamp(min, 40) as u8;
+        let max = fireside_core::MAX_SECURITY_LEVEL as i32;
+        let min = (self.me.security_level as i32 + 1).min(max);
+        self.settings.target_security_level =
+            (self.settings.target_security_level as i32 + delta).clamp(min, max) as u8;
         self.save_settings();
     }
 
@@ -1529,5 +1531,27 @@ pub fn default_device_label(input: bool) -> &'static str {
         (true, _) => "Default",
         (false, true) => "Default communications device",
         (false, false) => "Default",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fireside_core::IdentitySummary;
+
+    #[test]
+    fn improve_target_stays_above_a_level_past_40() {
+        let me = IdentitySummary {
+            uid: "me".into(),
+            nickname: "me".into(),
+            security_level: 45,
+            avatar: None,
+            profile: Default::default(),
+        };
+        let mut s = State::new(me, Vec::new(), Settings::default(), None, None, None);
+        s.nudge_target_level(-1);
+        assert_eq!(s.settings.target_security_level, 46);
+        s.nudge_target_level(1);
+        assert_eq!(s.settings.target_security_level, 47);
     }
 }
