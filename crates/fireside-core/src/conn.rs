@@ -261,9 +261,6 @@ async fn serve(
     // Replies the reader generates itself (image fetches and uploads). A separate channel from
     // `rx`, because the UI dropping its sender is what closes the connection.
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<ClientMsg>();
-    // Screen sharing: registered for this connection's life, frames on their own task.
-    let _video = shared.video.connected(server, conn.clone(), my_session, internal_tx.clone());
-    let video_rx = tokio::spawn(crate::video::receive(conn.clone(), shared.video.clone(), server));
     // Direct messages: send what's queued for people here, and stop when this connection ends.
     {
         let identity = shared.identity.read().unwrap();
@@ -271,6 +268,9 @@ async fn serve(
         shared.dms.connected(server, conn.stable_id(), &welcomed.0, &welcomed.1, internal_tx.clone(), &identity);
     }
     let _dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: conn.stable_id() };
+    // Screen sharing: registered for this connection's life, frames on their own task.
+    let _video = shared.video.connected(server, conn.clone(), my_session, internal_tx.clone());
+    let video_rx = tokio::spawn(crate::video::receive(conn.clone(), shared.video.clone(), server));
     // Control messages from the server, on their own task so reads are never cancelled midway.
     let mut reader = tokio::spawn({
         let shared = shared.clone();
