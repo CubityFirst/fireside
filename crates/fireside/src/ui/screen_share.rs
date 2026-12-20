@@ -93,6 +93,10 @@ pub fn voice_user(s: &State, server: &Server, session: SessionId, r: El, p: &Pal
     if server.session == Some(session) {
         return r.child(live_badge(p).help("You're sharing your screen"));
     }
+    // Watching would join voice here, which ends the call (and the share) on the other device.
+    if server.user(session).is_some_and(|u| server.is_me(u)) {
+        return r.child(live_badge(p).help("You're sharing your screen from another device"));
+    }
     let nick = server.user(session).map_or("their", |u| u.nickname.as_str());
     let what = match share.source {
         ShareSource::Screen => "screen",

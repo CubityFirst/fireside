@@ -309,7 +309,9 @@ fn channel_item(s: &State, server: &Server, c: &Channel, admin: bool, p: &Palett
     }
     let mut item = col().key(format!("channel-item-{id}")).w_full().gap(1.0).child(row_el);
     if c.kind == ChannelKind::Voice {
+        // The server keeps each person in voice from one device at a time, so nobody shows twice.
         for u in server.users.iter().filter(|u| u.voice_channel == Some(id)) {
+            let elsewhere = server.is_me(u) && server.session != Some(u.session);
             let mut r = row()
                 .key(format!("voice-user-{}", u.session))
                 .w_full()
@@ -325,6 +327,9 @@ fn channel_item(s: &State, server: &Server, c: &Channel, admin: bool, p: &Palett
             r = super::screen_share::voice_user(s, server, u.session, r, p);
             if let Some(badges) = voice_badges(u.voice, p) {
                 r = r.child(badges);
+            }
+            if elsewhere {
+                r = r.help("You, in voice on another device. Join here to move the call to this one.");
             }
             let anchor = format!("voice-user-{}", u.session);
             item = item.child(
@@ -612,7 +617,9 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
 // ---------------------------------------------------------------------------------------------
 // Members
 
+/// One row per person, however many devices they're on (see [`Server::people`]).
 fn members(s: &State, server: &Server, p: &Palette) -> El {
+    let people = server.people();
     let mut list = col()
         .key("members")
         .w(232.0)
@@ -622,8 +629,8 @@ fn members(s: &State, server: &Server, p: &Palette) -> El {
         .py(8.0)
         .gap(1.0)
         .scroll(ScrollSpec::default())
-        .child(section(&format!("Online — {}", server.users.len()), p));
-    for u in &server.users {
+        .child(section(&format!("Online — {}", people.len()), p));
+    for u in people {
         let mut name = row()
             .gap(6.0)
             .center_y()

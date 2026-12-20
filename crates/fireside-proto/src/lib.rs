@@ -26,7 +26,7 @@ pub mod video;
 pub mod voice;
 
 /// Bumped on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 /// QUIC ALPN identifier. Stays put across protocol versions so an old client still gets a
 /// readable [`RejectReason::VersionMismatch`] instead of a TLS failure.
 pub const ALPN: &[u8] = b"fireside/1";
@@ -221,7 +221,13 @@ impl VoiceState {
     }
 }
 
-/// A connected user, as other users see them.
+/// One connected session, as other users see it.
+///
+/// An identity can be connected from several devices at once (and over IRC), each with its own
+/// session. The server keeps what belongs to the identity (nickname, avatar, profile, groups,
+/// server mute and deafen) the same on all of them; the rest (`voice_channel`, self mute and
+/// deafen, `security_level`) is per device. Only one session per identity is ever in voice.
+/// Clients show one row per person; see [`people`].
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct UserInfo {
     pub session: SessionId,
@@ -249,9 +255,25 @@ impl UserInfo {
     }
 }
 
-/// [`ServerMsg::Kicked`] reason when the same identity connected again from elsewhere and the
-/// newer connection took over.
-pub const REPLACED_REASON: &str = "signed in from somewhere else";
+/// One entry per identity, for a member list: the session in a voice channel if there is one,
+/// otherwise `prefer` if it's that identity's (pass your own session so you see your own device's
+/// info), otherwise the identity's first session in `users`. People come out in the order their
+/// first session appears.
+pub fn people<'a>(users: impl IntoIterator<Item = &'a UserInfo>, prefer: Option<SessionId>) -> Vec<&'a UserInfo> {
+    let mut out: Vec<&UserInfo> = Vec::new();
+    for user in users {
+        match out.iter_mut().find(|p| p.uid == user.uid) {
+            None => out.push(user),
+            Some(pick) => {
+                let rank = |u: &UserInfo| (u.voice_channel.is_some(), Some(u.session) == prefer);
+                if rank(user) > rank(pick) {
+                    *pick = user;
+                }
+            }
+        }
+    }
+    out
+}
 
 /// The group that may change server settings and moderate users.
 pub const ADMIN_GROUP: &str = "admin";
@@ -301,6 +323,8 @@ pub enum ClientMsg {
         /// [`profile::clean_profile`]) connects you with an empty one and says why.
         profile: UserProfile,
     },
+    /// Join a voice channel. Any other session of your identity that's in voice is taken out of
+    /// it first (and told with [`ServerMsg::VoiceMovedElsewhere`]).
     JoinVoice {
         channel: ChannelId,
     },
@@ -404,18 +428,18 @@ pub enum AdminAction {
     DeleteChannel {
         channel: ChannelId,
     },
-    /// Server-side mute and deafen for someone else.
+    /// Server-side mute and deafen for someone else. Applies to every session of their identity.
     SetUserVoice {
         session: SessionId,
         server_mute: bool,
         server_deaf: bool,
     },
-    /// Disconnect someone. They can come back.
+    /// Disconnect someone: every session of their identity. They can come back.
     Kick {
         session: SessionId,
         reason: String,
     },
-    /// Disconnect someone and refuse their identity from now on.
+    /// Disconnect every session of someone's identity and refuse it from now on.
     Ban {
         session: SessionId,
         reason: String,
@@ -443,7 +467,8 @@ pub enum AdminAction {
         category: CategoryId,
         index: u32,
     },
-    /// Take someone out of their voice channel. They stay connected and can join again.
+    /// Take someone (any session of their identity) out of their voice channel. They stay
+    /// connected and can join again.
     DisconnectVoice {
         session: SessionId,
     },
@@ -465,22 +490,12 @@ pub enum AdminAction {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum RejectReason {
-    VersionMismatch {
-        server: u32,
-    },
+    VersionMismatch { server: u32 },
     BadSignature,
-    SecurityLevelTooLow {
-        required: u8,
-        have: u8,
-    },
+    SecurityLevelTooLow { required: u8, have: u8 },
     InvalidNickname,
-    Banned {
-        reason: String,
-    },
+    Banned { reason: String },
     ServerFull,
-    /// The same identity is already connected. Servers no longer send this (a new connection
-    /// replaces the old one); kept so the wire format doesn't shift.
-    AlreadyConnected,
 }
 
 impl std::fmt::Display for RejectReason {
@@ -496,7 +511,6 @@ impl std::fmt::Display for RejectReason {
             Self::InvalidNickname => f.write_str("nickname is empty or too long"),
             Self::Banned { reason } => write!(f, "banned: {reason}"),
             Self::ServerFull => f.write_str("server is full"),
-            Self::AlreadyConnected => f.write_str("this identity is already connected"),
         }
     }
 }
@@ -607,6 +621,12 @@ pub enum ServerMsg {
         channel: ChannelId,
         session: SessionId,
     },
+    /// You were taken out of voice because `session`, another session of your identity (another
+    /// device), joined a voice channel. The [`ServerMsg::UserUpdated`] that shows you leaving
+    /// follows.
+    VoiceMovedElsewhere {
+        session: SessionId,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -693,6 +713,35 @@ mod tests {
         assert_eq!(back, msg);
         let end: Result<ClientMsg, _> = read_frame(&mut &[][..]).await;
         assert!(matches!(end, Err(FrameError::Closed)));
+    }
+
+    fn user(session: SessionId, uid: &str, voice_channel: Option<ChannelId>) -> UserInfo {
+        UserInfo {
+            session,
+            uid: uid.into(),
+            nickname: format!("{uid}-{session}"),
+            avatar: None,
+            groups: Vec::new(),
+            voice_channel,
+            voice: VoiceState::default(),
+            security_level: 8,
+            profile: UserProfile::default(),
+            public_key: [0; 32],
+        }
+    }
+
+    #[test]
+    fn people_are_listed_once() {
+        let users =
+            [user(1, "a", None), user(2, "b", None), user(3, "a", Some(9)), user(4, "a", None), user(5, "c", None)];
+        let sessions = |prefer| people(&users, prefer).iter().map(|u| u.session).collect::<Vec<_>>();
+        // The session in voice wins, wherever it is.
+        assert_eq!(sessions(None), [3, 2, 5]);
+        assert_eq!(sessions(Some(4)), [3, 2, 5]);
+        // Otherwise your own session, otherwise the first.
+        let users = [user(1, "a", None), user(2, "b", None), user(4, "a", None)];
+        assert_eq!(people(&users, Some(4)).iter().map(|u| u.session).collect::<Vec<_>>(), [4, 2]);
+        assert_eq!(people(&users, Some(2)).iter().map(|u| u.session).collect::<Vec<_>>(), [1, 2]);
     }
 
     #[test]

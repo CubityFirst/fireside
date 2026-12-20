@@ -49,6 +49,12 @@ crates/
 - **Privilege keys:** one-time tokens that grant a server group, like TeamSpeak's. On first start
   the server prints an admin key; paste an invite with `&key=<token>` to claim the server.
 - **Backups:** your identity *is* your account, so back up `identity.toml` and keep it secret.
+- **Several devices:** copy `identity.toml` to your phone, laptop and so on, and you can be
+  connected from all of them at once (and from IRC, see below). Others see you once in the member
+  list, and messages you send from any device are yours on all of them. Nickname, picture,
+  profile, groups and server mute follow the identity, so changing them on one device changes them
+  everywhere. Voice is one device at a time: joining a voice channel on one takes the other out of
+  the call, which says so. Kicks and bans remove the person from every device.
 
 ## Direct messages
 
@@ -92,6 +98,10 @@ under the button at the top of the server rail.
 - **Metadata is visible** to the servers that carry messages, as above.
 - **Reachability is limited** to servers you share. If you have none in common, messages wait
   until you do.
+- **History stays on the device.** Signed in from several devices, each keeps its own history:
+  a message reaches every device that's connected when it arrives, but the server deletes it once
+  one device has saved it, so a device that was offline then never sees it. Messages you send
+  aren't copied to your other devices.
 
 ## Running a server
 
@@ -181,8 +191,9 @@ Over IRC:
 - admins show as `@` and can set topics, KICK (from the whole server, like Fireside), and ban or
   unban with `MODE #channel +b/-b` (`*!*@<UID>` names an identity)
 - markdown becomes IRC formatting and back; images are links
-- the Fireside app takes priority: while you're connected there, your IRC login is refused, and
-  signing in to the app disconnects your IRC client
+- you can be on IRC and in the Fireside app (on any number of devices) at the same time; each
+  person has one nickname and joins once however many devices they're on, and what you send from
+  the app shows in IRC as from you
 - not available: voice, image uploads, direct messages
 
 ## Screen sharing

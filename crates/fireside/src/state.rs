@@ -68,11 +68,14 @@ pub struct Server {
     pub pending_key: Option<String>,
     pub status: Status,
     pub info: Option<ServerInfo>,
+    /// This device's session.
     pub session: Option<SessionId>,
     pub channels: Vec<Channel>,
     pub categories: Vec<Category>,
     /// Categories folded shut in the sidebar, on this device only.
     pub collapsed: HashSet<CategoryId>,
+    /// Every session, one per device: someone connected from their phone and their PC is here
+    /// twice. Lists of people use [`Server::people`].
     pub users: Vec<UserInfo>,
     pub messages: HashMap<ChannelId, Vec<TextMessage>>,
     pub text_channel: Option<ChannelId>,
@@ -123,6 +126,29 @@ impl Server {
 
     pub fn user(&self, session: SessionId) -> Option<&UserInfo> {
         self.users.iter().find(|u| u.session == session)
+    }
+
+    /// Whether `u` is you, on this device or another one.
+    pub fn is_me(&self, u: &UserInfo) -> bool {
+        self.me().is_some_and(|me| me.uid == u.uid)
+    }
+
+    /// One entry per person, however many devices they're connected from (see
+    /// [`fireside_proto::people`]): the device in voice if any, otherwise for you this device,
+    /// otherwise their first. Nickname, avatar, profile and groups are the same on every device,
+    /// so it only decides the voice state shown.
+    pub fn people(&self) -> Vec<&UserInfo> {
+        fireside_proto::people(&self.users, self.session)
+    }
+
+    /// The entry [`Server::people`] shows for whoever is signed in as `uid`.
+    pub fn person(&self, uid: &str) -> Option<&UserInfo> {
+        fireside_proto::people(self.users.iter().filter(|u| u.uid == uid), self.session).into_iter().next()
+    }
+
+    /// The entry [`Server::people`] shows for whoever owns `session`.
+    pub fn person_of(&self, session: SessionId) -> Option<&UserInfo> {
+        self.person(&self.user(session)?.uid)
     }
 
     pub fn icon(&self) -> Option<ImageHash> {
@@ -336,6 +362,9 @@ impl CallStats {
 
 /// Seconds between stats snapshots.
 pub const STATS_SECS: f32 = 1.0;
+
+/// Shown on a server when joining voice on another device took this one out.
+pub const VOICE_MOVED_NOTICE: &str = "You joined voice on another device, so this one left the call.";
 
 impl State {
     pub fn new(
@@ -1284,8 +1313,10 @@ impl State {
     /// Right-click menu on a person: local mute and volume for everyone, moderation for admins.
     pub fn user_menu(&mut self, session: SessionId, at: PointerPress, tx: &mut Tx) {
         let Some(server) = self.current() else { return };
-        let Some(user) = server.user(session) else { return };
-        let is_me = server.session == Some(session);
+        let Some(user) = server.person_of(session) else { return };
+        // Any of your devices: you can't message, mute or kick yourself.
+        let is_me = server.is_me(user);
+        let session = user.session;
         let local = self.local_user(&user.uid);
         let mut menu = PopupMenu::new();
         if !is_me {
@@ -1467,6 +1498,13 @@ impl State {
                         if user.voice_channel.is_none() || user.voice.silenced() {
                             s.speaking.remove(&user.session);
                         }
+                        // Back in voice here: the note about the other device is out of date.
+                        if s.session == Some(user.session)
+                            && user.voice_channel.is_some()
+                            && s.notice.as_deref() == Some(VOICE_MOVED_NOTICE)
+                        {
+                            s.notice = None;
+                        }
                         if let Some(u) = s.users.iter_mut().find(|u| u.session == user.session) {
                             *u = user;
                         }
@@ -1500,15 +1538,18 @@ impl State {
                         s.messages.insert(channel, messages);
                     }
                     ServerMsg::Kicked { reason, banned } => {
-                        let what = match (banned, reason == fireside_proto::REPLACED_REASON) {
-                            (true, _) => "Banned",
-                            (false, true) => "Disconnected",
-                            (false, false) => "Kicked",
-                        };
+                        let what = if banned { "Banned" } else { "Kicked" };
                         s.status = Status::Failed(format!("{what}: {reason}"));
                     }
+                    // The update taking you out of voice follows; the audio side already knows.
+                    ServerMsg::VoiceMovedElsewhere { .. } => {
+                        s.notice = Some(VOICE_MOVED_NOTICE.to_owned());
+                    }
                     ServerMsg::Error { message } => s.notice = Some(message),
-                    ServerMsg::Typing { channel, session } if s.session != Some(session) => {
+                    // Not your own typing, from this device or another.
+                    ServerMsg::Typing { channel, session }
+                        if s.session != Some(session) && !s.user(session).is_some_and(|u| s.is_me(u)) =>
+                    {
                         s.typing.started(channel, session, crate::slow_mode::now_ms());
                     }
                     _ => {}

@@ -50,8 +50,12 @@ pub enum Lookup {
 pub struct ProfileCard {
     /// Bookmark id of the server the person is on.
     pub server: u64,
-    /// Their session there. `None` is you, shown from your identity when you're not connected.
+    /// The session that was clicked. `None` is you, shown from your identity when you're not
+    /// connected.
     pub session: Option<SessionId>,
+    /// Whose card it is, from `session`. The card shows that person's entry in the member list
+    /// and stays open while any of their devices is connected.
+    pub uid: Option<String>,
     /// Key of the element that was clicked.
     pub anchor: String,
     /// Which side of it the card opens on.
@@ -153,14 +157,15 @@ impl State {
     /// the element keyed `anchor`. Clicking the same thing again closes it (if it's still showing;
     /// a card whose user has left is replaced).
     pub fn open_profile_card(&mut self, session: Option<SessionId>, anchor: String, side: Side) {
-        let Some(server) = self.current() else { return };
-        let server = server.bookmark.id;
+        let Some(current) = self.current() else { return };
+        let server = current.bookmark.id;
+        let uid = session.and_then(|session| current.user(session)).map(|u| u.uid.clone());
         if self.card_is_live() && self.profile_card.as_ref().is_some_and(|c| c.anchor == anchor && c.server == server) {
             self.profile_card = None;
             return;
         }
         self.profile_card =
-            Some(ProfileCard { server, session, anchor, side, confirm: None, copied: false, offline: None });
+            Some(ProfileCard { server, session, uid, anchor, side, confirm: None, copied: false, offline: None });
     }
 
     /// Opens the card for someone who isn't connected (the author of an old message), and asks
@@ -253,7 +258,7 @@ impl State {
     pub fn card_is_live(&self) -> bool {
         let Some(card) = &self.profile_card else { return false };
         let Some(server) = self.current().filter(|s| s.bookmark.id == card.server) else { return false };
-        let present = card.offline.is_some() || card.session.is_none_or(|session| server.user(session).is_some());
+        let present = card.offline.is_some() || card.uid.as_ref().is_none_or(|uid| server.person(uid).is_some());
         self.page == Page::Server && present
     }
 

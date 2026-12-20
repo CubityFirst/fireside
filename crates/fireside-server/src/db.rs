@@ -407,6 +407,13 @@ impl Db {
         Ok(())
     }
 
+    /// Why the identity is banned, or `None` if it isn't.
+    pub async fn ban_reason(&self, uid: &str) -> anyhow::Result<Option<String>> {
+        let row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT ban_reason FROM users WHERE uid = ?").bind(uid).fetch_optional(&self.pool).await?;
+        Ok(row.and_then(|(ban,)| ban))
+    }
+
     /// Records a connection and returns the ban reason, if the identity is banned.
     pub async fn upsert_user(&self, uid: &str, public_key: &[u8], nickname: &str) -> anyhow::Result<Option<String>> {
         let t = now();

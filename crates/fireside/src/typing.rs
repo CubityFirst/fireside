@@ -120,7 +120,14 @@ pub fn indicator(server: &Server, p: &Palette) -> El {
     let mut line = row().key("chat/typing").h(20.0).w_full().px(16.0).gap(6.0).center_y();
     let Some(channel) = server.text_channel else { return line };
     let typing = server.typing.in_channel(channel, now_ms());
-    let names: Vec<&str> = typing.iter().filter_map(|s| server.user(*s)).map(|u| u.nickname.as_str()).collect();
+    // Once per person, even if they're typing on two devices.
+    let mut seen = std::collections::HashSet::new();
+    let names: Vec<&str> = typing
+        .iter()
+        .filter_map(|s| server.user(*s))
+        .filter(|u| seen.insert(u.uid.as_str()))
+        .map(|u| u.nickname.as_str())
+        .collect();
     let Some((text, bold)) = label(&names) else { return line };
     let dot = || el().w(5.0).h(5.0).radius(2.5).fill(p.muted);
     line = line

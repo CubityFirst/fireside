@@ -18,7 +18,6 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::Ctx;
-use crate::hub::RegisterError;
 use crate::slow_mode::Verdict;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,6 +25,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_AWAITING: usize = 4;
 /// Typing notices are passed on at most this often per connection.
 const TYPING_MIN_GAP: Duration = Duration::from_secs(1);
+/// Ids of recently posted messages remembered per session (see [`Client::take_sent_texts`]).
+const MAX_SENT_TEXTS: usize = 32;
 
 pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<()> {
     let conn = incoming.await.context("QUIC handshake")?;
@@ -106,25 +107,37 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
     // Config guards are taken into locals so none is held across an await.
     let max_clients = ctx.config().max_clients;
-    let (users, displaced) = match ctx.hub.register(me.clone(), tx.clone(), Some(conn.clone()), max_clients) {
-        Ok(registered) => registered,
-        Err(RegisterError::Full) => reject!(RejectReason::ServerFull),
-        // Only IRC logins are refused for an identity that's already here.
-        Err(RegisterError::InUse) => reject!(RejectReason::AlreadyConnected),
-    };
-    if let Some(old) = displaced {
-        // Its own task sees it's no longer registered and doesn't announce it again.
-        tracing::info!(%uid, old = old.session, session, "replacing an older connection from the same identity");
-        ctx.hub.broadcast(&ServerMsg::UserLeft { session: old.session }, Some(session));
-        let _ = old.tx.send(ServerMsg::Kicked { reason: fireside_proto::REPLACED_REASON.into(), banned: false });
-        close_soon(old.conn, b"replaced by a newer connection");
-    }
-
     let server = ctx.config().server_info();
     let (channels, categories) = (ctx.db.channels().await?, ctx.db.categories().await?);
-    let welcome = ServerMsg::Welcome { session, server, groups, channels, users, categories };
-    // Welcome goes through the queue so it's guaranteed to precede any broadcast.
-    let _ = tx.send(welcome);
+    let snapshot = (channels.clone(), categories.clone());
+    // Other devices of the same identity stay connected: each connection is its own session.
+    // The welcome is queued under the registration lock, so it's this session's first message.
+    let welcome = |users: &[UserInfo]| {
+        let users = users.to_vec();
+        Some(ServerMsg::Welcome { session, server, groups: groups.clone(), channels, users, categories })
+    };
+    if ctx.hub.register_with(me, tx.clone(), Some(conn.clone()), max_clients, welcome).is_err() {
+        reject!(RejectReason::ServerFull);
+    }
+    // A ban that landed after the check above swept the sessions before this one registered.
+    // Nothing has been written yet, so it's refused like any banned connection.
+    let banned = ctx.db.ban_reason(&uid).await;
+    if !matches!(banned, Ok(None)) {
+        if ctx.hub.remove(session).is_some() {
+            ctx.hub.broadcast(&ServerMsg::UserLeft { session }, None);
+        }
+        if let Some(reason) = banned? {
+            reject!(RejectReason::Banned { reason });
+        }
+    }
+    // A channel change between reading the snapshot and registering reached neither the welcome
+    // nor this session's broadcasts, so it's sent now. Later changes arrive by broadcast.
+    let (channels, categories) = (ctx.db.channels().await?, ctx.db.categories().await?);
+    if (&channels, &categories) != (&snapshot.0, &snapshot.1) {
+        let _ = tx.send(ServerMsg::CategoriesUpdated(categories));
+        let _ = tx.send(ServerMsg::ChannelsUpdated(channels));
+    }
+
     if let Some(gifs) = ctx.config().gifs.offer() {
         let _ = tx.send(ServerMsg::GifSearch(gifs));
     }
@@ -134,7 +147,17 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let _ = tx.send(ServerMsg::ScreenShareLimits(ctx.config().screen_share.limits()));
     let _ = tx.send(ServerMsg::ScreenShares(ctx.video.list()));
     crate::dm::deliver_pending(&ctx, &uid, &tx).await?;
-    ctx.hub.broadcast(&ServerMsg::UserJoined(me), Some(session));
+    // The newest connection's nickname, profile and groups (a privilege key may just have added
+    // one) are the identity's now, as they are in the database: bring its other sessions up to
+    // date. An avatar still waiting for its upload follows once it arrives.
+    ctx.hub.update_identity(&uid, |u| {
+        u.nickname.clone_from(&nickname);
+        u.profile.clone_from(&profile);
+        u.groups.clone_from(&groups);
+        if avatar_known {
+            u.avatar = avatar;
+        }
+    });
     ctx.db.set_avatar(&uid, &nickname, avatar.as_ref().filter(|_| avatar_known)).await?;
     tracing::info!(%remote, %uid, session, "{nickname} connected (security level {level})");
 
@@ -204,6 +227,10 @@ pub(crate) struct Client {
     dm_limiter: crate::dm::Limiter,
     /// When the last typing notice was passed on.
     last_typing: Option<std::time::Instant>,
+    /// Ids of text messages this session posted, for the IRC gateway to tell its own echoes from
+    /// the same identity's messages sent from another device. Drained with
+    /// [`Client::take_sent_texts`].
+    sent_texts: Vec<i64>,
 }
 
 impl Client {
@@ -218,7 +245,13 @@ impl Client {
             public_key: [0; 32],
             dm_limiter: Default::default(),
             last_typing: None,
+            sent_texts: Vec::new(),
         }
+    }
+
+    /// Ids of the text messages posted since the last call.
+    pub(crate) fn take_sent_texts(&mut self) -> Vec<i64> {
+        std::mem::take(&mut self.sent_texts)
     }
 
     async fn run(&mut self, recv: &mut quinn::RecvStream) -> anyhow::Result<()> {
@@ -250,8 +283,26 @@ impl Client {
 
     fn update_me(&self, change: impl FnOnce(&mut UserInfo)) {
         if let Some(info) = self.ctx.hub.update(self.session, change) {
-            self.ctx.hub.broadcast(&ServerMsg::UserUpdated(info.clone()), None);
             self.ctx.video.moved(&self.ctx.hub, self.session, info.voice_channel);
+        }
+    }
+
+    /// Changes what belongs to the identity (nickname, avatar, profile) on every one of its
+    /// sessions, so its other devices and everyone watching them see it too.
+    fn update_identity(&self, change: impl Fn(&mut UserInfo)) {
+        self.ctx.hub.update_identity(&self.uid, change);
+    }
+
+    /// Joins a voice channel, taking this identity's other devices out of voice first. The hub
+    /// tells everyone, in order.
+    fn join_voice(&self, channel: ChannelId) {
+        let ctx = &self.ctx;
+        let change = ctx.hub.join_voice(self.session, channel);
+        for (info, _) in change.moved {
+            ctx.video.moved(&ctx.hub, info.session, None);
+        }
+        if change.joined.is_some() {
+            ctx.video.moved(&ctx.hub, self.session, Some(channel));
         }
     }
 
@@ -283,7 +334,7 @@ impl Client {
                 if ctx.db.channel_kind(channel).await? != Some(ChannelKind::Voice) {
                     self.error("not a voice channel");
                 } else {
-                    self.update_me(|u| u.voice_channel = Some(channel));
+                    self.join_voice(channel);
                 }
             }
             ClientMsg::LeaveVoice => self.update_me(|u| u.voice_channel = None),
@@ -297,6 +348,11 @@ impl Client {
                     self.error("not a text channel");
                 } else if let Some(me) = self.me() {
                     let message = ctx.db.insert_message(channel, &self.uid, &me.nickname, body).await?;
+                    // Only the IRC gateway drains these; keep the app's from piling up.
+                    if self.sent_texts.len() >= MAX_SENT_TEXTS {
+                        self.sent_texts.remove(0);
+                    }
+                    self.sent_texts.push(message.id);
                     ctx.hub.broadcast(&ServerMsg::Text(message), None);
                 }
             }
@@ -319,10 +375,10 @@ impl Client {
                 if self.have_image(avatar, &msg).await? {
                     ctx.db.set_avatar(&self.uid, &nickname, avatar.as_ref()).await?;
                     ctx.db.set_profile(&self.uid, &profile).await?;
-                    self.update_me(|u| {
-                        u.nickname = nickname;
+                    self.update_identity(|u| {
+                        u.nickname.clone_from(&nickname);
                         u.avatar = avatar;
-                        u.profile = profile;
+                        u.profile.clone_from(&profile);
                     });
                 }
             }
@@ -473,19 +529,19 @@ impl Client {
                 ctx.db.delete_channel(channel).await?;
                 for info in ctx.hub.evict_channel(channel) {
                     ctx.video.moved(&ctx.hub, info.session, None);
-                    ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None);
                 }
                 self.broadcast_channels().await?;
             }
+            // Server mute and deafen are the person's, so another device doesn't get around them.
             AdminAction::SetUserVoice { session, server_mute, server_deaf } => {
-                match ctx.hub.update(session, |u| {
+                let Some(target) = ctx.hub.user(session) else {
+                    self.error("that user has left");
+                    return Ok(());
+                };
+                ctx.hub.update_identity(&target.uid, |u| {
                     u.voice.server_mute = server_mute;
                     u.voice.server_deaf = server_deaf;
-                }) {
-                    Some(info) => ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None),
-                    None if ctx.hub.user(session).is_none() => self.error("that user has left"),
-                    None => {}
-                }
+                });
             }
             AdminAction::Kick { session, reason } => self.remove_user(session, reason, false).await?,
             AdminAction::Ban { session, reason } => self.remove_user(session, reason, true).await?,
@@ -537,14 +593,16 @@ impl Client {
                     self.error("no such category");
                 }
             }
-            AdminAction::DisconnectVoice { session } => match ctx.hub.update(session, |u| u.voice_channel = None) {
-                Some(info) => {
-                    ctx.hub.broadcast(&ServerMsg::UserUpdated(info), None);
-                    ctx.video.moved(&ctx.hub, session, None);
+            AdminAction::DisconnectVoice { session } => {
+                let Some(target) = ctx.hub.user(session) else {
+                    self.error("that user has left");
+                    return Ok(());
+                };
+                // Whichever of their devices is in voice.
+                for info in ctx.hub.update_identity(&target.uid, |u| u.voice_channel = None) {
+                    ctx.video.moved(&ctx.hub, info.session, None);
                 }
-                None if ctx.hub.user(session).is_none() => self.error("that user has left"),
-                None => {} // Already out of voice.
-            },
+            }
             AdminAction::AddEmoji { name, image: hash } => {
                 let Some(name) = emoji::clean_name(&name) else {
                     self.error("emoji names are 2 to 32 letters, digits or underscores");
@@ -647,24 +705,29 @@ impl Client {
         }
     }
 
+    /// Kicks or bans a person: every session of the identity `target` belongs to, since the
+    /// member list shows each person once however many devices they're on.
     async fn remove_user(&self, target: SessionId, reason: String, ban: bool) -> anyhow::Result<()> {
-        if target == self.session {
-            self.error("you can't remove yourself");
-            return Ok(());
-        }
-        let Some((tx, conn, info)) = self.ctx.hub.handle(target) else {
+        let Some(info) = self.ctx.hub.user(target) else {
             self.error("that user has left");
             return Ok(());
         };
+        if info.uid == self.uid {
+            self.error("you can't remove yourself");
+            return Ok(());
+        }
         let reason = match reason.trim() {
             "" => if ban { "banned by an admin" } else { "kicked by an admin" }.to_owned(),
             r => r.chars().take(200).collect(),
         };
+        // Banned first, so a device reconnecting meanwhile is refused.
         if ban {
             self.ctx.db.ban(&info.uid, &reason).await?;
         }
-        let _ = tx.send(ServerMsg::Kicked { reason, banned: ban });
-        close_soon(conn, b"removed by an admin");
+        for session in self.ctx.hub.sessions_of(&info.uid) {
+            let _ = session.tx.send(ServerMsg::Kicked { reason: reason.clone(), banned: ban });
+            close_soon(session.conn, b"removed by an admin");
+        }
         Ok(())
     }
 
@@ -705,4 +768,204 @@ async fn reject(send: &mut quinn::SendStream, conn: &quinn::Connection, reason: 
     // Give the frame time to arrive before the connection drops.
     let _ = timeout(Duration::from_secs(2), conn.closed()).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::RwLock;
+
+    use fireside_proto::ADMIN_GROUP;
+
+    use super::*;
+    use crate::config::Config;
+    use crate::db::Db;
+
+    /// A server with a fresh database in a temp file, removed when the guard drops.
+    struct Server {
+        ctx: Arc<Ctx>,
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            for ext in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{ext}", self.path.display()));
+            }
+        }
+    }
+
+    async fn server() -> Server {
+        let mut tag = [0u8; 8];
+        getrandom::fill(&mut tag).unwrap();
+        let path = std::env::temp_dir().join(format!("fireside-conn-test-{}.db", hex::encode(tag)));
+        let ctx = Arc::new(Ctx {
+            config: RwLock::new(Config::default()),
+            config_path: path.with_extension("toml"),
+            db: Db::open(&path).await.unwrap(),
+            hub: Default::default(),
+            slow_mode: Default::default(),
+            video: Default::default(),
+        });
+        Server { ctx, path }
+    }
+
+    /// One device of `uid`, signed in as the handshake would leave it, with its outbound queue.
+    struct Device {
+        client: Client,
+        rx: mpsc::UnboundedReceiver<ServerMsg>,
+    }
+
+    impl Device {
+        async fn connect(ctx: &Arc<Ctx>, uid: &str, admin: bool) -> Self {
+            ctx.db.upsert_user(uid, &[0; 32], uid).await.unwrap();
+            let session = ctx.hub.next_session_id();
+            let info = UserInfo {
+                session,
+                uid: uid.into(),
+                nickname: uid.into(),
+                avatar: None,
+                groups: if admin { vec![ADMIN_GROUP.into()] } else { Vec::new() },
+                voice_channel: None,
+                voice: VoiceState::default(),
+                security_level: 8,
+                profile: UserProfile::default(),
+                public_key: [0; 32],
+            };
+            let (tx, rx) = mpsc::unbounded_channel();
+            ctx.hub.register(info, tx.clone(), None, 100).unwrap();
+            Self { client: Client::new(session, uid.into(), tx, ctx.clone()), rx }
+        }
+
+        fn session(&self) -> SessionId {
+            self.client.session
+        }
+
+        async fn send(&mut self, msg: ClientMsg) {
+            self.client.handle(msg, &mut VecDeque::new()).await.unwrap();
+        }
+
+        /// Everything queued for this device so far.
+        fn received(&mut self) -> Vec<ServerMsg> {
+            std::iter::from_fn(|| self.rx.try_recv().ok()).collect()
+        }
+    }
+
+    fn kicked(msgs: &[ServerMsg]) -> Option<bool> {
+        msgs.iter().find_map(|m| match m {
+            ServerMsg::Kicked { banned, .. } => Some(*banned),
+            _ => None,
+        })
+    }
+
+    /// `(session, voice channel)` of every `UserUpdated`, in order.
+    fn voice_updates(msgs: &[ServerMsg]) -> Vec<(SessionId, Option<ChannelId>)> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerMsg::UserUpdated(u) => Some((u.session, u.voice_channel)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn kicking_someone_removes_every_device() {
+        let s = server().await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let (mut phone, mut pc) =
+            (Device::connect(&s.ctx, "ash", false).await, Device::connect(&s.ctx, "ash", false).await);
+        let mut misty = Device::connect(&s.ctx, "misty", false).await;
+
+        // Kicking either device's row kicks the person.
+        admin.send(ClientMsg::Admin(AdminAction::Kick { session: pc.session(), reason: String::new() })).await;
+        assert_eq!(kicked(&phone.received()), Some(false));
+        assert_eq!(kicked(&pc.received()), Some(false));
+        assert_eq!(kicked(&misty.received()), None);
+        assert_eq!(kicked(&admin.received()), None);
+    }
+
+    #[tokio::test]
+    async fn banning_someone_removes_every_device_and_refuses_them() {
+        let s = server().await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let (mut phone, mut irc) =
+            (Device::connect(&s.ctx, "ash", false).await, Device::connect(&s.ctx, "ash", false).await);
+        let mut misty = Device::connect(&s.ctx, "misty", false).await;
+
+        admin.send(ClientMsg::Admin(AdminAction::Ban { session: phone.session(), reason: "spam".into() })).await;
+        assert_eq!(kicked(&phone.received()), Some(true));
+        assert_eq!(kicked(&irc.received()), Some(true));
+        assert_eq!(kicked(&misty.received()), None);
+        // A device connecting again is refused.
+        assert_eq!(s.ctx.db.upsert_user("ash", &[0; 32], "ash").await.unwrap(), Some("spam".into()));
+    }
+
+    #[tokio::test]
+    async fn admins_cant_remove_themselves_from_another_device() {
+        let s = server().await;
+        let mut pc = Device::connect(&s.ctx, "admin", true).await;
+        let mut laptop = Device::connect(&s.ctx, "admin", true).await;
+        pc.send(ClientMsg::Admin(AdminAction::Kick { session: laptop.session(), reason: String::new() })).await;
+        assert!(pc.received().iter().any(|m| matches!(m, ServerMsg::Error { .. })));
+        assert_eq!(kicked(&laptop.received()), None);
+    }
+
+    #[tokio::test]
+    async fn joining_voice_moves_you_off_your_other_device() {
+        let s = server().await;
+        let lounge = s.ctx.db.create_channel("Lounge", ChannelKind::Voice, None).await.unwrap();
+        let (mut phone, mut pc) =
+            (Device::connect(&s.ctx, "ash", false).await, Device::connect(&s.ctx, "ash", false).await);
+        let mut misty = Device::connect(&s.ctx, "misty", false).await;
+
+        phone.send(ClientMsg::JoinVoice { channel: lounge }).await;
+        misty.send(ClientMsg::JoinVoice { channel: lounge }).await;
+        let _ = (phone.received(), pc.received(), misty.received());
+
+        pc.send(ClientMsg::JoinVoice { channel: lounge }).await;
+        // The phone is told why, before the update that takes it out.
+        let at_phone = phone.received();
+        assert_eq!(at_phone.first(), Some(&ServerMsg::VoiceMovedElsewhere { session: pc.session() }));
+        // Everyone sees the phone leave before the PC joins, so Ash is never in voice twice.
+        let expected = [(phone.session(), None), (pc.session(), Some(lounge))];
+        assert_eq!(voice_updates(&at_phone), expected);
+        assert_eq!(voice_updates(&misty.received()), expected);
+        assert!(!pc.received().iter().any(|m| matches!(m, ServerMsg::VoiceMovedElsewhere { .. })));
+        assert_eq!(s.ctx.hub.user(phone.session()).unwrap().voice_channel, None);
+        assert_eq!(s.ctx.hub.user(misty.session()).unwrap().voice_channel, Some(lounge));
+    }
+
+    #[tokio::test]
+    async fn profile_and_server_mute_belong_to_the_person() {
+        let s = server().await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let (mut phone, pc) =
+            (Device::connect(&s.ctx, "ash", false).await, Device::connect(&s.ctx, "ash", false).await);
+        let mut misty = Device::connect(&s.ctx, "misty", false).await;
+
+        let profile = UserProfile { bio: "hi".into(), ..Default::default() };
+        phone.send(ClientMsg::SetProfile { nickname: "Ash K".into(), avatar: None, profile }).await;
+        for device in [&phone, &pc] {
+            let info = s.ctx.hub.user(device.session()).unwrap();
+            assert_eq!((info.nickname.as_str(), info.profile.bio.as_str()), ("Ash K", "hi"));
+        }
+        let renamed: Vec<SessionId> = misty
+            .received()
+            .iter()
+            .filter_map(|m| match m {
+                ServerMsg::UserUpdated(u) if u.nickname == "Ash K" => Some(u.session),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(renamed, [phone.session(), pc.session()]);
+
+        admin
+            .send(ClientMsg::Admin(AdminAction::SetUserVoice {
+                session: phone.session(),
+                server_mute: true,
+                server_deaf: false,
+            }))
+            .await;
+        assert!(s.ctx.hub.user(pc.session()).unwrap().voice.server_mute);
+        assert!(!s.ctx.hub.user(misty.session()).unwrap().voice.server_mute);
+    }
 }
