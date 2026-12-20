@@ -12,7 +12,7 @@ use fireside_core::update::CURRENT_VERSION;
 use rune::{Color, Cx, El, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 
 use crate::icons;
-use crate::state::{Page, State, Status, UserTab};
+use crate::state::{Page, ServerTab, State, Status, UserTab};
 use crate::theme::{self, Palette, palette};
 use widgets::{Kind, button};
 
@@ -57,15 +57,6 @@ fn status_color(status: &Status, p: &Palette) -> Color {
 // Title bar
 
 fn titlebar(s: &State, leading: f32, trailing: f32, p: &Palette) -> El {
-    let where_ = match s.page {
-        Page::UserSettings(_) => "Settings".to_owned(),
-        Page::ServerSettings(_) => {
-            s.current().map_or("Server settings".to_owned(), |sv| format!("{} settings", sv.bookmark.name))
-        }
-        Page::Add => "Join a server".to_owned(),
-        Page::CallStats => "Call stats".to_owned(),
-        Page::Server => s.current().map_or(String::new(), |sv| sv.bookmark.name.clone()),
-    };
     let mut bar = row()
         .key("titlebar")
         .w_full()
@@ -78,10 +69,12 @@ fn titlebar(s: &State, leading: f32, trailing: f32, p: &Palette) -> El {
         .window_drag()
         .child(el().size(10.0, 10.0).radius(5.0).fill(p.accent))
         .child(text("Fireside").font(theme::LABEL).color(p.muted).single_line());
-    if !where_.is_empty() {
-        bar = bar
-            .child(text("/").font(theme::LABEL).color(p.faint))
-            .child(text(where_).font(theme::LABEL).color(p.text).single_line().shrink());
+    let crumbs = breadcrumbs(s);
+    let last = crumbs.len().saturating_sub(1);
+    for (i, crumb) in crumbs.into_iter().enumerate() {
+        bar = bar.child(text("/").font(theme::LABEL).color(p.faint)).child(
+            text(crumb).font(theme::LABEL).color(if i == last { p.text } else { p.muted }).single_line().shrink(),
+        );
     }
     bar = bar.child(spacer());
     if s.update_ready() {
@@ -116,6 +109,62 @@ fn titlebar(s: &State, leading: f32, trailing: f32, p: &Palette) -> El {
         );
     }
     bar
+}
+
+/// Where you are, after "Fireside": server / channel / page.
+fn breadcrumbs(s: &State) -> Vec<String> {
+    // The server and text channel you're looking at.
+    let here = |s: &State| -> Vec<String> {
+        let Some(server) = s.current() else { return Vec::new() };
+        let mut crumbs = vec![server.bookmark.name.clone()];
+        if let Some(channel) = server.text_channel.and_then(|id| server.channel(id)) {
+            crumbs.push(format!("#{}", channel.name));
+        }
+        crumbs
+    };
+    match s.page {
+        Page::Server => here(s),
+        Page::Add => vec!["Join a server".to_owned()],
+        Page::UserSettings(tab) => {
+            let mut crumbs = here(s);
+            crumbs.push("Settings".to_owned());
+            crumbs.push(
+                match tab {
+                    UserTab::Profile => "Profile",
+                    UserTab::Identity => "Identity",
+                    UserTab::Voice => "Voice",
+                    UserTab::Updates => "Updates",
+                }
+                .to_owned(),
+            );
+            crumbs
+        }
+        Page::ServerSettings(tab) => {
+            let mut crumbs: Vec<String> = s.current().map(|sv| sv.bookmark.name.clone()).into_iter().collect();
+            crumbs.push("Server settings".to_owned());
+            crumbs.push(
+                match tab {
+                    ServerTab::Overview => "Overview",
+                    ServerTab::Channels => "Channels",
+                    ServerTab::Local => "This device",
+                }
+                .to_owned(),
+            );
+            crumbs
+        }
+        // Stats are about the voice call, so name its server and channel.
+        Page::CallStats => {
+            let mut crumbs = Vec::new();
+            if let Some(server) = s.voice_server() {
+                crumbs.push(server.bookmark.name.clone());
+                if let Some(channel) = server.my_voice_channel().and_then(|id| server.channel(id)) {
+                    crumbs.push(channel.name.clone());
+                }
+            }
+            crumbs.push("Call stats".to_owned());
+            crumbs
+        }
+    }
 }
 
 fn error_bar(message: &str, p: &Palette) -> El {
