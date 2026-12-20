@@ -14,8 +14,10 @@ use fireside_proto::{
 };
 use rune::{
     AppHandle, FileDialogOptions, GlobalShortcutEvent, ImageCache, Key, KeyEvent, PointerPress, PopupItem, PopupMenu,
-    Shortcut, ShortcutError, ShortcutId, ShortcutPhase, TextEdit, Tx,
+    Shortcut, ShortcutId, ShortcutPhase, TextEdit, Tx,
 };
+
+use crate::keybinds::{self, Action, key_label};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -42,6 +44,7 @@ pub enum UserTab {
     Profile,
     Identity,
     Voice,
+    Keybinds,
     Updates,
 }
 
@@ -195,11 +198,16 @@ pub struct State {
     pub mic_test: Option<VecDeque<f32>>,
     /// Registers global shortcuts. `None` in headless scenes.
     pub app: Option<AppHandle<State>>,
-    ptt: Option<ShortcutId>,
-    /// Why the push-to-talk key isn't working, shown under it.
-    pub ptt_error: Option<String>,
-    /// Waiting for a key press to become the push-to-talk key.
-    pub recording_ptt: bool,
+    shortcuts: Vec<ShortcutId>,
+    /// Why a keybind isn't working, shown under it.
+    pub keybind_errors: HashMap<Action, String>,
+    /// Waiting for a key press to become this keybind.
+    pub recording: Option<Action>,
+    /// Push to mute / push to deafen held right now.
+    pub held_mute: bool,
+    pub held_deaf: bool,
+    /// The Identity page's copy button was pressed (until you leave the page).
+    pub uid_copied: bool,
     /// Audio device names (inputs, outputs), once the engine has listed them.
     pub audio_devices: Option<(Vec<String>, Vec<String>)>,
     /// Latest voice connection numbers and their recent history, while the call stats page is
@@ -312,9 +320,12 @@ impl State {
             server_form: None,
             mic_test: None,
             app: None,
-            ptt: None,
-            ptt_error: None,
-            recording_ptt: false,
+            shortcuts: Vec::new(),
+            keybind_errors: HashMap::new(),
+            recording: None,
+            held_mute: false,
+            held_deaf: false,
+            uid_copied: false,
             audio_devices: None,
             call_stats: CallStats::default(),
         }
@@ -376,6 +387,10 @@ impl State {
 
     pub fn open_user_settings(&mut self, tab: UserTab) {
         self.close_call_stats();
+        self.uid_copied = false;
+        if tab != UserTab::Keybinds {
+            self.cancel_keybind_recording();
+        }
         if tab == UserTab::Voice {
             self.command(Command::ListAudioDevices);
         } else {
@@ -574,8 +589,12 @@ impl State {
     /// Tells the servers. The microphone test counts as muted, so nobody hears you testing.
     fn send_voice_state(&self) {
         self.command(Command::SetVoiceState {
-            self_mute: self.settings.self_mute || self.settings.self_deaf || self.mic_test.is_some(),
-            self_deaf: self.settings.self_deaf,
+            self_mute: self.settings.self_mute
+                || self.settings.self_deaf
+                || self.mic_test.is_some()
+                || self.held_mute
+                || self.held_deaf,
+            self_deaf: self.settings.self_deaf || self.held_deaf,
         });
     }
 
@@ -590,7 +609,7 @@ impl State {
     /// Leaving Settings → Voice ends the mic test and any key recording.
     fn leave_voice_page(&mut self) {
         self.stop_mic_test();
-        self.cancel_ptt_recording();
+        self.cancel_keybind_recording();
         self.close_call_stats();
     }
 
@@ -677,7 +696,7 @@ impl State {
         self.settings.voice_mode = mode;
         self.save_settings();
         self.audio_settings_changed();
-        self.sync_ptt();
+        self.sync_keybinds();
     }
 
     pub fn nudge_threshold(&mut self, delta: f32) {
@@ -755,72 +774,131 @@ impl State {
     }
 
     // -----------------------------------------------------------------------------------------
-    // Push to talk
+    // Keybinds
 
-    /// Registers the push-to-talk key as a global hold shortcut while push-to-talk is on (and no
-    /// new key is being recorded), and releases it otherwise.
-    pub fn sync_ptt(&mut self) {
+    /// Registers every bound keybind as a global shortcut, replacing what was registered.
+    /// Push to talk only listens in push-to-talk mode, and nothing listens while a new key is
+    /// being recorded (it would swallow the key).
+    pub fn sync_keybinds(&mut self) {
         let Some(app) = self.app.clone() else { return };
-        if let Some(id) = self.ptt.take() {
+        for id in self.shortcuts.drain(..) {
             let _ = app.unregister_shortcut(id);
         }
-        self.ptt_error = None;
-        if self.settings.voice_mode != VoiceMode::PushToTalk || self.recording_ptt {
+        self.keybind_errors.clear();
+        if self.settings.voice_mode != VoiceMode::PushToTalk || self.recording.is_some() {
             self.command(Command::PushToTalk(false));
+        }
+        if self.recording.is_some() {
             return;
         }
-        let key = self.settings.push_to_talk_key.clone();
-        let registered = key.parse::<Shortcut>().and_then(|shortcut| {
-            shortcut.require_modifier()?;
-            app.register_hold_shortcut_named(
-                shortcut,
-                "push-to-talk",
-                "Push to talk",
-                |s: &mut State, event: GlobalShortcutEvent, _: &mut Tx| {
-                    s.command(Command::PushToTalk(event.phase == ShortcutPhase::Pressed));
-                },
-            )
-        });
-        match registered {
-            Ok(id) => self.ptt = Some(id),
-            Err(e) => self.ptt_error = Some(ptt_error_message(&key, &e)),
+        for action in Action::ALL {
+            let Some(key) = action.key(&self.settings).map(str::to_owned) else { continue };
+            if action == Action::PushToTalk && self.settings.voice_mode != VoiceMode::PushToTalk {
+                continue;
+            }
+            let registered = key.parse::<Shortcut>().and_then(|shortcut| {
+                shortcut.require_modifier()?;
+                if action.is_hold() {
+                    app.register_hold_shortcut_named(
+                        shortcut,
+                        action.id(),
+                        action.label(),
+                        move |s: &mut State, event: GlobalShortcutEvent, _: &mut Tx| {
+                            s.keybind_held(action, event.phase == ShortcutPhase::Pressed)
+                        },
+                    )
+                } else {
+                    app.register_shortcut_named(
+                        shortcut,
+                        action.id(),
+                        action.label(),
+                        move |s: &mut State, _: &mut Tx| s.keybind_pressed(action),
+                    )
+                }
+            });
+            match registered {
+                Ok(id) => self.shortcuts.push(id),
+                Err(e) => {
+                    self.keybind_errors.insert(action, keybinds::error_message(&key, &e));
+                }
+            }
         }
     }
 
-    pub fn record_ptt_key(&mut self) {
-        self.recording_ptt = true;
-        self.sync_ptt();
-    }
-
-    pub fn cancel_ptt_recording(&mut self) {
-        if self.recording_ptt {
-            self.recording_ptt = false;
-            self.sync_ptt();
+    fn keybind_held(&mut self, action: Action, down: bool) {
+        match action {
+            Action::PushToTalk => self.command(Command::PushToTalk(down)),
+            Action::PushToMute => {
+                self.held_mute = down;
+                self.send_voice_state();
+            }
+            Action::PushToDeafen => {
+                self.held_deaf = down;
+                self.send_voice_state();
+            }
+            Action::ToggleMute | Action::ToggleDeafen => {}
         }
     }
 
-    /// The app's key handler: while recording, the next chord becomes the push-to-talk key.
+    fn keybind_pressed(&mut self, action: Action) {
+        match action {
+            Action::ToggleMute => self.toggle_mute(),
+            Action::ToggleDeafen => self.toggle_deafen(),
+            Action::PushToTalk | Action::PushToMute | Action::PushToDeafen => {}
+        }
+    }
+
+    /// Waits for the next chord to bind to `action`.
+    pub fn record_keybind(&mut self, action: Action) {
+        self.recording = Some(action);
+        self.sync_keybinds();
+    }
+
+    pub fn cancel_keybind_recording(&mut self) {
+        if self.recording.take().is_some() {
+            self.sync_keybinds();
+        }
+    }
+
+    pub fn clear_keybind(&mut self, action: Action) {
+        *action.key_mut(&mut self.settings) = None;
+        self.recording = None;
+        self.save_settings();
+        self.sync_keybinds();
+    }
+
+    /// The app's key handler: while recording, the next chord becomes that keybind.
     pub fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        if !self.recording_ptt {
-            return false;
-        }
+        let Some(action) = self.recording else { return false };
         let m = event.mods;
         if event.key == Key::Escape && !(m.ctrl || m.alt || m.shift || m.logo) {
-            self.cancel_ptt_recording();
+            self.cancel_keybind_recording();
             return true;
         }
         let Some(code) = tx.physical_key() else { return true };
-        match Shortcut::from_physical_key(code, m).and_then(|k| k.require_modifier().map(|()| k)) {
-            Ok(shortcut) => {
-                self.settings.push_to_talk_key = shortcut.to_string();
-                self.recording_ptt = false;
-                self.save_settings();
-                self.sync_ptt();
-            }
+        let chord = match Shortcut::from_physical_key(code, m).and_then(|k| k.require_modifier().map(|()| k)) {
+            Ok(shortcut) => shortcut.to_string(),
             Err(_) => {
-                self.ptt_error = Some("Hold Ctrl, Alt or Super with that key, or use an F key. Esc cancels.".into());
+                self.keybind_errors
+                    .insert(action, "Hold Ctrl, Alt or Super with that key, or use an F key. Esc cancels.".into());
+                return true;
             }
+        };
+        if let Some(other) = Action::ALL.into_iter().find(|a| *a != action && a.key(&self.settings) == Some(&chord)) {
+            self.keybind_errors.insert(
+                action,
+                format!(
+                    "{} is already {}. Choose another key, or clear that one first.",
+                    key_label(&chord),
+                    other.label()
+                ),
+            );
+            return true;
         }
+        *action.key_mut(&mut self.settings) = Some(chord);
+        self.recording = None;
+        self.save_settings();
+        self.sync_keybinds();
         true
     }
 
@@ -1254,38 +1332,5 @@ pub fn default_device_label(input: bool) -> &'static str {
         (true, _) => "Default",
         (false, true) => "Default communications device",
         (false, false) => "Default",
-    }
-}
-
-/// `"ctrl+alt+v"` as "Ctrl + Alt + V".
-pub fn key_label(key: &str) -> String {
-    key.split('+')
-        .map(|part| match part {
-            "ctrl" => "Ctrl".to_owned(),
-            "alt" if cfg!(target_os = "macos") => "Option".to_owned(),
-            "super" if cfg!(target_os = "macos") => "Cmd".to_owned(),
-            "super" if cfg!(windows) => "Win".to_owned(),
-            "backquote" => "`".to_owned(),
-            other => {
-                let mut chars = other.chars();
-                chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" + ")
-}
-
-fn ptt_error_message(key: &str, error: &ShortcutError) -> String {
-    let key = key_label(key);
-    match error {
-        ShortcutError::Conflict => format!("Another app is already using {key}. Choose a different key."),
-        ShortcutError::InvalidAccelerator(_) => {
-            format!("{key} would stop working everywhere else. Choose a key with Ctrl, Alt or Super, or an F key.")
-        }
-        ShortcutError::Unsupported => "This desktop doesn't let apps watch for a key in the background.".into(),
-        ShortcutError::PermissionDenied => {
-            "Push to talk wasn't allowed to watch for keys. Choose the key again to ask once more.".into()
-        }
-        other => format!("Couldn't set up push to talk: {other}"),
     }
 }

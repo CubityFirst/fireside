@@ -123,9 +123,16 @@ pub struct Settings {
     /// Check GitHub for a new release at startup and every hour.
     pub auto_update_check: bool,
     pub voice_mode: VoiceMode,
-    /// Push-to-talk chord in accelerator form (e.g. `"f8"`, `"ctrl+alt+v"`). A global shortcut
-    /// takes its key from every app, so it needs Ctrl, Alt or Super unless it's an F key.
-    pub push_to_talk_key: String,
+    /// Keybinds, as chords in accelerator form (e.g. `"f8"`, `"ctrl+alt+v"`), or `None` for
+    /// unbound. They're global shortcuts, which take their key from every app, so each needs
+    /// Ctrl, Alt or Super unless it's an F key.
+    pub push_to_talk_key: Option<String>,
+    /// Hold to mute (voice activity mode).
+    pub push_to_mute_key: Option<String>,
+    /// Hold to deafen.
+    pub push_to_deafen_key: Option<String>,
+    pub toggle_mute_key: Option<String>,
+    pub toggle_deafen_key: Option<String>,
     /// Voice activity threshold in dBFS (-80 to 0). Lower is more sensitive.
     pub voice_activity_threshold: f32,
     /// Identity security level the improve button aims for.
@@ -149,7 +156,11 @@ impl Default for Settings {
         Self {
             auto_update_check: true,
             voice_mode: VoiceMode::VoiceActivity,
-            push_to_talk_key: "f8".into(),
+            push_to_talk_key: Some("f8".into()),
+            push_to_mute_key: None,
+            push_to_deafen_key: None,
+            toggle_mute_key: None,
+            toggle_deafen_key: None,
             voice_activity_threshold: -50.0,
             target_security_level: 24,
             self_mute: false,

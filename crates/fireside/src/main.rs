@@ -11,6 +11,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod icons;
+mod keybinds;
 mod state;
 mod theme;
 mod ui;
@@ -36,6 +37,7 @@ const SCENES: &[Scene] = &[
     ("voice-settings", voice_settings),
     ("mic-test", mic_test),
     ("voice-ptt", voice_ptt),
+    ("keybinds", keybinds),
     ("call-stats", call_stats),
     ("server-overview", server_overview),
     ("channels", channel_settings),
@@ -91,7 +93,7 @@ fn main() {
     app.init(move || {
         let mut state = State::new(me, bookmarks, settings, Some(core), Some(paths.servers()), Some(paths.settings()));
         // Global shortcuts register once the app is running.
-        shortcuts.update(|s: &mut State, _| s.sync_ptt());
+        shortcuts.update(|s: &mut State, _| s.sync_keybinds());
         state.app = Some(shortcuts);
         state.connect_all();
         if auto_update {
@@ -249,9 +251,17 @@ fn voice_settings(s: &mut State) {
 fn voice_ptt(s: &mut State) {
     voice_settings(s);
     s.set_voice_mode(fireside_core::store::VoiceMode::PushToTalk);
-    s.settings.push_to_talk_key = "ctrl+backquote".into();
+    s.settings.push_to_talk_key = Some("ctrl+backquote".into());
     s.settings.input_device = Some("Chat Mic (TC-HELICON GoXLR)".into());
     s.settings.output_volume = 0.8;
+}
+
+fn keybinds(s: &mut State) {
+    demo(s);
+    s.open_user_settings(UserTab::Keybinds);
+    s.settings.toggle_mute_key = Some("ctrl+shift+m".into());
+    s.settings.push_to_deafen_key = Some("ctrl+alt+d".into());
+    s.recording = Some(keybinds::Action::ToggleDeafen);
 }
 
 fn mic_test(s: &mut State) {

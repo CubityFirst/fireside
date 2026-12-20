@@ -10,7 +10,8 @@ use super::widgets::{
     toggle,
 };
 use crate::icons;
-use crate::state::{MIC_FLOOR_DB, MIC_TEST_SAMPLES, State, UserTab, default_device_label, key_label};
+use crate::keybinds::{Action, key_label};
+use crate::state::{MIC_FLOOR_DB, MIC_TEST_SAMPLES, State, UserTab, default_device_label};
 use crate::theme::{self, Palette};
 
 /// Shared by user and server settings: a nav column, the page, and a close button.
@@ -83,6 +84,7 @@ pub fn page(s: &State, tab: UserTab, window_width: f32, p: &Palette) -> El {
         (UserTab::Profile, "Profile"),
         (UserTab::Identity, "Identity"),
         (UserTab::Voice, "Voice"),
+        (UserTab::Keybinds, "Keybinds"),
         (UserTab::Updates, "Updates"),
     ];
     let mut nav = col().w_full().gap(2.0).child(nav_heading("User settings", p));
@@ -98,6 +100,7 @@ pub fn page(s: &State, tab: UserTab, window_width: f32, p: &Palette) -> El {
         UserTab::Profile => ("Profile", profile(s, p)),
         UserTab::Identity => ("Identity", identity(s, p)),
         UserTab::Voice => ("Voice", voice(s, window_width, p)),
+        UserTab::Keybinds => ("Keybinds", keybinds(s, p)),
         UserTab::Updates => ("Updates", updates(s, p)),
     };
     layout(nav, title, content, p)
@@ -160,7 +163,18 @@ fn identity(s: &State, p: &Palette) -> El {
         .child(field(
             "Unique ID",
             Some("Servers recognise you by this. It comes from a key that never leaves this device."),
-            text(s.me.uid.clone()).font(theme::MONO).color(p.text).selectable(true),
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(text(s.me.uid.clone()).font(theme::MONO).color(p.text).selectable(true).grow(1.0).shrink())
+                .child(
+                    button("identity/copy-uid", if s.uid_copied { "Copied" } else { "Copy" }, Kind::Secondary, p)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            tx.copy(s.me.uid.clone());
+                            s.uid_copied = true;
+                        }),
+                ),
             p,
         ))
         .child(field(
@@ -297,47 +311,125 @@ fn voice(s: &State, window_width: f32, p: &Palette) -> El {
 const INPUT_MENU: &str = "voice/input-device";
 const OUTPUT_MENU: &str = "voice/output-device";
 
+/// In push-to-talk mode: the key, with the way to change it on the Keybinds page.
 fn push_to_talk_key(s: &State, p: &Palette) -> El {
-    let (label, color) = if s.recording_ptt {
-        ("Press a key…".to_owned(), p.muted)
-    } else {
-        (key_label(&s.settings.push_to_talk_key), p.text)
+    let (label, color) = match s.settings.push_to_talk_key.as_deref() {
+        Some(key) => (key_label(key), p.text),
+        None => ("Not set".to_owned(), p.muted),
     };
-    let chip = el()
-        .h(36.0)
-        .min_w(120.0)
-        .px(14.0)
-        .center()
-        .radius(8.0)
-        .fill(p.chrome)
-        .border(1.0, if s.recording_ptt { p.accent } else { p.chrome })
-        .child(text(label).font(theme::TITLE).color(color));
-    let action = if s.recording_ptt {
-        button("voice/ptt-cancel", "Cancel", Kind::Secondary, p).on_press(|s: &mut State| s.cancel_ptt_recording())
-    } else {
-        button("voice/ptt-change", "Change key", Kind::Secondary, p).on_press(|s: &mut State| s.record_ptt_key())
-    };
-    let mut c = col()
-        .w_full()
-        .gap(6.0)
-        .child(text("PUSH-TO-TALK KEY").font(theme::SECTION).color(p.muted))
-        .child(row().gap(10.0).center_y().child(chip).child(action));
-    c = c.child(match &s.ptt_error {
+    let hint = match s.keybind_errors.get(&Action::PushToTalk) {
         Some(error) => text(error.clone()).font(theme::LABEL).color(p.danger).w_full().wrap(),
-        None if s.recording_ptt => {
-            text("Press the key to use, with Ctrl, Alt or Super if it isn't an F key. Esc cancels.")
-                .font(theme::LABEL)
-                .color(p.faint)
-                .w_full()
-                .wrap()
-        }
         None => text("Hold it to talk, even while Fireside is in the background.")
             .font(theme::LABEL)
             .color(p.faint)
             .w_full()
             .wrap(),
-    });
-    c
+    };
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(text("PUSH-TO-TALK KEY").font(theme::SECTION).color(p.muted))
+        .child(row().gap(10.0).center_y().child(key_chip(label, color, false, p)).child(
+            button("voice/ptt-keybinds", "Change in Keybinds", Kind::Secondary, p).on_press(
+                |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.open_user_settings(UserTab::Keybinds)
+                },
+            ),
+        ))
+        .child(hint)
+}
+
+fn key_chip(label: String, color: Color, recording: bool, p: &Palette) -> El {
+    el().h(36.0)
+        .min_w(120.0)
+        .px(14.0)
+        .center()
+        .radius(8.0)
+        .fill(p.chrome)
+        .border(1.0, if recording { p.accent } else { p.chrome })
+        .child(text(label).font(theme::TITLE).color(color).single_line())
+}
+
+fn keybinds(s: &State, p: &Palette) -> El {
+    let mut c = card(p).gap(0.0);
+    for (i, action) in Action::ALL.into_iter().enumerate() {
+        if i > 0 {
+            c = c.child(el().w_full().h(1.0).my(14.0).fill(p.separator));
+        }
+        c = c.child(keybind_row(s, action, p));
+    }
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("These work everywhere, even while Fireside is in the background. Each needs Ctrl, Alt or Super, unless it's an F key, so it doesn't take a key away from typing in other apps.")
+                .font(theme::LABEL)
+                .color(p.faint)
+                .w_full()
+                .wrap(),
+        )
+        .child(c)
+}
+
+fn keybind_row(s: &State, action: Action, p: &Palette) -> El {
+    let recording = s.recording == Some(action);
+    let key = action.key(&s.settings);
+    let (label, color) = match (recording, key) {
+        (true, _) => ("Press a key…".to_owned(), p.muted),
+        (false, Some(key)) => (key_label(key), p.text),
+        (false, None) => ("Not set".to_owned(), p.faint),
+    };
+    let id = action.id();
+    let mut buttons = row().gap(8.0).center_y();
+    buttons = if recording {
+        buttons.child(
+            button(&format!("keybinds/{id}/cancel"), "Cancel", Kind::Secondary, p)
+                .on_press(|s: &mut State| s.cancel_keybind_recording()),
+        )
+    } else {
+        buttons.child(
+            button(
+                &format!("keybinds/{id}/change"),
+                if key.is_some() { "Change" } else { "Set key" },
+                Kind::Secondary,
+                p,
+            )
+            .on_press(move |s: &mut State| s.record_keybind(action)),
+        )
+    };
+    if key.is_some() && !recording {
+        buttons = buttons.child(
+            button(&format!("keybinds/{id}/clear"), "Clear", Kind::Ghost, p)
+                .on_press(move |s: &mut State| s.clear_keybind(action)),
+        );
+    }
+    let mut hint = action.hint().to_owned();
+    if action == Action::PushToTalk && s.settings.voice_mode != VoiceMode::PushToTalk {
+        hint.push_str(" You're using voice activity right now.");
+    }
+    let note = match s.keybind_errors.get(&action) {
+        Some(error) => text(error.clone()).font(theme::LABEL).color(p.danger).w_full().wrap(),
+        None if recording => text("Press the keys to use. Esc cancels.").font(theme::LABEL).color(p.faint),
+        None => text(hint).font(theme::LABEL).color(p.faint).w_full().wrap(),
+    };
+    col().w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .gap(16.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .gap(4.0)
+                    .child(text(action.label().to_owned()).font(theme::TITLE).color(p.text))
+                    .child(note),
+            )
+            // Fixed widths so the keys and buttons line up from row to row.
+            .child(key_chip(label, color, recording, p).w(200.0))
+            .child(buttons.w(190.0)),
+    )
 }
 
 /// Height of the microphone test graph.

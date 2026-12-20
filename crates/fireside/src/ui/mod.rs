@@ -180,6 +180,7 @@ fn breadcrumbs(s: &State) -> Vec<(String, Option<Crumb>)> {
                 UserTab::Profile => "Profile",
                 UserTab::Identity => "Identity",
                 UserTab::Voice => "Voice",
+                UserTab::Keybinds => "Keybinds",
                 UserTab::Updates => "Updates",
             }));
             crumbs
