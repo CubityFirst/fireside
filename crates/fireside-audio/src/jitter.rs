@@ -4,8 +4,8 @@
 //! keyed by the sender's wrapping `u16` sequence number (one per packet) and hands them out in
 //! order, one per [`JitterBuffer::pop`]. Packets are 20 ms, or 10 ms at the highest Opus Music
 //! bitrates, and the length can change mid-stream, so the mixer pops until it has a 20 ms tick's
-//! worth of audio, and every limit below is a duration, turned into a packet count using the
-//! length of the latest packet (read from its Opus TOC byte):
+//! worth of audio, and every limit below is a duration: the buffered packets' lengths (read from
+//! their Opus TOC bytes) summed, with the latest packet's length standing in for gaps:
 //!
 //! - **Priming:** playout starts once [`PRIME_MS`] of audio is buffered (or after waiting that
 //!   long), which absorbs normal network jitter.
@@ -90,10 +90,11 @@ impl JitterBuffer {
         if self.packet_samples == 0 { FRAME_SAMPLES } else { self.packet_samples }
     }
 
-    /// How many of the latest packets make up `ms`, rounded up.
-    fn packets(&self, ms: u32) -> u16 {
-        let samples = (SAMPLE_RATE / 1000 * ms) as usize;
-        samples.div_ceil(self.packet_samples()).clamp(1, u16::MAX as usize) as u16
+    /// Audio buffered from the head to the newest packet, in samples per channel. A gap (or an
+    /// unreadable packet) counts as long as the latest packet.
+    fn buffered(&self) -> usize {
+        let latest = self.packet_samples();
+        (0..self.depth()).map(|d| self.frames.get(&d).and_then(|f| packet_samples(f)).unwrap_or(latest)).sum()
     }
 
     pub fn reset(&mut self) {
@@ -132,9 +133,8 @@ impl JitterBuffer {
             return;
         }
         self.frames.entry(distance as u16).or_insert(opus);
-        if self.playing && self.depth() > self.packets(MAX_MS) {
-            let target = self.packets(TARGET_MS);
-            while self.depth() > target {
+        if self.playing && self.buffered() > samples(MAX_MS) {
+            while self.buffered() > samples(TARGET_MS) {
                 if self.frames.contains_key(&0) {
                     self.dropped += 1;
                 }
@@ -160,7 +160,7 @@ impl JitterBuffer {
         if !self.playing {
             self.waited += 1;
             let has_end = self.frames.values().any(Vec::is_empty);
-            if self.depth() >= self.packets(PRIME_MS) || self.waited >= PRIME_MS / FRAME_MS || has_end {
+            if self.buffered() >= samples(PRIME_MS) || self.waited >= PRIME_MS / FRAME_MS || has_end {
                 self.playing = true;
                 self.waited = 0;
             } else {
@@ -183,7 +183,7 @@ impl JitterBuffer {
             }
             None if self.frames.is_empty() => {
                 self.concealed += self.packet_samples();
-                if self.concealed > (SAMPLE_RATE / 1000 * MAX_CONCEALED_MS) as usize {
+                if self.concealed > samples(MAX_CONCEALED_MS) {
                     self.reset();
                     Playout::Silent
                 } else {
@@ -199,6 +199,11 @@ impl JitterBuffer {
             }
         }
     }
+}
+
+/// Samples per channel at 48 kHz in `ms`.
+fn samples(ms: u32) -> usize {
+    (SAMPLE_RATE / 1000 * ms) as usize
 }
 
 #[cfg(test)]
@@ -416,5 +421,33 @@ mod tests {
         assert!(out[4..14].iter().all(|p| *p == Playout::Conceal), "{out:?}");
         assert_eq!(out[14], Playout::Silent);
         assert!(jb.is_idle());
+    }
+
+    /// The limits count what's actually buffered across a change of packet length, in both
+    /// directions.
+    #[test]
+    fn limits_follow_mixed_lengths() {
+        // 10 ms then 20 ms: four short and two long packets are 80 ms, under the 100 ms cap.
+        let mut jb = JitterBuffer::new();
+        jb.push(0, frame(0));
+        jb.push(1, frame(1));
+        assert_eq!(jb.pop(), Playout::Packet(frame(0)));
+        for n in 2..6 {
+            jb.push(n, short(n as u8));
+        }
+        jb.push(6, frame(6));
+        assert_eq!((jb.buffered(), jb.depth()), (3840, 6)); // 1 long + 4 short + 1 long.
+        jb.push(7, frame(7));
+        assert_eq!((jb.buffered(), jb.depth(), jb.dropped), (4800, 7, 0)); // At the cap, not over.
+        jb.push(8, frame(8));
+        assert_eq!(jb.buffered(), 2880); // Over: trimmed back to 60 ms.
+
+        // 20 ms then 10 ms: priming waits for 40 ms, not four packets' worth of the latest.
+        let mut jb = JitterBuffer::new();
+        jb.push(0, frame(0));
+        jb.push(1, short(1));
+        assert_eq!(jb.buffered(), 1440);
+        jb.push(2, short(2));
+        assert_eq!(jb.pop(), Playout::Packet(frame(0)));
     }
 }

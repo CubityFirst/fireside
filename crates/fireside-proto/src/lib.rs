@@ -143,10 +143,9 @@ impl VoiceSettings {
     /// The same codec with the bitrate moved to the nearest of its [`Self::bitrate_choices`]
     /// (the lower one on a tie). For a codec switch in an editor.
     pub fn snapped(self) -> Self {
-        let kbps = self.bitrate / 1000;
         let choices = Self::bitrate_choices(self.codec);
-        let nearest = choices.iter().copied().min_by_key(|&c| c.abs_diff(kbps)).unwrap_or(kbps);
-        Self { codec: self.codec, bitrate: nearest * 1000 }
+        let nearest = choices.iter().map(|&c| c * 1000).min_by_key(|&c| c.abs_diff(self.bitrate));
+        Self { codec: self.codec, bitrate: nearest.unwrap_or(self.bitrate) }
     }
 
     /// Opus frame length the sender uses, in milliseconds: 20, or 10 above
@@ -676,5 +675,7 @@ mod voice_settings_tests {
         assert_eq!(snap(VoiceCodec::OpusVoice, 256), 192);
         assert_eq!(snap(VoiceCodec::OpusMusic, 160), 128); // Tie between 128 and 192: the lower.
         assert_eq!(snap(VoiceCodec::OpusVoice, 40), 32);
+        let bps = VoiceSettings { codec: VoiceCodec::OpusVoice, bitrate: 40_999 }.snapped();
+        assert_eq!(bps.bitrate, 48_000);
     }
 }
