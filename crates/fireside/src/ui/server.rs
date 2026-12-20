@@ -37,6 +37,14 @@ fn on_user_menu(session: u32) -> impl Fn(&mut State, PointerPress, &mut Tx) + 's
     move |s: &mut State, at, tx| s.user_menu(session, at, tx)
 }
 
+/// How long after someone's last message a new one from them still stacks under it.
+const GROUP_WINDOW_SECS: i64 = 7 * 60;
+
+/// Whether `m` stacks under `before`, the message just above it: same author, sent soon after.
+fn continues_group(before: &TextMessage, m: &TextMessage) -> bool {
+    before.author_uid == m.author_uid && (0..GROUP_WINDOW_SECS).contains(&(m.sent_at - before.sent_at))
+}
+
 /// Opens a message author's card beside `anchor`: their live one while `session` is connected,
 /// otherwise what the server remembers about them.
 fn on_author(session: Option<u32>, m: &TextMessage, anchor: String) -> impl Fn(&mut State, &mut Tx) + 'static {
@@ -483,21 +491,33 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
     let mut messages = col().w_full().gap(16.0).px(16.0).pt(16.0);
     match channel.and_then(|c| server.messages.get(&c.id)) {
         Some(list) if !list.is_empty() => {
+            // Runs of messages from one author stack under a single avatar and name: each run
+            // is a tight column, and the runs keep the wider spacing between them.
+            let mut group: Option<El> = None;
+            let mut prev: Option<&TextMessage> = None;
             for m in list {
-                // Show the live avatar when the author is online.
-                let author = server.users.iter().find(|u| u.uid == m.author_uid);
-                let mut pic = match author {
-                    Some(u) => user_picture(s, u, 38.0, false, p),
-                    None => widgets::picture(s, None, &m.author_nickname, &m.author_uid, 38.0, false, p),
+                let continues = prev.is_some_and(|before| continues_group(before, m));
+                prev = Some(m);
+                let (pic, mut content) = if continues {
+                    // Line the text up under the first message's, past the avatar's column.
+                    (el().w(38.0), col().grow(1.0).shrink().gap(3.0))
+                } else {
+                    // Show the live avatar when the author is online.
+                    let author = server.users.iter().find(|u| u.uid == m.author_uid);
+                    let mut pic = match author {
+                        Some(u) => user_picture(s, u, 38.0, false, p),
+                        None => widgets::picture(s, None, &m.author_nickname, &m.author_uid, 38.0, false, p),
+                    };
+                    let mut name = text(author.map_or(m.author_nickname.clone(), |u| u.nickname.clone()))
+                        .font(theme::TITLE)
+                        .color(p.text);
+                    // Authors open their card; offline ones show what the server remembers.
+                    let session = author.map(|u| u.session);
+                    let (pic_key, name_key) = (format!("msg-{}/avatar", m.id), format!("msg-{}/author", m.id));
+                    pic = pic.key(pic_key.clone()).role("button").on_press(on_author(session, m, pic_key));
+                    name = name.key(name_key.clone()).role("button").on_press(on_author(session, m, name_key));
+                    (pic, col().grow(1.0).shrink().gap(3.0).child(row().child(name)))
                 };
-                let mut name = text(author.map_or(m.author_nickname.clone(), |u| u.nickname.clone()))
-                    .font(theme::TITLE)
-                    .color(p.text);
-                // Authors open their card; offline ones show what the server remembers.
-                let session = author.map(|u| u.session);
-                let (pic_key, name_key) = (format!("msg-{}/avatar", m.id), format!("msg-{}/author", m.id));
-                pic = pic.key(pic_key.clone()).role("button").on_press(on_author(session, m, pic_key));
-                name = name.key(name_key.clone()).role("button").on_press(on_author(session, m, name_key));
                 // Markdown, or big emoji when that's all the message is.
                 let custom = super::custom_emoji::of(s, server.bookmark.id);
                 let is_custom = |name: &str| super::custom_emoji::find(custom, name).is_some();
@@ -505,15 +525,23 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                     Some(1..=3) => markdown::jumbo(s, server.bookmark.id, &m.body),
                     _ => markdown::message(s, (server.bookmark.id, m.id), &m.body, p),
                 };
-                let mut content = col().grow(1.0).shrink().gap(3.0).child(row().child(name));
                 if !super::embeds::image_only(s, &m.body) {
                     content = content.child(body);
                 }
                 if let Some(embeds) = super::embeds::under_message(s, m.id, &m.body, p) {
                     content = content.child(embeds);
                 }
-                messages =
-                    messages.child(row().key(format!("msg-{}", m.id)).w_full().gap(12.0).child(pic).child(content));
+                let msg = row().key(format!("msg-{}", m.id)).w_full().gap(12.0).child(pic).child(content);
+                if !continues {
+                    if let Some(done) = group.take() {
+                        messages = messages.child(done);
+                    }
+                    group = Some(col().key(format!("msg-group-{}", m.id)).w_full().gap(4.0));
+                }
+                group = group.map(|g| g.child(msg));
+            }
+            if let Some(done) = group {
+                messages = messages.child(done);
             }
         }
         Some(_) => messages = messages.child(text("No messages yet. Say hello.").font(theme::BODY).color(p.faint)),

@@ -69,6 +69,7 @@ const SCENES: &[Scene] = &[
     ("profile-card-offline", profile_card_offline),
     ("profile-card-pending", profile_card_pending),
     ("chat", chat_formatting),
+    ("message-stack", message_stack),
     ("emoji-suggest", emoji_suggest),
     ("slow-mode", slow_mode),
     ("slow-mode-dialog", slow_mode_dialog),
@@ -634,6 +635,32 @@ fn chat_formatting(s: &mut State) {
     s.chat.revealed.insert((1, 5, 1));
     s.draft = rune::TextEdit::new("see you there ");
     s.chat.picker = Some(ui::emoji_picker::Picker { search: rune::TextEdit::new(""), group: 0 });
+}
+
+/// Back-to-back messages from one author stack under a single avatar and name; a gap of more
+/// than a few minutes starts a new group.
+fn message_stack(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+    let message = |id, nick: &str, sent_at, body: &str| TextMessage {
+        id,
+        channel: 1,
+        author_uid: format!("{nick}-uid-0000000000000000000"),
+        author_nickname: nick.into(),
+        body: body.into(),
+        sent_at,
+    };
+    let history = vec![
+        message(1, "Juniper", 0, "anyone up for a round later?"),
+        message(2, "Wren", 60, "ok I'm in"),
+        message(3, "Wren", 90, "the raid server wants level 14, I was on **12**"),
+        message(4, "Wren", 100, "🎉"),
+        message(5, "Wren", 110, "thanks for the invite fix"),
+        message(6, "ember", 120, "anytime"),
+        message(7, "ember", 130, "I'll write up the levels in #rules"),
+        message(8, "ember", 30 * 60, "done, it's pinned"),
+    ];
+    s.servers[0].messages.insert(1, history);
 }
 
 /// Typing a shortcode in the composer: the autocomplete popup.
