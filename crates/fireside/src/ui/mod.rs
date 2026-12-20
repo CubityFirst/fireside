@@ -8,6 +8,7 @@ pub(crate) mod embeds;
 pub mod emoji;
 pub mod emoji_picker;
 pub mod gif_picker;
+mod leave_dialog;
 mod markdown;
 mod profile_card;
 mod profile_edit;
@@ -66,6 +67,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(card);
     }
     if let Some(dialog) = channel_dialog::overlay(s, &p) {
+        root = root.child(dialog);
+    }
+    if let Some(dialog) = leave_dialog::overlay(s, &p) {
         root = root.child(dialog);
     }
     if let Some(picker) = screen_share::picker(s, cx.window_size(), &p) {
@@ -298,10 +302,13 @@ fn rail(s: &State, p: &Palette) -> El {
             row().w(72.0).h(48.0).center_y().child(pill).child(
                 el().size(48.0, 48.0)
                     .ml(8.0)
-                    .child(tile.on_press(move |s: &mut State, tx: &mut Tx| {
-                        tx.instant();
-                        s.select(i)
-                    }))
+                    .child(
+                        tile.on_press(move |s: &mut State, tx: &mut Tx| {
+                            tx.instant();
+                            s.select(i)
+                        })
+                        .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| s.server_menu(i, at, tx)),
+                    )
                     .child(dot.absolute(36.0, 36.0)),
             ),
         );

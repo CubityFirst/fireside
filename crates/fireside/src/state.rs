@@ -228,6 +228,8 @@ pub struct State {
     pub call_stats: CallStats,
     /// Channel and category dialog, opened from the sidebar's right-click menus.
     pub channel_dialog: ChannelDialog,
+    /// Bookmark id of the server whose "Leave server?" confirmation is showing.
+    pub confirm_leave: Option<u64>,
     /// Sidebar drag in progress, and where dropping it would put it.
     pub dragging: Option<Dragged>,
     pub drop_slot: Option<DropSlot>,
@@ -365,6 +367,7 @@ impl State {
             audio_devices: None,
             call_stats: CallStats::default(),
             channel_dialog: ChannelDialog::default(),
+            confirm_leave: None,
             dragging: None,
             drop_slot: None,
             embeds: Default::default(),
@@ -544,18 +547,73 @@ impl State {
         self.select(index);
     }
 
-    pub fn remove_current(&mut self) {
-        let Some(i) = self.selected.filter(|i| *i < self.servers.len()) else { return };
-        let server = self.servers.remove(i);
-        self.command(Command::Disconnect { server: server.bookmark.id });
-        self.save_bookmarks();
-        if self.servers.is_empty() {
-            self.selected = None;
-            self.page = Page::Add;
-        } else {
-            self.selected = Some(i.min(self.servers.len() - 1));
-            self.page = Page::Server;
+    /// Asks before leaving a server: the confirmation dialog takes it from there.
+    pub fn ask_leave(&mut self, server: u64) {
+        self.confirm_leave = Some(server);
+    }
+
+    /// Forgets a server and disconnects from it. If it was the one showing, the next one shows
+    /// instead (or the "add a server" page when it was the last).
+    pub fn remove_server(&mut self, id: u64) {
+        let Some(i) = self.servers.iter().position(|s| s.bookmark.id == id) else { return };
+        self.confirm_leave = None;
+        if self.channel_dialog.open.is_some_and(|(server, _)| server == id) {
+            self.channel_dialog.open = None;
         }
+        if self.profile_card.as_ref().is_some_and(|c| c.server == id) {
+            self.profile_card = None;
+        }
+        self.servers.remove(i);
+        self.command(Command::Disconnect { server: id });
+        self.save_bookmarks();
+        let Some(selected) = self.selected else { return };
+        if selected > i {
+            self.selected = Some(selected - 1);
+        } else if selected == i {
+            let on_server = matches!(self.page, Page::Server | Page::ServerSettings(_));
+            if self.servers.is_empty() {
+                self.selected = None;
+                if on_server {
+                    self.page = Page::Add;
+                }
+            } else if on_server {
+                self.select(i.min(self.servers.len() - 1));
+            } else {
+                self.selected = Some(i.min(self.servers.len() - 1));
+            }
+        }
+    }
+
+    /// Right-click on a server in the rail.
+    pub fn server_menu(&mut self, index: usize, at: PointerPress, tx: &mut Tx) {
+        let Some(server) = self.servers.get(index) else { return };
+        let id = server.bookmark.id;
+        let address = server.bookmark.address.clone();
+        let menu = PopupMenu::new()
+            .item(PopupItem::new("settings", "Server settings"))
+            .item(PopupItem::new("reconnect", "Reconnect"))
+            .item(PopupItem::new("copy-address", "Copy address"))
+            .separator()
+            .item(PopupItem::new("leave", "Leave server").destructive(true));
+        tx.popup_menu(menu, at, move |s: &mut State, pick, tx| {
+            // The list may have changed while the menu was open.
+            let Some(i) = s.servers.iter().position(|sv| sv.bookmark.id == id) else { return };
+            match pick {
+                Some("settings") => {
+                    // Already open for this server: keep its unsaved edits.
+                    if s.selected == Some(i) && matches!(s.page, Page::ServerSettings(_)) {
+                        return;
+                    }
+                    s.select(i);
+                    let tab = if s.servers[i].is_admin() { ServerTab::Overview } else { ServerTab::Local };
+                    s.open_server_settings(tab);
+                }
+                Some("reconnect") => s.connect(i),
+                Some("copy-address") => tx.copy(address.clone()),
+                Some("leave") => s.ask_leave(id),
+                _ => {}
+            }
+        });
     }
 
     pub fn select_text_channel(&mut self, channel: ChannelId) {
