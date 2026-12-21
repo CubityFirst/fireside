@@ -1018,6 +1018,28 @@ impl Db {
         Ok(n)
     }
 
+    /// Of the unbanned identities holding `ADMINISTRATOR` (everyone, if `@everyone` does) other
+    /// than `except`, the one whose security level at its latest connection is lowest: its
+    /// nickname and that level. `None` if there's nobody else.
+    pub async fn lowest_admin_level(&self, except: &str) -> anyhow::Result<Option<(String, u8)>> {
+        let admin = Permissions::ADMINISTRATOR.0 as i64;
+        let row: Option<(String, i64)> = sqlx::query_as(
+            "SELECT u.nickname, u.security_level FROM users u
+             WHERE u.ban_reason IS NULL AND u.uid != ?
+               AND (((SELECT permissions FROM roles WHERE id = ?) & ?) != 0
+                    OR EXISTS (SELECT 1 FROM member_roles m JOIN roles r ON r.id = m.role_id
+                               WHERE m.uid = u.uid AND (r.permissions & ?) != 0))
+             ORDER BY u.security_level, u.uid LIMIT 1",
+        )
+        .bind(except)
+        .bind(EVERYONE_ROLE)
+        .bind(admin)
+        .bind(admin)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(nickname, level)| (nickname, level.clamp(0, u8::MAX as i64) as u8)))
+    }
+
     /// Redeems a one-time privilege key for `uid`, giving them the role its group stands for
     /// (see [`resolve_group`]). `None` if the key doesn't exist or was already used. A key whose
     /// group matches no role is still used up.
@@ -1471,6 +1493,32 @@ mod tests {
         assert_eq!(count(Without { role: Some(1), grant: Some(("bob", 1)), member: None }).await, 1);
         assert_eq!(count(Without { member: Some("bob"), ..Default::default() }).await, 0);
         assert_eq!(count(role(EVERYONE_ROLE)).await, 1);
+    }
+
+    #[tokio::test]
+    async fn lowest_admin_level_is_the_weakest_other_administrator() {
+        let (db, _guard) = open().await;
+        for (uid, level) in [("alice", 30), ("bob", 12), ("carol", 20), ("dave", 9)] {
+            db.upsert_user(uid, &[0; 32], uid, level).await.unwrap();
+        }
+        let lowest = |except: &'static str| {
+            let db = &db;
+            async move { db.lowest_admin_level(except).await.unwrap() }
+        };
+        // Nobody holds it yet.
+        assert_eq!(lowest("alice").await, None);
+        for uid in ["alice", "bob", "carol"] {
+            db.set_member_role(uid, 1, true).await.unwrap();
+        }
+        // Only administrators count (dave isn't one), and not the one asking.
+        assert_eq!(lowest("alice").await, Some(("bob".into(), 12)));
+        assert_eq!(lowest("bob").await, Some(("carol".into(), 20)));
+        // A banned one can't come back anyway.
+        db.ban("bob", "x").await.unwrap();
+        assert_eq!(lowest("alice").await, Some(("carol".into(), 20)));
+        // With an administrator @everyone, that's everyone who isn't banned.
+        db.update_role(EVERYONE_ROLE, "@everyone", None, Permissions::ADMINISTRATOR, false, false).await.unwrap();
+        assert_eq!(lowest("alice").await, Some(("dave".into(), 9)));
     }
 
     #[tokio::test]
