@@ -11,17 +11,104 @@ const ITALIC: char = '\u{1d}';
 const STRIKE: char = '\u{1e}';
 const UNDERLINE: char = '\u{1f}';
 
+/// Most IRC lines one Fireside message is sent as. A full-length message with no line breaks
+/// takes about 12, so it's messages of many lines that are cut: without this, 4000 bytes can be
+/// 2000 lines, to every IRC client in the channel and again each time history is read.
+pub const MAX_LINES: usize = 16;
+
+/// A Fireside message as the IRC lines it's sent in: [`to_irc`] with lines over `max` bytes
+/// split, and at most `most` of them ([`MAX_LINES`], less any lines sent ahead of the message's
+/// own). A message that would be more ends in a line saying how many were left out.
+///
+/// The same text always gives the same lines, so the `<id>-<n>` msgids made by numbering them
+/// agree between a message sent live and the same one read from history.
+pub fn lines(body: &str, max: usize, most: usize) -> Vec<String> {
+    let most = most.max(1);
+    let mut lines: Vec<String> = to_irc(body).iter().flat_map(|piece| split(piece, max)).map(str::to_owned).collect();
+    if lines.len() > most {
+        let left_out = lines.len() - (most - 1);
+        lines.truncate(most - 1);
+        lines.push(format!("({left_out} more lines in the Fireside app)"));
+    }
+    lines
+}
+
 /// The lines of a Fireside message as IRC text: bold, italics, strikethrough and inline code
-/// become IRC formatting, `[text](url)` becomes `text (url)`, and code fences are dropped. Blank
-/// lines are skipped. Image links stay as bare URLs, which is all IRC clients can show.
+/// become IRC formatting and `[text](url)` becomes `text (url)`. Blank lines are skipped. Image
+/// links stay as bare URLs, which is all IRC clients can show.
+///
+/// A code block is sent as its code, without the fences and language tag, which the app doesn't
+/// show either. Anything else the app shows is sent, so nothing can be said in the app and kept
+/// from IRC: a fence that opens no block there loses only its backticks here.
+///
+/// Control characters in the message are left out ([`clean`]), so the only ones in a line are
+/// the formatting codes this puts there.
 pub fn to_irc(body: &str) -> Vec<String> {
-    body.lines()
-        .filter(|line| !line.trim_start().starts_with("```"))
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let mut out = String::with_capacity(line.len());
-            inline(line, &mut out);
-            out
+    let mut parts = Vec::new();
+    let mut rest = body;
+    while let Some((before, code, after)) = code_block(rest) {
+        parts.extend([before, code]);
+        rest = after;
+    }
+    parts.push(rest);
+    parts.into_iter().flat_map(str::lines).filter_map(line).collect()
+}
+
+/// The first fenced code block in `s`: (the text before it, its code, the text after it).
+///
+/// These are the rules of the app's `split_code_block` (`crates/fireside/src/ui/markdown.rs`),
+/// and the two change together: what's left out here must be only what the app leaves out too.
+/// That's the fences and, when code follows it, a one-word language tag on the opening line. A
+/// fence that's escaped, is never closed or has no code after it opens no block.
+fn code_block(s: &str) -> Option<(&str, &str, &str)> {
+    let mut from = 0;
+    let open = loop {
+        let at = from + s[from..].find("```")?;
+        // Escaped by an odd number of backslashes before it.
+        if s[..at].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0 {
+            break at;
+        }
+        from = at + 3;
+    };
+    let close = open + 3 + s[open + 3..].find("```")?;
+    let mut code = &s[open + 3..close];
+    if let Some((tag, rest)) = code.split_once('\n')
+        && !tag.is_empty()
+        && tag.chars().all(|c| c.is_ascii_alphanumeric() || "+-_#.".contains(c))
+    {
+        code = rest;
+    }
+    (!code.trim_matches('\n').is_empty()).then_some((&s[..open], code, &s[close + 3..]))
+}
+
+/// One line of a message as IRC text, or `None` if there's nothing on it to send.
+fn line(raw: &str) -> Option<String> {
+    let cleaned = clean(raw);
+    // A fence here opened no code block, so the app shows the line as text.
+    let text = match cleaned.trim_start() {
+        fenced if fenced.starts_with("```") => fenced.trim_start_matches("```"),
+        _ => cleaned.as_str(),
+    };
+    if text.trim().is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    inline(text, &mut out);
+    Some(out)
+}
+
+/// `line` without its control characters (C0, DEL and C1): a tab or other white space becomes a
+/// space and the rest are dropped.
+///
+/// Sent on as typed, U+0001 makes a line CTCP to an IRC client (a forged `/me`, a DCC offer, a
+/// VERSION request), colour and formatting codes can hide text, and others are escape sequences
+/// to a terminal.
+fn clean(line: &str) -> String {
+    line.chars()
+        .filter_map(|c| match c {
+            c if !c.is_control() => Some(c),
+            c if c.is_whitespace() => Some(' '),
+            _ => None,
         })
         .collect()
 }
@@ -324,6 +411,106 @@ mod tests {
         assert_eq!(to_irc("one\n\n```rust\nlet x = 1;\n```\ntwo"), ["one", "let x = 1;", "two"]);
         assert_eq!(to_irc("**unclosed"), ["**unclosed"]);
         assert_eq!(to_irc("***both***"), ["\u{2}\u{1d}both\u{1d}\u{2}"]);
+    }
+
+    #[test]
+    fn control_characters_from_the_app_are_left_out() {
+        // CTCP: a DCC offer, a version request, a forged action.
+        assert_eq!(to_irc("\u{1}DCC SEND file 2130706433 9 1\u{1}"), ["DCC SEND file 2130706433 9 1"]);
+        assert_eq!(to_irc("\u{1}VERSION\u{1}"), ["VERSION"]);
+        assert_eq!(to_irc("\u{1}ACTION is now an admin\u{1}"), ["ACTION is now an admin"]);
+        // Every control character, wherever it's put: between words, in code, in a link.
+        let controls = || (0..=0x9f).filter_map(char::from_u32).filter(|c| c.is_control());
+        assert_eq!(controls().count(), 65);
+        for c in controls() {
+            let got = lines(&format!("a{c}b `c{c}d` [e{c}f](https://g.h/{c}i) {c}"), 400, MAX_LINES);
+            assert!(!got.is_empty(), "{c:?}");
+            for line in &got {
+                assert!(!line.chars().any(|c| c.is_control() && c != MONOSPACE), "{c:?} in {line:?}");
+            }
+        }
+        // White space stays a gap between words; nothing else leaves a trace.
+        assert_eq!(to_irc("if x {\n\treturn\ty;\n}"), ["if x {", " return y;", "}"]);
+        assert_eq!(to_irc("a\u{b}b\u{85}c"), ["a b c"]);
+        assert_eq!(to_irc("be\u{7}ll, del\u{7f}ete, c\u{9b}si, esc\u{1b}[2J"), ["bell, delete, csi, esc[2J"]);
+        // Formatting someone typed as IRC codes goes; what the markdown asks for is still made.
+        assert_eq!(
+            to_irc("\u{2}typed\u{2} \u{3}1,1unseen\u{f} \u{1f}\u{16}\u{4}ff0000x \u{1d}**real** `co\u{11}de`"),
+            ["typed 1,1unseen ff0000x \u{2}real\u{2} \u{11}code\u{11}"]
+        );
+        // Nothing but control characters is nothing to send.
+        assert!(to_irc("\u{1}\u{2}\n\u{1b}").is_empty());
+    }
+
+    #[test]
+    fn a_message_is_at_most_max_lines() {
+        // 4000 bytes of one-character lines: 2000 lines before.
+        let body = "a\n".repeat(2000);
+        let got = lines(body.trim(), 400, MAX_LINES);
+        assert_eq!(got.len(), MAX_LINES);
+        assert!(got[..MAX_LINES - 1].iter().all(|l| l == "a"));
+        assert_eq!(got[MAX_LINES - 1], "(1985 more lines in the Fireside app)");
+        // Lines made by splitting long ones count too.
+        let got = lines(&format!("{}\n", "x".repeat(100)).repeat(30), 50, MAX_LINES);
+        assert_eq!(got.len(), MAX_LINES);
+        assert_eq!(got[MAX_LINES - 1], "(45 more lines in the Fireside app)");
+
+        // Up to the limit a message is whole, with no marker; one line over, the last two go.
+        let numbered = |n: usize| (0..n).map(|i| format!("line {i}")).collect::<Vec<_>>();
+        assert_eq!(lines(&numbered(MAX_LINES).join("\n"), 400, MAX_LINES), numbered(MAX_LINES));
+        let mut cut = numbered(MAX_LINES - 1);
+        cut.push("(2 more lines in the Fireside app)".to_owned());
+        assert_eq!(lines(&numbered(MAX_LINES + 1).join("\n"), 400, MAX_LINES), cut);
+        // Fewer when lines are sent ahead of it, as the quote before a reply is.
+        assert_eq!(lines("a\nb\nc\nd", 400, 3), ["a", "b", "(2 more lines in the Fireside app)"]);
+
+        // The longest message there can be, as prose, fits: it's cut for line breaks, not length.
+        let prose = "word ".repeat(800);
+        let got = lines(prose.trim(), 339, MAX_LINES);
+        assert_eq!(got.len(), 12);
+        assert_eq!(got.join(" "), prose.trim());
+        // Short messages are what `to_irc` makes of them.
+        assert_eq!(lines("**bold**\nand *it*", 400, MAX_LINES), ["\u{2}bold\u{2}", "and \u{1d}it\u{1d}"]);
+    }
+
+    #[test]
+    fn text_on_a_fence_line_is_sent() {
+        // A code block, as the app shows it: its code, without the fences and language tag.
+        assert_eq!(to_irc("```one line```"), ["one line"]);
+        assert_eq!(to_irc("```rust\nfn main() {}\n```"), ["fn main() {}"]);
+        assert_eq!(to_irc("```\nplain\n```"), ["plain"]);
+        assert_eq!(to_irc("```a```\nbetween\n```sh\nb\n```"), ["a", "between", "b"]);
+        assert_eq!(to_irc("before ```code``` after"), ["before ", "code", " after"]);
+        // More than one word isn't a tag, so the app shows it and so does IRC.
+        assert_eq!(to_irc("```not a tag\ncode\n```"), ["not a tag", "code"]);
+
+        // A fence that's never closed opens no block: the app shows the line, backticks and all.
+        assert_eq!(to_irc("```text after the fence"), ["text after the fence"]);
+        assert_eq!(to_irc("seen\n```seen too"), ["seen", "seen too"]);
+        // One word after it is only a language tag where the app takes it for one.
+        assert_eq!(to_irc("```word"), ["word"]);
+        assert_eq!(to_irc("```one\n```two\n```three"), ["one", "two", "three"]);
+        assert_eq!(to_irc("```rust\n```"), ["rust"]);
+        assert_eq!(to_irc("  ``````twice"), ["twice"]);
+        assert_eq!(to_irc(r"\```escaped```"), ["``\u{11}escaped\u{11}``"]);
+
+        // Lines that are only a fence are still left out.
+        assert_eq!(to_irc("one\n```\ntwo"), ["one", "two"]);
+        assert!(to_irc("```").is_empty());
+        assert!(to_irc("```\n```\n ``` ").is_empty());
+    }
+
+    #[test]
+    fn no_arrangement_of_fences_hides_text() {
+        // Every five of these in a row, which is enough for a whole block with a tag. `a b` is two
+        // words, so it's never a language tag, and wherever it's put it has to be sent.
+        let parts = ["```", "\n", "a b", "tag", "`", "\\", " ", "\u{1}"];
+        for n in 0..parts.len().pow(5) {
+            let body: String = (0..5).map(|i| parts[n / parts.len().pow(i) % parts.len()]).collect();
+            let sent = to_irc(&body).concat();
+            assert_eq!(sent.matches("a b").count(), body.matches("a b").count(), "{body:?} sent as {sent:?}");
+            assert!(!sent.contains('\u{1}'), "{body:?} sent as {sent:?}");
+        }
     }
 
     #[test]

@@ -77,6 +77,10 @@ pub fn parse(body: &str) -> Vec<Block> {
 /// The first ```` ```fenced``` ```` block in `s`: (text before, code, text after). A language tag
 /// on the opening line is dropped, as are blank lines around the code and one line break on
 /// either side of the block.
+///
+/// The server's IRC gateway finds blocks and their tags the same way (`code_block` in
+/// `fireside-server/src/irc/text.rs`), so that IRC is missing only what's hidden here. Change
+/// the two together.
 fn split_code_block(s: &str) -> Option<(&str, &str, &str)> {
     let mut from = 0;
     let open = loop {
