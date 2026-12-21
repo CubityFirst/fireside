@@ -1029,11 +1029,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::KnownUser(_)
             | ServerMsg::UserUnknown { .. }
             | ServerMsg::GifSearch(_)
-            | ServerMsg::ScreenShares(_)
-            | ServerMsg::ScreenShareAccepted { .. }
-            | ServerMsg::ScreenShareStopped { .. }
-            | ServerMsg::KeyframeRequested
-            | ServerMsg::ScreenShareLimits(_)
+            | ServerMsg::VideoStreams(_)
+            | ServerMsg::VideoAccepted { .. }
+            | ServerMsg::VideoStopped { .. }
+            | ServerMsg::KeyframeRequested { .. }
+            | ServerMsg::VideoLimits(_)
             // Direct messages are end-to-end encrypted, so only the app can read them. They stay
             // queued until it connects.
             | ServerMsg::DirectMessages(_)

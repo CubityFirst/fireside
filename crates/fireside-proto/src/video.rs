@@ -1,8 +1,18 @@
-//! Screen sharing: control types and the per-frame stream layout.
+//! Video in voice channels (screen shares and cameras): control types and the per-frame stream
+//! layout.
 //!
-//! Someone in a voice channel shares a screen or window with [`crate::ClientMsg::StartScreenShare`].
-//! Everyone else in that channel can watch it with [`crate::ClientMsg::WatchScreenShare`]. The
-//! server never decodes video: it forwards encoded frames to viewers who asked for them.
+//! Someone in a voice channel starts a video stream (a screen, a window or a camera) with
+//! [`crate::ClientMsg::StartVideo`]. Everyone else in that channel can watch it with
+//! [`crate::ClientMsg::WatchVideo`]. The server never decodes video: it forwards encoded frames to
+//! viewers who asked for them.
+//!
+//! # Several streams per person
+//!
+//! A person can send more than one stream at once, say a screen share and two cameras. Each has a
+//! [`StreamId`] the sender picks; streams are addressed as `(session, stream)`. The server allows
+//! at most one screen or window stream and [`Limits::max_cameras`] camera streams per person.
+//! Clients use [`SCREEN_STREAM`] for the screen share and higher ids for cameras, but that's only
+//! a convention.
 //!
 //! # Frames travel on QUIC unidirectional streams, one stream per frame
 //!
@@ -34,12 +44,24 @@ pub const FRAME_HEADER_LEN: usize = 20;
 /// Smallest width or height a share may use.
 pub const MIN_DIMENSION: u32 = 16;
 
-/// What's being shared. Purely informational for viewers.
+/// Which of a sender's streams a message or frame is about.
+pub type StreamId = u8;
+/// The stream clients use for their screen share. Cameras use the ids after it.
+pub const SCREEN_STREAM: StreamId = 0;
+
+/// What a stream shows. Decides which of the server's [`Limits`] apply.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShareSource {
     #[default]
     Screen,
     Window,
+    Camera,
+}
+
+impl ShareSource {
+    pub fn is_camera(self) -> bool {
+        self == Self::Camera
+    }
 }
 
 /// What a sharer intends to send: encoded size and frame rate.
@@ -51,7 +73,7 @@ pub struct ShareRequest {
     pub fps: u32,
 }
 
-/// The server's limits for one share. Sent back with [`crate::ServerMsg::ScreenShareAccepted`].
+/// The server's limits for one stream. Sent back with [`crate::ServerMsg::VideoAccepted`].
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoLimits {
     pub max_width: u32,
@@ -75,6 +97,36 @@ impl VideoLimits {
     }
 }
 
+/// Everything a server allows, sent right after [`crate::ServerMsg::Welcome`] as
+/// [`crate::ServerMsg::VideoLimits`] so a client can offer only what it will accept.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// For screen and window shares.
+    pub screen: VideoLimits,
+    /// For each camera.
+    pub camera: VideoLimits,
+    /// Cameras one person may send at once.
+    pub max_cameras: u8,
+}
+
+impl Limits {
+    /// The limits for a stream showing `source`.
+    pub fn for_source(&self, source: ShareSource) -> VideoLimits {
+        if source.is_camera() { self.camera } else { self.screen }
+    }
+}
+
+impl Default for Limits {
+    /// What a client plans with before a server has said anything (and a server's defaults).
+    fn default() -> Self {
+        Self {
+            screen: VideoLimits { max_width: 1920, max_height: 1080, max_fps: 60, max_bitrate: 8_000_000 },
+            camera: VideoLimits { max_width: 1280, max_height: 720, max_fps: 30, max_bitrate: 2_500_000 },
+            max_cameras: 4,
+        }
+    }
+}
+
 /// Scales `(width, height)` down to fit a `max_w` x `max_h` box, keeping the aspect ratio. Never
 /// upscales. Results are even and at least [`MIN_DIMENSION`].
 pub fn fit_within(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -92,11 +144,13 @@ pub fn fit_within(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32)
     (even(w), even(h))
 }
 
-/// One live share, as everyone on the server sees it.
+/// One live stream, as everyone on the server sees it.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct ScreenShare {
-    /// The sharer.
+pub struct VideoStream {
+    /// The sender.
     pub session: SessionId,
+    /// Which of the sender's streams this is.
+    pub stream: StreamId,
     /// Voice channel it's in. Only people in this channel can watch.
     pub channel: ChannelId,
     pub source: ShareSource,
@@ -113,7 +167,9 @@ pub struct ScreenShare {
 pub struct FrameHeader {
     /// An IDR frame: decodable without anything before it.
     pub keyframe: bool,
-    /// Increments by one per frame sent, wrapping. Gaps mean frames were dropped on the way.
+    /// Which of the sender's streams the frame belongs to.
+    pub stream: StreamId,
+    /// Increments by one per frame of this stream, wrapping. Gaps mean frames were dropped on the way.
     pub seq: u32,
     /// Sharer's wall clock when the frame was captured, microseconds since the Unix epoch. Only
     /// meaningful for latency if both clocks agree (e.g. tests on one machine).
@@ -128,7 +184,8 @@ impl FrameHeader {
     pub fn encode(&self) -> [u8; FRAME_HEADER_LEN] {
         let mut out = [0u8; FRAME_HEADER_LEN];
         out[0] = if self.keyframe { FLAG_KEYFRAME } else { 0 };
-        // out[1..4] reserved.
+        out[1] = self.stream;
+        // out[2..4] reserved.
         out[4..8].copy_from_slice(&self.seq.to_le_bytes());
         out[8..16].copy_from_slice(&self.captured_us.to_le_bytes());
         out[16..18].copy_from_slice(&self.width.to_le_bytes());
@@ -139,6 +196,7 @@ impl FrameHeader {
     pub fn decode(bytes: &[u8; FRAME_HEADER_LEN]) -> Self {
         Self {
             keyframe: bytes[0] & FLAG_KEYFRAME != 0,
+            stream: bytes[1],
             seq: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
             captured_us: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
             width: u16::from_le_bytes(bytes[16..18].try_into().unwrap()),
@@ -266,6 +324,7 @@ mod tests {
     fn header(seq: u32) -> FrameHeader {
         FrameHeader {
             keyframe: seq.is_multiple_of(2),
+            stream: (seq % 3) as u8,
             seq,
             captured_us: 1_700_000_000_000_000 + seq as u64,
             width: 1920,

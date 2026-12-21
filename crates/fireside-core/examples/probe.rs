@@ -27,14 +27,16 @@
 //!   (`pattern:1280x720` for another size); `PROBE_SHARE=screen` shares the first monitor for
 //!   real (only point that at a test server you run yourself). `PROBE_FPS` (default 30) and
 //!   `PROBE_RES` (`720p`, `1080p`, `1440p`, `source`; default 1080p) pick the settings.
-//! - `PROBE_WATCH=1` watches the first screen share in the voice channel and prints what it
+//! - `PROBE_CAMERAS=2` also sends that many cameras (generated 1280x720 pictures, streams 1, 2,
+//!   ...); `PROBE_CAMERAS=device:0` turns on the first real camera instead.
+//! - `PROBE_WATCH=1` watches every stream others send in the voice channel and prints what each
 //!   receives every second. `PROBE_SNAPSHOT=out.ppm` saves the last picture it decoded.
 //! - `PROBE_SECS=30` keeps a sharing or watching probe connected that long (default 15).
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use fireside_core::video::{Resolution, ShareTarget, VideoOutput};
+use fireside_core::video::{Resolution, VideoOutput, VideoTarget};
 use fireside_core::{Command, Event, ServerEvent, invite, store};
 use fireside_proto::{
     AdminAction, ChannelKind, ClientMsg, ProfileLink, ServerMsg, UserProfile, VoiceCodec, VoiceSettings,
@@ -65,9 +67,22 @@ fn main() -> anyhow::Result<()> {
         None => VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 96_000 },
     };
     let share = std::env::var("PROBE_SHARE").ok();
+    let cameras: Vec<VideoTarget> = match std::env::var("PROBE_CAMERAS").ok() {
+        Some(device) if device.starts_with("device:") => {
+            let n: usize = device["device:".len()..].parse()?;
+            let list = fireside_video::camera::list().map_err(anyhow::Error::msg)?;
+            let camera = list.into_iter().nth(n).ok_or_else(|| anyhow::anyhow!("no camera {n}"))?;
+            println!("turning on {}", camera.name);
+            vec![VideoTarget::Camera(camera.id)]
+        }
+        Some(count) => (0..count.parse::<usize>()?)
+            .map(|_| VideoTarget::TestPattern { width: 1280, height: 720, camera: true })
+            .collect(),
+        None => Vec::new(),
+    };
     let watch = std::env::var_os("PROBE_WATCH").is_some();
-    let video_secs: Option<u64> =
-        (share.is_some() || watch).then(|| std::env::var("PROBE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(15));
+    let video_secs: Option<u64> = (share.is_some() || !cameras.is_empty() || watch)
+        .then(|| std::env::var("PROBE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(15));
     let fps: u32 = std::env::var("PROBE_FPS").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
     let resolution = match std::env::var("PROBE_RES").as_deref() {
         Ok("720p") => Resolution::P720,
@@ -80,12 +95,12 @@ fn main() -> anyhow::Result<()> {
             let sources = fireside_video::capture::list_sources().map_err(anyhow::Error::msg)?;
             let first = sources.into_iter().next().ok_or_else(|| anyhow::anyhow!("no monitors"))?;
             println!("sharing {} ({}x{})", first.name, first.width, first.height);
-            Some((ShareTarget::Source(first.id), (first.width, first.height)))
+            Some(VideoTarget::Screen { source: first.id, size: (first.width, first.height) })
         }
         Some(pattern) => {
             let size = pattern.strip_prefix("pattern:").and_then(|s| s.split_once('x'));
             let (w, h) = size.and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).unwrap_or((1920, 1080));
-            Some((ShareTarget::TestPattern { width: w, height: h }, (w, h)))
+            Some(VideoTarget::TestPattern { width: w, height: h, camera: false })
         }
         None => None,
     };
@@ -93,7 +108,7 @@ fn main() -> anyhow::Result<()> {
     let last_picture: Arc<Mutex<Option<fireside_core::video::Picture>>> = Arc::default();
     let mut my_session = None;
     let mut sharing = false;
-    let mut watching = None;
+    let mut watching = std::collections::HashSet::new();
     let (tx, rx) = mpsc::channel();
     let config = fireside_core::CoreConfig {
         identity,
@@ -141,7 +156,8 @@ fn main() -> anyhow::Result<()> {
             Event::Sharing(status) => {
                 let st = &status.stats;
                 println!(
-                    "SHARE {}x{} (from {}x{}) {:.1} fps {} kbps (target {}) keyframes {} skipped {} encode {:.1} ms viewers {}",
+                    "SEND #{} {}x{} (from {}x{}) {:.1} fps {} kbps (target {}) keyframes {} skipped {} encode {:.1} ms viewers {}",
+                    status.stream,
                     st.width,
                     st.height,
                     st.source_width,
@@ -156,9 +172,9 @@ fn main() -> anyhow::Result<()> {
                 );
                 continue;
             }
-            Event::WatchStats { stats, .. } => {
+            Event::WatchStats { session, stream, stats, .. } => {
                 println!(
-                    "WATCH {}x{} {:.1} fps {} kbps latency {} frames {} keyframe requests {}",
+                    "WATCH {session}#{stream} {}x{} {:.1} fps {} kbps latency {} frames {} keyframe requests {}",
                     stats.width,
                     stats.height,
                     stats.fps,
@@ -176,21 +192,34 @@ fn main() -> anyhow::Result<()> {
             ServerEvent::Message(ServerMsg::UserUpdated(user))
                 if Some(user.session) == my_session && user.voice_channel.is_some() && !sharing =>
             {
-                // In voice now: share.
-                if let Some((target, source_size)) = target {
-                    sharing = true;
-                    core.send(Command::StartScreenShare { server: 1, target, fps, resolution, source_size });
+                // In voice now: share and turn cameras on.
+                sharing = true;
+                if let Some(target) = target.clone() {
+                    let stream = fireside_proto::video::SCREEN_STREAM;
+                    core.send(Command::StartVideo { server: 1, stream, target, fps, resolution, preview: None });
+                }
+                for (i, target) in cameras.iter().enumerate() {
+                    core.send(Command::StartVideo {
+                        server: 1,
+                        stream: 1 + i as u8,
+                        target: target.clone(),
+                        fps: 30,
+                        resolution: Resolution::P720,
+                        preview: None,
+                    });
                 }
             }
-            ServerEvent::Message(ServerMsg::ScreenShares(shares)) if watch && watching.is_none() => {
-                if let Some(share) = shares.iter().find(|s| Some(s.session) != my_session) {
-                    watching = Some(share.session);
+            ServerEvent::Message(ServerMsg::VideoStreams(streams)) if watch => {
+                for st in streams.iter().filter(|s| Some(s.session) != my_session) {
+                    if !watching.insert((st.session, st.stream)) {
+                        continue;
+                    }
                     let last = last_picture.clone();
                     let output = VideoOutput(Arc::new(move |picture| {
                         let spare = last.lock().unwrap().replace(picture);
                         spare.map(|p| p.rgba)
                     }));
-                    core.send(Command::WatchScreenShare { server: 1, session: share.session, output });
+                    core.send(Command::WatchVideo { server: 1, session: st.session, stream: st.stream, output });
                 }
             }
             ServerEvent::Connected { session, channels, roles, users, .. } => {
@@ -268,7 +297,9 @@ fn main() -> anyhow::Result<()> {
         println!("saved the last picture to {}", std::path::Path::new(&path).display());
     }
     if sharing {
-        core.send(Command::StopScreenShare);
+        for stream in 0..=cameras.len() as u8 {
+            core.send(Command::StopVideo { stream });
+        }
         std::thread::sleep(Duration::from_millis(300));
     }
     if wait_secs.is_some() {

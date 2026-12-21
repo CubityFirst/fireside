@@ -1,32 +1,40 @@
-//! Fireside screen sharing: capture, scaling, H.264 encode and decode. No UI code and no
-//! networking: a [`Sharer`] hands encoded frames to a [`FrameSink`], and a [`Player`] turns
-//! frames back into RGBA pictures for a [`PictureSink`].
+//! Fireside video (screen sharing and cameras): capture, scaling, H.264 encode and decode. No UI
+//! code and no networking: a [`Sharer`] hands encoded frames to a [`FrameSink`], and a [`Player`]
+//! turns frames back into RGBA pictures for a [`PictureSink`].
 //!
-//! - **Capture** ([`capture`]): Windows.Graphics.Capture on Windows. Other platforms can't share
-//!   yet, but can watch.
+//! - **Capture** ([`capture`], [`camera`]): Windows.Graphics.Capture for screens and Media
+//!   Foundation for cameras, on Windows. Other platforms can't send video yet, but can watch.
 //! - **Codec** ([`codec`]): H.264 with OpenH264, built from source (C/C++ only, no cmake or
 //!   system libraries), tuned for screen content and low latency.
 //! - **Pixels** ([`convert`]): area-averaging downscale and BGRA to I420 in integer arithmetic.
 
+pub mod camera;
 pub mod capture;
 pub mod codec;
 pub mod convert;
 mod player;
+mod preview;
 mod sharer;
 pub mod synthetic;
 
+pub use camera::{CameraDevice, CameraId};
 pub use capture::{CaptureSource, SourceId, Thumbnail};
 use fireside_proto::video::{VideoLimits, fit_within};
 pub use player::{Picture, PictureSink, Player};
-pub use sharer::{EncodedFrame, FrameSink, ShareConfig, ShareStats, Sharer, SharerEvent};
+pub use preview::{CameraPreview, Preview};
+pub use sharer::{EncodedFrame, FrameSink, ShareConfig, ShareStats, Sharer, SharerEvent, camera_size};
 
 /// Frame rates offered in the share picker.
 pub const FRAME_RATES: [u32; 3] = [15, 30, 60];
+/// Frame rates offered for cameras.
+pub const CAMERA_FRAME_RATES: [u32; 2] = [15, 30];
 
 /// Resolution presets in the share picker. Each is a 16:9 box the picture is scaled down to fit,
 /// keeping its aspect ratio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Resolution {
+    /// Cameras only.
+    P480,
     P720,
     #[default]
     P1080,
@@ -36,10 +44,14 @@ pub enum Resolution {
 }
 
 impl Resolution {
-    pub const ALL: [Self; 4] = [Self::P720, Self::P1080, Self::P1440, Self::Source];
+    /// Offered for screen shares.
+    pub const SCREEN: [Self; 4] = [Self::P720, Self::P1080, Self::P1440, Self::Source];
+    /// Offered for cameras.
+    pub const CAMERA: [Self; 3] = [Self::P480, Self::P720, Self::P1080];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::P480 => "480p",
             Self::P720 => "720p",
             Self::P1080 => "1080p",
             Self::P1440 => "1440p",
@@ -50,6 +62,7 @@ impl Resolution {
     /// The box this preset fits into, if any.
     pub fn bounds(self) -> Option<(u32, u32)> {
         match self {
+            Self::P480 => Some((854, 480)),
             Self::P720 => Some((1280, 720)),
             Self::P1080 => Some((1920, 1080)),
             Self::P1440 => Some((2560, 1440)),

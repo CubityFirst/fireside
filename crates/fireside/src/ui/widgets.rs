@@ -47,6 +47,26 @@ pub fn button(key: &str, label: &str, kind: Kind, p: &Palette) -> El {
     b
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+/// An icon and a word, sharing a row equally with its siblings (the voice
+/// panel's Camera and Screen buttons).
+pub fn wide_button(key: &str, glyph: &'static Icon, label: &str, help: &str, color: Color, p: &Palette) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(help.to_owned())
+        .help(help.to_owned())
+        .grow(1.0)
+        .h(32.0)
+        .gap(6.0)
+        .center()
+        .radius(8.0)
+        .fill(p.raised)
+        .hover_fill(p.selected)
+        .child(icon(glyph, 18.0).color(color))
+        .child(text(label.to_owned()).font(theme::LABEL).color(color).single_line())
+}
+
 /// A square icon button. `active` tints it (e.g. a muted microphone).
 pub fn icon_button(key: &str, glyph: &'static Icon, help: &str, color: Color, p: &Palette) -> El {
     el().key(key.to_owned())

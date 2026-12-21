@@ -207,8 +207,8 @@ where
     if let Some(message) = profile_error {
         let _ = tx.send(ServerMsg::Error { message });
     }
-    let _ = tx.send(ServerMsg::ScreenShareLimits(ctx.config().screen_share.limits()));
-    let _ = tx.send(ServerMsg::ScreenShares(ctx.video.list()));
+    let _ = tx.send(ServerMsg::VideoLimits(ctx.video_limits()));
+    let _ = tx.send(ServerMsg::VideoStreams(ctx.video.list()));
     crate::dm::deliver_pending(&ctx, &uid, &tx).await?;
     let _ = tx.send(ServerMsg::ScheduledTexts(ctx.db.scheduled_for(&uid).await?));
     // The newest connection's nickname and profile are the identity's now, as they are in the
@@ -556,20 +556,22 @@ impl Client {
                     None => ServerMsg::UserUnknown { uid },
                 });
             }
-            ClientMsg::StartScreenShare(request) => {
-                let limits = ctx.config().screen_share.limits();
-                if let Err(e) = ctx.video.start(&ctx.hub, self.session, request, limits) {
-                    self.send(ServerMsg::ScreenShareStopped { reason: e.to_string() });
+            ClientMsg::StartVideo { stream, request } => {
+                let limits = ctx.video_limits();
+                if let Err(e) = ctx.video.start(&ctx.hub, (self.session, stream), request, &limits) {
+                    self.send(ServerMsg::VideoStopped { stream, reason: e.to_string() });
                 }
             }
-            ClientMsg::StopScreenShare => ctx.video.stop(&ctx.hub, self.session, None),
-            ClientMsg::WatchScreenShare { session } => {
-                if let Err(e) = ctx.video.watch(&ctx, self.session, session) {
+            ClientMsg::StopVideo { stream } => ctx.video.stop(&ctx.hub, (self.session, stream), None),
+            ClientMsg::WatchVideo { session, stream } => {
+                if let Err(e) = ctx.video.watch(&ctx, self.session, (session, stream)) {
                     self.error(e.to_string());
                 }
             }
-            ClientMsg::UnwatchScreenShare { session } => ctx.video.unwatch(&ctx.hub, self.session, session),
-            ClientMsg::RequestKeyframe { session } => ctx.video.viewer_wants_keyframe(&ctx.hub, self.session, session),
+            ClientMsg::UnwatchVideo { session, stream } => ctx.video.unwatch(&ctx.hub, self.session, (session, stream)),
+            ClientMsg::RequestKeyframe { session, stream } => {
+                ctx.video.viewer_wants_keyframe(&ctx.hub, self.session, (session, stream))
+            }
             ClientMsg::Admin(ref action) => self.admin(action.clone(), &msg).await?,
             ClientMsg::FetchMembers => {
                 if !self.require(Permissions::ASSIGN_ROLES) {

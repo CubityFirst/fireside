@@ -35,6 +35,9 @@ pub struct Config {
     /// Store and forward end-to-end encrypted direct messages between people who use this
     /// server. The server can't read them; it sees who sent what to whom, when, and how big.
     pub direct_messages: bool,
+    /// Largest size, frame rate and bitrate of each camera, and how many cameras one person may
+    /// have on at once (the `[camera]` table).
+    pub camera: crate::video::CameraConfig,
     /// Days an undelivered direct message is kept before it's deleted.
     pub dm_retention_days: u32,
     /// Most undelivered direct messages kept for one recipient. Further ones are refused until
@@ -153,6 +156,7 @@ impl Default for Config {
             irc: IrcConfig::default(),
             screen_share: Default::default(),
             direct_messages: true,
+            camera: Default::default(),
             dm_retention_days: 30,
             dm_max_queued: 500,
             dm_max_per_sender: 100,

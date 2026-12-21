@@ -7,7 +7,8 @@
 //!   [`write_frame`]). Reliable and ordered.
 //! - **Voice**: unreliable QUIC datagrams (see [`voice`]). A late voice packet is useless, so
 //!   nothing is retransmitted.
-//! - **Screen sharing**: one QUIC unidirectional stream per encoded video frame (see [`video`]).
+//! - **Video** (screen shares and cameras): one QUIC unidirectional stream per encoded video
+//!   frame (see [`video`]).
 //!
 //! The handshake is one round trip: the client's [`ClientMsg::Hello`] carries a signature over
 //! TLS exported keying material (label [`AUTH_EXPORTER_LABEL`]), and the server answers with
@@ -73,10 +74,11 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
 /// Oldest peer version this build talks to. Servers refuse older clients with
-/// [`RejectReason::VersionMismatch`]; clients leave older servers.
-pub const MIN_PROTOCOL_VERSION: u32 = 16;
+/// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
+/// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
+pub const MIN_PROTOCOL_VERSION: u32 = 22;
 /// First version with statuses: [`Presence`], [`ClientMsg::SetPresence`] and
 /// [`ClientMsg::SetIdle`]. Older servers get neither message.
 pub const PRESENCE_VERSION: u32 = 20;
@@ -599,22 +601,30 @@ pub enum ClientMsg {
     FetchUser {
         uid: String,
     },
-    /// Start sharing your screen in your voice channel, or change the size and frame rate of a
-    /// share already running. Answered with [`ServerMsg::ScreenShareAccepted`] (or
-    /// [`ServerMsg::Error`]); then send frames as described in [`video`].
-    StartScreenShare(video::ShareRequest),
-    StopScreenShare,
-    /// Start receiving someone's share. They must be sharing in your voice channel.
-    WatchScreenShare {
-        session: SessionId,
+    /// Start a video stream (screen share or camera) in your voice channel, or change the size
+    /// and frame rate of one already running. Answered with [`ServerMsg::VideoAccepted`] (or
+    /// [`ServerMsg::VideoStopped`]); then send frames as described in [`video`].
+    StartVideo {
+        stream: video::StreamId,
+        request: video::ShareRequest,
     },
-    UnwatchScreenShare {
-        session: SessionId,
+    StopVideo {
+        stream: video::StreamId,
     },
-    /// You're watching `session` and can't decode until the next keyframe (you just started
+    /// Start receiving one of someone's streams. They must be sending it in your voice channel.
+    WatchVideo {
+        session: SessionId,
+        stream: video::StreamId,
+    },
+    UnwatchVideo {
+        session: SessionId,
+        stream: video::StreamId,
+    },
+    /// You're watching this stream and can't decode until the next keyframe (you just started
     /// watching, or frames went missing). The server passes it on, rate-limited.
     RequestKeyframe {
         session: SessionId,
+        stream: video::StreamId,
     },
     /// An end-to-end encrypted direct message for `to` (a UID). The server stores it until the
     /// recipient acknowledges it, and answers with [`ServerMsg::DmStored`] or
@@ -984,24 +994,29 @@ pub enum ServerMsg {
     /// Sent once after the welcome by servers that offer GIF search (see [`gifs`]). Servers
     /// without it never send this.
     GifSearch(gifs::GifSearch),
-    /// Every live screen share on the server, after any started, stopped, changed or gained or
+    /// Every live video stream on the server, after any started, stopped, changed or gained or
     /// lost a viewer. Also sent right after [`ServerMsg::Welcome`].
-    ScreenShares(Vec<video::ScreenShare>),
-    /// Answer to [`ClientMsg::StartScreenShare`]: the share is live with this (possibly clamped)
-    /// size and frame rate. Keep frames within `limits`.
-    ScreenShareAccepted {
+    VideoStreams(Vec<video::VideoStream>),
+    /// Answer to [`ClientMsg::StartVideo`]: the stream is live with this (possibly clamped) size
+    /// and frame rate. Keep frames within `limits`.
+    VideoAccepted {
+        stream: video::StreamId,
         request: video::ShareRequest,
         limits: video::VideoLimits,
     },
-    /// Your share ended without you asking (you left the voice channel, say).
-    ScreenShareStopped {
+    /// One of your streams ended or was refused without you asking (you left the voice channel,
+    /// say).
+    VideoStopped {
+        stream: video::StreamId,
         reason: String,
     },
-    /// A viewer needs a keyframe from your share. Send one soon.
-    KeyframeRequested,
-    /// This server's screen share limits, sent right after [`ServerMsg::Welcome`] so a client can
-    /// offer only sizes and frame rates the server allows.
-    ScreenShareLimits(video::VideoLimits),
+    /// A viewer needs a keyframe from one of your streams. Send one soon.
+    KeyframeRequested {
+        stream: video::StreamId,
+    },
+    /// This server's video limits, sent right after [`ServerMsg::Welcome`] so a client can offer
+    /// only sizes and frame rates the server allows.
+    VideoLimits(video::Limits),
     /// Direct messages for you: everything queued, right after the welcome (in batches of at
     /// most [`dm::DM_BATCH`]), then each new one as it arrives. Acknowledge with
     /// [`ClientMsg::AckDms`] or they come again on the next connect.

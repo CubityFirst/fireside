@@ -1,6 +1,11 @@
 //! The window: app-drawn title bar on top, then server rail | page.
 
 mod add;
+#[cfg(not(target_arch = "wasm32"))]
+mod call;
+#[cfg(target_arch = "wasm32")]
+#[path = "call_web.rs"]
+mod call;
 mod call_stats;
 mod channel_dialog;
 pub mod custom_emoji;
@@ -50,7 +55,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.caption_color(p.muted);
     // A stream watched full screen takes the whole window.
     let insets = cx.chrome_insets();
-    if let Some(stage) = screen_share::theater(s, insets.trailing, &p) {
+    if let Some(stage) = call::theater(s, insets.trailing, &p) {
         return stage;
     }
     let page = match s.page {
@@ -60,7 +65,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             crate::reconnect::wake(s, cx);
             flash_wake(s, cx);
             schedule::wake(s, cx);
-            server::page(s, &p)
+            server::page(s, cx.window_size(), &p)
         }
         Page::Server | Page::Add => add::page(s, &p),
         Page::UserSettings(tab) => settings::page(s, tab, cx.window_size().0, &p),
@@ -92,6 +97,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(dialog);
     }
     if let Some(picker) = screen_share::picker(s, cx.window_size(), &p) {
+        root = root.child(picker);
+    }
+    if let Some(picker) = call::camera_picker(s, &p) {
         root = root.child(picker);
     }
     root.on_window_focus(|s: &mut State, focused, _: &mut Tx| s.window_focus(focused))

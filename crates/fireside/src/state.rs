@@ -754,7 +754,7 @@ pub struct State {
     pub gifs: crate::ui::gif_picker::GifUi,
     /// Screen sharing: the picker, your share, and the one you watch.
     #[cfg(not(target_arch = "wasm32"))]
-    pub screen: crate::screen_share::ScreenState,
+    pub video: crate::video::VideoState,
     /// Direct message conversations.
     pub dms: crate::dms::Dms,
     /// The highest server id handed out, so a removed server's id isn't reused.
@@ -980,7 +980,7 @@ impl State {
             emoji_admin: Default::default(),
             gifs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
-            screen: Default::default(),
+            video: Default::default(),
             dms: Default::default(),
             last_server_id: 0,
             typing_sent: None,
@@ -1311,6 +1311,9 @@ impl State {
         let Some(server) = self.current_mut() else { return };
         server.text_channel = Some(channel);
         self.stop_editing();
+        if self.call_visible() {
+            self.close_call();
+        }
         self.request_history();
         self.restore_refused();
         self.mark_read();
@@ -1341,8 +1344,8 @@ impl State {
     // Mentions
 
     /// Clears unread mentions in the channel on screen, if it's really in view.
-    fn mark_read(&mut self) {
-        if self.page != Page::Server || !self.window_focused {
+    pub(crate) fn mark_read(&mut self) {
+        if self.page != Page::Server || !self.window_focused || self.call_visible() {
             return;
         }
         let Some(server) = self.current_mut() else { return };
@@ -1642,11 +1645,17 @@ impl State {
         }
     }
 
-    /// Joins a voice channel, or leaves it if already there. Leaves voice on any other server
-    /// first: you're in one voice channel at a time.
+    /// Joins a voice channel, or opens the call view if you're already in it (leaves it, in the
+    /// browser, which has no call view yet). Leaves voice on any other server first: you're in
+    /// one voice channel at a time.
     pub fn toggle_voice(&mut self, channel: ChannelId) {
         let Some(server) = self.current() else { return };
         if server.my_voice_channel() == Some(channel) {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.video.call_open = Some(server.bookmark.id);
+            }
+            #[cfg(target_arch = "wasm32")]
             self.send(ClientMsg::LeaveVoice);
             return;
         }
@@ -2953,8 +2962,10 @@ impl State {
             event @ (Event::ScreenSources(_)
             | Event::ScreenThumbnail { .. }
             | Event::Sharing(_)
-            | Event::ShareEnded { .. }
-            | Event::WatchStats { .. }) => self.apply_screen(event),
+            | Event::Cameras(_)
+            | Event::CameraPreviewFailed { .. }
+            | Event::VideoEnded { .. }
+            | Event::WatchStats { .. }) => self.apply_video(event),
             Event::Dm(event) => self.apply_dm(event),
         }
     }
@@ -2963,11 +2974,11 @@ impl State {
         let id = self.servers[index].bookmark.id;
         match &event {
             ServerEvent::Message(msg) => {
-                self.apply_screen_message(id, msg);
+                self.apply_video_message(id, msg);
                 self.replies_saw(index, msg);
             }
             ServerEvent::Connected { .. } | ServerEvent::Disconnected { .. } => {
-                self.screen_disconnected(id);
+                self.video_disconnected(id);
                 self.replies_reset(id);
             }
             _ => {}
@@ -2984,9 +2995,10 @@ impl State {
         let mut pinged = false;
         let mut pings_dropped = false;
         // The channel in front of you, where mentions don't need to wait for you.
-        let watching = (self.selected == Some(index) && self.page == Page::Server && self.window_focused)
-            .then(|| self.servers[index].text_channel)
-            .flatten();
+        let watching =
+            (self.selected == Some(index) && self.page == Page::Server && self.window_focused && !self.call_visible())
+                .then(|| self.servers[index].text_channel)
+                .flatten();
         // The channel the composer writes to, in case this update takes it away.
         let composing = (self.selected == Some(index))
             .then(|| self.servers[index].text_channel)
