@@ -217,11 +217,15 @@ impl Hub {
     }
 
     /// True if `uid` is connected and everyone can see it (it isn't invisible, or it's in a voice
-    /// channel anyone can see).
+    /// channel that everyone connected, and anyone with no roles, can see).
     pub fn seen_online(&self, uid: &str) -> bool {
         let sessions = self.sessions.lock().unwrap();
         let access = sessions.access.as_deref();
-        sessions.values().any(|s| s.info.uid == uid && view(&s.info, Viewer::ANYONE, access).is_some())
+        let everyone_sees = |info: &UserInfo| {
+            view(info, Viewer::ANYONE, access).is_some()
+                && sessions.values().all(|v| view(info, Viewer::of(&v.info), access).is_some())
+        };
+        sessions.values().any(|s| s.info.uid == uid && everyone_sees(&s.info))
     }
 
     /// Replaces who may see which voice channel (after a channel, override or role changed) with
@@ -231,8 +235,9 @@ impl Hub {
         let mut sessions = self.sessions.lock().unwrap();
         let old = sessions.access.replace(Arc::new(access()));
         let new = sessions.access.clone();
+        // Only where someone is in voice can it change.
         for viewer in sessions.values() {
-            for subject in sessions.values() {
+            for subject in sessions.values().filter(|s| s.info.voice_channel.is_some()) {
                 let was = view(&subject.info, Viewer::of(&viewer.info), old.as_deref());
                 let now = view(&subject.info, Viewer::of(&viewer.info), new.as_deref());
                 if let Some(msg) = change_message(was, now) {
@@ -495,7 +500,7 @@ fn visible(sessions: &Sessions, viewer: &str) -> Vec<UserInfo> {
 fn review(sessions: &Sessions, was: &UserInfo) {
     let Some(me) = sessions.get(&was.session) else { return };
     let access = sessions.access.as_deref();
-    for subject in sessions.values() {
+    for subject in sessions.values().filter(|s| s.info.voice_channel.is_some()) {
         let before = view(&subject.info, Viewer::of(was), access);
         let after = view(&subject.info, Viewer::of(&me.info), access);
         if let Some(msg) = change_message(before, after) {

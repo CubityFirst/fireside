@@ -217,8 +217,8 @@ where
         let _ = tx.send(ServerMsg::Error { message });
     }
     let _ = tx.send(ServerMsg::VideoLimits(ctx.video_limits()));
-    let _ = tx
-        .send(ServerMsg::VideoStreams(ctx.hub.user(session).map(|u| ctx.video.list_for(&ctx, &u)).unwrap_or_default()));
+    // Under the video lock, so a newer list (say, after a role change) can't be overtaken by this.
+    ctx.video.announce_to(&ctx, Some(&uid));
     crate::dm::deliver_pending(&ctx, &uid, &tx).await?;
     let _ = tx.send(ServerMsg::ScheduledTexts(ctx.db.scheduled_for(&uid).await?));
     // The newest connection's nickname and profile are the identity's now, as they are in the
@@ -2128,8 +2128,9 @@ pub(crate) mod tests {
         assert_eq!(last_shares(&ash.received()), Some(vec![]));
         assert_eq!(last_shares(&admin.received()), Some(vec![admin.session()]));
         // Nor does a later announcement (or a fresh sign-in) show it.
-        let bo = Device::connect(&s.ctx, "bo", false).await;
-        assert!(s.ctx.video.list_for(&s.ctx, &s.ctx.hub.user(bo.session()).unwrap()).is_empty());
+        let mut bo = Device::connect(&s.ctx, "bo", false).await;
+        s.ctx.video.announce_to(&s.ctx, Some("bo"));
+        assert_eq!(last_shares(&bo.received()), Some(vec![]));
         admin.send(ClientMsg::StopVideo { stream: SCREEN_STREAM }).await;
         s.ctx.video.start_unlinked(&s.ctx, (admin.session(), SCREEN_STREAM), request);
         assert!(ash.received().iter().all(|m| !matches!(m, ServerMsg::VideoStreams(l) if !l.is_empty())));
@@ -2156,6 +2157,7 @@ pub(crate) mod tests {
         let s = server().await;
         let den = s.ctx.db.create_channel("Den", ChannelKind::Voice, None).await.unwrap();
         let mods = s.ctx.db.create_role("Mods", None, Permissions::NONE, false, false).await.unwrap();
+        let outsiders = s.ctx.db.create_role("Outsiders", None, Permissions::NONE, false, false).await.unwrap();
         s.ctx.reload_roles().await.unwrap();
         s.ctx.channels_changed(None).await.unwrap();
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
@@ -2188,6 +2190,11 @@ pub(crate) mod tests {
         // Opened to everyone: they come into view, in Den.
         admin.send(overwrite(den, EVERYONE_ROLE, Permissions::NONE, Permissions::NONE)).await;
         assert_eq!(last_seen_of(&ash.received(), mo.session()), Some(Some(Some(den))));
+        assert!(s.ctx.hub.seen_online("mo"));
+        // Unless someone connected can't see Den: then they aren't seen online by everyone.
+        admin.send(overwrite(den, outsiders, Permissions::NONE, Permissions::VIEW_CHANNELS)).await;
+        let _bo = Device::with_roles(&s.ctx, "bo", &[outsiders]).await;
+        assert!(!s.ctx.hub.seen_online("mo"));
     }
 
     #[tokio::test]

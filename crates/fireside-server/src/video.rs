@@ -529,12 +529,6 @@ impl Video {
         self.announce_to(ctx, None);
     }
 
-    /// The streams in channels `user` can see.
-    pub fn list_for(&self, ctx: &Ctx, user: &UserInfo) -> Vec<VideoStream> {
-        let streams = self.state.lock().unwrap().registry.list();
-        visible_streams(&streams, &ctx.channels(), &ctx.roles(), user)
-    }
-
     /// Registers and announces a stream for a test session, which has no video link to start one.
     #[cfg(test)]
     pub fn start_unlinked(&self, ctx: &Ctx, key: Key, request: ShareRequest) {
