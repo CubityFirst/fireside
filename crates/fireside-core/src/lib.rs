@@ -23,7 +23,7 @@ pub mod store;
 #[cfg(not(web))]
 mod tls;
 #[cfg(not(web))]
-pub mod update;
+pub use fireside_update as update;
 #[cfg(not(web))]
 pub mod video;
 mod voice;
@@ -819,7 +819,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                     sink(Event::Update(UpdateEvent::Checking));
                 }
                 tokio::task::spawn_blocking(move || {
-                    let event = match update::check() {
+                    let event = match update::check(update::CLIENT) {
                         Ok(Some(release)) => {
                             let event = UpdateEvent::Available {
                                 version: release.version.clone(),

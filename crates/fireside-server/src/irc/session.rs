@@ -1053,7 +1053,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             // Browsers only.
             | ServerMsg::Challenge { .. }
             // IRC pages history with CHATHISTORY instead.
-            | ServerMsg::HistoryBefore { .. } => {}
+            | ServerMsg::HistoryBefore { .. }
+            // Only the app's Server settings asks for this.
+            | ServerMsg::ServerUpdate(_) => {}
         }
         Ok(Flow::Continue)
     }
@@ -2452,6 +2454,7 @@ mod tests {
             video: Default::default(),
             irc: Default::default(),
             scheduler: Default::default(),
+            updater: Default::default(),
         });
         Server { ctx, path }
     }

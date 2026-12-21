@@ -1,5 +1,5 @@
 # Cuts a release: builds the client and server for each platform, then publishes a GitHub
-# Release with archives, bare binaries (used by the in-app updater) and SHA256SUMS.
+# Release with the bare binaries (which the in-app updaters download) and SHA256SUMS.
 #
 # Two ways to start it:
 #   1. Actions > Release > Run workflow, enter a version (e.g. 0.2.0). The workflow bumps
@@ -97,10 +97,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe", archive: zip }
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, ext: "", archive: tar.gz }
-          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, ext: "", archive: tar.gz }
-          - { os: macos-14, target: aarch64-apple-darwin, ext: "", archive: tar.gz }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, ext: "" }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, ext: "" }
+          - { os: macos-14, target: aarch64-apple-darwin, ext: "" }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -125,25 +125,15 @@ jobs:
       - name: Package
         shell: bash
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
           TARGET: ${{ matrix.target }}
           EXT: ${{ matrix.ext }}
-          ARCHIVE: ${{ matrix.archive }}
         run: |
           OUT="target/$TARGET/release"
-          NAME="fireside-$VERSION-$TARGET"
-          mkdir -p dist "stage/$NAME"
-          # Bare binaries: the client one is what the in-app updater downloads.
+          mkdir -p dist
+          # The in-app updaters look for these names (see crates/fireside-update).
           cp "$OUT/fireside$EXT" "dist/fireside-$TARGET$EXT"
           cp "$OUT/fireside-server$EXT" "dist/fireside-server-$TARGET$EXT"
-          cp "$OUT/fireside$EXT" "$OUT/fireside-server$EXT" README.md LICENSE "stage/$NAME/"
-          cd stage
-          if [ "$ARCHIVE" = zip ]; then
-            7z a -tzip "../dist/$NAME.zip" "$NAME" > /dev/null
-          else
-            tar czf "../dist/$NAME.tar.gz" "$NAME"
-          fi
-          ls -l ../dist
+          ls -l dist
 
       - uses: actions/upload-artifact@v4
         with:

@@ -139,6 +139,7 @@ const SCENES: &[Scene] = &[
     ("members-mod", members_mod),
     ("members-bulk", members_bulk),
     ("members-prune", members_prune),
+    ("server-update", server_update),
     ("message-delete", message_delete),
     ("message-hover", message_hover),
     ("message-edit", message_edit),
@@ -985,6 +986,18 @@ fn call_stats(s: &mut State) {
 fn server_overview(s: &mut State) {
     demo(s);
     s.open_server_settings(ServerTab::Overview);
+}
+
+/// Server settings for an administrator, with a newer server release out.
+fn server_update(s: &mut State) {
+    demo(s);
+    s.open_server_settings(ServerTab::Overview);
+    s.apply(fireside_core::Event::Server {
+        server: s.current().unwrap().bookmark.id,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::ServerUpdate(
+            fireside_proto::ServerUpdateState::Available { current: "0.1.0".into(), latest: "0.2.0".into() },
+        )),
+    });
 }
 
 /// The confirmation a rail icon's "Leave server" asks for.

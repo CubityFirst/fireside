@@ -6,6 +6,7 @@ members = [
     "crates/fireside-audio",
     "crates/fireside-video",
     "crates/fireside-core",
+    "crates/fireside-update",
     "crates/fireside-server",
     "crates/fireside",
 ]
@@ -25,6 +26,7 @@ fireside-proto = { path = "crates/fireside-proto" }
 fireside-core = { path = "crates/fireside-core" }
 fireside-audio = { path = "crates/fireside-audio" }
 fireside-video = { path = "crates/fireside-video" }
+fireside-update = { path = "crates/fireside-update" }
 
 # UI. Rune is pre-release: pin a `dev` revision and bump it deliberately
 # (see "Bumping Rune" in the Rune README).

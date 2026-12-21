@@ -441,8 +441,8 @@ generated pictures (`share-picker`, `watching`, `watching-full`) and direct mess
 Releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml) for
 Windows (x64), Linux (x64 and arm64) and macOS (Apple silicon). Each release has:
 
-- `fireside-<version>-<target>.zip` / `.tar.gz`: the client, the server, README and licence
-- `fireside-<target>[.exe]` and `fireside-server-<target>[.exe]`: bare binaries
+- `fireside-<target>[.exe]`: the client
+- `fireside-server-<target>[.exe]`: the server
 - `SHA256SUMS`
 
 **Cutting a release:** go to *Actions → Release → Run workflow* and enter the new version
@@ -456,6 +456,12 @@ also press the version label at the bottom of the server rail to check. When one
 a banner offers **Update**: the client downloads the binary for its platform, verifies it against
 `SHA256SUMS`, replaces itself, and offers **Restart now**. Set `FIRESIDE_NO_UPDATE_CHECK=1` to
 turn the automatic check off; debug builds only check with `FIRESIDE_UPDATE_CHECK=1`.
+
+Administrators can update the server the same way from *Server settings → Overview*: **Check for
+updates**, then **Update and restart**. The server downloads and verifies its own binary, replaces
+itself and restarts, which disconnects everyone for a moment. On Linux and macOS it restarts in
+place (same process id), so systemd keeps running it. The account the server runs as needs write
+access to the directory its executable is in.
 
 The checksum catches corrupt downloads but isn't a signature: anyone who could publish a release
 on this repository could ship an update. Signed releases are on the roadmap. macOS builds aren't

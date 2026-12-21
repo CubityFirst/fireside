@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 fireside-identity = { workspace = true }
 fireside-proto = { workspace = true }
+fireside-update = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
 quinn = { workspace = true }
 # tls12: IRC clients on older TLS stacks. The QUIC config still allows only TLS 1.3.

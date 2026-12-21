@@ -34,8 +34,7 @@ hickory-resolver = { workspace = true }
 rustls = { workspace = true }
 directories = { workspace = true }
 ureq = { workspace = true }
-self-replace = { workspace = true }
-semver = { workspace = true }
+fireside-update = { workspace = true }
 
 # The browser build: WebTransport instead of QUIC, localStorage instead of files.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
