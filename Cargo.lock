@@ -900,6 +900,7 @@ name = "fireside"
 version = "0.1.0"
 dependencies = [
  "emojis",
+ "fast_image_resize",
  "fireside-core",
  "fireside-proto",
  "fireside-video",

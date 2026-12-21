@@ -9,6 +9,7 @@ mod call;
 mod call_stats;
 mod channel_dialog;
 mod channel_perms;
+pub(crate) mod cropper;
 pub mod custom_emoji;
 mod dms;
 pub(crate) mod embeds;
@@ -107,6 +108,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(dialog);
     }
     if let Some(dialog) = leave_dialog::overlay(s, &p) {
+        root = root.child(dialog);
+    }
+    if let Some(dialog) = cropper::overlay(s, &p) {
         root = root.child(dialog);
     }
     if let Some(picker) = screen_share::picker(s, cx.window_size(), &p) {

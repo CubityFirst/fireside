@@ -9,10 +9,13 @@ publish.workspace = true
 
 [dependencies]
 emojis = "0.9.1"
+# Scales the profile picture cropper's output (also used by fireside-video).
+fast_image_resize = "6"
 fireside-core = { workspace = true }
 fireside-proto = { workspace = true }
 jiff = { workspace = true }
-rune = { workspace = true }
+# `jpeg-encode` re-encodes pictures too big to upload (see src/picture.rs).
+rune = { workspace = true, features = ["jpeg-encode"] }
 tracing = { workspace = true }
 # `std::time`'s clocks panic in browsers.
 web-time = "1"
