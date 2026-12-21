@@ -1,0 +1,18 @@
+[package]
+name = "gpu-identity"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone: not part of the Fireside workspace.
+[workspace]
+
+[dependencies]
+anyhow = "1.0.105"
+bytemuck = "1.25.2"
+ctrlc = "3.5.4"
+directories = "6.0.0"
+eframe = "0.38.1"
+fireside-identity = { path = "../../crates/fireside-identity" }
+pollster = "1.0.3"
+wgpu = "31.0.1"
