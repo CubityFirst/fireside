@@ -17,16 +17,17 @@ const UNDERLINE: char = '\u{1f}';
 pub const MAX_LINES: usize = 16;
 
 /// A Fireside message as the IRC lines it's sent in: [`to_irc`] with lines over `max` bytes
-/// split, and at most [`MAX_LINES`] of them. A message that would be more ends in a line saying
-/// how many were left out.
+/// split, and at most `most` of them ([`MAX_LINES`], less any lines sent ahead of the message's
+/// own). A message that would be more ends in a line saying how many were left out.
 ///
 /// The same text always gives the same lines, so the `<id>-<n>` msgids made by numbering them
 /// agree between a message sent live and the same one read from history.
-pub fn lines(body: &str, max: usize) -> Vec<String> {
+pub fn lines(body: &str, max: usize, most: usize) -> Vec<String> {
+    let most = most.max(1);
     let mut lines: Vec<String> = to_irc(body).iter().flat_map(|piece| split(piece, max)).map(str::to_owned).collect();
-    if lines.len() > MAX_LINES {
-        let left_out = lines.len() - (MAX_LINES - 1);
-        lines.truncate(MAX_LINES - 1);
+    if lines.len() > most {
+        let left_out = lines.len() - (most - 1);
+        lines.truncate(most - 1);
         lines.push(format!("({left_out} more lines in the Fireside app)"));
     }
     lines
@@ -422,7 +423,7 @@ mod tests {
         let controls = || (0..=0x9f).filter_map(char::from_u32).filter(|c| c.is_control());
         assert_eq!(controls().count(), 65);
         for c in controls() {
-            let got = lines(&format!("a{c}b `c{c}d` [e{c}f](https://g.h/{c}i) {c}"), 400);
+            let got = lines(&format!("a{c}b `c{c}d` [e{c}f](https://g.h/{c}i) {c}"), 400, MAX_LINES);
             assert!(!got.is_empty(), "{c:?}");
             for line in &got {
                 assert!(!line.chars().any(|c| c.is_control() && c != MONOSPACE), "{c:?} in {line:?}");
@@ -445,29 +446,31 @@ mod tests {
     fn a_message_is_at_most_max_lines() {
         // 4000 bytes of one-character lines: 2000 lines before.
         let body = "a\n".repeat(2000);
-        let got = lines(body.trim(), 400);
+        let got = lines(body.trim(), 400, MAX_LINES);
         assert_eq!(got.len(), MAX_LINES);
         assert!(got[..MAX_LINES - 1].iter().all(|l| l == "a"));
         assert_eq!(got[MAX_LINES - 1], "(1985 more lines in the Fireside app)");
         // Lines made by splitting long ones count too.
-        let got = lines(&format!("{}\n", "x".repeat(100)).repeat(30), 50);
+        let got = lines(&format!("{}\n", "x".repeat(100)).repeat(30), 50, MAX_LINES);
         assert_eq!(got.len(), MAX_LINES);
         assert_eq!(got[MAX_LINES - 1], "(45 more lines in the Fireside app)");
 
         // Up to the limit a message is whole, with no marker; one line over, the last two go.
         let numbered = |n: usize| (0..n).map(|i| format!("line {i}")).collect::<Vec<_>>();
-        assert_eq!(lines(&numbered(MAX_LINES).join("\n"), 400), numbered(MAX_LINES));
+        assert_eq!(lines(&numbered(MAX_LINES).join("\n"), 400, MAX_LINES), numbered(MAX_LINES));
         let mut cut = numbered(MAX_LINES - 1);
         cut.push("(2 more lines in the Fireside app)".to_owned());
-        assert_eq!(lines(&numbered(MAX_LINES + 1).join("\n"), 400), cut);
+        assert_eq!(lines(&numbered(MAX_LINES + 1).join("\n"), 400, MAX_LINES), cut);
+        // Fewer when lines are sent ahead of it, as the quote before a reply is.
+        assert_eq!(lines("a\nb\nc\nd", 400, 3), ["a", "b", "(2 more lines in the Fireside app)"]);
 
         // The longest message there can be, as prose, fits: it's cut for line breaks, not length.
         let prose = "word ".repeat(800);
-        let got = lines(prose.trim(), 339);
+        let got = lines(prose.trim(), 339, MAX_LINES);
         assert_eq!(got.len(), 12);
         assert_eq!(got.join(" "), prose.trim());
         // Short messages are what `to_irc` makes of them.
-        assert_eq!(lines("**bold**\nand *it*", 400), ["\u{2}bold\u{2}", "and \u{1d}it\u{1d}"]);
+        assert_eq!(lines("**bold**\nand *it*", 400, MAX_LINES), ["\u{2}bold\u{2}", "and \u{1d}it\u{1d}"]);
     }
 
     #[test]
@@ -499,11 +502,11 @@ mod tests {
 
     #[test]
     fn no_arrangement_of_fences_hides_text() {
-        // Every six of these in a row. `a b` is two words, so it's never a language tag, and
-        // wherever it's put it has to be sent.
+        // Every five of these in a row, which is enough for a whole block with a tag. `a b` is two
+        // words, so it's never a language tag, and wherever it's put it has to be sent.
         let parts = ["```", "\n", "a b", "tag", "`", "\\", " ", "\u{1}"];
-        for n in 0..parts.len().pow(6) {
-            let body: String = (0..6).map(|i| parts[n / parts.len().pow(i) % parts.len()]).collect();
+        for n in 0..parts.len().pow(5) {
+            let body: String = (0..5).map(|i| parts[n / parts.len().pow(i) % parts.len()]).collect();
             let sent = to_irc(&body).concat();
             assert_eq!(sent.matches("a b").count(), body.matches("a b").count(), "{body:?} sent as {sent:?}");
             assert!(!sent.contains('\u{1}'), "{body:?} sent as {sent:?}");

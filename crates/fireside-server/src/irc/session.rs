@@ -1368,13 +1368,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         line::MAX_OUTPUT.saturating_sub(longest + CHANNELLEN.max(chan.len()) + 14)
     }
 
-    /// The text of a Fireside message as the PRIVMSG lines it's sent in to clients with
-    /// `message-tags`: at most [`text::MAX_LINES`], the last saying so if there was more.
-    fn irc_lines(&self, message: &TextMessage, chan: &str) -> Vec<String> {
+    /// The text of a Fireside message as the PRIVMSG lines it's sent in: at most `most` of them
+    /// ([`text::MAX_LINES`] to clients with `message-tags`), the last saying so if there was more.
+    fn irc_lines(&self, message: &TextMessage, chan: &str, most: usize) -> Vec<String> {
         let budget = self.line_budget(message, chan);
         // The server's emoji as `:name:`, by the name they have now.
         let body = fireside_proto::emoji::untag(&message.body, &self.ctx.config().custom_emoji());
-        text::lines(&body, budget)
+        text::lines(&body, budget, most)
     }
 
     /// A Fireside message as PRIVMSG lines, sent at `ms`, in `batch` if given. Every line gets a
@@ -1397,7 +1397,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             let budget = self.line_budget(message, &chan);
             lines.extend(text::split(&quote, budget).into_iter().map(str::to_owned));
         }
-        lines.extend(self.irc_lines(message, &chan));
+        // A quote's lines count towards the most a message is sent as. Its client sees no msgids,
+        // so cutting the text sooner for it changes none.
+        let room = text::MAX_LINES.saturating_sub(lines.len());
+        lines.extend(self.irc_lines(message, &chan, room));
         for (n, chunk) in lines.iter().enumerate() {
             let mut line = Line::new(&source, "PRIVMSG");
             if self.has("server-time") {
@@ -1438,7 +1441,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             return;
         }
         let nick = self.author_nick(&message.author_uid, &message.author_nickname);
-        let lines = self.irc_lines(message, &chan);
+        let lines = self.irc_lines(message, &chan, text::MAX_LINES);
         let was_long = self.long_messages.contains(&message.id);
         if lines.len() > 1 {
             self.long_messages.insert(message.id);
@@ -1630,7 +1633,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             return Ok(());
         }
         let chan = self.chan_names.get(&channel).cloned().unwrap_or(target.clone());
-        if part != 0 || self.irc_lines(&message, &chan).len() > 1 {
+        if part != 0 || self.irc_lines(&message, &chan, text::MAX_LINES).len() > 1 {
             let why = "This message is more than one line on IRC; edit it in the Fireside app";
             self.fail("EDIT", "EDIT_FORBIDDEN", &[&target, &msgid], why);
             return Ok(());
@@ -2898,6 +2901,18 @@ mod tests {
         // The marker's msgid stands for the message, like any other line's.
         let around = ash.ask(&format!("CHATHISTORY AROUND #general msgid={}-{} 1", sent.id, text::MAX_LINES - 1)).await;
         assert_eq!(shown(&around), live);
+
+        // A client without `message-tags` gets a reply's quote first, and that line counts too.
+        let (mut plain, _) = Client::connect(&s.ctx, "plain", "").await;
+        let original = s.ctx.db.original(general, sent.id).await.unwrap();
+        let reply = original.map(|o| Reply { to: sent.id, original: Some(o) });
+        let pings = crate::db::Pings::default();
+        let answer = s.ctx.db.insert_message(general, "misty", "misty", body.trim(), pings, reply).await.unwrap();
+        s.ctx.hub.broadcast(&ServerMsg::Text(answer), None);
+        let got = bodies(&plain.until(|l| l.contains("more lines in the Fireside app")).await);
+        assert_eq!(got.len(), text::MAX_LINES, "{got:#?}");
+        assert!(got[0].starts_with("> misty: ACTION is an admin now more"), "{got:#?}");
+        assert_eq!(got[text::MAX_LINES - 1], "(86 more lines in the Fireside app)");
     }
 
     #[tokio::test]
