@@ -12,9 +12,9 @@ use fireside_proto::{
     AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, CategoryId, ChannelId, ChannelKind, ClientMsg, EVERYONE_NAME,
     Hierarchy, ImageHash, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS,
     MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PRUNE_DAYS, MAX_ROLE_NAME_CHARS, MAX_ROLES,
-    MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PRUNE_DAYS, Member, PROTOCOL_VERSION, Permissions, RejectReason, Role,
-    RoleId, ServerMsg, SessionId, TextLimit, UserInfo, UserProfile, VoiceState, clean_color, clean_name,
-    clean_nickname, clean_topic, emoji, image, mention, profile, read_frame, voice, write_frame,
+    MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member, PROTOCOL_VERSION, Permissions,
+    RejectReason, Role, RoleId, ServerMsg, SessionId, TextLimit, UserInfo, UserProfile, VoiceState, clean_color,
+    clean_name, clean_nickname, clean_topic, emoji, image, mention, profile, read_frame, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -43,7 +43,10 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         return crate::web::transport::handle(conn, ctx).await;
     }
 
-    let (send, mut recv) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await.context("no control stream")??;
+    let (mut send, mut recv) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await.context("no control stream")??;
+    if alpn.as_deref() == Some(fireside_proto::LEGACY_ALPN) {
+        return reject_legacy(&mut send, &mut recv, &conn).await;
+    }
     let hello: ClientMsg = timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv)).await.context("no hello")??;
     let mut keying = [0u8; AUTH_EXPORTER_LEN];
     conn.export_keying_material(&mut keying, AUTH_EXPORTER_LABEL, b"")
@@ -79,7 +82,8 @@ where
         };
     }
 
-    if version != PROTOCOL_VERSION {
+    // Newer clients are fine: they hold back what this server lacks (see fireside-proto's docs).
+    if version < MIN_PROTOCOL_VERSION {
         reject!(RejectReason::VersionMismatch { server: PROTOCOL_VERSION });
     }
     let Some(nickname) = clean_nickname(&nickname) else {
@@ -164,7 +168,15 @@ where
     // The welcome is queued under the registration lock, so it's this session's first message.
     let welcome = |users: &[UserInfo]| {
         let users = users.to_vec();
-        Some(ServerMsg::Welcome { session, server, roles: all_roles, channels, users, categories })
+        Some(ServerMsg::Welcome {
+            version: PROTOCOL_VERSION,
+            session,
+            server,
+            roles: all_roles,
+            channels,
+            users,
+            categories,
+        })
     };
     if ctx.hub.register_with(me, tx.clone(), Some(link.clone()), max_clients, welcome).is_err() {
         drop(role_guard);
@@ -210,7 +222,7 @@ where
     });
     ctx.db.set_avatar(&uid, &nickname, avatar.as_ref().filter(|_| avatar_known)).await?;
     let via = if link.is_web() { "browser" } else { "app" };
-    tracing::info!(%remote, %uid, session, "{nickname} connected from the {via} (security level {level})");
+    tracing::info!(%remote, %uid, session, "{nickname} connected from the {via} (security level {level}, protocol v{version})");
 
     // Writer: drains the outbound queue into the control stream.
     let writer = tokio::spawn(async move {
@@ -315,6 +327,14 @@ impl Client {
             let msg: ClientMsg = match read_frame(recv).await {
                 Ok(msg) => msg,
                 Err(fireside_proto::FrameError::Closed) => return Ok(()),
+                // Most likely a request from a newer client. Say so rather than leave it waiting.
+                Err(fireside_proto::FrameError::Unknown(why)) => {
+                    tracing::debug!(session = self.session, "skipped an unknown message: {why}");
+                    self.send(ServerMsg::Error {
+                        message: "this server doesn't understand that yet (it may be older than your client)".into(),
+                    });
+                    continue;
+                }
                 Err(e) => return Err(e.into()),
             };
             // An upload can release parked messages, which are handled in order after it.
@@ -1228,6 +1248,22 @@ pub(crate) fn close_soon(link: Option<Link>, why: &'static [u8]) {
         tokio::time::sleep(Duration::from_millis(500)).await;
         link.close(why);
     });
+}
+
+/// A client from before the self-describing protocol (version 15 or older): read its hello
+/// without decoding it and answer in its own encoding, so it says to update instead of failing
+/// to connect.
+async fn reject_legacy(
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    conn: &quinn::Connection,
+) -> anyhow::Result<()> {
+    timeout(HANDSHAKE_TIMEOUT, fireside_proto::read_raw_frame(recv)).await.context("no hello")??;
+    tracing::info!(remote = %conn.remote_address(), "rejected: client predates protocol v{MIN_PROTOCOL_VERSION}");
+    let _ = send.write_all(&fireside_proto::legacy_rejection()).await;
+    let _ = send.finish();
+    let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+    Ok(())
 }
 
 async fn reject(send: &mut (impl AsyncWrite + Unpin), link: &Link, reason: RejectReason) -> anyhow::Result<()> {

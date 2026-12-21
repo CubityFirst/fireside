@@ -353,6 +353,9 @@ pub enum ImproveEvent {
 pub enum ServerEvent {
     Connecting,
     Connected {
+        /// The server's protocol version. Offer only features it has (see fireside-proto's docs
+        /// on mixed versions).
+        version: u32,
         session: SessionId,
         info: ServerInfo,
         /// Every role on the server, `@everyone` included.

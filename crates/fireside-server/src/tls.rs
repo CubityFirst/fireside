@@ -68,7 +68,8 @@ pub fn quic_server_config(tls: &ServerTls, web: Option<&WebCerts>) -> anyhow::Re
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(resolver));
-    crypto.alpn_protocols = vec![fireside_proto::ALPN.to_vec()];
+    // The legacy protocol is only accepted to tell old clients to update (see conn.rs).
+    crypto.alpn_protocols = vec![fireside_proto::ALPN.to_vec(), fireside_proto::LEGACY_ALPN.to_vec()];
     if web.is_some() {
         crypto.alpn_protocols.push(fireside_proto::H3_ALPN.to_vec());
     }
