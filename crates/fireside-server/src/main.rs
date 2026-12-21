@@ -118,7 +118,7 @@ impl Ctx {
         let channels = db.channels().await?;
         let slow_mode = slow_mode::SlowMode::default();
         slow_mode.set_channels(&channels);
-        Ok(Self {
+        let ctx = Self {
             config: RwLock::new(config),
             config_path,
             roles: RwLock::new(Arc::new(db.roles().await?)),
@@ -132,7 +132,15 @@ impl Ctx {
             irc: Default::default(),
             scheduler: Default::default(),
             updater: Default::default(),
-        })
+        };
+        ctx.sync_access();
+        Ok(ctx)
+    }
+
+    /// Gives the hub the current channels and roles, which decide who sees whom in which voice
+    /// channel. After either cache changes.
+    fn sync_access(&self) {
+        self.hub.set_access(|| hub::Access { channels: self.channels(), roles: self.roles() });
     }
 
     pub fn config(&self) -> RwLockReadGuard<'_, Config> {
@@ -164,6 +172,7 @@ impl Ctx {
     pub async fn reload_roles(&self) -> anyhow::Result<Arc<Vec<Role>>> {
         let roles = Arc::new(self.db.roles().await?);
         *self.roles.write().unwrap() = roles.clone();
+        self.sync_access();
         Ok(roles)
     }
 
@@ -203,6 +212,7 @@ impl Ctx {
         let channels = Arc::new(self.db.channels().await?);
         self.slow_mode.set_channels(&channels);
         *self.channels.write().unwrap() = channels;
+        self.sync_access();
         self.send_channel_lists(only);
         Ok(())
     }

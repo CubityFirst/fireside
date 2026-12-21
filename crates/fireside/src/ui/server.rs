@@ -577,6 +577,11 @@ fn no_channels(server: &Server, p: &Palette) -> El {
         )
         .child(text(title).font(theme::HEADING).color(p.text).pt(6.0))
         .child(text(body).font(theme::BODY).color(p.muted).w_full().wrap());
+    // Shown here too, as chat() would: say, why a voice channel couldn't be joined.
+    let card = match &server.notice {
+        Some(notice) => card.child(text(notice.clone()).font(theme::LABEL).color(p.warn).w_full().wrap()),
+        None => card,
+    };
     col().key("chat").grow(1.0).shrink().h_full().fill(p.bg).center().child(card)
 }
 

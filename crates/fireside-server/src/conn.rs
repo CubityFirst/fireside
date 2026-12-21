@@ -200,11 +200,15 @@ where
     }
     // A channel change between reading the snapshot and registering reached neither the welcome
     // nor this session's broadcasts, so it's sent now. Later changes arrive by broadcast.
-    let channels = ctx.hub.user(session).map(|u| ctx.visible_channels(&u)).unwrap_or_default();
     let categories = ctx.db.categories().await?;
-    if (&channels, &categories) != (&snapshot.0, &snapshot.1) {
-        let _ = tx.send(ServerMsg::CategoriesUpdated(categories));
-        let _ = tx.send(ServerMsg::ChannelsUpdated(channels));
+    {
+        // Under the lock channel lists go out under, so a newer one can't be overtaken by this.
+        let _channels = ctx.channel_lock.lock().await;
+        let channels = ctx.hub.user(session).map(|u| ctx.visible_channels(&u)).unwrap_or_default();
+        if (&channels, &categories) != (&snapshot.0, &snapshot.1) {
+            let _ = tx.send(ServerMsg::CategoriesUpdated(categories));
+            let _ = tx.send(ServerMsg::ChannelsUpdated(channels));
+        }
     }
     if let Some(gifs) = ctx.config().gifs.offer() {
         let _ = tx.send(ServerMsg::GifSearch(gifs));
@@ -1185,6 +1189,9 @@ impl Client {
                         u.roles.push(role);
                     }
                 });
+                // Out of a voice channel they may no longer be in right away, not after the
+                // awaits below.
+                ctx.enforce_voice();
                 if stored || !live.is_empty() {
                     member.roles = ctx.db.member_roles(&uid).await?;
                     // Everyone hears this, so not for someone invisible.
@@ -2130,6 +2137,57 @@ pub(crate) mod tests {
         // Shown again: back on the list.
         admin.send(overwrite(lounge, EVERYONE_ROLE, Permissions::NONE, Permissions::NONE)).await;
         assert_eq!(last_shares(&ash.received()), Some(vec![admin.session()]));
+    }
+
+    /// What a device was last told about `session`, if anything: `Some(None)` gone from view,
+    /// otherwise in view with that voice channel.
+    #[allow(clippy::option_option)]
+    fn last_seen_of(msgs: &[ServerMsg], session: SessionId) -> Option<Option<Option<ChannelId>>> {
+        msgs.iter().rev().find_map(|m| match m {
+            ServerMsg::UserJoined(u) | ServerMsg::UserUpdated(u) if u.session == session => Some(Some(u.voice_channel)),
+            ServerMsg::UserLeft { session: gone } if *gone == session => Some(None),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn people_in_voice_channels_you_cant_see_show_without_them() {
+        use fireside_proto::Presence;
+        let s = server().await;
+        let den = s.ctx.db.create_channel("Den", ChannelKind::Voice, None).await.unwrap();
+        let mods = s.ctx.db.create_role("Mods", None, Permissions::NONE, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        s.ctx.channels_changed(None).await.unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        admin.send(overwrite(den, EVERYONE_ROLE, Permissions::NONE, Permissions::VIEW_CHANNELS)).await;
+        admin.send(overwrite(den, mods, Permissions::VIEW_CHANNELS, Permissions::NONE)).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        let mut mo = Device::with_roles(&s.ctx, "mo", &[mods]).await;
+        mo.send(ClientMsg::JoinVoice { channel: den }).await;
+        let got = ash.received();
+        assert_eq!(last_seen_of(&got, mo.session()), Some(Some(None)), "in view, but not in Den");
+        assert!(!got.iter().any(
+            |m| matches!(m, ServerMsg::UserJoined(u) | ServerMsg::UserUpdated(u) if u.voice_channel == Some(den))
+        ));
+
+        // Invisible: being in voice doesn't show them to someone who can't see the channel.
+        mo.send(ClientMsg::SetPresence { presence: Presence::Invisible }).await;
+        assert_eq!(last_seen_of(&ash.received(), mo.session()), Some(None));
+        assert!(!s.ctx.hub.users_visible_to("ash").iter().any(|u| u.uid == "mo"));
+        assert!(!s.ctx.hub.seen_online("mo"));
+        let admin_view = s.ctx.hub.users_visible_to("admin");
+        assert_eq!(admin_view.iter().find(|u| u.uid == "mo").unwrap().voice_channel, Some(den));
+
+        // Given the role, ash sees them there; without it again, not.
+        let grant = |granted| ClientMsg::Admin(AdminAction::SetMemberRole { uid: "ash".into(), role: mods, granted });
+        admin.send(grant(true)).await;
+        assert_eq!(last_seen_of(&ash.received(), mo.session()), Some(Some(Some(den))));
+        admin.send(grant(false)).await;
+        assert_eq!(last_seen_of(&ash.received(), mo.session()), Some(None));
+
+        // Opened to everyone: they come into view, in Den.
+        admin.send(overwrite(den, EVERYONE_ROLE, Permissions::NONE, Permissions::NONE)).await;
+        assert_eq!(last_seen_of(&ash.received(), mo.session()), Some(Some(Some(den))));
     }
 
     #[tokio::test]

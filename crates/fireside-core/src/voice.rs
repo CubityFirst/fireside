@@ -504,13 +504,10 @@ impl ConnVoice {
     }
 }
 
-/// Whether someone with `my_roles` may speak in `channel`. Unknown (no channel or roles yet)
-/// counts as yes; the server decides in the end.
+/// Whether someone with `my_roles` may speak in `channel`. A channel missing from your list (it
+/// was just hidden from you, and you're about to be taken out) counts as no.
 fn may_speak(roles: &[Role], my_roles: &[RoleId], channel: Option<&Channel>) -> bool {
-    match channel {
-        Some(c) if !roles.is_empty() => c.permissions(roles, my_roles).has(Permissions::SPEAK),
-        _ => true,
-    }
+    channel.is_some_and(|c| c.permissions(roles, my_roles).has(Permissions::SPEAK))
 }
 
 fn by_id(channels: &[Channel]) -> HashMap<ChannelId, Channel> {
@@ -548,8 +545,7 @@ mod tests {
         assert!(!may_speak(&roles, &[], Some(&channel)));
         channel.overwrites.push(Overwrite { role: 5, allow: Permissions::SPEAK, deny: Permissions::NONE });
         assert!(may_speak(&roles, &[5], Some(&channel)));
-        // Not knowing yet leaves it to the server.
-        assert!(may_speak(&[], &[], Some(&channel)));
-        assert!(may_speak(&roles, &[], None));
+        // A channel that's gone from your list: no.
+        assert!(!may_speak(&roles, &[5], None));
     }
 }

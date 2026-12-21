@@ -517,8 +517,10 @@ impl Video {
     /// Sends every session (or just those of identity `only`) the streams in channels it can
     /// see. Holds the lock while sending so concurrent announcements can't arrive out of order.
     pub fn announce_to(&self, ctx: &Ctx, only: Option<&str>) {
-        let (channels, roles) = (ctx.channels(), ctx.roles());
         let state = self.state.lock().unwrap();
+        // Read under the lock, so an announcement waiting for it can't send what someone may no
+        // longer see after a newer one went out.
+        let (channels, roles) = (ctx.channels(), ctx.roles());
         let streams = state.registry.list();
         ctx.hub.send_each(only, |u| ServerMsg::VideoStreams(visible_streams(&streams, &channels, &roles, u)));
     }
