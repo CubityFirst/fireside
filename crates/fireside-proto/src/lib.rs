@@ -850,11 +850,12 @@ pub enum ServerMsg {
 }
 
 /// What a browser's `Hello` signs instead of TLS keying material: the server's nonce, bound to
-/// the server's site domain (the `domain` in its `/api/info`), where the browser client came from.
+/// the domain of the site the browser fetched `/api/info` from.
 ///
 /// The domain stops a malicious server relaying its visitors' signatures to another server. The
 /// victim signs the malicious server's domain, so the real server, which checks against its
-/// own domain, rejects the relayed signature.
+/// own domain, rejects the relayed signature. So the browser must take the domain from the
+/// address it was given, never from anything the server says.
 pub fn web_auth_material(nonce: &[u8; 32], domain: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();

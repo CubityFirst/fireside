@@ -60,8 +60,9 @@ pub fn provider() -> Arc<CryptoProvider> {
 /// and gets the current short-lived WebTransport certificate.
 pub fn quic_server_config(tls: &ServerTls, web: Option<&WebCerts>) -> anyhow::Result<quinn::ServerConfig> {
     let provider = provider();
-    let signing_key = provider.key_provider.load_private_key(tls.key.clone_key()).context("loading the server key")?;
-    let pinned = Arc::new(CertifiedKey::new(vec![tls.cert.clone()], signing_key));
+    let pinned = CertifiedKey::from_der(vec![tls.cert.clone()], tls.key.clone_key(), &provider)
+        .context("loading the server key")?;
+    let pinned = Arc::new(pinned);
     let resolver = ByAlpn { pinned, web: web.cloned() };
     let mut crypto = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
