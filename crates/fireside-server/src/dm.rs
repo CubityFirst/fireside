@@ -662,7 +662,7 @@ mod tests {
             let sends =
                 sends.into_iter().map(|(from, to)| accept(&t.db, guarded, &limiter, (&from.0, from.1), to, sealed(1)));
             let answers = futures_util::future::join_all(sends).await;
-            answers.into_iter().filter(|answer| matches!(answer, Ok(Ok(_)))).count()
+            answers.into_iter().filter(|answer| answer.as_ref().unwrap().is_ok()).count()
         };
 
         // Twelve newcomers at once, for the four places newcomers have between them.
