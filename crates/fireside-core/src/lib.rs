@@ -142,6 +142,9 @@ pub enum Command {
     /// Validates and caches an image (e.g. a new server icon) so servers can ask for it. The
     /// UI computes the hash itself with `fireside_proto::image::validate`.
     StoreImage(Vec<u8>),
+    /// The UI let go of these images to save memory and is drawing them again. Each one the
+    /// cache still has, or a server sends again, comes back as [`Event::ImageReady`].
+    WantImages(Vec<ImageHash>),
     /// Mute and deafen apply to every server at once, like Discord.
     SetVoiceState {
         self_mute: bool,
@@ -276,7 +279,8 @@ pub enum Event {
     },
     Update(UpdateEvent),
     Improve(ImproveEvent),
-    /// Image bytes are available for `hash` (an avatar or server icon). Sent once per hash.
+    /// Image bytes are available for `hash` (an avatar, server icon or emoji). Sent once per
+    /// hash, and again when asked for with [`Command::WantImages`].
     ImageReady {
         hash: ImageHash,
         bytes: Arc<[u8]>,
@@ -823,6 +827,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                     sink(Event::Error(format!("couldn't use that picture: {e:#}")));
                 }
             }
+            Command::WantImages(hashes) => hashes.into_iter().for_each(|hash| shared.images.reload(hash)),
             Command::SetVoiceState { self_mute, self_deaf } => {
                 *shared.voice.write().unwrap() = (self_mute, self_deaf);
                 // Stop transmitting first: the end-of-burst datagram must reach the server

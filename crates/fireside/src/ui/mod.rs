@@ -57,6 +57,8 @@ use widgets::{Kind, button};
 pub const TITLEBAR_HEIGHT: f32 = 36.0;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // Pictures drawn from here on are the ones on screen, which aren't let go of.
+    s.images.begin_view();
     let p = palette();
     cx.caption_color(p.muted);
     // A stream watched full screen takes the whole window.

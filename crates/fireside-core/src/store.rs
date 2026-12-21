@@ -281,78 +281,222 @@ impl Settings {
     }
 }
 
-/// Content-addressed image cache on disk. Also keeps soundboard clips ([`ImageStore::sounds`]).
+/// Most the image cache keeps: on disk, or in the browser in memory.
+#[cfg(not(web))]
+pub const IMAGE_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(web)]
+pub const IMAGE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The least a cached file counts for, however small: about what it takes on disk. So the limit
+/// also bounds how many files there can be.
+#[cfg(not(web))]
+const MIN_FILE_COST: u64 = 4096;
+
+/// Content-addressed image cache on disk, at most [`IMAGE_CACHE_BYTES`] of it. Also keeps
+/// soundboard clips ([`ImageStore::sounds`]), with no limit.
 ///
-/// In the browser, images other servers send are only kept in memory: they'd soon fill the site's
-/// few megabytes of `localStorage`, and servers send them again after a reload. Pictures you
-/// picked yourself ([`ImageStore::put_local`]) are saved, since a server may ask for them.
+/// Once it's larger than that, the files unused for longest are deleted until it's an eighth
+/// under, so the next image doesn't set it off again. Anything a server sent can be fetched
+/// again. What can't be is never deleted: pictures you picked yourself, and those of the people
+/// you've messaged (see [`ImageStore::keep`]).
+///
+/// In the browser, images other servers send are only kept in memory, oldest dropped first:
+/// they'd soon fill the site's few megabytes of `localStorage`, and servers send them again after
+/// a reload. Pictures you picked yourself ([`ImageStore::put_local`]) are saved, since a server
+/// may ask for them.
 #[derive(Debug, Clone)]
 pub struct ImageStore {
     dir: PathBuf,
     /// Says whether bytes are acceptable, and their hash.
     check: fn(&[u8]) -> Result<ImageHash, &'static str>,
+    max_bytes: u64,
+    state: std::sync::Arc<std::sync::Mutex<ImageStoreState>>,
+}
+
+#[derive(Debug, Default)]
+struct ImageStoreState {
+    /// Never deleted to make room.
+    #[cfg(not(web))]
+    kept: std::collections::HashSet<ImageHash>,
+    /// How much is on disk, once it's been counted.
+    #[cfg(not(web))]
+    bytes: Option<u64>,
     #[cfg(web)]
-    memory: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<ImageHash, Vec<u8>>>>,
+    memory: std::collections::HashMap<ImageHash, Vec<u8>>,
+    /// `memory`'s hashes, oldest first.
+    #[cfg(web)]
+    order: std::collections::VecDeque<ImageHash>,
+    #[cfg(web)]
+    bytes: u64,
 }
 
 impl ImageStore {
     pub fn new(dir: PathBuf) -> Self {
-        Self {
-            dir,
-            check: image::validate,
-            #[cfg(web)]
-            memory: Default::default(),
-        }
+        Self::with_limit(dir, IMAGE_CACHE_BYTES)
     }
 
-    /// A cache of soundboard clips (see [`fireside_proto::sound`]) rather than images.
+    /// A cache that keeps at most `max_bytes`.
+    pub fn with_limit(dir: PathBuf, max_bytes: u64) -> Self {
+        Self { dir, check: image::validate, max_bytes, state: Default::default() }
+    }
+
+    /// A cache of soundboard clips (see [`fireside_proto::sound`]) rather than images. It has no
+    /// limit: a clip that was deleted wouldn't be fetched again when someone played it, only
+    /// when its server next listed it.
     pub fn sounds(dir: PathBuf) -> Self {
-        Self { check: fireside_proto::sound::validate, ..Self::new(dir) }
+        Self { check: fireside_proto::sound::validate, ..Self::with_limit(dir, u64::MAX) }
     }
 
     fn path(&self, hash: &ImageHash) -> PathBuf {
         self.dir.join(image::to_hex(hash))
     }
 
-    /// The bytes for `hash`, if cached and intact.
+    /// The bytes for `hash`, if cached, intact and still something either side would accept
+    /// (the limits may be tighter than when it was cached). Counts as using it.
     pub fn get(&self, hash: &ImageHash) -> Option<Vec<u8>> {
         #[cfg(web)]
-        if let Some(bytes) = self.memory.lock().unwrap().get(hash) {
+        if let Some(bytes) = self.state.lock().unwrap().memory.get(hash) {
             return Some(bytes.clone());
         }
-        let bytes = fs::read(&self.path(hash)).ok()?;
-        (image::hash(&bytes) == *hash).then_some(bytes)
+        let path = self.path(hash);
+        let bytes = fs::read(&path).ok()?;
+        if (self.check)(&bytes) != Ok(*hash) {
+            return None;
+        }
+        // Best effort: a file that can't be marked is only deleted sooner than it might be.
+        #[cfg(not(web))]
+        let _ = fs::touch(&path);
+        Some(bytes)
     }
 
     pub fn contains(&self, hash: &ImageHash) -> bool {
         #[cfg(web)]
-        if self.memory.lock().unwrap().contains_key(hash) {
+        if self.state.lock().unwrap().memory.contains_key(hash) {
             return true;
         }
         fs::exists(&self.path(hash))
     }
 
-    /// Validates and caches an image from a server. Returns its hash.
-    pub fn put(&self, bytes: &[u8]) -> anyhow::Result<ImageHash> {
-        #[cfg(web)]
-        {
-            let hash = (self.check)(bytes).map_err(anyhow::Error::msg)?;
-            self.memory.lock().unwrap().insert(hash, bytes.to_vec());
-            Ok(hash)
-        }
+    /// Never deletes `hash` to make room, from now until the app closes: an image no server
+    /// could be asked for again.
+    pub fn keep(&self, hash: ImageHash) {
         #[cfg(not(web))]
-        self.put_local(bytes)
+        self.state.lock().unwrap().kept.insert(hash);
+        // In the browser only pictures you picked are saved, and those are never deleted.
+        #[cfg(web)]
+        let _ = hash;
     }
 
-    /// Validates and stores a picture the user picked, which is kept in the browser too.
-    pub fn put_local(&self, bytes: &[u8]) -> anyhow::Result<ImageHash> {
+    /// Validates and caches an image from a server. Returns its hash.
+    pub fn put(&self, bytes: &[u8]) -> anyhow::Result<ImageHash> {
         let hash = (self.check)(bytes).map_err(anyhow::Error::msg)?;
-        let path = self.path(&hash);
-        if !fs::exists(&path) {
-            fs::write_atomic(&path, bytes)?;
+        #[cfg(web)]
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.memory.insert(hash, bytes.to_vec()).is_none() {
+                state.order.push_back(hash);
+                state.bytes += bytes.len() as u64;
+            }
+            while state.bytes > self.max_bytes {
+                let Some(old) = state.order.pop_front() else { break };
+                if let Some(dropped) = state.memory.remove(&old) {
+                    state.bytes -= dropped.len() as u64;
+                }
+            }
         }
+        #[cfg(not(web))]
+        self.write(&hash, bytes)?;
         Ok(hash)
     }
+
+    /// Validates and stores a picture the user picked, which is kept in the browser too, and
+    /// never deleted to make room while the app runs.
+    pub fn put_local(&self, bytes: &[u8]) -> anyhow::Result<ImageHash> {
+        let hash = (self.check)(bytes).map_err(anyhow::Error::msg)?;
+        self.keep(hash);
+        #[cfg(web)]
+        {
+            let path = self.path(&hash);
+            if !fs::exists(&path) {
+                fs::write_atomic(&path, bytes)?;
+            }
+        }
+        #[cfg(not(web))]
+        self.write(&hash, bytes)?;
+        Ok(hash)
+    }
+
+    /// Writes an image that isn't cached yet, then makes room if the cache has outgrown its
+    /// limit. One at a time, so each is counted once and none is deleted half written.
+    #[cfg(not(web))]
+    fn write(&self, hash: &ImageHash, bytes: &[u8]) -> anyhow::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let path = self.path(hash);
+        if fs::exists(&path) {
+            return Ok(());
+        }
+        fs::write_atomic(&path, bytes)?;
+        // Counted from the files the first time, which includes this one.
+        let total = match state.bytes {
+            Some(counted) => counted + (bytes.len() as u64).max(MIN_FILE_COST),
+            None => self.files().iter().map(|f| f.cost).sum(),
+        };
+        state.bytes = Some(if total > self.max_bytes { self.prune(&state.kept) } else { total });
+        Ok(())
+    }
+
+    /// Every file in the cache.
+    #[cfg(not(web))]
+    fn files(&self) -> Vec<CachedFile> {
+        fs::entries(&self.dir)
+            .into_iter()
+            .filter(|path| fs::is_file(path))
+            .filter_map(|path| {
+                let (len, used) = fs::size_and_age(&path).ok()?;
+                Some(CachedFile { used, cost: len.max(MIN_FILE_COST), path })
+            })
+            .collect()
+    }
+
+    /// Deletes the files unused for longest, sparing `kept`, until the cache is an eighth under
+    /// its limit. Returns how much is left.
+    #[cfg(not(web))]
+    fn prune(&self, kept: &std::collections::HashSet<ImageHash>) -> u64 {
+        let mut files = self.files();
+        files.sort();
+        let mut total: u64 = files.iter().map(|f| f.cost).sum();
+        let target = self.max_bytes - self.max_bytes / 8;
+        let (before, mut deleted) = (total, 0);
+        for file in &files {
+            if total <= target {
+                break;
+            }
+            // Anything else in here (a leftover temporary file) isn't worth keeping either.
+            let hash = file.path.file_name().and_then(|n| n.to_str()).and_then(image::from_hex);
+            if hash.is_some_and(|h| kept.contains(&h)) {
+                continue;
+            }
+            match fs::remove_file(&file.path) {
+                Ok(()) => {
+                    total -= file.cost;
+                    deleted += 1;
+                }
+                Err(e) => tracing::warn!("deleting {} from the image cache: {e}", file.path.display()),
+            }
+        }
+        tracing::debug!("image cache was {before} bytes: deleted {deleted} files, {total} bytes left");
+        total
+    }
+}
+
+/// A file in the image cache. Sorts by when it was last used, oldest first.
+#[cfg(not(web))]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CachedFile {
+    used: std::time::SystemTime,
+    /// What it counts for towards the limit: its size, or [`MIN_FILE_COST`].
+    cost: u64,
+    path: PathBuf,
 }
 
 /// Reads an identity file (see [`Identity::to_file_string`]).
@@ -550,5 +694,152 @@ mod tests {
         let old: Profile = toml::from_str("search_from = 7\n").unwrap();
         assert_eq!(old.search_from, 7);
         assert!(old.card.is_empty());
+    }
+
+    /// A 1 by 1 GIF with `n` in its colour table, so each is a different image.
+    fn tiny_gif(n: u8) -> Vec<u8> {
+        let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00".to_vec();
+        gif.extend([n, n, n, 255, 255, 255]);
+        gif.extend(b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b");
+        gif
+    }
+
+    /// An empty folder for an image cache, removed when the test ends.
+    struct CacheDir(PathBuf);
+
+    impl CacheDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("fireside-test-cache-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+
+        fn files(&self) -> usize {
+            std::fs::read_dir(&self.0).map_or(0, |entries| entries.count())
+        }
+    }
+
+    impl Drop for CacheDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Makes a file look last used `secs` seconds ago.
+    fn last_used_path(path: &Path, secs: u64) {
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
+    }
+
+    fn last_used(store: &ImageStore, hash: &ImageHash, secs: u64) {
+        last_used_path(&store.path(hash), secs);
+    }
+
+    #[test]
+    fn image_cache_drops_what_went_unused_longest() {
+        let dir = CacheDir::new("oldest");
+        // Room for eight of these: each counts for the least a file can.
+        let store = ImageStore::with_limit(dir.0.clone(), 8 * MIN_FILE_COST);
+        let hashes: Vec<ImageHash> = (0..8).map(|n| store.put(&tiny_gif(n)).unwrap()).collect();
+        // The first is the oldest, the last the newest.
+        for (n, hash) in hashes.iter().enumerate() {
+            last_used(&store, hash, 1000 - n as u64 * 10);
+        }
+        assert_eq!(dir.files(), 8);
+        // Reading one counts as using it, and one that's kept is spared however old.
+        assert_eq!(store.get(&hashes[0]), Some(tiny_gif(0)));
+        store.keep(hashes[1]);
+        // A ninth is one too many. The oldest go until there's an eighth to spare.
+        let ninth = store.put(&tiny_gif(8)).unwrap();
+        let left: Vec<usize> = (0..8).filter(|n| store.contains(&hashes[*n])).collect();
+        assert_eq!(left, [0, 1, 4, 5, 6, 7]);
+        assert!(store.contains(&ninth));
+        // So the next one fits without deleting anything, and the one after doesn't.
+        store.put(&tiny_gif(9)).unwrap();
+        assert_eq!(dir.files(), 8);
+        store.put(&tiny_gif(10)).unwrap();
+        assert_eq!(dir.files(), 7);
+        assert!(store.contains(&hashes[1]) && !store.contains(&hashes[4]) && !store.contains(&hashes[5]));
+        // Storing one that's already there changes nothing.
+        store.put(&tiny_gif(10)).unwrap();
+        store.put(&tiny_gif(10)).unwrap();
+        assert_eq!(dir.files(), 7);
+    }
+
+    #[test]
+    fn image_cache_counts_what_was_already_there() {
+        let dir = CacheDir::new("leftover");
+        // An earlier run, or a version with no limit, left more than fits.
+        let before = ImageStore::with_limit(dir.0.clone(), 100 * MIN_FILE_COST);
+        let old: Vec<ImageHash> = (0..20).map(|n| before.put(&tiny_gif(n)).unwrap()).collect();
+        for (n, hash) in old.iter().enumerate() {
+            last_used(&before, hash, 1000 - n as u64 * 10);
+        }
+        // So does something that isn't an image, like a write that never finished.
+        std::fs::write(dir.0.join("abandoned.tmp"), b"half an image").unwrap();
+        last_used_path(&dir.0.join("abandoned.tmp"), 5000);
+        assert_eq!(dir.files(), 21);
+        // The first image this run brings it back under: the new one and the six newest.
+        let store = ImageStore::with_limit(dir.0.clone(), 8 * MIN_FILE_COST);
+        let new = store.put(&tiny_gif(200)).unwrap();
+        assert_eq!(dir.files(), 7);
+        assert!(store.contains(&new));
+        assert!(old[14..].iter().all(|hash| store.contains(hash)));
+        assert!(!dir.0.join("abandoned.tmp").exists());
+    }
+
+    #[test]
+    fn image_cache_keeps_pictures_you_picked() {
+        let dir = CacheDir::new("picked");
+        let store = ImageStore::with_limit(dir.0.clone(), 4 * MIN_FILE_COST);
+        let mine = store.put_local(&tiny_gif(0)).unwrap();
+        last_used(&store, &mine, 100_000);
+        for n in 1..40 {
+            store.put(&tiny_gif(n)).unwrap();
+        }
+        assert!(dir.files() <= 4, "{} files", dir.files());
+        assert_eq!(store.get(&mine), Some(tiny_gif(0)));
+        // What's kept still counts: with nothing else left to delete, the cache stays over.
+        let kept: Vec<ImageHash> = (100..110).map(|n| store.put_local(&tiny_gif(n)).unwrap()).collect();
+        assert!(kept.iter().all(|hash| store.contains(hash)) && store.contains(&mine));
+    }
+
+    #[test]
+    fn image_cache_counts_each_image_once_when_several_arrive_together() {
+        let dir = CacheDir::new("together");
+        // Exactly room for these, so counting any of them twice would delete one.
+        let store = ImageStore::with_limit(dir.0.clone(), 16 * MIN_FILE_COST);
+        let start = std::sync::Barrier::new(16);
+        std::thread::scope(|scope| {
+            for n in 0..16 {
+                let (store, start) = (&store, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    store.put(&tiny_gif(n)).unwrap();
+                });
+            }
+        });
+        assert_eq!(dir.files(), 16);
+    }
+
+    #[test]
+    fn image_cache_only_hands_back_images_within_the_limits() {
+        let dir = CacheDir::new("limits");
+        let store = ImageStore::new(dir.0.clone());
+        // Cached when the limits were looser: a GIF that says it's 8192 pixels wide.
+        let mut huge = tiny_gif(1);
+        huge[6..8].copy_from_slice(&8192u16.to_le_bytes());
+        let hash = image::hash(&huge);
+        assert!(store.put(&huge).is_err() && store.put_local(&huge).is_err());
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(store.path(&hash), &huge).unwrap();
+        assert!(store.contains(&hash));
+        assert_eq!(store.get(&hash), None);
+        // A file that's been damaged isn't handed back either.
+        let good = tiny_gif(2);
+        let hash = store.put(&good).unwrap();
+        assert_eq!(store.get(&hash), Some(good));
+        std::fs::write(store.path(&hash), b"GIF89a").unwrap();
+        assert_eq!(store.get(&hash), None);
     }
 }

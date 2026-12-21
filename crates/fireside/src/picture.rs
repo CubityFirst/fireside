@@ -16,7 +16,8 @@ const MIN_SIDE: u32 = 48;
 /// Returns `bytes` itself when it's already acceptable, otherwise a re-encoded copy at most
 /// `max_bytes` long.
 pub fn fit(bytes: Vec<u8>, max_bytes: usize, max_side: u32) -> Result<Vec<u8>, String> {
-    if bytes.len() <= max_bytes && fireside_proto::image::sniff(&bytes).is_some() {
+    // Also within the pixel and frame limits: a small file can still be too big a picture.
+    if bytes.len() <= max_bytes && fireside_proto::image::validate(&bytes).is_ok() {
         return Ok(bytes);
     }
     let mut side = max_side;
@@ -151,6 +152,17 @@ mod tests {
     fn small_pictures_pass_through() {
         let png = encode_png_rgba8(4, 4, &[200; 64]).unwrap();
         assert_eq!(fit(png.clone(), 512 * 1024, 512).unwrap(), png);
+    }
+
+    #[test]
+    fn pictures_with_too_many_pixels_are_shrunk_too() {
+        // A small file, but wider than the server accepts.
+        let wide = encode_png_rgba8(3000, 8, &[200; 3000 * 8 * 4]).unwrap();
+        assert!(wide.len() <= 512 * 1024 && fireside_proto::image::validate(&wide).is_err());
+        let out = fit(wide, 512 * 1024, 512).unwrap();
+        let info = fireside_proto::image::inspect(&out).unwrap();
+        assert!(fireside_proto::image::validate(&out).is_ok());
+        assert_eq!(info.width, 512);
     }
 
     #[test]

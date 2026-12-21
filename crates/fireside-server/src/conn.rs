@@ -3521,7 +3521,7 @@ pub(crate) mod tests {
         // An image as big as they come, asked for over and over without reading any of it.
         let mut bytes = b"GIF89a".to_vec();
         bytes.resize(MAX_IMAGE_BYTES, 0);
-        let hash = image::validate(&bytes).unwrap();
+        let hash = image::hash(&bytes);
         s.ctx.db.put_image(&hash, &bytes).await.unwrap();
         let (mut stream, queue, mut rx, served) = serve(Device::connect(&s.ctx, "ash", false).await);
         // Twice what the queue holds, were they all answered.
@@ -3559,7 +3559,7 @@ pub(crate) mod tests {
         let general = channel_named(&s.ctx, "general").await;
         let mut bytes = b"GIF89a".to_vec();
         bytes.resize(MAX_IMAGE_BYTES, 0);
-        let hash = image::validate(&bytes).unwrap();
+        let hash = image::hash(&bytes);
         s.ctx.db.put_image(&hash, &bytes).await.unwrap();
         let mut misty = Device::connect(&s.ctx, "misty", false).await;
         let (mut stream, queue, rx, _served) = serve(Device::connect(&s.ctx, "ash", false).await);

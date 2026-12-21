@@ -25,6 +25,7 @@ mod icons;
 mod identities;
 mod keybinds;
 mod picture;
+mod pictures;
 mod pins;
 mod profile;
 mod reactions;
@@ -225,6 +226,7 @@ fn main() {
         // Not `||`: both run every time. What's on screen decides which streams to receive first.
         poll: Some(|s: &mut State, _, tx| {
             s.sync_feeds();
+            s.images.settle();
             s.gif_poll() | s.reconnect_due(tx)
         }),
         ..AppSpec::new(title, (1240.0, 780.0), || unreachable!("state comes from App::init"), ui::view)
@@ -1706,9 +1708,10 @@ fn demo_custom_emoji(s: &mut State) {
         let png = emoji_png(shape, w, h);
         let hash = fireside_proto::image::hash(&png);
         if let Some(cache) = &s.image_cache {
-            let image = cache.load(std::sync::Arc::<[u8]>::from(png.as_slice()));
-            let _ = image.wait();
-            s.images.insert(hash, image);
+            s.images.load(cache, hash, png.as_slice());
+            if let Some(image) = s.images.get(&hash) {
+                let _ = image.wait();
+            }
         }
         list.push(fireside_proto::CustomEmoji { id: list.len() as u32 + 1, name: name.into(), image: hash });
     }
