@@ -21,15 +21,16 @@ const TILES_PER_ROW: usize = 3;
 // Voice panel
 
 /// "Share your screen", for the voice-connected row.
-pub fn share_button(s: &State, p: &Palette) -> El {
+pub fn share_button(s: &State, p: &Palette) -> Option<El> {
     let (help, color) = match &s.screen.sharing {
         Some(_) => ("Share something else", p.live),
         None => ("Share your screen", p.muted),
     };
-    icon_button("me/share-screen", &icons::SCREEN_SHARE, help, color, p).on_press(|s: &mut State, tx: &mut Tx| {
+    let button = icon_button("me/share-screen", &icons::SCREEN_SHARE, help, color, p);
+    Some(button.on_press(|s: &mut State, tx: &mut Tx| {
         tx.instant();
         s.open_share_picker()
-    })
+    }))
 }
 
 /// Your share while it runs: what, how big, how fast, who's watching, and a stop button.

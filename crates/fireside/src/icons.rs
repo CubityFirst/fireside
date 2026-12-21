@@ -72,32 +72,40 @@ glyph!(
     "clock",
     "M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z"
 );
+// Screen sharing only.
+#[cfg(not(target_arch = "wasm32"))]
 glyph!(
     SCREEN_SHARE,
     "screen-share",
     "M20 18c1.1 0 1.99-.9 1.99-2L22 6c0-1.11-.9-2-2-2H4c-1.11 0-2 .89-2 2v10c0 1.1.89 2 2 2H0v2h24v-2h-4zm-7-3.53v-2.19c-2.78 0-4.61.85-6 2.72.56-2.67 2.11-5.33 6-5.87V7l4 3.73-4 3.74z"
 );
+#[cfg(not(target_arch = "wasm32"))]
 glyph!(
     STOP_SCREEN_SHARE,
     "stop-screen-share",
     "M21.22 18.02l2 2H24v-2h-2.78zm.77-2l.01-10c0-1.11-.9-2-2-2H7.22l5.23 5.23c.18-.04.36-.07.55-.1V7.02l4 3.73-1.58 1.47 5.38 5.38c.68-.35 1.15-1.06 1.15-1.85zM2.39 1.73L1.11 3l1.54 1.54c-.4.36-.65.89-.65 1.48v10c0 1.1.89 2 2 2H0v2h18.13l2.71 2.71 1.27-1.27L2.39 1.73zM7 15.02c.31-1.48.92-2.95 2.07-4.06l1.59 1.59c-1.54.38-2.7 1.18-3.66 2.47z"
 );
+#[cfg(not(target_arch = "wasm32"))]
 glyph!(FULLSCREEN, "fullscreen", "M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z");
+#[cfg(not(target_arch = "wasm32"))]
 glyph!(
     FULLSCREEN_EXIT,
     "fullscreen-exit",
     "M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"
 );
+#[cfg(not(target_arch = "wasm32"))]
 glyph!(
     POP_OUT,
     "pop-out",
     "M19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z"
 );
+#[cfg(not(target_arch = "wasm32"))]
 glyph!(
     MONITOR,
     "monitor",
     "M21 2H3c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h7v2H8v2h8v-2h-2v-2h7c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H3V4h18v12z"
 );
+#[cfg(not(target_arch = "wasm32"))]
 glyph!(
     WINDOW,
     "window",

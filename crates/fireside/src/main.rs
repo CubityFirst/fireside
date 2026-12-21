@@ -17,10 +17,15 @@
 mod channel_admin;
 mod compose;
 mod dms;
+mod files;
 mod icons;
 mod identities;
 mod keybinds;
 mod profile;
+#[cfg(not(target_arch = "wasm32"))]
+mod screen_share;
+#[cfg(target_arch = "wasm32")]
+#[path = "screen_share_web.rs"]
 mod screen_share;
 mod slow_mode;
 mod state;
@@ -36,7 +41,7 @@ use fireside_proto::{
     Category, Channel, ChannelKind, EVERYONE_NAME, EVERYONE_ROLE, Permissions, ProfileLink, Role, RoleId, ServerInfo,
     ServerMsg, TextMessage, UserInfo, UserProfile, VoiceCodec, VoiceSettings, VoiceState,
 };
-use rune::{App, AppSpec, ImageCache, Titlebar, WindowHandle};
+use rune::{App, AppSpec, ImageCache, Titlebar};
 
 use crate::state::{Page, ServerTab, State, Status, UserTab};
 
@@ -44,6 +49,19 @@ use crate::state::{Page, ServerTab, State, Status, UserTab};
 /// `assets/twemoji/build_font.py`. Emoji draw with it rather than the system's emoji font, so they
 /// look the same everywhere and flags show on Windows, whose font has none.
 static TWEMOJI: &[u8] = include_bytes!("../assets/twemoji/Twemoji.ttf");
+
+/// The app's version.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Starts the app afresh: a new process natively, a reload in the browser.
+pub fn restart() {
+    #[cfg(not(target_arch = "wasm32"))]
+    fireside_core::update::restart();
+    #[cfg(target_arch = "wasm32")]
+    if let Some(window) = web_sys::window() {
+        let _ = window.location().reload();
+    }
+}
 
 /// Headless scenes (`--scene <name>`): fixed data, no network, no disk.
 type Scene = (&'static str, fn(&mut State));
@@ -117,6 +135,7 @@ const SCENES: &[Scene] = &[
 ];
 
 fn main() {
+    #[cfg(not(target_arch = "wasm32"))]
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,wgpu=warn,naga=warn".into()),
@@ -138,6 +157,9 @@ fn main() {
     rune::text::add_static_font(TWEMOJI);
     let label = std::env::var("FIRESIDE_LABEL").ok().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty());
     let startup_invite = std::env::var("FIRESIDE_INVITE").ok().filter(|l| !l.trim().is_empty());
+    // In the browser, the server whose site this is.
+    #[cfg(target_arch = "wasm32")]
+    let startup_invite = startup_invite.or_else(|| web_sys::window()?.location().host().ok());
     let title = match &label {
         Some(label) => format!("Fireside \u{b7} {label}"),
         None => "Fireside".to_owned(),
@@ -156,8 +178,10 @@ fn main() {
     // Core events land on the UI thread through the app handle.
     let handle = app.handle();
     let shortcuts = app.handle();
+    #[cfg(not(target_arch = "wasm32"))]
     let window_state = app.handle();
-    let auto_update = settings.auto_update_check && fireside_core::update::auto_check_enabled();
+    // Browsers always load the site's current version.
+    let auto_update = cfg!(not(target_arch = "wasm32")) && settings.auto_update_check && auto_check_enabled();
     let config = fireside_core::CoreConfig {
         identity,
         paths: paths.clone(),
@@ -174,7 +198,7 @@ fn main() {
             }
         });
     });
-    app.init(move || {
+    let app = app.init(move || {
         let mut state = State::new(me, bookmarks, settings, Some(core), Some(paths.servers()), Some(paths.settings()));
         state.identities.paths = Some(paths);
         // Global shortcuts register once the app is running.
@@ -189,12 +213,14 @@ fn main() {
             state.check_for_update();
         }
         state
-    })
-    .on_window(move |window: &WindowHandle| {
+    });
+    // A browser page has no native window to hold on to.
+    #[cfg(not(target_arch = "wasm32"))]
+    let app = app.on_window(move |window: &rune::WindowHandle| {
         let window = window.clone();
         window_state.update(move |s: &mut State, _| s.window = Some(window));
-    })
-    .run();
+    });
+    app.run();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -691,7 +717,7 @@ fn profile_card_offline(s: &mut State) {
     demo(s);
     s.select_text_channel(1);
     let uid = rook_message(s);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let known = fireside_proto::KnownUser {
         uid: uid.clone(),
         nickname: "Rook".into(),
@@ -1407,10 +1433,24 @@ fn gifs_sent(s: &mut State) {
     }
 }
 
-// Screen sharing scenes: generated pictures, never a real screen.
+#[cfg(not(target_arch = "wasm32"))]
+fn auto_check_enabled() -> bool {
+    fireside_core::update::auto_check_enabled()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn auto_check_enabled() -> bool {
+    false
+}
+
+// Screen sharing scenes: generated pictures, never a real screen. The browser build has no
+// screen sharing, so there they show the demo.
+#[cfg(target_arch = "wasm32")]
+use {demo as share_picker, demo as watching, demo as watching_full};
 
 /// The generated test picture at `w` x `h`, `t_ms` into its animation, scaled into a
 /// `max_w` x `max_h` box, as RGBA.
+#[cfg(not(target_arch = "wasm32"))]
 fn test_picture(w: u32, h: u32, t_ms: u64, max_w: u32, max_h: u32) -> (u32, u32, Vec<u8>) {
     use fireside_video::{convert, synthetic::TestPattern};
     let bgra = TestPattern::new(w, h).render(t_ms);
@@ -1421,6 +1461,7 @@ fn test_picture(w: u32, h: u32, t_ms: u64, max_w: u32, max_h: u32) -> (u32, u32,
     (tw, th, rgba)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn screen_share_limits(s: &mut State) {
     use fireside_proto::video::VideoLimits;
     let limits = VideoLimits { max_width: 1920, max_height: 1080, max_fps: 60, max_bitrate: 8_000_000 };
@@ -1428,6 +1469,7 @@ fn screen_share_limits(s: &mut State) {
     s.apply(fireside_core::Event::Server { server: 1, event });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn share_picker(s: &mut State) {
     use fireside_core::video::{CaptureSource, SourceId, Thumbnail};
     demo(s);
@@ -1458,6 +1500,7 @@ fn share_picker(s: &mut State) {
     s.pick_source(SourceId::Window(11));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn watching(s: &mut State) {
     use fireside_core::video::{ShareStats, SharingStatus, WatchStats};
     use fireside_proto::video::{ScreenShare, ShareSource};
@@ -1519,6 +1562,7 @@ fn watching(s: &mut State) {
     s.apply(fireside_core::Event::WatchStats { server: 1, session: 2, stats });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn watching_full(s: &mut State) {
     watching(s);
     s.screen.theater = true;

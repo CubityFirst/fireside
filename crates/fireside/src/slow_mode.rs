@@ -6,7 +6,7 @@
 //! of the two wins.
 
 use std::collections::{HashMap, VecDeque};
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use fireside_core::ServerEvent;
 use fireside_proto::slow_mode::PRESETS;

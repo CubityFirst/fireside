@@ -414,7 +414,7 @@ pub(super) fn user_panel(s: &State, p: &Palette) -> El {
                                 .truncate_fade(),
                         ),
                     )
-                    .child(super::screen_share::share_button(s, p))
+                    .children(super::screen_share::share_button(s, p))
                     .child(icon_button("me/call-stats", &icons::INFO, "Call stats", p.muted, p).on_press(
                         |s: &mut State, tx: &mut Tx| {
                             tx.instant();

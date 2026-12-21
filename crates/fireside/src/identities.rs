@@ -132,23 +132,16 @@ impl State {
         let mut options = FileDialogOptions::new().filter("Fireside identity", &["toml", "txt"]);
         options.title = "Import an identity".to_owned();
         options.add_to_recent = false;
-        tx.open_file(options, |s: &mut State, result, _| {
-            let path = match result {
-                Ok(Some(path)) => path,
-                Ok(None) => return,
-                Err(e) => {
-                    tracing::error!("file dialog failed: {e}");
-                    s.error = Some("Couldn't open the file picker. Try again, or restart Fireside.".into());
-                    return;
+        self.pick_file(tx, options, |s, picked| {
+            let outcome = match picked {
+                Ok(picked) if picked.bytes.len() as u64 > MAX_IMPORT_BYTES => {
+                    Err("That file is too big to be a Fireside identity.".to_owned())
                 }
-            };
-            let read = std::fs::metadata(&path).and_then(|m| {
-                if m.len() > MAX_IMPORT_BYTES { Ok(None) } else { std::fs::read_to_string(&path).map(Some) }
-            });
-            let outcome = match read {
-                Ok(Some(text)) => s.import_identity_text(&text),
-                Ok(None) => Err("That file is too big to be a Fireside identity.".to_owned()),
-                Err(e) => Err(format!("Couldn't read {}: {e}", path.display())),
+                Ok(picked) => match String::from_utf8(picked.bytes) {
+                    Ok(text) => s.import_identity_text(&text),
+                    Err(_) => Err("That file isn't a Fireside identity.".to_owned()),
+                },
+                Err(why) => Err(why),
             };
             s.identities.notice = None;
             s.identities.import_error = outcome.err();
@@ -222,26 +215,11 @@ impl State {
         options.file_name = Some(format!("{}.fireside-identity.toml", file_stem(&nickname)));
         options.add_to_recent = false;
         let uid = uid.to_owned();
-        tx.save_file(options, move |s: &mut State, result, _| {
-            let path = match result {
-                Ok(Some(path)) => path,
-                Ok(None) => return,
-                Err(e) => {
-                    tracing::error!("file dialog failed: {e}");
-                    s.error = Some("Couldn't open the file picker. Try again, or restart Fireside.".into());
-                    return;
-                }
-            };
-            // Read again: the level may have gone up while the dialog was open.
-            let written = s
-                .read_identity(&uid)
-                .and_then(|id| std::fs::write(&path, id.to_file_string()).map_err(|e| e.to_string()).map(|()| id));
-            match written {
-                Ok(id) => {
-                    s.identities.notice = Some(format!("Saved {} to {}.", id.nickname, path.display()));
-                }
-                Err(why) => s.error = Some(format!("Couldn't save the identity: {why}")),
-            }
+        // Read again when saving: the level may have gone up while the dialog was open.
+        let contents = move |s: &mut State| s.read_identity(&uid).map(|id| id.to_file_string().into_bytes());
+        self.save_file(tx, options, contents, move |s, saved| match saved {
+            Ok(place) => s.identities.notice = Some(format!("Saved {nickname} to {place}.")),
+            Err(why) => s.error = Some(format!("Couldn't save the identity: {why}")),
         });
     }
 
