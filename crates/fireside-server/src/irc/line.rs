@@ -102,7 +102,8 @@ fn escape_tag(value: &str, out: &mut String) {
 }
 
 /// Builds one outgoing line. Line breaks and NULs in parameters become spaces, so nothing a user
-/// typed can start a second command.
+/// typed can start a second command. So does U+0001, which the server never sends, so nothing
+/// can make a line CTCP either.
 ///
 /// ```text
 /// Line::new("server", "NOTICE").arg("alice").text("hi")  =>  ":server NOTICE alice :hi"
@@ -171,7 +172,7 @@ impl Line {
 }
 
 fn push_clean(out: &mut String, s: &str) {
-    out.extend(s.chars().map(|c| if matches!(c, '\r' | '\n' | '\0') { ' ' } else { c }));
+    out.extend(s.chars().map(|c| if matches!(c, '\r' | '\n' | '\0' | '\u{1}') { ' ' } else { c }));
 }
 
 /// Reads CRLF- (or LF-) terminated lines with a length cap. `next_line` is cancellation safe,
@@ -249,6 +250,8 @@ mod tests {
         let line = Line::new("srv", "PRIVMSG").tag("time", "a b;c").arg("#c").text("hi\r\nQUIT");
         assert_eq!(line, "@time=a\\sb\\:c :srv PRIVMSG #c :hi  QUIT");
         assert_eq!(Line::new("", "PING").arg("").arg(":x y").done(), "PING * _:x_y");
+        let ctcp = Line::new("a!b@c", "PRIVMSG").arg("#c").text("\u{1}VERSION\u{1}");
+        assert_eq!(ctcp, ":a!b@c PRIVMSG #c : VERSION ");
     }
 
     #[tokio::test]

@@ -203,7 +203,9 @@ Over IRC:
   identity) need the Set topics, Kick members and Ban members permissions
 - `nick: hi` and `@nick` ping that person in the app, and `@Role` pings a role, as they would
   from the app
-- markdown becomes IRC formatting and back; images are links
+- markdown becomes IRC formatting and back; images are links. Control characters typed in the app
+  (CTCP, colour codes, terminal escapes) don't reach IRC, and the text of one message is at most
+  16 IRC lines: one with more ends in a line saying how many more there are in the app
 - you can be on IRC and in the Fireside app (on any number of devices) at the same time; each
   person has one nickname and joins once however many devices they're on, and what you send from
   the app shows in IRC as from you

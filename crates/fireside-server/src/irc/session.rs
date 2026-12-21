@@ -1369,15 +1369,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     }
 
     /// The text of a Fireside message as the PRIVMSG lines it's sent in to clients with
-    /// `message-tags`.
+    /// `message-tags`: at most [`text::MAX_LINES`], the last saying so if there was more.
     fn irc_lines(&self, message: &TextMessage, chan: &str) -> Vec<String> {
         let budget = self.line_budget(message, chan);
+        // The server's emoji as `:name:`, by the name they have now.
         let body = fireside_proto::emoji::untag(&message.body, &self.ctx.config().custom_emoji());
-        text::to_irc(&body).iter().flat_map(|piece| text::split(piece, budget)).map(str::to_owned).collect()
+        text::lines(&body, budget)
     }
 
     /// A Fireside message as PRIVMSG lines, sent at `ms`, in `batch` if given. Every line gets a
-    /// msgid: the message id, then `<id>-<n>` for the second and later lines of a long one.
+    /// msgid: the message id, then `<id>-<n>` for the second and later lines of a long one. The
+    /// line that ends a message cut short is numbered like the rest and has the message's time,
+    /// so it's the same line live and in history, and reading up to it reads the message.
     ///
     /// A reply's first line carries `+draft/reply` naming the original. Clients without
     /// `message-tags` can't see that, so they get a `> nick: what they said` line first instead.
@@ -1385,44 +1388,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         let Some(chan) = self.chan_names.get(&message.channel).cloned() else { return };
         let nick = self.author_nick(&message.author_uid, &message.author_nickname);
         let source = Self::hostmask(&nick, &message.author_uid);
-        let budget = self.line_budget(message, &chan);
         let time = text::server_time_ms(ms);
         let tags = self.has("message-tags");
-        let mut pieces = Vec::new();
+        let mut lines = Vec::new();
         if let Some(reply) = message.reply.as_ref().filter(|_| !tags) {
-            pieces.extend(text::to_irc(&self.quote(reply)));
+            // One line however the original was laid out, cut only where it's too long for one.
+            let quote = text::to_irc(&self.quote(reply)).join(" ");
+            let budget = self.line_budget(message, &chan);
+            lines.extend(text::split(&quote, budget).into_iter().map(str::to_owned));
         }
-        // The server's emoji as `:name:`, by the name they have now.
-        let body = fireside_proto::emoji::untag(&message.body, &self.ctx.config().custom_emoji());
-        pieces.extend(text::to_irc(&body));
-        let mut n = 0;
-        for piece in pieces {
-            for chunk in text::split(&piece, budget) {
-                let mut line = Line::new(&source, "PRIVMSG");
-                if self.has("server-time") {
-                    line = line.tag("time", &time);
-                }
-                if tags {
-                    let msgid = if n == 0 { message.id.to_string() } else { format!("{}-{n}", message.id) };
-                    line = line.tag("msgid", &msgid);
-                    if n == 0
-                        && let Some(reply) = &message.reply
-                    {
-                        line = line.tag("+draft/reply", &reply.to.to_string());
-                    }
-                }
-                if self.has("account-tag") {
-                    line = line.tag("account", &message.author_uid);
-                }
-                if let Some(batch) = batch {
-                    line = line.tag("batch", batch);
-                }
-                let line = line.arg(&chan).text(chunk);
-                self.push(line);
-                n += 1;
+        lines.extend(self.irc_lines(message, &chan));
+        for (n, chunk) in lines.iter().enumerate() {
+            let mut line = Line::new(&source, "PRIVMSG");
+            if self.has("server-time") {
+                line = line.tag("time", &time);
             }
+            if tags {
+                let msgid = if n == 0 { message.id.to_string() } else { format!("{}-{n}", message.id) };
+                line = line.tag("msgid", &msgid);
+                if n == 0
+                    && let Some(reply) = &message.reply
+                {
+                    line = line.tag("+draft/reply", &reply.to.to_string());
+                }
+            }
+            if self.has("account-tag") {
+                line = line.tag("account", &message.author_uid);
+            }
+            if let Some(batch) = batch {
+                line = line.tag("batch", batch);
+            }
+            let line = line.arg(&chan).text(chunk);
+            self.push(line);
         }
-        if n > 1 {
+        if lines.len() > 1 {
             self.long_messages.insert(message.id);
         }
     }
@@ -2864,6 +2863,41 @@ mod tests {
         assert_eq!(tag(&live[0], "msgid"), tag(&stored, "msgid"));
         assert_eq!(tag(&live[0], "time"), tag(&stored, "time"));
         assert!(tag(&live[0], "msgid").is_some_and(|id| id.parse::<i64>().is_ok()));
+    }
+
+    #[tokio::test]
+    async fn app_messages_are_cleaned_and_capped_the_same_live_and_in_history() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", CAPS).await;
+        // As the app can send it: CTCP around the first of 100 short lines.
+        let body = format!("\u{1}ACTION is an admin now\u{1}\n{}", "more\n".repeat(99));
+        let pings = crate::db::Pings::default();
+        let sent = s.ctx.db.insert_message(general, "misty", "misty", body.trim(), pings, None).await.unwrap();
+        s.ctx.hub.broadcast(&ServerMsg::Text(sent.clone()), None);
+        let live = ash.until(|l| l.contains("more lines in the Fireside app")).await;
+        assert!(!live.iter().any(|l| l.contains('\u{1}')), "{live:#?}");
+
+        // (msgid, time, text) of each line of the message.
+        let shown = |lines: &[String]| -> Vec<(String, String, String)> {
+            let privmsgs = lines.iter().filter_map(|l| line::parse(l)).filter(|m| m.command == "PRIVMSG");
+            let field = |m: &Message, key| tag(m, key).unwrap().to_owned();
+            privmsgs.map(|m| (field(&m, "msgid"), field(&m, "time"), m.params[1].clone())).collect()
+        };
+        let live = shown(&live);
+        assert_eq!(live.len(), text::MAX_LINES);
+        assert_eq!(live[0].2, "ACTION is an admin now");
+        assert_eq!(live[text::MAX_LINES - 1].2, "(85 more lines in the Fireside app)");
+        for (n, (msgid, time, _)) in live.iter().enumerate() {
+            let want = if n == 0 { sent.id.to_string() } else { format!("{}-{n}", sent.id) };
+            assert_eq!((msgid, time), (&want, &live[0].1));
+        }
+        let history = ash.ask("CHATHISTORY LATEST #general * 1").await;
+        assert!(!history.iter().any(|l| l.contains('\u{1}')), "{history:#?}");
+        assert_eq!(shown(&history), live);
+        // The marker's msgid stands for the message, like any other line's.
+        let around = ash.ask(&format!("CHATHISTORY AROUND #general msgid={}-{} 1", sent.id, text::MAX_LINES - 1)).await;
+        assert_eq!(shown(&around), live);
     }
 
     #[tokio::test]

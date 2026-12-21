@@ -14,7 +14,8 @@
 //! - people with the Administrator permission show as `@`; KICK (from the whole server, as in
 //!   Fireside), banning with `MODE +b` and setting topics need the matching permissions
 //! - `nick:` and `@nick` ping people, and `@Role` pings roles, as from the app
-//! - markdown becomes IRC formatting and back ([`text`])
+//! - markdown becomes IRC formatting and back ([`text`]); control characters typed in the app are
+//!   left out, and one message is at most [`text::MAX_LINES`] lines
 //! - `draft/chathistory` serves channel history (every message has a stable `msgid`: its id); a
 //!   nickname's history is empty, as direct messages are end-to-end encrypted and only kept until
 //!   delivered
