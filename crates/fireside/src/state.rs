@@ -1071,6 +1071,12 @@ impl State {
         }
     }
 
+    /// Shows or hides the member list beside a server's chat.
+    pub fn toggle_members(&mut self) {
+        self.settings.show_members = !self.settings.show_members;
+        self.save_settings();
+    }
+
     // -----------------------------------------------------------------------------------------
     // Navigation
 
@@ -3398,6 +3404,31 @@ pub fn default_device_label(input: bool) -> &'static str {
 mod tests {
     use super::*;
     use fireside_core::IdentitySummary;
+
+    #[test]
+    fn the_member_list_toggle_is_saved() {
+        let dir = std::env::temp_dir().join(format!("fireside-members-toggle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        // A settings file from before the toggle existed still shows the list.
+        std::fs::write(&path, "mention_sound = true\n").unwrap();
+        let settings = Settings::load(&path).unwrap();
+        assert!(settings.show_members);
+        let me = IdentitySummary {
+            uid: "me".into(),
+            nickname: "me".into(),
+            security_level: 8,
+            avatar: None,
+            profile: Default::default(),
+        };
+        let mut s = State::new(me, Vec::new(), settings, None, None, Some(path.clone()));
+        s.toggle_members();
+        assert!(!s.settings.show_members);
+        assert!(!Settings::load(&path).unwrap().show_members);
+        s.toggle_members();
+        assert!(Settings::load(&path).unwrap().show_members);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn improve_target_stays_above_a_level_past_40() {

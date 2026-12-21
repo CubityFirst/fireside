@@ -142,6 +142,7 @@ const SCENES: &[Scene] = &[
     ("roles-mod", roles_mod),
     ("role-delete", role_delete),
     ("members", members),
+    ("members-hidden", members_hidden),
     ("readonly", readonly),
     ("members-tab", members_tab),
     ("members-mod", members_mod),
@@ -527,6 +528,12 @@ fn role_delete(s: &mut State) {
 fn members(s: &mut State) {
     demo(s);
     s.select_text_channel(1);
+}
+
+/// The member list collapsed from the chat header: the chat takes its room.
+fn members_hidden(s: &mut State) {
+    members(s);
+    s.settings.show_members = false;
 }
 
 /// A plain member on a server where @everyone may not post or join voice: no management
