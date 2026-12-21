@@ -146,10 +146,15 @@ impl Cropper {
         self.pan = self.clamp([self.pan[0] + dx / RADIUS, self.pan[1] + dy / RADIUS], self.zoom);
     }
 
-    /// What Apply saves: the file itself when nothing was moved and it's already acceptable,
-    /// otherwise the cutout's square, rendered and encoded.
+    /// Whether Save uploads the file as picked: nothing was moved and it's already acceptable.
+    fn keeps_original(&self) -> bool {
+        self.is_default() && fireside_proto::image::validate(&self.original).is_ok()
+    }
+
+    /// What Save uploads: the file itself if [`Self::keeps_original`], otherwise the cutout's
+    /// square, rendered and encoded.
     pub fn result(&self) -> Result<Vec<u8>, String> {
-        if self.is_default() && fireside_proto::image::validate(&self.original).is_ok() {
+        if self.keeps_original() {
             return Ok(self.original.clone());
         }
         let (side, rgba) = self.render();
@@ -277,10 +282,11 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
     let c = s.cropper.as_ref()?;
     let title = "Crop profile picture";
 
-    let hint = match (c.animated, c.is_default()) {
-        (true, true) => "It's animated, and keeps moving if you save it without cropping.",
-        (true, false) => "Cropping an animation saves it as a still picture.",
-        (false, _) => "Drag to move it, scroll to zoom. It shows as a circle everywhere.",
+    let hint = match (c.animated, c.keeps_original(), c.is_default()) {
+        (true, true, _) => "It's animated, and keeps moving if you save it without cropping.",
+        (true, false, true) => "It's animated, but too big to keep moving: it saves as a still picture.",
+        (true, false, false) => "Cropping an animation saves it as a still picture.",
+        (false, ..) => "Drag to move it, scroll to zoom. It shows as a circle everywhere.",
     };
     let mut body = col()
         .w_full()
