@@ -21,9 +21,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use fireside_proto::video::{self, Frame, Limits, ShareRequest, StreamId, VideoLimits, VideoStream};
-use fireside_proto::{ChannelId, ServerMsg, SessionId};
+use fireside_proto::{Channel, ChannelId, Permissions, Role, ServerMsg, SessionId, UserInfo};
 use tokio::sync::{Semaphore, mpsc};
 
+use crate::Ctx;
 use crate::hub::Hub;
 
 /// Frames waiting for one viewer's forwarder. Anything more means it's behind.
@@ -370,7 +371,8 @@ pub struct Video {
 
 impl Video {
     /// Starts or updates one of `sharer`'s streams and announces it.
-    pub fn start(&self, hub: &Hub, key: Key, request: ShareRequest, limits: &Limits) -> Result<(), ShareError> {
+    pub fn start(&self, ctx: &Ctx, key: Key, request: ShareRequest, limits: &Limits) -> Result<(), ShareError> {
+        let hub = &ctx.hub;
         // Frames arrive on QUIC streams, which browsers and IRC sessions don't have.
         if hub.handle(key.0).and_then(|(_, link, _)| link?.native().cloned()).is_none() {
             return Err(ShareError::NoVideoLink);
@@ -397,26 +399,26 @@ impl Video {
         if let Some((tx, _, _)) = hub.handle(key.0) {
             let _ = tx.send(ServerMsg::VideoAccepted { stream: key.1, request: accepted, limits: stream_limits });
         }
-        self.announce(hub);
+        self.announce(ctx);
         Ok(())
     }
 
     /// Ends one of `sharer`'s streams, telling them `why` if the server ended it.
-    pub fn stop(&self, hub: &Hub, key: Key, why: Option<&str>) {
+    pub fn stop(&self, ctx: &Ctx, key: Key, why: Option<&str>) {
         let stopped = {
             let mut state = self.state.lock().unwrap();
             state.live.remove(&key);
             state.registry.stop(key).is_some()
         };
         if stopped {
-            if let (Some(reason), Some((tx, _, _))) = (why, hub.handle(key.0)) {
+            if let (Some(reason), Some((tx, _, _))) = (why, ctx.hub.handle(key.0)) {
                 let _ = tx.send(ServerMsg::VideoStopped { stream: key.1, reason: reason.to_owned() });
             }
-            self.announce(hub);
+            self.announce(ctx);
         }
     }
 
-    pub fn watch(&self, ctx: &Arc<crate::Ctx>, viewer: SessionId, key: Key) -> Result<(), ShareError> {
+    pub fn watch(&self, ctx: &Arc<Ctx>, viewer: SessionId, key: Key) -> Result<(), ShareError> {
         let hub = &ctx.hub;
         // IRC sessions and browsers have no QUIC connection to send video on.
         let Some(conn) = hub.handle(viewer).and_then(|(_, link, _)| link?.native().cloned()) else { return Ok(()) };
@@ -439,12 +441,12 @@ impl Video {
         };
         if added {
             self.want_keyframe(hub, key);
-            self.announce(hub);
+            self.announce(ctx);
         }
         Ok(())
     }
 
-    pub fn unwatch(&self, hub: &Hub, viewer: SessionId, key: Key) {
+    pub fn unwatch(&self, ctx: &Ctx, viewer: SessionId, key: Key) {
         let removed = {
             let mut state = self.state.lock().unwrap();
             if let Some(live) = state.live.get_mut(&key) {
@@ -453,12 +455,12 @@ impl Video {
             state.registry.unwatch(viewer, key)
         };
         if removed {
-            self.announce(hub);
+            self.announce(ctx);
         }
     }
 
     /// `session`'s voice channel changed (or it disconnected, with `None`).
-    pub fn moved(&self, hub: &Hub, session: SessionId, channel: Option<ChannelId>) {
+    pub fn moved(&self, ctx: &Ctx, session: SessionId, channel: Option<ChannelId>) {
         let moved = {
             let mut state = self.state.lock().unwrap();
             let moved = state.registry.moved(session, channel);
@@ -472,13 +474,13 @@ impl Video {
             }
             moved
         };
-        if let Some((tx, _, _)) = hub.handle(session) {
+        if let Some((tx, _, _)) = ctx.hub.handle(session) {
             for &stream in &moved.stopped {
                 let _ = tx.send(ServerMsg::VideoStopped { stream, reason: "you left the voice channel".into() });
             }
         }
         if moved.changed() {
-            self.announce(hub);
+            self.announce(ctx);
         }
     }
 
@@ -512,15 +514,32 @@ impl Video {
         self.state.lock().unwrap().live.keys().any(|(session, _)| *session == sharer)
     }
 
-    /// Sends the stream list to everyone. Holds the lock while broadcasting so concurrent
-    /// announcements can't arrive out of order.
-    pub fn announce(&self, hub: &Hub) {
+    /// Sends every session (or just those of identity `only`) the streams in channels it can
+    /// see. Holds the lock while sending so concurrent announcements can't arrive out of order.
+    pub fn announce_to(&self, ctx: &Ctx, only: Option<&str>) {
+        let (channels, roles) = (ctx.channels(), ctx.roles());
         let state = self.state.lock().unwrap();
-        hub.broadcast(&ServerMsg::VideoStreams(state.registry.list()), None);
+        let streams = state.registry.list();
+        ctx.hub.send_each(only, |u| ServerMsg::VideoStreams(visible_streams(&streams, &channels, &roles, u)));
     }
 
-    pub fn list(&self) -> Vec<VideoStream> {
-        self.state.lock().unwrap().registry.list()
+    fn announce(&self, ctx: &Ctx) {
+        self.announce_to(ctx, None);
+    }
+
+    /// The streams in channels `user` can see.
+    pub fn list_for(&self, ctx: &Ctx, user: &UserInfo) -> Vec<VideoStream> {
+        let streams = self.state.lock().unwrap().registry.list();
+        visible_streams(&streams, &ctx.channels(), &ctx.roles(), user)
+    }
+
+    /// Registers and announces a stream for a test session, which has no video link to start one.
+    #[cfg(test)]
+    pub fn start_unlinked(&self, ctx: &Ctx, key: Key, request: ShareRequest) {
+        let channel = ctx.hub.user(key.0).and_then(|u| u.voice_channel);
+        let limits = ctx.video_limits();
+        self.state.lock().unwrap().registry.start(key, channel, request, &limits).unwrap();
+        self.announce(ctx);
     }
 
     /// Forwards one frame from `sharer` to the viewers of the stream it belongs to.
@@ -598,6 +617,17 @@ pub async fn receive(conn: quinn::Connection, sharer: SessionId, ctx: Arc<crate:
             }
         });
     }
+}
+
+/// The streams in `streams` that `user` can see: those in channels it may view.
+fn visible_streams(streams: &[VideoStream], channels: &[Channel], roles: &[Role], user: &UserInfo) -> Vec<VideoStream> {
+    let sees = |id| {
+        channels
+            .iter()
+            .find(|c| c.id == id)
+            .is_some_and(|c| user.channel_permissions(roles, c).has(Permissions::VIEW_CHANNELS))
+    };
+    streams.iter().filter(|s| sees(s.channel)).cloned().collect()
 }
 
 /// Sends one stream's frames to one viewer until the link is dropped.

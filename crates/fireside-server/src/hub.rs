@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use fireside_proto::{ChannelId, Permissions, Presence, Role, RoleId, ServerMsg, SessionId, UserInfo};
+use fireside_proto::{ChannelId, Presence, RoleId, ServerMsg, SessionId, UserInfo};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::link::Link;
@@ -327,23 +327,49 @@ impl Hub {
     /// Sends a message about `session` (say, that it's typing) to every other session that can
     /// see it.
     pub fn broadcast_about(&self, session: SessionId, msg: &ServerMsg) {
+        self.broadcast_about_if(session, msg, |_| true);
+    }
+
+    /// [`Self::broadcast_about`], only to sessions whose info passes `keep` (checked under the
+    /// lock), for what only some may see.
+    pub fn broadcast_about_if(&self, session: SessionId, msg: &ServerMsg, keep: impl Fn(&UserInfo) -> bool) {
         let sessions = self.sessions.lock().unwrap();
         let Some(subject) = sessions.get(&session) else { return };
         for (id, s) in sessions.iter() {
-            if *id != session && visible_to(&subject.info, &s.info.uid) {
+            if *id != session && visible_to(&subject.info, &s.info.uid) && keep(&s.info) {
                 let _ = s.tx.send(msg.clone());
             }
         }
     }
 
+    /// Sends a message to every session but `except` whose info passes `keep`, checked under
+    /// the lock (for what only some may see, like a channel's messages).
+    pub fn broadcast_if(&self, msg: &ServerMsg, except: Option<SessionId>, keep: impl Fn(&UserInfo) -> bool) {
+        for (id, s) in self.sessions.lock().unwrap().iter() {
+            if Some(*id) != except && keep(&s.info) {
+                let _ = s.tx.send(msg.clone());
+            }
+        }
+    }
+
+    /// Sends every session (or just those of identity `only`) its own message, made from its
+    /// info under the lock.
+    pub fn send_each(&self, only: Option<&str>, make: impl Fn(&UserInfo) -> ServerMsg) {
+        for s in self.sessions.lock().unwrap().values() {
+            if only.is_none_or(|uid| s.info.uid == uid) {
+                let _ = s.tx.send(make(&s.info));
+            }
+        }
+    }
+
     /// Connections that should hear `session`: everyone else in its voice channel who isn't
-    /// deafened. Empty when the sender is muted (by themselves or an admin) or lacks `SPEAK`
-    /// under `roles`, so a muted client can't talk by sending packets anyway.
-    pub fn voice_peers(&self, session: SessionId, roles: &[Role]) -> Vec<Link> {
+    /// deafened. Empty when the sender is muted (by themselves or an admin) or `may_speak` says
+    /// no (they lack `SPEAK` there), so a muted client can't talk by sending packets anyway.
+    pub fn voice_peers(&self, session: SessionId, may_speak: impl FnOnce(&UserInfo) -> bool) -> Vec<Link> {
         let sessions = self.sessions.lock().unwrap();
         let Some(sender) = sessions.get(&session) else { return Vec::new() };
         let Some(channel) = sender.info.voice_channel else { return Vec::new() };
-        if sender.info.voice.silenced() || !sender.info.permissions(roles).has(Permissions::SPEAK) {
+        if sender.info.voice.silenced() || !may_speak(&sender.info) {
             return Vec::new();
         }
         sessions

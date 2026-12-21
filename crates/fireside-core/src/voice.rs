@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fireside_audio::{Audio, AudioEvent, AudioSettings, Cue, Source, TransmitMode};
-use fireside_proto::{Channel, ChannelId, ServerMsg, SessionId, UserInfo, VoiceSettings, VoiceState};
+use fireside_proto::{
+    Channel, ChannelId, Permissions, Role, RoleId, ServerMsg, SessionId, UserInfo, VoiceSettings, VoiceState,
+};
 
 use crate::store::{self, LocalUser, VoiceMode};
 use crate::{Event, ServerId, Sink};
@@ -203,7 +205,11 @@ struct ConnVoice {
     /// When the user last joined a voice channel here; the newest one gets the microphone.
     joined: u64,
     state: VoiceState,
-    channels: HashMap<ChannelId, VoiceSettings>,
+    /// Your roles, and every role on the server, for whether you may speak.
+    my_roles: Vec<RoleId>,
+    roles: Vec<Role>,
+    /// The channels you can see.
+    channels: HashMap<ChannelId, Channel>,
     received: Traffic,
     lost: u64,
     /// Last sequence number from each sender, for counting gaps.
@@ -273,11 +279,13 @@ impl Voice {
     }
 
     /// A connection was established.
+    #[allow(clippy::too_many_arguments)]
     pub fn connected(
         &self,
         server: ServerId,
         conn: Link,
         session: SessionId,
+        roles: &[Role],
         channels: &[Channel],
         users: &[UserInfo],
         self_voice: (bool, bool),
@@ -296,7 +304,9 @@ impl Voice {
                     channel,
                     joined,
                     state: me.map(|u| u.voice).unwrap_or_default(),
-                    channels: channel_settings(channels),
+                    my_roles: me.map(|u| u.roles.clone()).unwrap_or_default(),
+                    roles: roles.to_vec(),
+                    channels: by_id(channels),
                     received: Traffic::default(),
                     lost: 0,
                     last_seq: HashMap::new(),
@@ -333,9 +343,10 @@ impl Voice {
                         (Some(_), None) => Some(Cue::Leave),
                         _ => None,
                     };
-                    let changed = (c.channel, c.state) != (user.voice_channel, user.voice);
+                    let changed = (c.channel, c.state, &c.my_roles) != (user.voice_channel, user.voice, &user.roles);
                     c.channel = user.voice_channel;
                     c.state = user.voice;
+                    c.my_roles.clone_from(&user.roles);
                     (changed, cue)
                 }
                 ServerMsg::UserJoined(user) | ServerMsg::UserUpdated(user) => {
@@ -360,7 +371,11 @@ impl Voice {
                     (false, (hearing && before.is_some() && before == c.channel).then_some(Cue::PeerLeave))
                 }
                 ServerMsg::ChannelsUpdated(channels) => {
-                    c.channels = channel_settings(channels);
+                    c.channels = by_id(channels);
+                    (true, None)
+                }
+                ServerMsg::RolesUpdated(roles) => {
+                    c.roles.clone_from(roles);
                     (true, None)
                 }
                 _ => (false, None),
@@ -423,8 +438,8 @@ impl Voice {
             local_ip: link.local_ip,
             rtt: link.rtt,
             min_rtt: link.min_rtt,
-            codec: c.channel.and_then(|id| c.channels.get(&id)).copied().unwrap_or_default().clamped(),
-            transmit: !(self_mute || self_deaf || state.server_mute || state.server_deaf),
+            codec: c.settings().clamped(),
+            transmit: !(self_mute || self_deaf || state.server_mute || state.server_deaf) && c.may_speak(),
             voice_sent: Traffic {
                 packets: self.sent.packets.load(Ordering::Relaxed),
                 bytes: self.sent.bytes.load(Ordering::Relaxed),
@@ -449,11 +464,12 @@ impl Voice {
         let in_voice = target.is_some();
         let server_deaf = target.is_some_and(|c| c.state.server_deaf);
         let server_mute = target.is_some_and(|c| c.state.server_mute);
-        let transmit = in_voice && !self_mute && !self_deaf && !server_mute && !server_deaf;
+        // Nobody would hear it: the server drops voice from anyone muted or without `SPEAK`.
+        let may_speak = target.is_some_and(ConnVoice::may_speak);
+        let transmit = in_voice && may_speak && !self_mute && !self_deaf && !server_mute && !server_deaf;
         let playback = in_voice && !self_deaf && !server_deaf;
         if let Some(c) = target {
-            let settings = c.channel.and_then(|id| c.channels.get(&id)).copied().unwrap_or_default();
-            self.audio.set_codec(settings);
+            self.audio.set_codec(c.settings());
         }
         *self.self_voice.lock().unwrap() = (self_mute, self_deaf);
         let mut current = self.target.lock().unwrap();
@@ -475,6 +491,65 @@ const MAX_GAP: u16 = 100;
 /// How often [`crate::Event::VoiceStats`] reports while watched.
 pub(crate) const STATS_EVERY: Duration = Duration::from_secs(1);
 
-fn channel_settings(channels: &[Channel]) -> HashMap<ChannelId, VoiceSettings> {
-    channels.iter().map(|c| (c.id, c.voice)).collect()
+impl ConnVoice {
+    /// Codec settings of your voice channel.
+    fn settings(&self) -> VoiceSettings {
+        self.channel.and_then(|id| self.channels.get(&id)).map(|c| c.voice).unwrap_or_default()
+    }
+
+    /// Whether you have `SPEAK` in your voice channel.
+    fn may_speak(&self) -> bool {
+        let channel = self.channel.and_then(|id| self.channels.get(&id));
+        may_speak(&self.roles, &self.my_roles, channel)
+    }
+}
+
+/// Whether someone with `my_roles` may speak in `channel`. Unknown (no channel or roles yet)
+/// counts as yes; the server decides in the end.
+fn may_speak(roles: &[Role], my_roles: &[RoleId], channel: Option<&Channel>) -> bool {
+    match channel {
+        Some(c) if !roles.is_empty() => c.permissions(roles, my_roles).has(Permissions::SPEAK),
+        _ => true,
+    }
+}
+
+fn by_id(channels: &[Channel]) -> HashMap<ChannelId, Channel> {
+    channels.iter().map(|c| (c.id, c.clone())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use fireside_proto::{ChannelKind, EVERYONE_ROLE, Overwrite, Role};
+
+    use super::*;
+
+    fn role(id: RoleId, permissions: Permissions) -> Role {
+        let (name, position) = (format!("role {id}"), i32::from(id != EVERYONE_ROLE));
+        Role { id, name, color: None, permissions, position, hoist: false, mentionable: false }
+    }
+
+    #[test]
+    fn no_speak_in_the_channel_means_no_microphone() {
+        let roles = [role(EVERYONE_ROLE, Permissions::DEFAULT_EVERYONE), role(5, Permissions::NONE)];
+        let mut channel = Channel {
+            id: 1,
+            name: "Lounge".into(),
+            kind: ChannelKind::Voice,
+            position: 0,
+            voice: VoiceSettings::default(),
+            topic: String::new(),
+            category: None,
+            slow_mode_secs: 0,
+            overwrites: Vec::new(),
+        };
+        assert!(may_speak(&roles, &[], Some(&channel)));
+        channel.overwrites =
+            vec![Overwrite { role: EVERYONE_ROLE, allow: Permissions::NONE, deny: Permissions::SPEAK }];
+        assert!(!may_speak(&roles, &[], Some(&channel)));
+        channel.overwrites.push(Overwrite { role: 5, allow: Permissions::SPEAK, deny: Permissions::NONE });
+        assert!(may_speak(&roles, &[5], Some(&channel)));
+        // Not knowing yet leaves it to the server.
+        assert!(may_speak(&[], &[], Some(&channel)));
+        assert!(may_speak(&roles, &[], None));
+    }
 }

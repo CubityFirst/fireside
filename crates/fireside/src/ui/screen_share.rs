@@ -2,8 +2,8 @@
 //! voice panel. Watching a share is in `ui::call`.
 
 use fireside_core::video::{CaptureSource, FRAME_RATES, Resolution, SourceId};
-use fireside_proto::SessionId;
 use fireside_proto::video::ShareSource;
+use fireside_proto::{Permissions, SessionId};
 use rune::{Color, El, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text};
 
 use super::widgets::{Kind, button, icon_button, segment, segments, wide_button};
@@ -107,6 +107,11 @@ pub fn voice_user(s: &State, server: &Server, session: SessionId, r: El, p: &Pal
     let what = noun(share.source);
     let help = if server.my_voice_channel() == Some(share.channel) {
         format!("Watch {nick}'s {what}")
+    } else if !server.can_in(share.channel, Permissions::CONNECT_VOICE) {
+        // Only people in the channel can watch, and you can't join it.
+        return r.child(live_badge(p).help(format!(
+            "{nick} is sharing their {what}. You don't have permission to join this channel to watch."
+        )));
     } else {
         format!("Join and watch {nick}'s {what}")
     };

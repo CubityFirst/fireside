@@ -29,7 +29,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use fireside_proto::Role;
+use fireside_proto::{Channel, ChannelId, Permissions, Role, ServerMsg, UserInfo};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
@@ -94,6 +94,12 @@ pub struct Ctx {
     roles: RwLock<Arc<Vec<Role>>>,
     /// Held across a role change, from its checks to the reload, so changes don't interleave.
     pub role_lock: tokio::sync::Mutex<()>,
+    /// Every channel with its overrides, in sidebar order. A cache of the database for deciding
+    /// who hears what, reloaded (under `channel_lock`) after each change.
+    channels: RwLock<Arc<Vec<Channel>>>,
+    /// Held across reloading the channel cache and sending everyone their channel lists, so the
+    /// lists go out in the order the changes were made.
+    pub channel_lock: tokio::sync::Mutex<()>,
     pub db: Db,
     pub hub: Hub,
     /// Last-post times and flood buckets for text messages, in memory.
@@ -108,6 +114,27 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    pub async fn new(config: Config, config_path: PathBuf, db: Db) -> anyhow::Result<Self> {
+        let channels = db.channels().await?;
+        let slow_mode = slow_mode::SlowMode::default();
+        slow_mode.set_channels(&channels);
+        Ok(Self {
+            config: RwLock::new(config),
+            config_path,
+            roles: RwLock::new(Arc::new(db.roles().await?)),
+            role_lock: Default::default(),
+            channels: RwLock::new(Arc::new(channels)),
+            channel_lock: Default::default(),
+            db,
+            hub: Hub::default(),
+            slow_mode,
+            video: Default::default(),
+            irc: Default::default(),
+            scheduler: Default::default(),
+            updater: Default::default(),
+        })
+    }
+
     pub fn config(&self) -> RwLockReadGuard<'_, Config> {
         self.config.read().unwrap()
     }
@@ -139,6 +166,76 @@ impl Ctx {
         *self.roles.write().unwrap() = roles.clone();
         Ok(roles)
     }
+
+    /// Every channel, as of the last change.
+    pub fn channels(&self) -> Arc<Vec<Channel>> {
+        self.channels.read().unwrap().clone()
+    }
+
+    /// What `user` may do in `channel` (see [`fireside_proto::channel_permissions`]), or `None`
+    /// if there's no such channel.
+    pub fn channel_permissions(&self, user: &UserInfo, channel: ChannelId) -> Option<Permissions> {
+        let channels = self.channels.read().unwrap();
+        let channel = channels.iter().find(|c| c.id == channel)?;
+        Some(user.channel_permissions(&self.roles(), channel))
+    }
+
+    /// May `user` see `channel` and what's said in it?
+    pub fn can_view(&self, user: &UserInfo, channel: ChannelId) -> bool {
+        self.channel_permissions(user, channel).is_some_and(|p| p.has(Permissions::VIEW_CHANNELS))
+    }
+
+    /// The channels `user` can see, in sidebar order.
+    pub fn visible_channels(&self, user: &UserInfo) -> Vec<Channel> {
+        visible(&self.channels(), &self.roles(), user)
+    }
+
+    /// Sends a message to every session that can see `channel`, except `except`.
+    pub fn broadcast_in(&self, channel: ChannelId, msg: &ServerMsg, except: Option<fireside_proto::SessionId>) {
+        self.hub.broadcast_if(msg, except, |u| self.can_view(u, channel));
+    }
+
+    /// Reloads the channel cache and sends every session (or just those of `only`, a UID) the
+    /// channels it can see. Run after anything that changes who sees what: channels, overrides,
+    /// roles or someone's roles. Takes anyone out of a voice channel they may no longer be in.
+    pub async fn channels_changed(&self, only: Option<&str>) -> anyhow::Result<()> {
+        let _guard = self.channel_lock.lock().await;
+        let channels = Arc::new(self.db.channels().await?);
+        self.slow_mode.set_channels(&channels);
+        *self.channels.write().unwrap() = channels;
+        self.send_channel_lists(only);
+        Ok(())
+    }
+
+    /// [`Ctx::channels_changed`] for when only roles changed, so the cache is still good.
+    pub async fn resend_channels(&self, only: Option<&str>) {
+        let _guard = self.channel_lock.lock().await;
+        self.send_channel_lists(only);
+    }
+
+    fn send_channel_lists(&self, only: Option<&str>) {
+        let (channels, roles) = (self.channels(), self.roles());
+        self.hub.send_each(only, |u| ServerMsg::ChannelsUpdated(visible(&channels, &roles, u)));
+        self.enforce_voice();
+        // Shares in channels someone can no longer see (or now can) go from (or onto) their list.
+        self.video.announce_to(self, only);
+    }
+
+    /// Takes anyone out of voice who may no longer see or connect to their voice channel (a role
+    /// or override changed).
+    pub fn enforce_voice(&self) {
+        let need = Permissions::VIEW_CHANNELS | Permissions::CONNECT_VOICE;
+        let keep =
+            |u: &UserInfo| u.voice_channel.and_then(|c| self.channel_permissions(u, c)).is_some_and(|p| p.has(need));
+        for info in self.hub.evict_voice_unless(keep) {
+            self.video.moved(self, info.session, None);
+        }
+    }
+}
+
+/// The channels in `channels` that `user` can see.
+pub fn visible(channels: &[Channel], roles: &[Role], user: &UserInfo) -> Vec<Channel> {
+    channels.iter().filter(|c| user.channel_permissions(roles, c).has(Permissions::VIEW_CHANNELS)).cloned().collect()
 }
 
 #[tokio::main]
@@ -219,22 +316,7 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
         tracing::warn!("nobody has claimed this server yet. Admin privilege key (use it once): {token}");
     }
 
-    let slow_mode = slow_mode::SlowMode::default();
-    slow_mode.set_channels(&db.channels().await?);
-    let roles = RwLock::new(Arc::new(db.roles().await?));
-    let ctx = Arc::new(Ctx {
-        config: RwLock::new(config),
-        config_path,
-        roles,
-        role_lock: tokio::sync::Mutex::new(()),
-        db,
-        hub: Hub::default(),
-        slow_mode,
-        video: Default::default(),
-        irc: Default::default(),
-        scheduler: Default::default(),
-        updater: Default::default(),
-    });
+    let ctx = Arc::new(Ctx::new(config, config_path, db).await?);
     irc::start(&ctx, &data).await?;
     tokio::spawn(dm::purge_loop(ctx.clone()));
     if let Some(web) = &web {

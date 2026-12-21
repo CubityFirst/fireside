@@ -153,7 +153,15 @@ pub(super) async fn serve(
         Reply::Ended(reason) => return Ok(reason),
     };
     let (my_session, version) = (welcome.session, welcome.version);
-    shared.audio.connected(server, conn.clone(), my_session, &welcome.channels, &welcome.users, shared.self_voice());
+    shared.audio.connected(
+        server,
+        conn.clone(),
+        my_session,
+        &welcome.roles,
+        &welcome.channels,
+        &welcome.users,
+        shared.self_voice(),
+    );
     // Unregisters from voice routing however this function exits, aborts included.
     let _voice = super::VoiceGuard { shared: shared.clone(), server, conn: conn.stable_id() };
     let (internal_tx, internal_rx) = welcome.start(&mut send, shared, server, conn.stable_id(), uid).await?;

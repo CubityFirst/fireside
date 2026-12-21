@@ -175,7 +175,12 @@ impl State {
             return;
         }
         if server.my_voice_channel() != Some(channel) {
+            let allowed = server.can_in(channel, fireside_proto::Permissions::CONNECT_VOICE);
             self.toggle_voice(channel);
+            // Refused (toggle_voice said why): the call would wait for a stream that never comes.
+            if !allowed {
+                return;
+            }
         }
         let key = (id, session, stream);
         self.page = Page::Server;

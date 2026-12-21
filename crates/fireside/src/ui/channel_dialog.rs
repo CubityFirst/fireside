@@ -1,6 +1,6 @@
 //! The dialog behind the sidebar's right-click menus: edit a channel, create a channel or
-//! category, rename a category, confirm deleting a channel, a role or a message, and prune
-//! members.
+//! category, rename a category, confirm deleting a channel, a role or a message, prune
+//! members, and a channel's permission overrides (see [`super::channel_perms`]).
 
 use fireside_proto::{ChannelKind, MAX_TOPIC_CHARS, Permissions, VoiceCodec, VoiceSettings, slow_mode};
 use rune::{Color, El, TextEdit, Tx, col, el, row, spacer, text};
@@ -16,7 +16,9 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
     let current = s.current().filter(|sv| sv.bookmark.id == server)?;
     let d = &s.channel_dialog;
     let channel = match kind {
-        DialogKind::EditChannel(id) | DialogKind::DeleteChannel(id) => Some(current.channel(id)?),
+        DialogKind::EditChannel(id) | DialogKind::DeleteChannel(id) | DialogKind::ChannelPermissions(id) => {
+            Some(current.channel(id)?)
+        }
         _ => None,
     };
     let role = match kind {
@@ -50,6 +52,13 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
         }
         DialogKind::DeleteMessage(..) => ("Delete message?".to_owned(), "Delete", true),
         DialogKind::Prune => ("Prune members".to_owned(), prune_action.as_str(), true),
+        DialogKind::ChannelPermissions(_) => {
+            let name = channel.map_or(String::new(), |c| match c.kind {
+                ChannelKind::Text => format!("#{}", c.name),
+                ChannelKind::Voice => c.name.clone(),
+            });
+            (format!("Permissions for {name}"), "Done", false)
+        }
     };
 
     let mut body = col().w_full().gap(16.0);
@@ -110,6 +119,7 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                 .child(text("Tip: hold Shift to skip this.").font(theme::LABEL).color(p.faint));
         }
         DialogKind::Prune => body = body.child(prune_fields(d.prune, prune_count, p)),
+        DialogKind::ChannelPermissions(_) => body = body.child(super::channel_perms::body(s, current, channel?, p)),
         DialogKind::NewCategory | DialogKind::RenameCategory(_) => {
             body = body.child(name_field(&d.name, "Category name", true, p));
         }
@@ -166,16 +176,20 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                 .on_press(move |s: &mut State| s.open_channel_dialog(DialogKind::DeleteChannel(id))),
         );
     }
+    let done_only = matches!(kind, DialogKind::ChannelPermissions(_));
     let mut submit = button("dialog/submit", action, if danger { Kind::Danger } else { Kind::Primary }, p)
         .on_press(|s: &mut State| s.submit_channel_dialog());
     // Prune waits for a count, and has nothing to do at zero.
     if kind == DialogKind::Prune && prune_count.is_none_or(|n| n == 0) {
         submit = submit.disabled(true).dim(0.5);
     }
-    buttons = buttons
-        .child(spacer())
-        .child(button("dialog/cancel", "Cancel", Kind::Ghost, p).on_press(|s: &mut State| s.close_channel_dialog()))
-        .child(submit);
+    buttons = buttons.child(spacer());
+    if !done_only {
+        buttons = buttons.child(
+            button("dialog/cancel", "Cancel", Kind::Ghost, p).on_press(|s: &mut State| s.close_channel_dialog()),
+        );
+    }
+    buttons = buttons.child(submit);
 
     let card = col()
         .key("channel-dialog")
@@ -185,7 +199,7 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
             tx.instant();
             s.close_channel_dialog()
         })
-        .w(460.0)
+        .w(if done_only { 640.0 } else { 460.0 })
         .padding(22.0)
         .gap(20.0)
         .radius(12.0)

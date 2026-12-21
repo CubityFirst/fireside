@@ -28,7 +28,12 @@ pub fn page(s: &State, window: (f32, f32), p: &Palette) -> El {
     // The call view takes the chat's place, and the member list's room.
     let call = super::call::view(s, server, window, p);
     let in_call = call.is_some();
-    let main = call.unwrap_or_else(|| chat(s, server, p));
+    let main = match call {
+        Some(call) => call,
+        // Nothing to read here: say why rather than showing an empty chat.
+        None if server.status == Status::Online && server.text_channel.is_none() => no_channels(server, p),
+        None => chat(s, server, p),
+    };
     let mut page = row().w_full().h_full().child(sidebar(s, server, p)).child(main);
     if server.status == Status::Online && !in_call {
         page = page.child(members(s, server, p));
@@ -142,13 +147,15 @@ fn sidebar(s: &State, server: &Server, p: &Palette) -> El {
         .child(user_panel(s, p))
 }
 
-/// `pings`: unread mentions of you there, shown as a badge.
+/// `pings`: unread mentions of you there, shown as a badge. `private`: hidden from `@everyone`.
+#[allow(clippy::too_many_arguments)]
 fn channel_row(
     key: String,
     glyph: &'static rune::Icon,
     name: &str,
     active: bool,
     selected: bool,
+    private: bool,
     pings: u32,
     p: &Palette,
 ) -> El {
@@ -172,6 +179,9 @@ fn channel_row(
                 .grow(1.0)
                 .shrink(),
         );
+    if private {
+        r = r.child(icon(&icons::LOCK, 13.0).color(p.faint));
+    }
     if pings > 0 {
         r = r.child(ping_badge(pings, p));
     }
@@ -316,6 +326,7 @@ fn category_header(c: &Category, collapsed: bool, arrange: bool, create: bool, h
 /// `arrange`.
 fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Palette) -> El {
     let id = c.id;
+    let private = Server::is_private(c);
     let mut row_el = match c.kind {
         ChannelKind::Text => {
             let pings = server.pings.get(&id).copied().unwrap_or(0);
@@ -330,6 +341,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
                 &c.name,
                 false,
                 server.text_channel == Some(id),
+                private,
                 pings,
                 p,
             )
@@ -338,12 +350,12 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
         }
         ChannelKind::Voice => {
             let here = server.my_voice_channel() == Some(id);
-            let action = match (here, server.can(Permissions::CONNECT_VOICE)) {
+            let action = match (here, server.can_in(id, Permissions::CONNECT_VOICE)) {
                 (true, _) => "Press to open the call",
                 (false, true) => "Press to join",
                 (false, false) => "You don't have permission to join",
             };
-            channel_row(format!("channel-{id}"), &icons::SPEAKER, &c.name, here, false, 0, p)
+            channel_row(format!("channel-{id}"), &icons::SPEAKER, &c.name, here, false, private, 0, p)
                 .label(format!("{} voice channel", c.name))
                 .help(format!("{} · {} kbps. {action}", c.voice.codec.label(), c.voice.bitrate / 1000))
                 .on_press(move |s: &mut State| s.toggle_voice(id))
@@ -384,7 +396,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
                 );
             r = super::call::voice_user(s, server, u.session, r, p);
             r = super::screen_share::voice_user(s, server, u.session, r, p);
-            if let Some(badges) = voice_badges(u.voice, p) {
+            if let Some(badges) = voice_badges(u.voice, server.may_speak(u), p) {
                 r = r.child(badges);
             }
             if elsewhere {
@@ -448,7 +460,9 @@ pub(super) fn user_panel(s: &State, p: &Palette) -> El {
     let deaf = s.settings.self_deaf;
     // Server-applied state on whichever server you're in voice on.
     let enforced = s.voice_server().and_then(|sv| sv.me()).map(|u| u.voice).unwrap_or_default();
-    let mic_color = if enforced.server_mute || muted { p.danger } else { p.muted };
+    // No `SPEAK` in your voice channel: the microphone stays off, as if server-muted.
+    let speechless = s.voice_server().and_then(|sv| sv.me().map(|u| !sv.may_speak(u))).unwrap_or(false);
+    let mic_color = if enforced.server_mute || speechless || muted { p.danger } else { p.muted };
     let deaf_color = if enforced.server_deaf || deaf { p.danger } else { p.muted };
     // Your status as the server on screen has it; nothing while you're connected nowhere.
     let me_info = s.my_info();
@@ -494,9 +508,11 @@ pub(super) fn user_panel(s: &State, p: &Palette) -> El {
         .child(
             icon_button(
                 "me/mute",
-                if muted || enforced.server_mute { &icons::MIC_OFF } else { &icons::MIC },
+                if muted || enforced.server_mute || speechless { &icons::MIC_OFF } else { &icons::MIC },
                 if enforced.server_mute {
                     "Muted by the server"
+                } else if speechless {
+                    "You can't speak in this voice channel"
                 } else if muted {
                     "Unmute"
                 } else {
@@ -535,6 +551,35 @@ pub(super) fn user_panel(s: &State, p: &Palette) -> El {
 // ---------------------------------------------------------------------------------------------
 // Chat
 
+/// Where the chat goes when you can't see a single text channel here.
+fn no_channels(server: &Server, p: &Palette) -> El {
+    let (title, body) = if server.channels.is_empty() {
+        (
+            "No channels to show",
+            "You can't see any channels in this server at the moment. Someone who manages the server can \
+             give you a role that shows you some.",
+        )
+    } else {
+        (
+            "No text channels to show",
+            "You can't see any text channels in this server at the moment. The voice channels you can join \
+             are in the list on the left.",
+        )
+    };
+    let card = col()
+        .key("chat/empty")
+        .role("status")
+        .label(title)
+        .w(380.0)
+        .gap(10.0)
+        .child(
+            el().size(64.0, 64.0).radius(32.0).fill(p.surface).center().child(icon(&icons::LOCK, 28.0).color(p.faint)),
+        )
+        .child(text(title).font(theme::HEADING).color(p.text).pt(6.0))
+        .child(text(body).font(theme::BODY).color(p.muted).w_full().wrap());
+    col().key("chat").grow(1.0).shrink().h_full().fill(p.bg).center().child(card)
+}
+
 fn chat(s: &State, server: &Server, p: &Palette) -> El {
     let channel = server.text_channel.and_then(|id| server.channel(id));
     // The channel's topic, or the server's message of the day when it has none.
@@ -563,7 +608,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
     // Everyone a mention could name: whoever's online, you included.
     let nicknames: Vec<&str> = server.users.iter().map(|u| u.nickname.as_str()).collect();
     let online = server.status == Status::Online && channel.is_some();
-    let may_send = server.can(Permissions::SEND_MESSAGES);
+    let may_send = channel.is_some_and(|c| server.can_in(c.id, Permissions::SEND_MESSAGES));
     let now = crate::slow_mode::now_ms();
     match channel.and_then(|c| server.messages.get(&c.id)) {
         Some(list) if !list.is_empty() => {
@@ -685,7 +730,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
 
     let placeholder = match channel {
         None => "Not connected".to_owned(),
-        Some(_) if online && !may_send => "You don't have permission to send messages here".to_owned(),
+        Some(_) if online && !may_send => "You don't have permission to send messages in this channel".to_owned(),
         Some(c) => format!("Message #{}", c.name),
     };
     let field = text_input(&s.draft, theme::BODY)
@@ -1132,7 +1177,7 @@ fn member_row(s: &State, server: &Server, u: &UserInfo, p: &Palette) -> El {
         // No speaking ring here: the voice tree in the sidebar already shows who's talking.
         .child(user_picture_presence(s, u, 32.0, false, p.sidebar, p))
         .child(name);
-    if let Some(badges) = voice_badges(u.voice, p) {
+    if let Some(badges) = voice_badges(u.voice, server.may_speak(u), p) {
         r = r.child(badges);
     }
     let anchor = format!("member-{}", u.session);

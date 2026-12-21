@@ -158,6 +158,12 @@ const SCENES: &[Scene] = &[
     ("presence", presence),
     ("presence-picker", presence_picker),
     ("presence-dms", presence_dms),
+    ("channel-perms", channel_perms),
+    ("channel-perms-voice", channel_perms_voice),
+    ("channel-perms-many", channel_perms_many),
+    ("channel-readonly", channel_readonly),
+    ("no-channels", no_channels),
+    ("no-text-channels", no_text_channels),
 ];
 
 fn main() {
@@ -332,6 +338,7 @@ fn demo(s: &mut State) {
         topic: String::new(),
         category: Some(category),
         slow_mode_secs: 0,
+        overwrites: Vec::new(),
     };
     let music = VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 128_000 };
     let plain = VoiceSettings::default();
@@ -526,9 +533,137 @@ fn members(s: &mut State) {
 fn readonly(s: &mut State) {
     demo(s);
     let mut roles = demo_roles();
-    roles[0].permissions = Permissions::SPEAK;
+    roles[0].permissions = Permissions::VIEW_CHANNELS | Permissions::SPEAK;
     set_roles(s, roles, &[MEMBER]);
     s.select_text_channel(1);
+}
+
+/// The demo's channels with overrides: #announcements read-only except for Moderators (who also
+/// skip its slow mode), and a #staff channel only Moderators can see.
+fn demo_overrides(s: &mut State) {
+    use fireside_proto::Overwrite;
+    let ow = |role, allow, deny| Overwrite { role, allow, deny };
+    let mut channels = s.servers[0].channels.clone();
+    for c in &mut channels {
+        if c.name == "announcements" {
+            c.slow_mode_secs = 300;
+            c.overwrites = vec![
+                ow(EVERYONE_ROLE, Permissions::NONE, Permissions::SEND_MESSAGES),
+                ow(MODERATOR, Permissions::SEND_MESSAGES | Permissions::BYPASS_SLOW_MODE, Permissions::NONE),
+            ];
+        }
+    }
+    let mut staff = channels.iter().find(|c| c.name == "screenshots").cloned().expect("demo channel");
+    staff.id = 8;
+    staff.name = "staff".into();
+    staff.position = 2;
+    staff.overwrites = vec![
+        ow(EVERYONE_ROLE, Permissions::NONE, Permissions::VIEW_CHANNELS),
+        ow(MODERATOR, Permissions::VIEW_CHANNELS, Permissions::NONE),
+    ];
+    channels.push(staff);
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::ChannelsUpdated(channels)),
+    });
+}
+
+/// The permissions dialog on #announcements, showing Moderator's overrides.
+fn channel_perms(s: &mut State) {
+    demo(s);
+    demo_overrides(s);
+    s.open_channel_dialog(channel_admin::DialogKind::ChannelPermissions(7));
+    s.select_override_role(MODERATOR);
+}
+
+/// The permissions dialog with more roles overridden than fit, so the role list scrolls.
+fn channel_perms_many(s: &mut State) {
+    use fireside_proto::Overwrite;
+    demo(s);
+    demo_overrides(s);
+    let names = ["Artists", "Builders", "Coaches", "Designers", "Editors", "Friends", "Guests", "Helpers", "Interns"];
+    let mut roles = demo_roles();
+    let mut channels = s.servers[0].channels.clone();
+    let announcements = channels.iter_mut().find(|c| c.id == 7).expect("demo channel");
+    for (i, name) in names.into_iter().enumerate() {
+        let id = 100 + i as RoleId;
+        let color = [Some(0xC77DFF), None, Some(0xF28C6B)][i % 3];
+        let position = 10 + i as i32;
+        roles.push(Role {
+            id,
+            name: name.into(),
+            color,
+            permissions: Permissions::NONE,
+            position,
+            hoist: false,
+            mentionable: false,
+        });
+        announcements.overwrites.push(Overwrite {
+            role: id,
+            allow: Permissions::SEND_MESSAGES,
+            deny: Permissions::NONE,
+        });
+    }
+    set_roles(s, roles, &[ADMIN]);
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::ChannelsUpdated(channels)),
+    });
+    s.open_channel_dialog(channel_admin::DialogKind::ChannelPermissions(7));
+    s.select_override_role(MODERATOR);
+}
+
+/// The permissions dialog on a voice channel, as a moderator who can't manage Admin.
+fn channel_perms_voice(s: &mut State) {
+    demo(s);
+    let mut roles = demo_roles();
+    roles[2].permissions |= Permissions::EDIT_CHANNELS;
+    set_roles(s, roles, &[MODERATOR]);
+    s.open_channel_dialog(channel_admin::DialogKind::ChannelPermissions(3));
+    s.select_override_role(ADMIN);
+}
+
+/// A plain member in #announcements, which only Moderators may post in.
+fn channel_readonly(s: &mut State) {
+    demo(s);
+    demo_overrides(s);
+    set_roles(s, demo_roles(), &[MEMBER]);
+    // The server only sends what they can see: no #staff.
+    let server = &s.servers[0];
+    let me = server.users.iter().find(|u| u.session == 1).expect("demo user").clone();
+    let seen: Vec<_> = server
+        .channels
+        .iter()
+        .filter(|c| me.channel_permissions(&server.roles, c).has(Permissions::VIEW_CHANNELS))
+        .cloned()
+        .collect();
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::ChannelsUpdated(seen)),
+    });
+    s.select_text_channel(7);
+}
+
+/// A member who can't see a single channel here.
+fn no_channels(s: &mut State) {
+    demo(s);
+    set_roles(s, demo_roles(), &[MEMBER]);
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::ChannelsUpdated(Vec::new())),
+    });
+}
+
+/// A member who can only see voice channels.
+fn no_text_channels(s: &mut State) {
+    demo(s);
+    set_roles(s, demo_roles(), &[MEMBER]);
+    let voice: Vec<_> =
+        s.servers[0].channels.iter().filter(|c| c.kind == fireside_proto::ChannelKind::Voice).cloned().collect();
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::ChannelsUpdated(voice)),
+    });
 }
 
 /// Server settings → Members as an admin: online people first, then the offline ones by rank.
