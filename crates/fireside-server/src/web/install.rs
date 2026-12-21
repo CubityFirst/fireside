@@ -30,9 +30,14 @@ const MAX_UNPACKED: u64 = 512 * 1024 * 1024;
 /// Refuse archives with more entries than this.
 const MAX_ENTRIES: usize = 10_000;
 
-/// Whether the page in `dir` is one somebody wrote or edited, not a build as it came.
-pub fn is_own_page(dir: &Path) -> bool {
-    std::fs::read(dir.join(PAGE)).is_ok_and(|page| !page.windows(GENERATED.len()).any(|w| w == GENERATED))
+/// Whether the page in `dir` is one somebody wrote or edited, not a build as it came. Fails if
+/// there's a page that can't be read, since it may be somebody's.
+pub fn is_own_page(dir: &Path) -> std::io::Result<bool> {
+    match std::fs::read(dir.join(PAGE)) {
+        Ok(page) => Ok(!page.windows(GENERATED.len()).any(|w| w == GENERATED)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// A new build unpacked next to the one being served, ready to replace it. Dropping it without
@@ -46,7 +51,8 @@ pub struct Staged {
 
 /// Unpacks `archive` (a gzipped tar of a site folder) inside `dir` without touching what `dir`
 /// serves. Fails if `dir` can't be written or the archive isn't a site: it must hold only files
-/// and folders, stay inside the folder, and have a page.
+/// and folders, stay inside the folder, and have a page. Fails too if a file would land in a
+/// folder that is a link.
 pub fn stage(dir: &Path, archive: &[u8]) -> anyhow::Result<Staged> {
     stage_within(dir, archive, MAX_UNPACKED, MAX_ENTRIES)
 }
@@ -87,6 +93,9 @@ fn stage_within(dir: &Path, archive: &[u8], max_bytes: u64, max_entries: usize) 
         }
         if !kind.is_file() || rel.is_empty() {
             bail!("the archive holds something other than files and folders: {}", path.display());
+        }
+        if through_link(dir, &rel) {
+            bail!("{rel} would go through a link in the site folder");
         }
         let dest = staging.join(&rel);
         if let Some(parent) = dest.parent() {
@@ -130,6 +139,9 @@ impl Staged {
             let Some(rel) = relative(Path::new(old)).filter(|rel| !rel.is_empty() && !self.files.contains(rel)) else {
                 continue;
             };
+            if through_link(&self.dir, &rel) {
+                continue;
+            }
             let path = self.dir.join(rel);
             let _ = std::fs::remove_file(&path);
             // And the folders that emptied (`remove_dir` refuses one that still holds something).
@@ -141,8 +153,13 @@ impl Staged {
                 parent = folder.parent();
             }
         }
+        // Written beside the build and moved over the old list, which replaces a link there
+        // where writing would follow it.
         let list: String = self.files.iter().map(|rel| format!("{rel}\n")).collect();
-        std::fs::write(&installed, list).with_context(|| format!("writing {}", installed.display()))
+        let new = staging.join(INSTALLED);
+        std::fs::write(&new, list)
+            .and_then(|()| std::fs::rename(&new, &installed))
+            .with_context(|| format!("writing {}", installed.display()))
     }
 }
 
@@ -152,8 +169,21 @@ impl Drop for Staged {
     }
 }
 
+/// Whether a folder on the way from `dir` to the file `rel` inside it is a link. An update
+/// writes and removes only in real folders, so a link in the site folder can't send it elsewhere.
+/// (A link where the file itself goes is fine: replacing or removing it doesn't follow it.)
+fn through_link(dir: &Path, rel: &str) -> bool {
+    let folders = rel.rsplit_once('/').map_or("", |(folders, _file)| folders);
+    let mut path = dir.to_owned();
+    folders.split('/').filter(|part| !part.is_empty()).any(|part| {
+        path.push(part);
+        path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink())
+    })
+}
+
 /// An archive path as a `/`-separated path inside the site folder. `None` if it would leave the
-/// folder or land on what the installer keeps there.
+/// folder or land on what the installer keeps there, or has a name the list of installed files
+/// (one per line) couldn't hold.
 fn relative(path: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for component in path.components() {
@@ -161,7 +191,8 @@ fn relative(path: &Path) -> Option<String> {
             Component::CurDir => {}
             Component::Normal(part) => {
                 let part = part.to_str()?;
-                if part.contains(['\\', ':']) || part == STAGING || part == INSTALLED {
+                let odd = |c: char| matches!(c, '\\' | ':') || c.is_control();
+                if part.contains(odd) || part == STAGING || part == INSTALLED {
                     return None;
                 }
                 parts.push(part);
@@ -320,7 +351,7 @@ mod tests {
     fn a_missing_folder_is_made_and_filled() {
         let outer = TempDir::new();
         let site = outer.0.join("web");
-        assert!(!is_own_page(&site));
+        assert!(!is_own_page(&site).unwrap());
         stage(&site, &archive(&[("index.html", &page("1")), ("app.js", b"js")])).unwrap().commit().unwrap();
         assert_eq!(outer.read("web/app.js").as_deref(), Some("js"));
     }
@@ -328,11 +359,46 @@ mod tests {
     #[test]
     fn an_edited_page_is_somebodys_own() {
         let site = TempDir::new();
-        assert!(!is_own_page(&site.0), "an empty folder is nobody's page");
+        assert!(!is_own_page(&site.0).unwrap(), "an empty folder is nobody's page");
         site.write("index.html", &page("1"));
-        assert!(!is_own_page(&site.0));
+        assert!(!is_own_page(&site.0).unwrap());
         site.write("index.html", b"<!doctype html><title>My community</title>");
-        assert!(is_own_page(&site.0));
+        assert!(is_own_page(&site.0).unwrap());
+
+        // A page that's there but can't be read (a folder can't be) isn't taken for a stock one.
+        let odd = TempDir::new();
+        odd.write("index.html/file", b"");
+        assert!(is_own_page(&odd.0).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_in_the_folder_are_not_followed() {
+        let outer = TempDir::new();
+        outer.write("elsewhere/keep.txt", b"not the site's");
+        outer.write("list.txt", b"not the site's either");
+        outer.write("site/index.html", &page("1"));
+        let site = outer.0.join("site");
+        let elsewhere = outer.0.join("elsewhere");
+
+        // A build can't be written through a linked folder, and says so before anything changes.
+        std::os::unix::fs::symlink(&elsewhere, site.join("snippets")).unwrap();
+        let build = archive(&[("index.html", &page("2")), ("snippets/a.js", b"js")]);
+        let err = stage(&site, &build).unwrap_err();
+        assert!(format!("{err:#}").contains("through a link"), "{err:#}");
+        assert_eq!(outer.read("elsewhere/a.js"), None);
+        assert_eq!(outer.read("site/index.html").unwrap().as_bytes(), page("1"));
+
+        // Nor is anything removed through one, or the list written through one.
+        outer.write("site/.fireside-web-files", b"snippets/keep.txt\n");
+        stage(&site, &archive(&[("index.html", &page("2"))])).unwrap().commit().unwrap();
+        assert_eq!(outer.read("elsewhere/keep.txt").as_deref(), Some("not the site's"));
+
+        std::fs::remove_file(site.join(".fireside-web-files")).unwrap();
+        std::os::unix::fs::symlink(outer.0.join("list.txt"), site.join(".fireside-web-files")).unwrap();
+        stage(&site, &archive(&[("index.html", &page("3"))])).unwrap().commit().unwrap();
+        assert_eq!(outer.read("list.txt").as_deref(), Some("not the site's either"));
+        assert_eq!(outer.read("site/.fireside-web-files").as_deref(), Some("index.html\n"));
     }
 
     #[test]
@@ -402,7 +468,7 @@ mod tests {
 
         for _ in 0..2 {
             stage(&site.0, &archive).unwrap().commit().unwrap();
-            assert!(!is_own_page(&site.0), "the next update must take this build for a stock one");
+            assert!(!is_own_page(&site.0).unwrap(), "the next update must take this build for a stock one");
             let list = site.read(INSTALLED).unwrap();
             assert!(list.lines().any(|file| file == "app_bg.wasm"), "{list}");
             for file in list.lines() {
@@ -422,5 +488,7 @@ mod tests {
         assert_eq!(relative(Path::new("/x")), None);
         assert_eq!(relative(Path::new("a\\..\\x")), None);
         assert_eq!(relative(Path::new("c:x")), None);
+        // One line each in the list of installed files.
+        assert_eq!(relative(Path::new("a.js\nrobots.txt")), None);
     }
 }

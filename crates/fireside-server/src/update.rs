@@ -96,20 +96,19 @@ fn install_with(
 ) -> anyhow::Result<()> {
     let staged = match site {
         None => None,
-        Some(dir) if site::is_own_page(dir) => {
+        Some(dir) if site::is_own_page(dir).with_context(|| format!("reading the page in {}", dir.display()))? => {
             tracing::info!("the page in {} isn't a stock build, so the update leaves it alone", dir.display());
             None
         }
-        Some(dir) => match web_app().context("downloading the browser client")? {
-            Some(archive) => Some(
+        Some(dir) => {
+            let Some(archive) = web_app().context("downloading the browser client")? else {
+                anyhow::bail!("this release has no browser client for the site in {}", dir.display());
+            };
+            Some(
                 site::stage(dir, &archive)
                     .with_context(|| format!("updating the browser client in {}", dir.display()))?,
-            ),
-            None => {
-                tracing::warn!("this release has no browser client; the one in {} stays as it is", dir.display());
-                None
-            }
-        },
+            )
+        }
     };
     server()?;
     if let Some(staged) = staged {
@@ -218,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn a_release_without_a_browser_client_still_updates_the_server() {
+    fn a_release_without_a_browser_client_stops_the_update() {
         let site = TempDir::new();
         site.write("index.html", &page("old"));
         let installed = Cell::new(false);
@@ -227,8 +226,9 @@ mod tests {
             Ok(())
         };
 
-        install_with(Some(&site.0), || Ok(None), server).unwrap();
-        assert!(installed.get());
+        let err = install_with(Some(&site.0), || Ok(None), server).unwrap_err();
+        assert!(format!("{err:#}").contains("no browser client"), "{err:#}");
+        assert!(!installed.get(), "the server stays as it is");
         assert_eq!(site.read("index.html").unwrap().as_bytes(), page("old"));
     }
 

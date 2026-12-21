@@ -34,8 +34,9 @@
 //! - `PROBE_SECS=30` keeps a sharing or watching probe connected that long (default 15).
 //! - `PROBE_UPDATE=check` asks the server whether a newer release of it is out, and
 //!   `PROBE_UPDATE=install` has it install one and restart (see `fireside-server`'s `update`).
-//!   Both need the administrator role, so pass a privilege key, and stay connected until the
-//!   server answers. Only point `install` at a test server you run yourself.
+//!   Both need the administrator role, so pass a privilege key. The probe then does only that:
+//!   it stays out of voice, posts nothing and disconnects once the server answers. Only point
+//!   `install` at a test server you run yourself.
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -252,6 +253,7 @@ fn main() -> anyhow::Result<()> {
                 if let Some(mode) = &update {
                     let action = AdminAction::ServerUpdate { install: mode == "install" };
                     core.send(Command::Send { server: 1, msg: ClientMsg::Admin(action) });
+                    continue;
                 }
                 if let Some(v) = channels.iter().find(|c| c.kind == ChannelKind::Voice) {
                     core.send(Command::Send { server: 1, msg: ClientMsg::JoinVoice { channel: v.id } });

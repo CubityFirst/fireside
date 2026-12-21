@@ -130,12 +130,10 @@ fn newer(release: GhRelease, binary: &str, current: &semver::Version) -> anyhow:
         tracing::warn!("release {} has no {name}; skipping", release.tag_name);
         return Ok(None);
     };
-    let web_app = release.assets.iter().find(|a| a.name == WEB_APP);
-    for asset in [Some(asset), web_app].into_iter().flatten() {
-        if asset.size > MAX_DOWNLOAD {
-            bail!("release asset {} is unexpectedly large ({} bytes)", asset.name, asset.size);
-        }
+    if asset.size > MAX_DOWNLOAD {
+        bail!("release asset {name} is unexpectedly large ({} bytes)", asset.size);
     }
+    let web_app = release.assets.iter().find(|a| a.name == WEB_APP);
     let sums = release
         .assets
         .iter()
