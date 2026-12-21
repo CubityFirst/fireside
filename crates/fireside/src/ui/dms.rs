@@ -298,15 +298,21 @@ fn message_row(s: &State, c: &Conversation, m: &DmMessage, now: i64, p: &Palette
     } else {
         (c.contact.avatar, c.contact.nickname.clone(), c.contact.uid.clone())
     };
-    let mut content =
-        col().grow(1.0).shrink().gap(3.0).child(text(name.clone()).font(theme::TITLE).color(p.text)).child(
-            text(m.body.clone())
-                .font(theme::BODY)
-                .color(if m.queued() { p.muted } else { p.text })
-                .w_full()
-                .wrap()
-                .selectable(true),
-        );
+    let heading = row().gap(8.0).center_y().child(text(name.clone()).font(theme::TITLE).color(p.text)).child(
+        text(super::timestamp::header(m.sent_at))
+            .font(theme::LABEL)
+            .color(p.faint)
+            .single_line()
+            .help(super::timestamp::full(m.sent_at)),
+    );
+    let mut content = col().grow(1.0).shrink().gap(3.0).child(heading).child(
+        text(m.body.clone())
+            .font(theme::BODY)
+            .color(if m.queued() { p.muted } else { p.text })
+            .w_full()
+            .wrap()
+            .selectable(true),
+    );
     if m.queued() {
         content = content.child(
             row()

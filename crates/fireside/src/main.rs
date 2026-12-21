@@ -112,6 +112,7 @@ const SCENES: &[Scene] = &[
     ("profile-card-pending", profile_card_pending),
     ("chat", chat_formatting),
     ("message-stack", message_stack),
+    ("message-stack-hover", message_stack_hover),
     ("reply-text", reply_text),
     ("reply-attachment", reply_attachment),
     ("reply-deleted", reply_deleted),
@@ -1478,6 +1479,13 @@ fn message_stack(s: &mut State) {
         message(8, "ember", 30 * 60, "done, it's pinned"),
     ];
     s.servers[0].messages.insert(1, history);
+}
+
+/// The message stack with the pointer on a follow-up message, which shows its time of day in the
+/// gutter where the avatar would be.
+fn message_stack_hover(s: &mut State) {
+    message_stack(s);
+    s.hovered_message = Some(3);
 }
 
 /// A chat message for the reply scenes, from one of the demo people.

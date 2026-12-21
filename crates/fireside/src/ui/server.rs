@@ -664,8 +664,19 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 let continues = prev.is_some_and(|before| continues_group(before, m));
                 prev = Some(m);
                 let (pic, mut content) = if continues {
-                    // Line the text up under the first message's, past the avatar's column.
-                    (el().w(38.0), col().grow(1.0).shrink().gap(3.0))
+                    // Line the text up under the first message's, past the avatar's column; the
+                    // time of day shows there while the pointer is on the message.
+                    let mut gutter = el().w(38.0).h(20.0).center();
+                    if s.hovered_message == Some(m.id) {
+                        gutter = gutter.child(
+                            text(super::timestamp::clock(m.sent_at))
+                                .font(theme::MONO)
+                                .color(p.faint)
+                                .single_line()
+                                .help(super::timestamp::full(m.sent_at)),
+                        );
+                    }
+                    (gutter, col().grow(1.0).shrink().gap(3.0))
                 } else {
                     // Show the live avatar when the author is online.
                     let author = server.users.iter().find(|u| u.uid == m.author_uid);
@@ -681,7 +692,13 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                     let (pic_key, name_key) = (format!("msg-{}/avatar", m.id), format!("msg-{}/author", m.id));
                     pic = pic.key(pic_key.clone()).role("button").on_press(on_author(session, m, pic_key));
                     name = name.key(name_key.clone()).role("button").on_press(on_author(session, m, name_key));
-                    (pic, col().grow(1.0).shrink().gap(3.0).child(row().child(name)))
+                    let sent = text(super::timestamp::header(m.sent_at))
+                        .font(theme::LABEL)
+                        .color(p.faint)
+                        .single_line()
+                        .help(super::timestamp::full(m.sent_at));
+                    let heading = row().gap(8.0).center_y().child(name).child(sent);
+                    (pic, col().grow(1.0).shrink().gap(3.0).child(heading))
                 };
                 // Markdown, or big emoji when that's all the message is.
                 let custom = super::custom_emoji::of(s, server.bookmark.id);
