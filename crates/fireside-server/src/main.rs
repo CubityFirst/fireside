@@ -157,6 +157,14 @@ impl Ctx {
         self.config.read().unwrap()
     }
 
+    /// The folder the site serves the browser client from (`web.site_dir`), if it serves one.
+    /// A relative one is inside the data directory, where `config.toml` is.
+    pub fn site_dir(&self) -> Option<PathBuf> {
+        let config = self.config();
+        let dir = config.web.site_dir.as_ref().filter(|_| config.web.enabled)?;
+        Some(self.config_path.parent().unwrap_or(std::path::Path::new("")).join(dir))
+    }
+
     /// Screen share and camera limits from the config.
     pub fn video_limits(&self) -> fireside_proto::video::Limits {
         let config = self.config();
@@ -340,7 +348,7 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
     irc::start(&ctx, &data).await?;
     tokio::spawn(dm::purge_loop(ctx.clone()));
     if let Some(web) = &web {
-        web::site::spawn(web, ctx.clone(), &data, invite.clone())?;
+        web::site::spawn(web, ctx.clone(), invite.clone())?;
     }
     tokio::spawn(scheduled::run(ctx.clone()));
     let mut restart = false;

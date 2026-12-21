@@ -162,8 +162,10 @@ pub struct WebConfig {
     /// `host` or `host:port` where browsers reach this server's UDP port directly, not through
     /// the proxy. Defaults to `public_address`; the port defaults to `bind`'s.
     pub webtransport_address: String,
-    /// Folder holding a build of the browser client. Without one, the site shows the server's
-    /// status and invite link.
+    /// Folder holding a build of the browser client; a relative one is inside the data directory.
+    /// Without one, the site shows the server's status and invite link. A server updated from
+    /// Server settings puts the release's build here (see `crate::update`), so the account it
+    /// runs as needs to be able to write to the folder.
     pub site_dir: Option<PathBuf>,
 }
 
