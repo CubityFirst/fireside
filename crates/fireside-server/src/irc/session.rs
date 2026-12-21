@@ -24,6 +24,7 @@ use super::{Note, Target, text};
 use crate::Ctx;
 use crate::conn::Client;
 use crate::db::Without;
+use crate::outbox::{self, Receiver};
 
 const VERSION: &str = concat!("fireside-server-", env!("CARGO_PKG_VERSION"));
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -32,7 +33,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const PING_AFTER: Duration = Duration::from_secs(120);
 /// ...and this long without an answer, it hangs up.
 const TIMEOUT_AFTER: Duration = Duration::from_secs(240);
-/// Events queued for a client that isn't reading before it's cut off ("SendQ exceeded").
+/// Events queued for a client that isn't reading before it's cut off ("SendQ exceeded"). The queue
+/// has its own bound in bytes too (see [`crate::outbox`]), which cuts it off the same way.
 const MAX_SENDQ: usize = 4096;
 const MAX_SASL_FAILURES: u32 = 3;
 /// Flood control: lines a client may send at once, and how fast that allowance comes back.
@@ -582,7 +584,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
 
     /// Checks the identity may come in (not banned, security level high enough) and adds it to
     /// the hub alongside any other devices it's connected from. Returns its event queue.
-    async fn admit(&mut self, uid: String) -> anyhow::Result<Option<(mpsc::UnboundedReceiver<ServerMsg>, ServerInfo)>> {
+    async fn admit(&mut self, uid: String) -> anyhow::Result<Option<(Receiver, ServerInfo)>> {
         let ctx = self.ctx.clone();
         let Some(profile) = ctx.db.irc_profile(&uid).await? else {
             self.fatal("Unknown identity");
@@ -631,7 +633,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             idle: false,
             entry_sound: None,
         };
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = outbox::channel();
         let max_clients = ctx.config().max_clients;
         // Announces the session to everyone too.
         let registered = ctx.hub.register(me.clone(), tx.clone(), None, max_clients);
@@ -671,7 +673,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
 
     // ---- Signed in ----
 
-    async fn serve(&mut self, rx: &mut mpsc::UnboundedReceiver<ServerMsg>) -> anyhow::Result<()> {
+    async fn serve(&mut self, rx: &mut Receiver) -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
         let mut notes = self.notes.take().unwrap_or_else(|| mpsc::unbounded_channel().1);
         loop {
@@ -683,7 +685,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     false
                 }
                 () = async {
-                    while rx.len() <= MAX_SENDQ {
+                    while rx.len() <= MAX_SENDQ && !rx.has_overflowed() {
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 } => true,
@@ -702,7 +704,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                 },
                 msg = rx.recv() => match msg {
                     None => Flow::Quit,
-                    Some(_) if rx.len() > MAX_SENDQ => {
+                    Some(_) if rx.len() > MAX_SENDQ || rx.has_overflowed() => {
                         self.fatal("SendQ exceeded");
                         Flow::Quit
                     }
@@ -3371,5 +3373,31 @@ mod ping_tests {
         irc.nicks = irc.assign_nicks();
         let nick = irc.nicks["loud"].clone();
         assert_eq!(irc.pings(&format!("{nick}: hi")).0, format!("{nick}: hi"));
+    }
+}
+
+/// The queue's bound in bytes, which a few big messages reach long before [`MAX_SENDQ`].
+#[cfg(test)]
+mod sendq_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_queue_past_its_byte_bound_ends_the_session() {
+        let s = crate::conn::tests::server().await;
+        // Nobody reads the other end.
+        let (stream, _other_end) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(stream);
+        let mut irc = Irc::new(s.ctx.clone(), ([127, 0, 0, 1], 1).into(), true, LineReader::new(reader), writer);
+        let (tx, mut rx) = outbox::channel();
+        let big = ServerMsg::Image { hash: [0; 32], bytes: vec![0; fireside_proto::MAX_IMAGE_BYTES] };
+        while tx.send(big.clone()).is_ok() {}
+        assert!(rx.len() < MAX_SENDQ && rx.has_overflowed());
+
+        let ended = tokio::time::timeout(Duration::from_secs(10), irc.serve(&mut rx)).await.expect("the session ends");
+        // Whichever notices first: the watch on the queue, or the next event taken from it.
+        match ended {
+            Err(e) => assert_eq!(e.to_string(), "SendQ exceeded"),
+            Ok(()) => assert!(irc.out.contains("SendQ exceeded"), "{}", irc.out),
+        }
     }
 }

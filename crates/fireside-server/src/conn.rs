@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use bytes::Bytes;
@@ -24,6 +24,8 @@ use tokio::time::timeout;
 use crate::Ctx;
 use crate::db::{Pings, Redeemed, Without};
 use crate::link::Link;
+use crate::outbox::{self, Sender};
+use crate::throttle::{Costly, Throttle};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Messages waiting on an image upload, per connection. Older ones are dropped.
@@ -164,7 +166,7 @@ where
         idle: false,
         entry_sound,
     };
-    let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
+    let (tx, mut rx) = outbox::channel();
     // Config guards are taken into locals so none is held across an await.
     let max_clients = ctx.config().max_clients;
     let server = ctx.config().server_info();
@@ -237,11 +239,19 @@ where
     let via = if link.is_web() { "browser" } else { "app" };
     tracing::info!(%remote, %uid, session, "{nickname} connected from the {via} (security level {level}, protocol v{version})");
 
-    // Writer: drains the outbound queue into the control stream.
+    // Writer: drains the outbound queue into the control stream. It ends with the connection, and
+    // the queue with it, which tells whoever is waiting to add to the queue (see `Client::pace`).
     let writer = tokio::spawn({
-        let ctx = ctx.clone();
+        let (link, ctx) = (link.clone(), ctx.clone());
         async move {
-            while let Some(mut msg) = rx.recv().await {
+            loop {
+                let mut msg = tokio::select! {
+                    msg = rx.recv() => match msg {
+                        Some(msg) => msg,
+                        None => break,
+                    },
+                    () = link.closed() => break,
+                };
                 if version < emoji::TOKENS_SINCE {
                     untag_emoji(&mut msg, &ctx);
                 }
@@ -284,6 +294,12 @@ where
         client.await_image(hash, msg);
     }
     let result = client.run(&mut recv).await;
+    if tx.has_overflowed() {
+        // It stopped reading while messages for it kept coming: cut off rather than queued for
+        // without end, as the IRC gateway cuts off a client past its SendQ.
+        tracing::warn!(%uid, session, "{nickname} wasn't reading and its queue filled up: disconnecting it");
+        link.close(b"too far behind");
+    }
 
     voice_task.abort();
     if let Some(video_task) = video_task {
@@ -308,13 +324,15 @@ where
 pub(crate) struct Client {
     session: SessionId,
     uid: String,
-    tx: mpsc::UnboundedSender<ServerMsg>,
+    tx: Sender,
     ctx: Arc<Ctx>,
     /// Messages parked until the client uploads the image they refer to.
     awaiting: VecDeque<(ImageHash, ClientMsg)>,
     /// What became of the admin action being handled, for its log line.
     admin_log: AdminLog,
     public_key: [u8; 32],
+    /// Paces the requests with big answers (see [`Client::pace`]).
+    throttle: Throttle,
     /// When the last typing notice was passed on.
     last_typing: Option<std::time::Instant>,
     /// Ids of text messages this session posted or edited, for the IRC gateway to tell its own
@@ -326,7 +344,7 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    pub(crate) fn new(session: SessionId, uid: String, tx: mpsc::UnboundedSender<ServerMsg>, ctx: Arc<Ctx>) -> Self {
+    pub(crate) fn new(session: SessionId, uid: String, tx: Sender, ctx: Arc<Ctx>) -> Self {
         // The handshake sets `public_key`; IRC sessions can't send DMs, so never need it.
         Self {
             session,
@@ -336,6 +354,7 @@ impl Client {
             awaiting: VecDeque::new(),
             admin_log: AdminLog::default(),
             public_key: [0; 32],
+            throttle: Throttle::new(std::time::Instant::now()),
             last_typing: None,
             sent_texts: Vec::new(),
             last_sound: None,
@@ -355,9 +374,37 @@ impl Client {
         self.sent_texts.push(id);
     }
 
+    /// Serves the client's requests until it leaves, or until it's so far behind on reading
+    /// that its queue overflowed (the caller disconnects it).
     async fn run(&mut self, recv: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<()> {
+        // Fetches of pictures and sound clips are answered off to one side (see `send_stored`).
+        // As many may wait as the app ever asks for at once.
+        let (stored, fetches) = mpsc::channel(Costly::Image.allowance().0 as usize);
+        let answered = send_stored(self.ctx.clone(), self.tx.clone(), fetches);
+        tokio::select! {
+            biased;
+            ended = self.serve(recv, &stored) => ended,
+            // Never first: it has no end while `stored` is here to ask it for more.
+            () = answered => Ok(()),
+        }
+    }
+
+    async fn serve(
+        &mut self,
+        recv: &mut (impl AsyncRead + Unpin),
+        stored: &mpsc::Sender<(Stored, Instant)>,
+    ) -> anyhow::Result<()> {
+        let outbox = self.tx.clone();
         loop {
-            let msg: ClientMsg = match read_frame(recv).await {
+            // Watched while waiting for a request: a client that sends nothing and reads nothing
+            // is filled up by everyone else's messages. A request already being handled is
+            // finished first, so nothing is left half done.
+            let read = tokio::select! {
+                biased;
+                () = outbox.overflowed() => bail!("outbound queue overflowed"),
+                read = read_frame(recv) => read,
+            };
+            let msg: ClientMsg = match read {
                 Ok(msg) => msg,
                 Err(fireside_proto::FrameError::Closed) => return Ok(()),
                 // Most likely a request from a newer client. Say so rather than leave it waiting.
@@ -370,12 +417,38 @@ impl Client {
                 }
                 Err(e) => return Err(e.into()),
             };
+            if let Some(fetch) = Stored::of(&msg) {
+                // Only a flood waits here: for room among the fetches already waiting.
+                let now = Instant::now();
+                let turn = now + self.throttle.take(Costly::Image, now);
+                let _ = stored.send((fetch, turn)).await;
+                continue;
+            }
+            self.pace(&msg).await?;
             // An upload can release parked messages, which are handled in order after it.
             let mut queue = VecDeque::from([msg]);
             while let Some(msg) = queue.pop_front() {
                 self.handle(msg, &mut queue).await?;
             }
         }
+    }
+
+    /// Holds a request with a big answer back until this connection may have it: until its turn
+    /// in what [`Throttle`] allows, and until the client has read most of what it was sent
+    /// already. Requests are read one at a time, so the rest of a flood waits behind it unread.
+    async fn pace(&mut self, msg: &ClientMsg) -> anyhow::Result<()> {
+        let Some(kind) = Costly::of(msg) else { return Ok(()) };
+        let wait = self.throttle.take(kind, Instant::now());
+        if !wait.is_zero() {
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                // What a connection sent before it closed is still read: without this, a flood
+                // left behind would keep its session here for as long as its turns take.
+                () = self.tx.closed() => bail!("connection closed"),
+            }
+        }
+        self.tx.caught_up().await;
+        Ok(())
     }
 
     fn send(&self, msg: ServerMsg) {
@@ -585,10 +658,7 @@ impl Client {
                 self.awaiting = rest.into();
                 queue.extend(ready.into_iter().map(|(_, m)| m));
             }
-            ClientMsg::FetchImage { hash } => match ctx.db.image(&hash).await? {
-                Some(bytes) => self.send(ServerMsg::Image { hash, bytes }),
-                None => self.send(ServerMsg::ImageUnavailable { hash }),
-            },
+            ClientMsg::FetchImage { hash } => self.send(Stored::Image(hash).answer(&ctx).await?),
             ClientMsg::SetVoiceState { self_mute, self_deaf } => self.update_me(|u| {
                 u.voice.self_deaf = self_deaf;
                 // Deafening also mutes, like every other voice app.
@@ -833,12 +903,7 @@ impl Client {
                 ctx.db.set_entry_sound(&self.uid, sound).await?;
                 self.update_identity(|u| u.entry_sound = sound);
             }
-            ClientMsg::FetchSound { hash } => {
-                // Only the soundboard's clips: avatars and icons live in the same store.
-                let listed = ctx.config().sounds.iter().any(|e| image::from_hex(&e.clip) == Some(hash));
-                let bytes = if listed { ctx.db.image(&hash).await? } else { None };
-                self.send(ServerMsg::SoundClip { hash, bytes });
-            }
+            ClientMsg::FetchSound { hash } => self.send(Stored::Sound(hash).answer(&ctx).await?),
         }
         Ok(())
     }
@@ -1856,6 +1921,69 @@ fn id_or_len(text: &str) -> String {
     }
 }
 
+/// Something clients fetch by its hash: a picture, or one of the soundboard's clips.
+#[derive(Clone, Copy)]
+enum Stored {
+    Image(ImageHash),
+    Sound(ImageHash),
+}
+
+impl Stored {
+    fn of(msg: &ClientMsg) -> Option<Self> {
+        match *msg {
+            ClientMsg::FetchImage { hash } => Some(Self::Image(hash)),
+            ClientMsg::FetchSound { hash } => Some(Self::Sound(hash)),
+            _ => None,
+        }
+    }
+
+    async fn answer(self, ctx: &Ctx) -> anyhow::Result<ServerMsg> {
+        Ok(match self {
+            Self::Image(hash) => match ctx.db.image(&hash).await? {
+                Some(bytes) => ServerMsg::Image { hash, bytes },
+                None => ServerMsg::ImageUnavailable { hash },
+            },
+            Self::Sound(hash) => {
+                // Only the soundboard's clips: avatars and icons live in the same store.
+                let listed = ctx.config().sounds.iter().any(|e| image::from_hex(&e.clip) == Some(hash));
+                let bytes = if listed { ctx.db.image(&hash).await? } else { None };
+                ServerMsg::SoundClip { hash, bytes }
+            }
+        })
+    }
+
+    /// The answer that says the server has none.
+    fn missing(self) -> ServerMsg {
+        match self {
+            Self::Image(hash) => ServerMsg::ImageUnavailable { hash },
+            Self::Sound(hash) => ServerMsg::SoundClip { hash, bytes: None },
+        }
+    }
+}
+
+/// Answers one connection's fetches of pictures and sound clips, each at its turn in what
+/// [`Throttle`] allows and once the client has read most of what it was sent already. The app
+/// asks for every one it lacks at once, so they wait here as hashes, where they don't hold up
+/// whatever it sends next.
+async fn send_stored(ctx: Arc<Ctx>, tx: Sender, mut fetches: mpsc::Receiver<(Stored, Instant)>) {
+    while let Some((fetch, turn)) = fetches.recv().await {
+        tokio::select! {
+            biased;
+            // The connection went: nobody is waiting for the fetches it left behind.
+            () = tx.closed() => continue,
+            () = tokio::time::sleep(turn.saturating_duration_since(Instant::now())) => {}
+        }
+        tx.caught_up().await;
+        // One that can't be read goes without: not worth ending the session for, which may be
+        // in the middle of a request.
+        let answer = fetch.answer(&ctx).await.unwrap_or_else(|e| {
+            tracing::warn!("couldn't read what a client fetched: {e:#}");
+            fetch.missing()
+        });
+        let _ = tx.send(answer);
+    }
+}
+
 /// Closes a connection after a moment, so a [`ServerMsg::Kicked`] queued just before gets out.
 /// IRC sessions (`None`) close themselves when they see the `Kicked`.
 pub(crate) fn close_soon(link: Option<Link>, why: &'static [u8]) {
@@ -1948,7 +2076,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::config::Config;
     use crate::db::Db;
-    use fireside_proto::EVERYONE_ROLE;
+    use fireside_proto::{EVERYONE_ROLE, MAX_IMAGE_BYTES};
 
     /// A server with a fresh database in a temp file, removed when the guard drops.
     pub(crate) struct Server {
@@ -1990,7 +2118,7 @@ pub(crate) mod tests {
     /// One device of `uid`, signed in as the handshake would leave it, with its outbound queue.
     pub(crate) struct Device {
         client: Client,
-        rx: mpsc::UnboundedReceiver<ServerMsg>,
+        rx: outbox::Receiver,
     }
 
     impl Device {
@@ -2020,7 +2148,7 @@ pub(crate) mod tests {
                 idle: false,
                 entry_sound: None,
             };
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = outbox::channel();
             ctx.hub.register(info, tx.clone(), None, 100).unwrap();
             Self { client: Client::new(session, uid.into(), tx, ctx.clone()), rx }
         }
@@ -3197,5 +3325,225 @@ pub(crate) mod tests {
         // Channels they can't see can't be moved.
         arranger.send(ClientMsg::Admin(AdminAction::MoveChannel { channel: hidden, category: text, index: 0 })).await;
         assert_eq!(errors(&arranger.received()), ["no such channel"]);
+    }
+
+    /// Runs `device`'s side of a connection as the handshake leaves it: its requests come from the
+    /// returned stream, and its queue goes unread unless the test reads it.
+    fn serve(
+        device: Device,
+    ) -> (tokio::io::DuplexStream, Sender, outbox::Receiver, tokio::task::JoinHandle<anyhow::Result<()>>) {
+        let Device { mut client, rx } = device;
+        let (stream, mut requests) = tokio::io::duplex(64 * 1024);
+        let queue = client.tx.clone();
+        let served = tokio::spawn(async move { client.run(&mut requests).await });
+        (stream, queue, rx, served)
+    }
+
+    const SOON: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn a_client_that_never_reads_is_cut_off_at_the_bound() {
+        let s = server().await;
+        let mut misty = Device::connect(&s.ctx, "misty", false).await;
+        // Ash is connected and idle: nothing sent, and nothing read.
+        let (_stream, queue, unread, served) = serve(Device::connect(&s.ctx, "ash", false).await);
+        misty.received();
+
+        // Everyone else carries on. Misty reads what she's sent; Ash's pile up.
+        let big = ServerMsg::Image { hash: [0; 32], bytes: vec![0; MAX_IMAGE_BYTES] };
+        let mut sent = 0;
+        while !queue.has_overflowed() {
+            s.ctx.hub.broadcast(&big, None);
+            assert_eq!(misty.received(), std::slice::from_ref(&big));
+            sent += 1;
+            assert!(sent <= outbox::MAX_QUEUED_BYTES / MAX_IMAGE_BYTES, "never cut off");
+        }
+        // What's held for Ash stops at the bound, and nothing more is added.
+        assert_eq!(unread.len(), sent - 1);
+        assert!(queue.queued_bytes() <= outbox::MAX_QUEUED_BYTES);
+        s.ctx.hub.broadcast(&big, None);
+        assert_eq!(unread.len(), sent - 1);
+        // Its connection is ended for the handshake to close.
+        let ended = timeout(SOON, served).await.expect("the session ends").unwrap();
+        assert_eq!(ended.unwrap_err().to_string(), "outbound queue overflowed");
+        // Whoever reads isn't touched.
+        assert_eq!(misty.received(), [big]);
+        assert!(!misty.client.tx.has_overflowed());
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_requests_waits_for_the_client_to_read_the_answers() {
+        let s = server().await;
+        // An image as big as they come, asked for over and over without reading any of it.
+        let mut bytes = b"GIF89a".to_vec();
+        bytes.resize(MAX_IMAGE_BYTES, 0);
+        let hash = image::validate(&bytes).unwrap();
+        s.ctx.db.put_image(&hash, &bytes).await.unwrap();
+        let (mut stream, queue, mut rx, served) = serve(Device::connect(&s.ctx, "ash", false).await);
+        // Twice what the queue holds, were they all answered.
+        let asked = 2 * outbox::MAX_QUEUED_BYTES / MAX_IMAGE_BYTES;
+        for _ in 0..asked {
+            write_frame(&mut stream, &ClientMsg::FetchImage { hash }).await.unwrap();
+        }
+
+        // It's answered until a megabyte is waiting unread, and no further.
+        let behind = async {
+            while queue.queued_bytes() <= outbox::BEHIND_BYTES {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(SOON, behind).await.expect("answers queue up");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(rx.len(), 2);
+        assert!(!served.is_finished() && !queue.has_overflowed());
+
+        // Reading lets the rest through, never more than an answer past the mark at a time.
+        for n in 0..asked {
+            assert!(queue.queued_bytes() < 2 * outbox::BEHIND_BYTES, "{} queued", queue.queued_bytes());
+            let answer = timeout(SOON, rx.recv()).await.unwrap_or_else(|_| panic!("answer {n} never came"));
+            assert!(matches!(answer, Some(ServerMsg::Image { hash: h, .. }) if h == hash));
+        }
+        drop(stream);
+        timeout(SOON, served).await.expect("the session ends").unwrap().unwrap();
+        assert_eq!(rx.len(), 0);
+        assert!(!queue.has_overflowed());
+    }
+
+    #[tokio::test]
+    async fn what_follows_a_burst_of_image_fetches_doesnt_wait_for_them() {
+        let s = server().await;
+        let general = channel_named(&s.ctx, "general").await;
+        let mut bytes = b"GIF89a".to_vec();
+        bytes.resize(MAX_IMAGE_BYTES, 0);
+        let hash = image::validate(&bytes).unwrap();
+        s.ctx.db.put_image(&hash, &bytes).await.unwrap();
+        let mut misty = Device::connect(&s.ctx, "misty", false).await;
+        let (mut stream, queue, rx, _served) = serve(Device::connect(&s.ctx, "ash", false).await);
+        misty.received();
+
+        // More pictures than Ash's link has taken yet (nothing reads them here), and once it's
+        // behind on those a sound clip, then a message.
+        for _ in 0..8 {
+            write_frame(&mut stream, &ClientMsg::FetchImage { hash }).await.unwrap();
+        }
+        let behind = async {
+            while queue.queued_bytes() <= outbox::BEHIND_BYTES {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(SOON, behind).await.expect("answers queue up");
+        write_frame(&mut stream, &ClientMsg::FetchSound { hash: [7; 32] }).await.unwrap();
+        write_frame(&mut stream, &say(general, "still here")).await.unwrap();
+
+        // The message is out while the pictures still wait their turn.
+        let heard = async {
+            loop {
+                if texts(&misty.received()) == ["still here"] {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(SOON, heard).await.expect("the message is passed on");
+        assert!(rx.len() <= 3, "{} answers queued", rx.len());
+        assert!(!queue.has_overflowed());
+    }
+
+    #[tokio::test]
+    async fn a_request_with_a_big_answer_waits_while_the_client_is_behind() {
+        let s = server().await;
+        let (mut stream, queue, mut rx, _served) = serve(Device::connect(&s.ctx, "ash", false).await);
+        // Three pictures Ash hasn't read yet are more than the mark.
+        let big = ServerMsg::Image { hash: [0; 32], bytes: vec![0; MAX_IMAGE_BYTES] };
+        for _ in 0..3 {
+            s.ctx.hub.broadcast(&big, None);
+        }
+        assert!(queue.queued_bytes() > outbox::BEHIND_BYTES);
+        write_frame(&mut stream, &ClientMsg::FetchUser { uid: "nobody".into() }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(rx.len(), 3);
+
+        // It's answered once enough of them are read.
+        for _ in 0..3 {
+            assert_eq!(rx.recv().await.as_ref(), Some(&big));
+        }
+        let answer = timeout(SOON, rx.recv()).await.expect("answered once caught up");
+        assert_eq!(answer, Some(ServerMsg::UserUnknown { uid: "nobody".into() }));
+    }
+
+    #[tokio::test]
+    async fn an_image_fetch_past_the_allowance_waits_for_its_turn() {
+        let s = server().await;
+        let (tx, mut rx) = outbox::channel();
+        let (stored, fetches) = mpsc::channel(4);
+        let sent = tokio::spawn(send_stored(s.ctx.clone(), tx, fetches));
+        let turn = Instant::now() + Duration::from_millis(400);
+        stored.send((Stored::Image([1; 32]), turn)).await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(rx.len(), 0);
+        let answer = timeout(SOON, rx.recv()).await.expect("answered at its turn");
+        assert_eq!(answer, Some(ServerMsg::ImageUnavailable { hash: [1; 32] }));
+        assert!(Instant::now() >= turn);
+        sent.abort();
+    }
+
+    #[tokio::test]
+    async fn an_image_that_cant_be_read_goes_without() {
+        let s = server().await;
+        let (tx, mut rx) = outbox::channel();
+        let (stored, fetches) = mpsc::channel(4);
+        let sent = tokio::spawn(send_stored(s.ctx.clone(), tx, fetches));
+        s.ctx.db.pool.close().await;
+        for hash in [[1; 32], [2; 32]] {
+            stored.send((Stored::Image(hash), Instant::now())).await.unwrap();
+            let answer = timeout(SOON, rx.recv()).await.expect("answered all the same");
+            assert_eq!(answer, Some(ServerMsg::ImageUnavailable { hash }));
+        }
+        assert!(!sent.is_finished());
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_isnt_kept_for_the_requests_it_left_behind() {
+        let s = server().await;
+        let (mut stream, _queue, rx, served) = serve(Device::connect(&s.ctx, "ash", false).await);
+        // Far more than the allowance: their turns would take most of a minute.
+        let (at_once, per_sec) = Costly::User.allowance();
+        let late = 100;
+        assert!(late as f64 / per_sec > 30.0);
+        for _ in 0..at_once as usize + late {
+            write_frame(&mut stream, &ClientMsg::FetchUser { uid: "nobody".into() }).await.unwrap();
+        }
+        // The connection goes, and its writer with it. What it sent is still there to read.
+        drop(rx);
+
+        let ended = timeout(Duration::from_secs(5), served).await.expect("the session ends").unwrap();
+        assert_eq!(ended.unwrap_err().to_string(), "connection closed");
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_requests_is_slowed_to_its_allowance() {
+        let s = server().await;
+        // Before the connection, whose allowance starts out full.
+        let started = std::time::Instant::now();
+        let (mut stream, _queue, mut rx, served) = serve(Device::connect(&s.ctx, "ash", false).await);
+        let (at_once, per_sec) = Costly::User.allowance();
+        // Enough past the allowance that their turns take seconds: unpaced, the lot takes a
+        // moment.
+        let (at_once, late) = (at_once as usize, 4);
+        for _ in 0..at_once + late {
+            write_frame(&mut stream, &ClientMsg::FetchUser { uid: "nobody".into() }).await.unwrap();
+        }
+        drop(stream);
+
+        // Every one is answered, in the end: none is refused or lost.
+        for n in 0..at_once + late {
+            let answer = timeout(SOON, rx.recv()).await.unwrap_or_else(|_| panic!("answer {n} never came"));
+            assert!(matches!(answer, Some(ServerMsg::UserUnknown { uid }) if uid == "nobody"));
+        }
+        timeout(SOON, served).await.expect("the session ends").unwrap().unwrap();
+        // But the ones past the allowance each waited their turn.
+        let took = started.elapsed().as_secs_f64();
+        assert!(took >= late as f64 / per_sec - 0.001, "{} requests answered in {took}s", at_once + late);
     }
 }
