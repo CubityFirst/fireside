@@ -315,7 +315,6 @@ pub(crate) struct Client {
     /// What became of the admin action being handled, for its log line.
     admin_log: AdminLog,
     public_key: [u8; 32],
-    dm_limiter: crate::dm::Limiter,
     /// When the last typing notice was passed on.
     last_typing: Option<std::time::Instant>,
     /// Ids of text messages this session posted or edited, for the IRC gateway to tell its own
@@ -337,7 +336,6 @@ impl Client {
             awaiting: VecDeque::new(),
             admin_log: AdminLog::default(),
             public_key: [0; 32],
-            dm_limiter: Default::default(),
             last_typing: None,
             sent_texts: Vec::new(),
             last_sound: None,
@@ -799,7 +797,7 @@ impl Client {
             }
             ClientMsg::SendDm { to, sealed } => {
                 let sender = (self.uid.as_str(), self.public_key);
-                crate::dm::send(&ctx, &mut self.dm_limiter, sender, &self.tx, to, sealed).await?;
+                crate::dm::send(&ctx, sender, &self.tx, to, sealed).await?;
             }
             ClientMsg::AckDms { ids } => {
                 ctx.db.ack_dms(&self.uid, &ids).await?;

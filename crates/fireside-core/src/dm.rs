@@ -14,7 +14,15 @@
 //! - **On disk** (`<data dir>/dms/<uid hex>.toml`): plaintext. Encrypting it with a key derived
 //!   from the identity wouldn't protect anything, because the identity file sits in the same
 //!   directory; keeping it safe at rest is the job of the OS account and disk encryption.
+//! - **What a sender can make this machine do.** An arriving message, and your reading it, is
+//!   appended to a journal next to the conversation file (`<uid hex>.journal`) rather than
+//!   rewriting the file, so it costs its own size and no more. One person can add messages only
+//!   so fast (a burst of `INTAKE_BURST`, then `INTAKE_PER_SEC`), and what they've sent since
+//!   your last message to them is kept only up to `UNANSWERED_BUDGET`, oldest dropped first.
 
+mod journal;
+
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,7 +30,7 @@ use std::time::Duration;
 
 use fireside_identity::dm::{Sealed, verify_key};
 use fireside_identity::{Identity, Uid};
-use fireside_proto::dm::{DmEnvelope, DmReply};
+use fireside_proto::dm::{DmEnvelope, DmReply, MAX_DM_ACKS};
 use fireside_proto::{
     ClientMsg, Dm, DmRejectReason, ImageHash, MAX_TEXT_LEN, SealedDm, ServerInfo, ServerMsg, SessionId, UserInfo, image,
 };
@@ -30,11 +38,25 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::images::Images;
+use crate::rt::Instant;
 use crate::{Event, ServerId, Shared, Sink};
 
 /// How often queued messages are offered again to servers that refused them for a while (rate
 /// limit, full inbox).
 const RETRY_EVERY: Duration = Duration::from_secs(60);
+/// The most that what one person has sent since your last message to them may take up here, by
+/// [`cost`]. Past it, the oldest of those messages are dropped: a flood pushes out only itself,
+/// never anything from before you last wrote. Browsers get a few megabytes for everything.
+const UNANSWERED_BUDGET: usize = if cfg!(web) { 64 * 1024 } else { 1024 * 1024 };
+/// What a message is counted as taking up besides its text, so empty ones aren't free.
+const MESSAGE_OVERHEAD: usize = 128;
+/// Messages one person can add in a burst: more than the servers they share with you would
+/// hand over at once after a long absence.
+const INTAKE_BURST: f64 = 400.0;
+/// Messages per second one person can add after that. A server passes on one a second.
+const INTAKE_PER_SEC: f64 = 2.0;
+/// The journal is folded into the conversation file once it's this long (see [`fold_at`]).
+const JOURNAL_FOLD_AT: usize = 64 * 1024;
 
 pub type MessageId = [u8; 16];
 
@@ -166,6 +188,30 @@ impl ReplyFile {
     }
 }
 
+impl MessageFile {
+    fn of(m: &DmMessage) -> Self {
+        Self {
+            id: hex::encode(m.id),
+            outgoing: m.outgoing,
+            sent_at: m.sent_at,
+            body: m.body.clone(),
+            stored_on: m.stored_on.clone(),
+            reply: m.reply.as_ref().map(ReplyFile::of),
+        }
+    }
+
+    fn into_message(self) -> Option<DmMessage> {
+        Some(DmMessage {
+            id: hex::decode(&self.id).ok()?.try_into().ok()?,
+            outgoing: self.outgoing,
+            sent_at: self.sent_at,
+            body: self.body,
+            stored_on: self.stored_on,
+            reply: self.reply.and_then(ReplyFile::into_reply),
+        })
+    }
+}
+
 impl ConversationFile {
     fn of(c: &Conversation) -> Self {
         Self {
@@ -175,18 +221,7 @@ impl ConversationFile {
             avatar: c.contact.avatar.as_ref().map(image::to_hex),
             seen_on: c.contact.seen_on.iter().copied().collect(),
             unread: c.unread,
-            messages: c
-                .messages
-                .iter()
-                .map(|m| MessageFile {
-                    id: hex::encode(m.id),
-                    outgoing: m.outgoing,
-                    sent_at: m.sent_at,
-                    body: m.body.clone(),
-                    stored_on: m.stored_on.clone(),
-                    reply: m.reply.as_ref().map(ReplyFile::of),
-                })
-                .collect(),
+            messages: c.messages.iter().map(MessageFile::of).collect(),
         }
     }
 
@@ -195,20 +230,7 @@ impl ConversationFile {
         let public_key: [u8; 32] =
             hex::decode(&self.public_key)?.try_into().map_err(|_| anyhow::anyhow!("public key isn't 32 bytes"))?;
         verify_key(&uid, &public_key)?;
-        let messages = self
-            .messages
-            .into_iter()
-            .filter_map(|m| {
-                Some(DmMessage {
-                    id: hex::decode(&m.id).ok()?.try_into().ok()?,
-                    outgoing: m.outgoing,
-                    sent_at: m.sent_at,
-                    body: m.body,
-                    stored_on: m.stored_on,
-                    reply: m.reply.and_then(ReplyFile::into_reply),
-                })
-            })
-            .collect();
+        let messages = self.messages.into_iter().filter_map(MessageFile::into_message).collect();
         Ok(Conversation {
             contact: Contact {
                 uid: self.uid,
@@ -229,12 +251,19 @@ fn file_name(uid: &str) -> Option<String> {
     Uid::parse(uid).map(|u| format!("{}.toml", hex::encode(u.as_bytes())))
 }
 
-fn load_conversations(dir: &Path) -> HashMap<String, Conv> {
-    load_dir(dir).into_iter().map(|c| (c.contact.uid.clone(), Conv::new(c))).collect()
+/// Writes one conversation's file, which then holds everything in its journal too.
+fn write_conversation(dir: &Path, c: &Conversation) -> anyhow::Result<()> {
+    let path = dir.join(file_name(&c.contact.uid).ok_or_else(|| anyhow::anyhow!("bad uid"))?);
+    let text = toml::to_string_pretty(&ConversationFile::of(c))?;
+    crate::store::write_atomic(&path, &text)?;
+    journal::remove(&path);
+    Ok(())
 }
 
-fn load_dir(dir: &Path) -> Vec<Conversation> {
-    let mut out = Vec::new();
+/// The conversations in `dir`, and the peers whose journal couldn't be folded into its file.
+fn load_conversations(dir: &Path) -> (HashMap<String, Conv>, HashSet<String>) {
+    let mut out = HashMap::new();
+    let mut unsaved = HashSet::new();
     for path in crate::fs::entries(dir) {
         if path.extension().is_none_or(|e| e != "toml") {
             continue;
@@ -243,27 +272,89 @@ fn load_dir(dir: &Path) -> Vec<Conversation> {
             .map_err(anyhow::Error::from)
             .and_then(|text| Ok(toml::from_str::<ConversationFile>(&text)?))
             .and_then(ConversationFile::into_conversation);
-        match parsed {
-            Ok(c) => out.push(c),
-            Err(e) => tracing::warn!("skipping unreadable conversation {}: {e:#}", path.display()),
+        let mut conv = match parsed {
+            Ok(c) => Conv::new(c),
+            Err(e) => {
+                tracing::warn!("skipping unreadable conversation {}: {e:#}", path.display());
+                continue;
+            }
+        };
+        // What happened after the file was last written. Folded in now, so the journal starts
+        // each run empty and whole. If that fails the journal is still there for next time, but
+        // it may end in a line cut short, which anything added after it would be lost with.
+        if let Some(entries) = journal::read(&path) {
+            for entry in entries {
+                match entry {
+                    journal::Entry::Message(message) => drop(conv.receive(message)),
+                    journal::Entry::Read => conv.data.unread = 0,
+                }
+            }
+            conv.trim();
+            if let Err(e) = write_conversation(dir, &conv.data) {
+                tracing::warn!("folding the journal into {}: {e:#}", path.display());
+                unsaved.insert(conv.data.contact.uid.clone());
+            }
         }
+        out.insert(conv.data.contact.uid.clone(), conv);
     }
-    out
+    (out, unsaved)
 }
 
 // ---------------------------------------------------------------------------------------------
 // State
 
+/// How long a journal may get before it's folded into its conversation, which is `size` long.
+/// Natively that's a fair part of the conversation, so the rewrites stay a small part of what's
+/// written. A browser rewrites the whole journal to add a line, so there it stays short.
+fn fold_at(size: usize) -> usize {
+    if cfg!(web) { JOURNAL_FOLD_AT } else { JOURNAL_FOLD_AT.max(size / 2) }
+}
+
+/// What a message counts as taking up, on disk and in memory.
+fn cost(m: &DmMessage) -> usize {
+    let reply = m.reply.as_ref().map_or(0, |r| r.author_uid.len() + r.snippet.len());
+    MESSAGE_OVERHEAD + m.body.len() + reply
+}
+
+/// How fast one person may add messages to this machine: a token bucket.
+struct Intake {
+    tokens: f64,
+    last: Instant,
+}
+
+impl Intake {
+    fn take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * INTAKE_PER_SEC).min(INTAKE_BURST);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct Conv {
     data: Conversation,
     /// Every message id in `data.messages`, for dropping duplicates.
     ids: HashSet<MessageId>,
+    /// The [`cost`] of all its messages.
+    size: usize,
+    /// The [`cost`] of the messages after your last one: what they've sent that you haven't
+    /// answered. Kept within [`UNANSWERED_BUDGET`] by [`Conv::trim`].
+    unanswered: usize,
+    intake: Intake,
 }
 
 impl Conv {
     fn new(data: Conversation) -> Self {
         let ids = data.messages.iter().map(|m| m.id).collect();
-        Self { data, ids }
+        let size = data.messages.iter().map(cost).sum();
+        let unanswered = data.messages.iter().rev().take_while(|m| !m.outgoing).map(cost).sum();
+        let intake = Intake { tokens: INTAKE_BURST, last: Instant::now() };
+        Self { data, ids, size, unanswered, intake }
     }
 
     /// Adds a message unless one with its id is already here. Returns whether it was new.
@@ -271,9 +362,56 @@ impl Conv {
         if !self.ids.insert(message.id) {
             return false;
         }
+        let cost = cost(&message);
+        self.size += cost;
+        self.unanswered = if message.outgoing { 0 } else { self.unanswered + cost };
         self.data.messages.push(message);
         true
     }
+
+    /// Adds a message from them, unread, unless it's already here.
+    fn receive(&mut self, message: DmMessage) -> bool {
+        let new = !message.outgoing && self.insert(message);
+        if new {
+            self.data.unread += 1;
+        }
+        new
+    }
+
+    /// Drops the oldest of what they've sent since your last message until the rest fits
+    /// [`UNANSWERED_BUDGET`]. Returns whether anything went.
+    fn trim(&mut self) -> bool {
+        let messages = &mut self.data.messages;
+        let start = messages.iter().rposition(|m| m.outgoing).map_or(0, |i| i + 1);
+        let run = messages.len() - start;
+        let mut dropped = 0;
+        while self.unanswered > UNANSWERED_BUDGET && dropped < run {
+            let message = &messages[start + dropped];
+            self.unanswered -= cost(message);
+            self.size -= cost(message);
+            self.ids.remove(&message.id);
+            dropped += 1;
+        }
+        messages.drain(start..start + dropped);
+        // The unread messages are the newest ones, so only those among the dropped stop counting.
+        let unread = (self.data.unread as usize).min(run);
+        self.data.unread -= unread.saturating_sub(run - dropped) as u32;
+        dropped > 0
+    }
+}
+
+/// What one `DirectMessages` frame brought from one person.
+#[derive(Default)]
+struct Arrival {
+    /// The server's ids for what can be acknowledged once it's on disk.
+    acks: Vec<i64>,
+    /// How many messages were new. They're the last ones in the conversation.
+    new: usize,
+    /// More than messages changed (it's a new conversation, or they're on a new server), so
+    /// the whole file is written.
+    rewrite: bool,
+    /// How many were left with the server because they came too fast.
+    held: usize,
 }
 
 /// Someone online on a connected server, with a key that checked out.
@@ -320,6 +458,9 @@ pub(crate) struct Dms {
     /// The active identity's conversations. Another identity's replace them on a switch.
     dir: Mutex<PathBuf>,
     inner: Mutex<Inner>,
+    /// Peers whose last write failed, so their files are behind what's in memory. The next write
+    /// is the whole conversation, never a line in the journal.
+    unsaved: Mutex<HashSet<String>>,
     sink: Sink,
 }
 
@@ -483,17 +624,23 @@ impl Inner {
 
 impl Dms {
     pub fn load(dir: PathBuf, sink: Sink) -> Self {
-        let conversations = load_conversations(&dir);
-        Self { dir: Mutex::new(dir), inner: Mutex::new(Inner { conversations, ..Default::default() }), sink }
+        let (conversations, unsaved) = load_conversations(&dir);
+        Self {
+            dir: Mutex::new(dir),
+            inner: Mutex::new(Inner { conversations, ..Default::default() }),
+            unsaved: Mutex::new(unsaved),
+            sink,
+        }
     }
 
     /// Swaps in another identity's conversations, after switching identities. Server links go
     /// too, since every connection is being replaced. Call [`Dms::startup`] to show them.
     pub fn switch(&self, dir: PathBuf) {
-        let conversations = load_conversations(&dir);
+        let (conversations, unsaved) = load_conversations(&dir);
         let mut inner = self.inner.lock().unwrap();
         *inner = Inner { conversations, ..Default::default() };
         *self.dir.lock().unwrap() = dir;
+        *self.unsaved.lock().unwrap() = unsaved;
     }
 
     fn emit(&self, out: Out) {
@@ -504,9 +651,65 @@ impl Dms {
 
     /// Writes one conversation to disk.
     fn save(&self, c: &Conversation) -> anyhow::Result<()> {
-        let name = file_name(&c.contact.uid).ok_or_else(|| anyhow::anyhow!("bad uid"))?;
-        let text = toml::to_string_pretty(&ConversationFile::of(c))?;
-        crate::store::write_atomic(&self.dir.lock().unwrap().join(name), &text)
+        let saved = write_conversation(&self.dir.lock().unwrap(), c);
+        let mut unsaved = self.unsaved.lock().unwrap();
+        if saved.is_ok() {
+            unsaved.remove(&c.contact.uid);
+        } else {
+            unsaved.insert(c.contact.uid.clone());
+        }
+        saved
+    }
+
+    /// Where `uid`'s conversation file is, if what happens next can go in its journal: the file
+    /// is there, and holds everything the journal doesn't.
+    fn journal_for(&self, uid: &str) -> Option<PathBuf> {
+        let path = self.dir.lock().unwrap().join(file_name(uid)?);
+        (!self.unsaved.lock().unwrap().contains(uid) && crate::fs::is_file(&path)).then_some(path)
+    }
+
+    /// Puts what a frame brought from one person on disk: the new messages appended to the
+    /// conversation's journal, or the whole file when more than messages changed.
+    fn store(&self, conv: &mut Conv, arrival: &Arrival) -> anyhow::Result<()> {
+        let uid = &conv.data.contact.uid;
+        let Some(path) = self.journal_for(uid).filter(|_| !arrival.rewrite) else {
+            conv.trim();
+            return self.save(&conv.data);
+        };
+        if arrival.new == 0 {
+            return Ok(());
+        }
+        let new = &conv.data.messages[conv.data.messages.len() - arrival.new..];
+        let journal = match journal::append_messages(&path, new) {
+            Ok(len) => len as usize,
+            Err(e) => {
+                // They're in memory and not on disk, so a line added later mustn't pass for all
+                // there is to save.
+                self.unsaved.lock().unwrap().insert(uid.clone());
+                return Err(e.into());
+            }
+        };
+        // After the append, so loading (which reads the journal, then trims) ends up the same.
+        conv.trim();
+        if journal >= fold_at(conv.size)
+            && let Err(e) = write_conversation(&self.dir.lock().unwrap(), &conv.data)
+        {
+            // The messages are safe in the journal; it's only longer than it should be.
+            tracing::warn!("folding the journal for {}: {e:#}", conv.data.contact.uid);
+        }
+        Ok(())
+    }
+
+    /// Records that a conversation has been read. The app does this for an open conversation as
+    /// each message arrives, so it's a line in the journal too.
+    fn mark_read(&self, conv: &mut Conv, out: &mut Out) {
+        conv.data.unread = 0;
+        let noted = self.journal_for(&conv.data.contact.uid).is_some_and(|path| journal::append_read(&path).is_ok());
+        if noted {
+            out.push(DmEvent::Conversation(Box::new(conv.data.clone())));
+        } else {
+            self.commit(&conv.data, out);
+        }
     }
 
     /// Saves and queues a UI update. Returns false (and logs) if the write failed.
@@ -721,9 +924,10 @@ impl Dms {
     /// Decrypts, stores and then acknowledges delivered DMs.
     fn received(&self, inner: &mut Inner, server: ServerId, dms: Vec<Dm>, identity: &Identity, out: &mut Out) {
         let me = identity.uid();
-        // Server ids to acknowledge, by peer: only acknowledged once that peer's file is saved.
+        let now = Instant::now();
+        // Server ids to acknowledge. A peer's are only added once what they sent is on disk.
         let mut acks: Vec<i64> = Vec::new();
-        let mut pending: HashMap<String, Vec<i64>> = HashMap::new();
+        let mut arrivals: HashMap<String, Arrival> = HashMap::new();
         for dm in dms {
             let Some(from) = Uid::parse(&dm.from_uid).filter(|u| *u != me) else {
                 acks.push(dm.id);
@@ -751,51 +955,80 @@ impl Dms {
                     None
                 }
             };
-            let Some(envelope) = envelope else {
-                // Unreadable now means unreadable forever; don't let it come back.
-                acks.push(dm.id);
-                continue;
-            };
-            let peer = dm.from_uid.clone();
-            let live = inner.online_peer(&peer).cloned();
-            let online = inner.online_on(&peer);
-            let conv = inner.conversations.entry(peer.clone()).or_insert_with(|| {
-                Conv::new(Conversation {
-                    contact: Contact {
-                        uid: peer.clone(),
-                        public_key: dm.from_public_key,
-                        nickname: live.as_ref().map_or_else(|| short(&peer), |p| p.nickname.clone()),
-                        avatar: live.as_ref().and_then(|p| p.avatar),
-                        seen_on: online,
-                    },
-                    messages: Vec::new(),
-                    unread: 0,
-                })
-            });
-            conv.data.contact.seen_on.insert(server);
-            let message = DmMessage {
+            let message = envelope.map(|envelope| DmMessage {
                 id: envelope.id,
                 outgoing: false,
                 sent_at: envelope.sent_at,
                 reply: envelope.reply(),
                 body: envelope.body,
                 stored_on: Vec::new(),
+            });
+            // Unreadable now means unreadable forever, and one too big to keep always will be:
+            // don't let either come back.
+            let Some(message) = message.filter(|m| cost(m) <= UNANSWERED_BUDGET) else {
+                acks.push(dm.id);
+                continue;
             };
-            if conv.insert(message) {
-                conv.data.unread += 1;
+            let peer = dm.from_uid.clone();
+            let live = inner.online_peer(&peer).cloned();
+            let online = inner.online_on(&peer);
+            let arrival = arrivals.entry(peer.clone()).or_default();
+            let conv = match inner.conversations.entry(peer.clone()) {
+                Entry::Occupied(conv) => conv.into_mut(),
+                Entry::Vacant(slot) => {
+                    arrival.rewrite = true;
+                    slot.insert(Conv::new(Conversation {
+                        contact: Contact {
+                            uid: peer.clone(),
+                            public_key: dm.from_public_key,
+                            nickname: live.as_ref().map_or_else(|| short(&peer), |p| p.nickname.clone()),
+                            avatar: live.as_ref().and_then(|p| p.avatar),
+                            seen_on: online,
+                        },
+                        messages: Vec::new(),
+                        unread: 0,
+                    }))
+                }
+            };
+            arrival.rewrite |= conv.data.contact.seen_on.insert(server);
+            if conv.ids.contains(&message.id) {
+                // The copy that came through another server.
+                arrival.acks.push(dm.id);
+            } else if conv.intake.take(now) {
+                conv.receive(message);
+                arrival.new += 1;
+                arrival.acks.push(dm.id);
+            } else {
+                // Faster than one person may fill this machine. Not acknowledged, so the server
+                // keeps it (against the sender's share of the inbox) and sends it again on the
+                // next connect.
+                arrival.held += 1;
             }
-            pending.entry(peer).or_default().push(dm.id);
         }
-        for (peer, ids) in pending {
-            let Some(conv) = inner.conversations.get(&peer) else { continue };
-            if self.commit(&conv.data, out) {
-                acks.extend(ids);
+        for (peer, arrival) in arrivals {
+            let Some(conv) = inner.conversations.get_mut(&peer) else { continue };
+            if arrival.held > 0 {
+                tracing::warn!(server, from = %peer, "left {} DMs with the server: they came too fast", arrival.held);
+            }
+            match self.store(conv, &arrival) {
+                Ok(()) => acks.extend(arrival.acks),
+                Err(e) => {
+                    tracing::error!("saving conversation with {peer}: {e:#}");
+                    out.push(DmEvent::Problem {
+                        peer: peer.clone(),
+                        server: None,
+                        message: format!("couldn't save this conversation: {e:#}"),
+                    });
+                }
+            }
+            if arrival.new > 0 || arrival.rewrite {
+                out.push(DmEvent::Conversation(Box::new(conv.data.clone())));
             }
         }
-        if !acks.is_empty()
-            && let Some(link) = inner.links.get(&server)
-        {
-            let _ = link.tx.send(ClientMsg::AckDms { ids: acks });
+        if let Some(link) = inner.links.get(&server) {
+            for ids in acks.chunks(MAX_DM_ACKS) {
+                let _ = link.tx.send(ClientMsg::AckDms { ids: ids.to_vec() });
+            }
         }
     }
 
@@ -810,8 +1043,7 @@ impl Dms {
                     if let Some(conv) = inner.conversations.get_mut(&peer)
                         && conv.data.unread > 0
                     {
-                        conv.data.unread = 0;
-                        self.commit(&conv.data, &mut out);
+                        self.mark_read(conv, &mut out);
                     }
                 }
             }
@@ -1301,5 +1533,300 @@ mod tests {
         assert!(alice.dms.inner.lock().unwrap().links.contains_key(&1));
         alice.dms.disconnected(1, 2);
         assert!(alice.dms.inner.lock().unwrap().links.is_empty());
+    }
+
+    /// A DM from `from` to `to` as a server would deliver it, without `from` keeping anything.
+    fn dm_from(from: &Identity, to: &Identity, n: u32, body: &str) -> Dm {
+        let mut id = [0u8; 16];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        let envelope = DmEnvelope { id, sent_at: i64::from(n), body: body.into(), extensions: Vec::new() };
+        let sealed = from.dm_key(&to.uid(), &to.public_key()).unwrap().seal(&envelope.to_padded_bytes()).unwrap();
+        Dm {
+            id: i64::from(n),
+            from_uid: from.uid().to_string(),
+            from_public_key: from.public_key(),
+            sealed: SealedDm { format: sealed.format, nonce: sealed.nonce, ciphertext: sealed.ciphertext },
+            stored_at: 0,
+        }
+    }
+
+    /// Bob, connected to server 1, and what his client sends it.
+    fn bob_online() -> (Side, tokio::sync::mpsc::UnboundedReceiver<ClientMsg>) {
+        let bob = side("bob");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        bob.dms.connected(1, 1, &server_info(), &[info(&bob.identity, 2)], tx, &bob.identity);
+        (bob, rx)
+    }
+
+    /// Each acknowledgement sent so far, as its list of ids.
+    fn acks(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMsg>) -> Vec<Vec<i64>> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|m| match m {
+                ClientMsg::AckDms { ids } => Some(ids),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn files(side: &Side, peer: &Identity) -> (PathBuf, PathBuf) {
+        let file = side.dir.join(file_name(&peer.uid().to_string()).unwrap());
+        (file.clone(), file.with_extension("journal"))
+    }
+
+    fn reloaded(side: &Side, peer: &Identity) -> Conversation {
+        let dms = Dms::load(side.dir.clone(), Arc::new(|_| {}));
+        dms.inner.lock().unwrap().conversations[&peer.uid().to_string()].data.clone()
+    }
+
+    #[test]
+    fn arriving_messages_are_appended_not_rewritten() {
+        let alice = Identity::generate("alice").unwrap();
+        let (bob, mut rx) = bob_online();
+        let (file, journal) = files(&bob, &alice);
+
+        // The first message makes the conversation, which is written whole.
+        bob.dms.observe(1, ServerMsg::DirectMessages(vec![dm_from(&alice, &bob.identity, 0, "hi")]), &bob.identity);
+        let written = std::fs::read(&file).unwrap();
+        assert!(!journal.exists());
+
+        // The rest cost only their own size: the file is left alone, and the journal grows by a
+        // line each.
+        let mut sizes = Vec::new();
+        for n in 1..=50 {
+            let dm = dm_from(&alice, &bob.identity, n, &format!("message {n}"));
+            bob.dms.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+            sizes.push(std::fs::metadata(&journal).unwrap().len());
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), written);
+        assert_eq!(std::fs::read_to_string(&journal).unwrap().lines().count(), 50);
+        let steps: Vec<u64> = sizes.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(steps.iter().all(|step| *step < 200), "each append is one short line: {steps:?}");
+        // Each is acknowledged once it's there.
+        assert_eq!(acks(&mut rx).concat(), (0..=50).collect::<Vec<i64>>());
+
+        // Loading reads both, and folds the journal into the file.
+        let c = conversation(&bob, &alice);
+        assert_eq!((c.messages.len(), c.unread), (51, 51));
+        assert_eq!(reloaded(&bob, &alice), c);
+        assert!(!journal.exists());
+        assert_eq!(reloaded(&bob, &alice), c);
+
+        // Reading is a line in the journal too (the app marks an open conversation read as each
+        // message comes in), and it's remembered.
+        let alice_uid = alice.uid().to_string();
+        let arrive = |n: u32| {
+            let dm = dm_from(&alice, &bob.identity, n, "more");
+            bob.dms.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+        };
+        arrive(51);
+        let written = std::fs::read(&file).unwrap();
+        bob.dms.command(DmCommand::MarkRead { peer: alice_uid.clone() }, &bob.identity);
+        assert_eq!(std::fs::read(&file).unwrap(), written);
+        assert_eq!(std::fs::read_to_string(&journal).unwrap().lines().count(), 2);
+        assert_eq!(conversation(&bob, &alice).unread, 0);
+        arrive(52);
+        let c = reloaded(&bob, &alice);
+        assert_eq!((c.messages.len(), c.unread), (53, 1));
+
+        // Writing the conversation for another reason (here: answering) takes the journal with it.
+        arrive(53);
+        assert!(journal.exists());
+        bob.dms.command(DmCommand::Send { peer: alice_uid, body: "hello".into(), reply: None }, &bob.identity);
+        assert!(!journal.exists());
+        let c = reloaded(&bob, &alice);
+        assert_eq!((c.messages.len(), c.unread), (55, 2));
+        assert_eq!(c, conversation(&bob, &alice));
+    }
+
+    #[test]
+    fn a_message_that_could_not_be_saved_is_not_acknowledged() {
+        let alice = Identity::generate("alice").unwrap();
+        let (bob, mut rx) = bob_online();
+        let (_, journal) = files(&bob, &alice);
+        let arrive = |n: u32| {
+            let dm = dm_from(&alice, &bob.identity, n, &format!("message {n}"));
+            bob.dms.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+        };
+        arrive(0);
+        assert_eq!(acks(&mut rx), vec![vec![0]]);
+
+        // The journal can't be written (here: something else is in its place).
+        std::fs::create_dir(&journal).unwrap();
+        arrive(1);
+        assert!(acks(&mut rx).is_empty(), "it isn't on disk, so the server must keep it");
+        assert!(matches!(bob.events.lock().unwrap().iter().rev().nth(1), Some(DmEvent::Problem { .. })));
+        assert_eq!(conversation(&bob, &alice).messages.len(), 2);
+        assert_eq!(reloaded(&bob, &alice).messages.len(), 1);
+
+        // Writing works again. The next message takes the missed one to disk with it, and when
+        // the server sends that one again it's acknowledged.
+        std::fs::remove_dir(&journal).unwrap();
+        arrive(2);
+        assert_eq!(acks(&mut rx), vec![vec![2]]);
+        assert_eq!(reloaded(&bob, &alice), conversation(&bob, &alice));
+        arrive(1);
+        assert_eq!(acks(&mut rx), vec![vec![1]]);
+        let bodies: Vec<String> = reloaded(&bob, &alice).messages.into_iter().map(|m| m.body).collect();
+        assert_eq!(bodies, ["message 0", "message 1", "message 2"]);
+    }
+
+    #[test]
+    fn a_journal_cut_short_loses_only_its_last_line() {
+        let alice = Identity::generate("alice").unwrap();
+        let (bob, _rx) = bob_online();
+        let (_, journal) = files(&bob, &alice);
+        for n in 0..3 {
+            let dm = dm_from(&alice, &bob.identity, n, &format!("message {n}"));
+            bob.dms.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+        }
+        // A crash halfway through writing the third message's line, in the middle of a character.
+        let whole = std::fs::read(&journal).unwrap();
+        let mut cut = whole[..whole.len() - 12].to_vec();
+        cut.extend_from_slice(&[0xE2, 0x82]);
+        std::fs::write(&journal, cut).unwrap();
+
+        let c = reloaded(&bob, &alice);
+        let bodies: Vec<&str> = c.messages.iter().map(|m| m.body.as_str()).collect();
+        assert_eq!(bodies, ["message 0", "message 1"]);
+        assert_eq!(c.unread, 2);
+    }
+
+    #[test]
+    fn a_journal_that_could_not_be_folded_in_is_not_added_to() {
+        let alice = Identity::generate("alice").unwrap();
+        let (bob, _rx) = bob_online();
+        let (file, journal) = files(&bob, &alice);
+        for n in 0..3 {
+            let dm = dm_from(&alice, &bob.identity, n, &format!("message {n}"));
+            bob.dms.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+        }
+        // A crash halfway through the last line, then a start where the file can't be written
+        // (here: something else is where its temporary copy goes).
+        let whole = std::fs::read(&journal).unwrap();
+        std::fs::write(&journal, &whole[..whole.len() - 12]).unwrap();
+        let tmp = file.with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let restarted = Dms::load(bob.dir.clone(), Arc::new(|_| {}));
+        std::fs::remove_dir(&tmp).unwrap();
+        assert!(journal.exists(), "the journal couldn't be folded in");
+
+        // The next message isn't written after the cut line, where it would be lost with it.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        restarted.connected(1, 1, &server_info(), &[info(&bob.identity, 2)], tx, &bob.identity);
+        let dm = dm_from(&alice, &bob.identity, 3, "message 3");
+        restarted.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+        assert_eq!(acks(&mut rx), vec![vec![3]]);
+        let bodies: Vec<String> = reloaded(&bob, &alice).messages.into_iter().map(|m| m.body).collect();
+        assert_eq!(bodies, ["message 0", "message 1", "message 3"]);
+    }
+
+    #[test]
+    fn a_long_journal_is_folded_into_the_file() {
+        let alice = Identity::generate("alice").unwrap();
+        let (bob, _rx) = bob_online();
+        let (file, journal) = files(&bob, &alice);
+        let body = "x".repeat(1000);
+        let send = |n: u32| {
+            let dm = dm_from(&alice, &bob.identity, n, &body);
+            bob.dms.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+        };
+        send(0);
+        let first = std::fs::metadata(&file).unwrap().len();
+        // The journal is kept until it's a fair part of the conversation, then folded in.
+        let mut journaled = 0;
+        while std::fs::metadata(&file).unwrap().len() == first {
+            journaled += 1;
+            send(journaled);
+            assert!(journaled < 1000, "the journal is never folded in");
+        }
+        assert!(!journal.exists());
+        // Each line is the body and under 200 bytes more.
+        let journaled = journaled as usize;
+        assert!(journaled * 1200 >= JOURNAL_FOLD_AT, "folded after only {journaled} messages");
+        assert!(journaled * 1000 < 2 * JOURNAL_FOLD_AT, "folded only after {journaled} messages");
+        assert_eq!(conversation(&bob, &alice).messages.len(), journaled + 1);
+        assert_eq!(reloaded(&bob, &alice), conversation(&bob, &alice));
+    }
+
+    #[test]
+    fn a_flood_pushes_out_only_itself() {
+        let (bob, mut rx) = bob_online();
+        let carol = side("carol");
+        let (c_tx, mut c_rx) = tokio::sync::mpsc::unbounded_channel();
+        let users = [info(&bob.identity, 2), info(&carol.identity, 3)];
+        carol.dms.connected(1, 1, &server_info(), &users, c_tx, &carol.identity);
+        let carol_uid = carol.identity.uid().to_string();
+        let bob_uid = bob.identity.uid().to_string();
+
+        // A real exchange: Carol writes, Bob reads it and answers.
+        carol.dms.command(DmCommand::Open { server: 1, uid: bob_uid.clone() }, &carol.identity);
+        carol.dms.command(DmCommand::Send { peer: bob_uid, body: "dinner?".into(), reply: None }, &carol.identity);
+        let (dms, _) = deliver(&mut c_rx, &carol.identity, 1);
+        bob.dms.observe(1, ServerMsg::DirectMessages(dms), &bob.identity);
+        bob.dms.command(DmCommand::MarkRead { peer: carol_uid.clone() }, &bob.identity);
+        bob.dms.command(DmCommand::Send { peer: carol_uid.clone(), body: "yes".into(), reply: None }, &bob.identity);
+
+        // Then far more than the budget, in the largest messages there are (but not so many at
+        // once that the rate limit holds any back).
+        let body = "x".repeat(MAX_TEXT_LEN);
+        let each = MESSAGE_OVERHEAD + MAX_TEXT_LEN;
+        let fits = UNANSWERED_BUDGET / each;
+        let sent = fits as u32 + 100;
+        assert!(f64::from(sent) < INTAKE_BURST - 1.0);
+        let flood: Vec<Dm> = (100..100 + sent).map(|n| dm_from(&carol.identity, &bob.identity, n, &body)).collect();
+        for frame in flood.chunks(64) {
+            bob.dms.observe(1, ServerMsg::DirectMessages(frame.to_vec()), &bob.identity);
+        }
+        // Everything is acknowledged, so none of it stays in Bob's inbox on the server.
+        assert_eq!(acks(&mut rx).concat().len(), 1 + sent as usize);
+
+        // What was there before Bob's answer is untouched; of the flood, the newest that fit.
+        let c = conversation(&bob, &carol.identity);
+        assert_eq!(c.messages.len(), 2 + fits);
+        assert_eq!((c.messages[0].body.as_str(), c.messages[1].body.as_str()), ("dinner?", "yes"));
+        assert_eq!(c.messages[2].sent_at, i64::from(100 + sent) - fits as i64);
+        assert_eq!(c.messages.last().unwrap().sent_at, i64::from(100 + sent) - 1);
+        assert_eq!(c.unread as usize, fits);
+        // On disk it stays within a small multiple of the budget, however much was sent.
+        let (file, journal) = files(&bob, &carol.identity);
+        let on_disk = std::fs::metadata(&file).unwrap().len() + std::fs::metadata(&journal).map_or(0, |m| m.len());
+        assert!(on_disk < 3 * UNANSWERED_BUDGET as u64, "{on_disk} bytes on disk");
+        assert_eq!(reloaded(&bob, &carol.identity), c);
+
+        // Bob answering makes room again: the next ones don't push the flood's last out.
+        bob.dms.command(DmCommand::Send { peer: carol_uid, body: "stop".into(), reply: None }, &bob.identity);
+        let after = dm_from(&carol.identity, &bob.identity, 5000, "sorry");
+        bob.dms.observe(1, ServerMsg::DirectMessages(vec![after]), &bob.identity);
+        assert_eq!(conversation(&bob, &carol.identity).messages.len(), 2 + fits + 2);
+    }
+
+    #[test]
+    fn one_sender_can_only_add_messages_so_fast() {
+        let alice = Identity::generate("alice").unwrap();
+        let carol = Identity::generate("carol").unwrap();
+        let (bob, mut rx) = bob_online();
+        let burst = INTAKE_BURST as u32;
+        let frame: Vec<Dm> = (0..burst + 50).map(|n| dm_from(&alice, &bob.identity, n, "spam")).collect();
+        bob.dms.observe(1, ServerMsg::DirectMessages(frame.clone()), &bob.identity);
+
+        // The burst is kept and acknowledged, in lists a server accepts whole. The rest stays
+        // with the server.
+        assert_eq!(conversation(&bob, &alice).messages.len(), burst as usize);
+        let sent = acks(&mut rx);
+        assert!(sent.len() > 1 && sent.iter().all(|ids| ids.len() <= MAX_DM_ACKS));
+        assert_eq!(sent.concat(), (0..i64::from(burst)).collect::<Vec<_>>());
+        // Someone else isn't slowed by it.
+        bob.dms.observe(1, ServerMsg::DirectMessages(vec![dm_from(&carol, &bob.identity, 0, "hi")]), &bob.identity);
+        assert_eq!(acks(&mut rx), vec![vec![0]]);
+
+        // On the next connect the server sends it all again. Later, there's room for some more;
+        // what's already here is acknowledged without being kept twice.
+        let alice_uid = alice.uid().to_string();
+        bob.dms.inner.lock().unwrap().conversations.get_mut(&alice_uid).unwrap().intake =
+            Intake { tokens: 20.0, last: Instant::now() };
+        bob.dms.observe(1, ServerMsg::DirectMessages(frame), &bob.identity);
+        assert_eq!(conversation(&bob, &alice).messages.len(), burst as usize + 20);
+        assert_eq!(acks(&mut rx).concat(), (0..i64::from(burst) + 20).collect::<Vec<_>>());
+        assert_eq!(reloaded(&bob, &alice), conversation(&bob, &alice));
     }
 }

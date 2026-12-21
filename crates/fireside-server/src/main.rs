@@ -104,6 +104,8 @@ pub struct Ctx {
     pub hub: Hub,
     /// Last-post times and flood buckets for text messages, in memory.
     pub slow_mode: slow_mode::SlowMode,
+    /// How fast each identity may send direct messages, in memory.
+    pub dm_limiters: dm::Limiters,
     pub video: video::Video,
     /// IRC connections, so one can reach the others of its identity.
     pub irc: irc::Peers,
@@ -128,6 +130,7 @@ impl Ctx {
             db,
             hub: Hub::default(),
             slow_mode,
+            dm_limiters: Default::default(),
             video: Default::default(),
             irc: Default::default(),
             scheduler: Default::default(),

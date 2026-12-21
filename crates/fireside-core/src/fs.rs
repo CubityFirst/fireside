@@ -51,6 +51,14 @@ mod native {
         std::fs::write(path, bytes)
     }
 
+    /// Adds `bytes` to the end of a file, creating it if need be. Returns its new length.
+    pub fn append(path: &Path, bytes: &[u8]) -> io::Result<u64> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        file.write_all(bytes)?;
+        Ok(file.metadata()?.len())
+    }
+
     pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
         std::fs::rename(from, to)
     }
@@ -154,6 +162,19 @@ mod web {
             Err(_) => format!("{BINARY}{}", STANDARD.encode(bytes)),
         };
         storage()?.set_item(&key(path), &value).map_err(js_error)
+    }
+
+    /// Adds `bytes` to the end of a file, creating it if need be. Returns its new length.
+    /// `localStorage` can only replace a value whole, so this costs as much as the file is long.
+    pub fn append(path: &Path, bytes: &[u8]) -> io::Result<u64> {
+        let mut all = match read(path) {
+            Ok(all) => all,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        all.extend_from_slice(bytes);
+        write(path, &all)?;
+        Ok(all.len() as u64)
     }
 
     /// One `localStorage` write replaces a value whole, so there's no half-written file to avoid;

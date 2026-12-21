@@ -55,6 +55,15 @@ pub struct Config {
     /// Most undelivered direct messages one person can have waiting for one recipient, so a
     /// single sender can't fill someone's whole inbox.
     pub dm_max_per_sender: u32,
+    /// Days after first connecting that someone counts as a newcomer for direct messages. Until
+    /// then the two limits below apply to them, so identities made for the purpose can't fill an
+    /// inbox and shut everyone else out. 0 treats everyone alike.
+    pub dm_newcomer_days: u32,
+    /// Most undelivered direct messages a newcomer can have waiting for one recipient.
+    pub dm_max_per_newcomer: u32,
+    /// Most undelivered direct messages all newcomers together can have waiting for one
+    /// recipient. The rest of `dm_max_queued` is for people who have been here longer.
+    pub dm_max_from_newcomers: u32,
     /// The browser side: a site with the web client, and WebTransport on `bind`'s port.
     pub web: WebConfig,
 }
@@ -208,6 +217,9 @@ impl Default for Config {
             dm_retention_days: 30,
             dm_max_queued: 500,
             dm_max_per_sender: 100,
+            dm_newcomer_days: 7,
+            dm_max_per_newcomer: 10,
+            dm_max_from_newcomers: 100,
             web: WebConfig::default(),
         }
     }
