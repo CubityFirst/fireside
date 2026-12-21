@@ -720,6 +720,8 @@ impl Db {
 
     pub async fn ban(&self, uid: &str, reason: &str) -> anyhow::Result<()> {
         sqlx::query("UPDATE users SET ban_reason = ? WHERE uid = ?").bind(reason).bind(uid).execute(&self.pool).await?;
+        // What they left waiting for people goes too, so it neither arrives nor takes up room.
+        self.drop_dms_from(uid).await?;
         self.drop_scheduled(uid).await
     }
 

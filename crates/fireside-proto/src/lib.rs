@@ -675,7 +675,8 @@ pub enum ClientMsg {
         to: String,
         sealed: SealedDm,
     },
-    /// The recipient has safely stored these DMs (by [`Dm::id`]); the server deletes them.
+    /// The recipient has safely stored these DMs (by [`Dm::id`]); the server deletes them. At
+    /// most [`dm::MAX_DM_ACKS`] ids.
     AckDms {
         ids: Vec<i64>,
     },

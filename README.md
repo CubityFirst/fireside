@@ -98,12 +98,19 @@ under the button at the top of the server rail.
   (until the app is restarted). The app says a message was sent through a server, not that it
   was delivered; nothing yet tells it the other person's client received one. If the only
   server you share with someone drops your messages, nothing here can tell.
+- **Keeping an inbox usable.** Someone in their first `dm_newcomer_days` on a server (default 7)
+  can leave one recipient `dm_max_per_newcomer` messages (default 10), and all newcomers together
+  `dm_max_from_newcomers` (default 100), so identities made for the purpose can't fill an inbox
+  and shut everyone else out. Banning someone deletes what they left waiting for people.
 - **What servers see:** who messaged whom, when, and roughly how long it was. Not the contents.
-  Sending is rate-limited per connection. Server owners can turn DMs off with
-  `direct_messages = false` in `config.toml`.
+  Sending is rate-limited per identity, across all its devices. Server owners can turn DMs off
+  with `direct_messages = false` in `config.toml`.
 - **On your machine** history is kept in plain text under `dms/` next to `identity.toml`.
   Encrypting it with a key from the identity wouldn't help, since the identity is in the same
-  folder; protect that folder with your OS account and disk encryption.
+  folder; protect that folder with your OS account and disk encryption. One person can add
+  messages only so fast, and of what they've sent since you last wrote to them the newest
+  megabyte is kept, so a flood can't fill your disk or push out anything from before your last
+  message.
 
 **Known limitations**
 

@@ -15,6 +15,9 @@ pub const PAD_TO: usize = 256;
 pub const MAX_SEALED_DM: usize = 8 * 1024;
 /// Most DMs a server puts in one [`crate::ServerMsg::DirectMessages`] frame.
 pub const DM_BATCH: usize = 64;
+/// Most ids a server acts on in one [`crate::ClientMsg::AckDms`]; it ignores the rest, which
+/// come again on the next connect. Clients with more to acknowledge send several.
+pub const MAX_DM_ACKS: usize = 4 * DM_BATCH;
 /// Extension tag for padding (ignored by readers).
 pub const EXT_PADDING: u16 = 0;
 /// Extension tag for a [`DmReply`] (postcard).
