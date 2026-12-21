@@ -753,6 +753,8 @@ pub struct State {
     /// Latest self-update status; `None` until a check runs.
     pub update: Option<UpdateEvent>,
     pub image_cache: Option<ImageCache>,
+    /// A new profile picture being framed before it's uploaded.
+    pub cropper: Option<crate::ui::cropper::Cropper>,
     pub images: HashMap<ImageHash, rune::Image>,
     pub improve: Option<ImproveStatus>,
     /// Shown next to the app name in the title bar (`FIRESIDE_LABEL`), to tell dev clients apart.
@@ -1013,6 +1015,7 @@ impl State {
             settings_path,
             update: None,
             image_cache: None,
+            cropper: None,
             images: HashMap::new(),
             improve: None,
             label: None,
@@ -2300,11 +2303,11 @@ impl State {
         }
     }
 
+    /// Framed in the cropper (`ui::cropper`) before it's uploaded.
     pub fn pick_avatar(&mut self, tx: &mut Tx) {
-        self.pick_file(tx, image_dialog("Choose a profile picture"), |s, picked| {
-            if let Some(bytes) = s.check_picked_image(picked) {
-                s.command(Command::SetAvatar(Some(bytes)));
-            }
+        self.pick_file(tx, image_dialog("Choose a profile picture"), |s, picked| match picked {
+            Ok(picked) => s.open_cropper(picked.bytes),
+            Err(why) => s.error = Some(why),
         });
     }
 
@@ -2312,8 +2315,15 @@ impl State {
         self.command(Command::SetAvatar(None));
     }
 
-    /// Checks a picked image file, reporting problems in the error bar.
-    pub(crate) fn check_picked_image(&mut self, picked: Result<crate::files::Picked, String>) -> Option<Vec<u8>> {
+    /// Checks a picked image file, reporting problems in the error bar. A picture over
+    /// `max_bytes` (or in a format the protocol doesn't carry) is scaled to fit a `max_side`
+    /// square and re-encoded; see [`crate::picture`].
+    pub(crate) fn check_picked_image(
+        &mut self,
+        picked: Result<crate::files::Picked, String>,
+        max_bytes: usize,
+        max_side: u32,
+    ) -> Option<Vec<u8>> {
         let bytes = match picked {
             Ok(picked) => picked.bytes,
             Err(why) => {
@@ -2321,6 +2331,17 @@ impl State {
                 return None;
             }
         };
+        let picked = bytes.len();
+        let bytes = match crate::picture::fit(bytes, max_bytes, max_side) {
+            Ok(bytes) => bytes,
+            Err(why) => {
+                self.error = Some(format!("Can't use that picture: {why}."));
+                return None;
+            }
+        };
+        if bytes.len() != picked {
+            tracing::info!("shrank a picked picture from {picked} to {} bytes", bytes.len());
+        }
         match fireside_proto::image::validate(&bytes) {
             Ok(_) => Some(bytes),
             Err(why) => {
@@ -2415,7 +2436,7 @@ impl State {
 
     pub fn pick_server_icon(&mut self, tx: &mut Tx) {
         self.pick_file(tx, image_dialog("Choose a server icon"), |s, picked| {
-            let Some(bytes) = s.check_picked_image(picked) else { return };
+            let Some(bytes) = s.check_picked_image(picked, fireside_proto::MAX_IMAGE_BYTES, ICON_SIDE) else { return };
             let Ok(hash) = fireside_proto::image::validate(&bytes) else { return };
             if let Some(cache) = &s.image_cache {
                 s.images.insert(hash, cache.load(Arc::<[u8]>::from(bytes.as_slice())));
@@ -3442,6 +3463,10 @@ fn parse_invite(input: &str) -> Result<invite::Invite, String> {
     }
     invite::parse(input)
 }
+
+/// Largest side, in pixels, a server icon is scaled down to when it has to be re-encoded to fit
+/// [`fireside_proto::MAX_IMAGE_BYTES`]. Avatars go through the cropper (`ui::cropper`) instead.
+const ICON_SIDE: u32 = 512;
 
 fn image_dialog(title: &str) -> FileDialogOptions {
     let mut options = FileDialogOptions::new().filter("Images", &["png", "jpg", "jpeg", "webp", "gif"]);

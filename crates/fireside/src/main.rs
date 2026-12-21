@@ -24,6 +24,7 @@ mod files;
 mod icons;
 mod identities;
 mod keybinds;
+mod picture;
 mod pins;
 mod profile;
 mod reconnect;
@@ -82,6 +83,8 @@ const SCENES: &[Scene] = &[
     ("reconnecting", reconnecting),
     ("update", update_available),
     ("profile", profile_settings),
+    ("avatar-crop", avatar_crop),
+    ("avatar-crop-zoomed", avatar_crop_zoomed),
     ("identity", identity_settings),
     ("identity-high", identity_settings_high),
     ("identities", identities),
@@ -1049,6 +1052,21 @@ fn profile_settings(s: &mut State) {
     s.add_profile_link();
     s.profile_form.links[1].0 = rune::TextEdit::new("Blog");
     s.profile_form.links[1].1 = rune::TextEdit::new("https://ember.example/notes");
+}
+
+/// A new profile picture in the cropper, as it opens.
+fn avatar_crop(s: &mut State) {
+    profile_settings(s);
+    s.cropper = Some(ui::cropper::Cropper::open(sunset_png(900, 600)).expect("the scene's picture decodes"));
+}
+
+/// The cropper after zooming in, moving and turning the picture.
+fn avatar_crop_zoomed(s: &mut State) {
+    avatar_crop(s);
+    let c = s.cropper.as_mut().unwrap();
+    c.rotate(true);
+    c.zoom_to(1.8, 0.3, -0.2);
+    c.pan[1] += 0.4;
 }
 
 /// Juniper's card, opened from the member list (you're an admin, so moderation shows).
