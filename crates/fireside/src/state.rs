@@ -3433,6 +3433,7 @@ mod tests {
         let info = s.servers[0].info.clone().unwrap();
         s.apply(Event::Server { server: 1, event: ServerEvent::Disconnected { reason: "disconnected".into() } });
         let event = ServerEvent::Connected {
+            version: fireside_proto::PROTOCOL_VERSION,
             session: 1,
             info,
             roles: vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE)],
