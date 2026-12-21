@@ -37,6 +37,7 @@ mod settings;
 mod settings_privacy;
 mod slow_mode;
 pub mod soundboard;
+mod timestamp;
 mod welcome;
 mod widgets;
 
