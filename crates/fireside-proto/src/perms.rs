@@ -456,7 +456,7 @@ pub fn channel_permissions_for(kind: crate::ChannelKind) -> &'static [Permission
 }
 
 /// Protocol version that added [`Permissions::VIEW_CHANNELS`] and channel overrides.
-pub const CHANNEL_PERMISSIONS_SINCE: u32 = 23;
+pub const CHANNEL_PERMISSIONS_SINCE: u32 = 24;
 
 /// Makes roles from a server on protocol `version` mean what they meant there. Before
 /// [`CHANNEL_PERMISSIONS_SINCE`] there was no `VIEW_CHANNELS` and everyone saw every channel they
