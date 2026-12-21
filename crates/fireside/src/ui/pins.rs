@@ -169,6 +169,9 @@ fn card(
     let is_custom = |e| super::custom_emoji::by_id(super::custom_emoji::of(s, server.bookmark.id), e).is_some();
     let edited = m.edited_at.is_some();
     let text_el = match emoji::emoji_only_count(&m.body, is_custom) {
+        Some(1..=3) if edited => {
+            col().child(markdown::jumbo(s, server.bookmark.id, &m.body)).child(markdown::edited_mark(p))
+        }
         Some(1..=3) => markdown::jumbo(s, server.bookmark.id, &m.body),
         _ => {
             let chips = super::server::chips(server, nicknames, m);

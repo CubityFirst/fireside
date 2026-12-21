@@ -1749,10 +1749,8 @@ pub(crate) fn close_soon(link: Option<Link>, why: &'static [u8]) {
 /// which it reads by name.
 fn untag_emoji(msg: &mut ServerMsg, ctx: &Ctx) {
     let messages = match msg {
-        ServerMsg::Text(m) | ServerMsg::MessageEdited(m) | ServerMsg::PinChanged(m) => std::slice::from_mut(m),
-        ServerMsg::History { messages, .. }
-        | ServerMsg::HistoryBefore { messages, .. }
-        | ServerMsg::Pins { messages, .. } => messages.as_mut_slice(),
+        ServerMsg::Text(m) | ServerMsg::MessageEdited(m) => std::slice::from_mut(m),
+        ServerMsg::History { messages, .. } | ServerMsg::HistoryBefore { messages, .. } => messages.as_mut_slice(),
         _ => return,
     };
     let list = ctx.config().custom_emoji();
