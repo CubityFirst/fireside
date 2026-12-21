@@ -203,6 +203,8 @@ pub struct Settings {
     pub mention_sound: bool,
     /// Flash the taskbar button when someone mentions you while the window is in the background.
     pub mention_flash: bool,
+    /// Show the member list beside a server's chat. Toggled from the chat header.
+    pub show_members: bool,
     /// Emoji put in the composer lately, newest first, for the picker's first tab.
     pub recent_emoji: Vec<SavedEmoji>,
     /// Emoji marked as favourites in the picker, in the order they were added.
@@ -249,6 +251,7 @@ impl Default for Settings {
             show_link_images: false,
             mention_sound: true,
             mention_flash: true,
+            show_members: true,
             recent_emoji: Vec::new(),
             favourite_emoji: Vec::new(),
         }

@@ -35,7 +35,7 @@ pub fn page(s: &State, window: (f32, f32), p: &Palette) -> El {
         None => chat(s, server, p),
     };
     let mut page = row().w_full().h_full().child(sidebar(s, server, p)).child(main);
-    if server.status == Status::Online && !in_call {
+    if server.status == Status::Online && !in_call && s.settings.show_members {
         page = page.child(members(s, server, p));
     }
     page
@@ -606,6 +606,21 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         header = header
             .child(el().w(1.0).h(20.0).fill(p.separator))
             .child(text(motd).font(theme::LABEL).color(p.faint).single_line().grow(1.0).shrink());
+    } else {
+        header = header.child(spacer());
+    }
+    // Shows or hides the member list (only there while online), remembered across restarts.
+    if server.status == Status::Online {
+        let shown = s.settings.show_members;
+        let help = if shown { "Hide member list" } else { "Show member list" };
+        header = header.child(
+            icon_button("chat/members-toggle", &icons::PEOPLE, help, if shown { p.text } else { p.muted }, p).on_press(
+                |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.toggle_members()
+                },
+            ),
+        );
     }
 
     // No bottom padding: the typing indicator's row sits under the last message.
