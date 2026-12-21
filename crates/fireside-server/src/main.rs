@@ -19,6 +19,7 @@ mod link;
 mod scheduled;
 mod slow_mode;
 mod tls;
+mod update;
 mod video;
 mod web;
 
@@ -102,6 +103,8 @@ pub struct Ctx {
     pub irc: irc::Peers,
     /// Wakes the scheduled message loop when a message is scheduled.
     pub scheduler: tokio::sync::Notify,
+    /// Self-updates requested by administrators.
+    pub updater: update::Updater,
 }
 
 impl Ctx {
@@ -214,6 +217,7 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
         video: Default::default(),
         irc: Default::default(),
         scheduler: Default::default(),
+        updater: Default::default(),
     });
     irc::start(&ctx, &data).await?;
     tokio::spawn(dm::purge_loop(ctx.clone()));
@@ -221,6 +225,7 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
         web::site::spawn(web, ctx.clone(), &data, invite.clone())?;
     }
     tokio::spawn(scheduled::run(ctx.clone()));
+    let mut restart = false;
     loop {
         tokio::select! {
             incoming = endpoint.accept() => {
@@ -237,7 +242,19 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
                 endpoint.close(0u32.into(), b"server shutting down");
                 break;
             }
+            _ = ctx.updater.restart_requested() => {
+                tracing::info!("restarting into the update");
+                // Give the "restarting" answer a moment to reach whoever asked.
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                endpoint.close(0u32.into(), b"server restarting to update");
+                restart = true;
+                break;
+            }
         }
+    }
+    if restart {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), endpoint.wait_idle()).await;
+        fireside_update::restart();
     }
     endpoint.wait_idle().await;
     Ok(())

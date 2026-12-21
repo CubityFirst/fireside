@@ -13,7 +13,7 @@ use fireside_proto::perms::{self, Hierarchy};
 use fireside_proto::{
     AdminAction, Category, CategoryId, Channel, ChannelId, ChannelKind, ClientMsg, EVERYONE_ROLE, ImageHash,
     JoinMethod, MassMention, Member, MessageId, PRESENCE_VERSION, Permissions, Presence, Role, RoleColor, RoleId,
-    ServerInfo, ServerMsg, SessionId, TextMessage, UserInfo, VoiceSettings,
+    ServerInfo, ServerMsg, ServerUpdateState, SessionId, TextMessage, UserInfo, VoiceSettings,
 };
 use rune::{
     AppHandle, Color, FileDialogOptions, ImageCache, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, Shortcut,
@@ -118,6 +118,9 @@ pub struct Server {
     pub retry: crate::reconnect::Retry,
     /// Your scheduled messages here, soonest first, as the server last listed them.
     pub scheduled: Vec<fireside_proto::ScheduledText>,
+    /// What the server last said about updating itself, once an administrator asked. `Some(None)`
+    /// while an answer is on its way.
+    pub server_update: Option<Option<ServerUpdateState>>,
 }
 
 /// What a prune would cover: members unseen for `days`, and whether those holding roles count.
@@ -160,6 +163,7 @@ impl Server {
             here_live: HashSet::new(),
             retry: Default::default(),
             scheduled: Vec::new(),
+            server_update: None,
         }
     }
 
@@ -2668,6 +2672,14 @@ impl State {
         self.admin(AdminAction::PruneMembers { days, include_roles, dry_run: true });
     }
 
+    /// Asks the server to check for a newer version of itself, or with `install`, to update and
+    /// restart.
+    pub fn server_update(&mut self, install: bool) {
+        let Some(server) = self.current_mut() else { return };
+        server.server_update = Some(None);
+        self.admin(AdminAction::ServerUpdate { install });
+    }
+
     pub fn dismiss_members_notice(&mut self) {
         if let Some(server) = self.current_mut() {
             server.members_notice = None;
@@ -3003,6 +3015,7 @@ impl State {
                     s.categories = categories;
                     s.fix_text_channel();
                     s.notice = None;
+                    s.server_update = None;
                     fetch = true;
                 }
                 ServerEvent::FingerprintLearned(fp) => {
@@ -3162,7 +3175,12 @@ impl State {
                     ServerMsg::VoiceMovedElsewhere { .. } => {
                         s.notice = Some(VOICE_MOVED_NOTICE.to_owned());
                     }
+                    ServerMsg::ServerUpdate(state) => s.server_update = Some(Some(state)),
                     ServerMsg::Error { message } => {
+                        // A refused update request isn't waiting for an answer any more.
+                        if s.server_update == Some(None) {
+                            s.server_update = None;
+                        }
                         s.notice = Some(message);
                         // A refused role save leaves the editor showing it as unsaved again.
                         roles_changed = true;

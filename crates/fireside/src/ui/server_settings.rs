@@ -1,7 +1,7 @@
 //! Per-server settings: overview, channels and roles for those allowed, local options for
 //! everyone.
 
-use fireside_proto::{ChannelKind, Permissions, VoiceCodec, VoiceSettings};
+use fireside_proto::{ChannelKind, Permissions, ServerUpdateState, VoiceCodec, VoiceSettings};
 use rune::{El, Tx, col, icon, row, text};
 
 use super::settings::{card, layout, layout_width, nav_heading, nav_item};
@@ -33,6 +33,9 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
     }
     let (title, content) = match tab {
         _ if !server.can_open_tab(tab) => ("This device", local(server, p)),
+        ServerTab::Overview if server.can(Permissions::ADMINISTRATOR) && server.supports(SERVER_UPDATE_SINCE) => {
+            ("Overview", col().w_full().gap(16.0).child(overview(s, form, p)).child(server_update(server, p)))
+        }
         ServerTab::Overview => ("Overview", overview(s, form, p)),
         ServerTab::Channels => ("Channels", channels(server, form, p)),
         ServerTab::Emoji => ("Emoji", super::custom_emoji::settings(s, p)),
@@ -97,6 +100,50 @@ fn overview(s: &State, form: &ServerForm, p: &Palette) -> El {
             p,
         ))
         .child(row().child(button("server/save", "Save changes", Kind::Primary, p).on_press(|s: &mut State| s.save_server_overview())))
+}
+
+/// The protocol version servers can update themselves from. Older ones don't show the card.
+const SERVER_UPDATE_SINCE: u32 = 21;
+
+/// Updating the server itself, for administrators.
+fn server_update(server: &Server, p: &Palette) -> El {
+    let check = |label: &str| {
+        button("server/update-check", label, Kind::Secondary, p).on_press(|s: &mut State| s.server_update(false))
+    };
+    let (status, action) = match &server.server_update {
+        None => (String::new(), Some(check("Check for updates"))),
+        Some(None) => ("Checking…".to_owned(), None),
+        Some(Some(ServerUpdateState::UpToDate { current })) => {
+            (format!("Up to date: this server runs v{current}, the newest release."), Some(check("Check again")))
+        }
+        Some(Some(ServerUpdateState::Available { current, latest })) => (
+            format!("v{latest} is out. This server runs v{current}."),
+            Some(
+                button("server/update-install", &format!("Update to v{latest} and restart"), Kind::Primary, p)
+                    .on_press(|s: &mut State| s.server_update(true)),
+            ),
+        ),
+        Some(Some(ServerUpdateState::Installing { version })) => (format!("Installing v{version}…"), None),
+        Some(Some(ServerUpdateState::Restarting { version })) => {
+            (format!("Installed v{version}. The server is restarting."), None)
+        }
+        Some(Some(ServerUpdateState::Failed { message })) => {
+            (format!("Couldn't update: {message}"), Some(check("Try again")))
+        }
+    };
+    let mut body = col().w_full().gap(10.0);
+    if !status.is_empty() {
+        body = body.child(text(status).font(theme::BODY).color(p.text).w_full().wrap().selectable(true));
+    }
+    if let Some(action) = action {
+        body = body.child(row().child(action));
+    }
+    card(p).key("server/update").child(field(
+        "Server version",
+        Some("Installs the newest Fireside server release from GitHub. Restarting disconnects everyone for a moment."),
+        body,
+        p,
+    ))
 }
 
 fn channels(server: &Server, form: &ServerForm, p: &Palette) -> El {

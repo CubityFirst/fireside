@@ -901,6 +901,7 @@ dependencies = [
  "fireside-audio",
  "fireside-identity",
  "fireside-proto",
+ "fireside-update",
  "fireside-video",
  "futures-util",
  "getrandom 0.4.4",
@@ -909,8 +910,6 @@ dependencies = [
  "js-sys",
  "quinn",
  "rustls",
- "self-replace",
- "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -967,6 +966,7 @@ dependencies = [
  "clap",
  "fireside-identity",
  "fireside-proto",
+ "fireside-update",
  "futures-util",
  "getrandom 0.4.4",
  "h3",
@@ -990,6 +990,21 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "fireside-update"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "rustls",
+ "self-replace",
+ "semver",
+ "serde",
+ "sha2",
+ "tracing",
+ "ureq",
 ]
 
 [[package]]

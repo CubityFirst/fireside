@@ -1,9 +1,9 @@
-//! Self-updates from GitHub Releases.
+//! Self-updates from GitHub Releases, for the client ([`CLIENT`]) and the server ([`SERVER`]).
 //!
 //! The release workflow (`.github/workflows/release.yml`) uploads, for every target:
 //!
-//! - `fireside-<target>[.exe]`: the bare client binary this updater installs
-//! - `fireside-<version>-<target>.(zip|tar.gz)`: client + server for people installing by hand
+//! - `fireside-<target>[.exe]`: the client
+//! - `fireside-server-<target>[.exe]`: the server
 //! - `SHA256SUMS`: checksums for every asset
 //!
 //! An update downloads the binary for this build's target triple, checks it against `SHA256SUMS`,
@@ -28,6 +28,10 @@ pub const REPO: &str = "CubityFirst/fireside";
 pub const TARGET: &str = env!("FIRESIDE_TARGET");
 /// Version of this build.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Release asset name prefix of the client.
+pub const CLIENT: &str = "fireside";
+/// Release asset name prefix of the server.
+pub const SERVER: &str = "fireside-server";
 /// Refuse downloads larger than this.
 const MAX_DOWNLOAD: u64 = 256 * 1024 * 1024;
 
@@ -43,9 +47,9 @@ pub struct Release {
     sums_url: String,
 }
 
-/// Name of the bare client binary asset for this platform.
-pub fn asset_name() -> String {
-    if cfg!(windows) { format!("fireside-{TARGET}.exe") } else { format!("fireside-{TARGET}") }
+/// Name of the release asset of `binary` ([`CLIENT`] or [`SERVER`]) for this platform.
+pub fn asset_name(binary: &str) -> String {
+    if cfg!(windows) { format!("{binary}-{TARGET}.exe") } else { format!("{binary}-{TARGET}") }
 }
 
 /// Whether to check for updates automatically. Off in debug builds (you're running from source)
@@ -90,9 +94,9 @@ fn agent() -> anyhow::Result<ureq::Agent> {
     Ok(config.into())
 }
 
-/// Asks GitHub for the latest release. Returns it if it's newer than this build and has a binary
-/// for this platform. Blocking.
-pub fn check() -> anyhow::Result<Option<Release>> {
+/// Asks GitHub for the latest release. Returns it if it's newer than this build and has `binary`
+/// ([`CLIENT`] or [`SERVER`]) for this platform. Blocking.
+pub fn check(binary: &str) -> anyhow::Result<Option<Release>> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let mut response =
         agent()?.get(&url).header("Accept", "application/vnd.github+json").call().map_err(|e| match e {
@@ -109,7 +113,7 @@ pub fn check() -> anyhow::Result<Option<Release>> {
     if latest <= current {
         return Ok(None);
     }
-    let name = asset_name();
+    let name = asset_name(binary);
     let Some(asset) = release.assets.iter().find(|a| a.name == name) else {
         tracing::warn!("release {} has no {name}; skipping", release.tag_name);
         return Ok(None);
@@ -165,31 +169,74 @@ pub fn install(release: &Release) -> anyhow::Result<()> {
         bail!("checksum mismatch for {} (expected {expected}, got {actual})", release.asset_name);
     }
 
+    // Once replaced, Linux reports the running executable as "<path> (deleted)", so remember
+    // where it is for `restart`.
+    let exe = std::env::current_exe().context("finding the running executable")?;
     let staged = staging_path(&release.version);
-    std::fs::write(&staged, &bytes).with_context(|| format!("writing {}", staged.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
-    }
+    write_new(&staged, &bytes).with_context(|| format!("writing {}", staged.display()))?;
     let result = self_replace::self_replace(&staged).context("replacing the running executable");
     let _ = std::fs::remove_file(&staged);
     result?;
-    tracing::info!("installed Fireside {}", release.version);
+    let _ = INSTALLED_EXE.set(exe);
+    tracing::info!("installed {} from Fireside {}", release.asset_name, release.version);
     Ok(())
+}
+
+/// Path of the executable [`install`] replaced.
+static INSTALLED_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Creates `path` afresh (never reusing a file or link someone else left there) with `bytes`,
+/// executable on Unix.
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o755);
+    let mut file = options.open(path)?;
+    let result = file.write_all(bytes);
+    drop(file);
+    if result.is_err() {
+        // Ours, so a retry can create it again.
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+/// The executable to relaunch: the one [`install`] replaced, else the running one.
+fn executable() -> std::io::Result<PathBuf> {
+    INSTALLED_EXE.get().cloned().map_or_else(std::env::current_exe, Ok)
 }
 
 /// Starts the (updated) executable with the same arguments and exits this process.
 pub fn restart() -> ! {
-    match std::env::current_exe() {
+    // On Unix, become the new version in place: same process id, so a service manager like
+    // systemd sees the server keep running rather than exit.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        match executable() {
+            Ok(exe) => {
+                let e = std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec();
+                tracing::error!("couldn't relaunch: {e}");
+            }
+            Err(e) => tracing::error!("couldn't find the executable: {e}"),
+        }
+        std::process::exit(1)
+    }
+    #[cfg(not(unix))]
+    match executable() {
         Ok(exe) => {
             if let Err(e) = std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn() {
-                tracing::error!("couldn't relaunch Fireside: {e}");
+                tracing::error!("couldn't relaunch: {e}");
             }
+            std::process::exit(0)
         }
-        Err(e) => tracing::error!("couldn't find the Fireside executable: {e}"),
+        Err(e) => {
+            tracing::error!("couldn't find the executable: {e}");
+            std::process::exit(1)
+        }
     }
-    std::process::exit(0)
 }
 
 fn staging_path(version: &str) -> PathBuf {
@@ -231,7 +278,7 @@ mod tests {
     #[test]
     #[ignore = "needs network"]
     fn live_check() {
-        match check() {
+        match check(CLIENT) {
             Ok(release) => println!("latest newer release: {release:?}"),
             Err(e) if e.to_string().contains("no releases published yet") => println!("{e}"),
             Err(e) => panic!("{e:#}"),
@@ -240,6 +287,7 @@ mod tests {
 
     #[test]
     fn asset_names_carry_the_target() {
-        assert!(asset_name().contains(TARGET));
+        assert!(asset_name(CLIENT).starts_with("fireside-") && asset_name(CLIENT).contains(TARGET));
+        assert!(asset_name(SERVER).starts_with("fireside-server-") && asset_name(SERVER).contains(TARGET));
     }
 }

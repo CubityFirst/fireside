@@ -73,7 +73,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers.
 pub const MIN_PROTOCOL_VERSION: u32 = 16;
@@ -853,6 +853,36 @@ pub enum AdminAction {
         include_roles: bool,
         dry_run: bool,
     },
+    /// Check GitHub Releases for a newer server, and with `install`, install it and restart.
+    /// Answered with [`ServerMsg::ServerUpdate`]. Needs `ADMINISTRATOR`.
+    ServerUpdate {
+        install: bool,
+    },
+}
+
+/// Where the server stands with updating itself (see [`AdminAction::ServerUpdate`]).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum ServerUpdateState {
+    /// `current` is the newest release.
+    UpToDate {
+        current: String,
+    },
+    /// A newer release is out.
+    Available {
+        current: String,
+        latest: String,
+    },
+    /// Downloading and installing `version`.
+    Installing {
+        version: String,
+    },
+    /// Installed `version`; the server is restarting, which disconnects everyone briefly.
+    Restarting {
+        version: String,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -1046,6 +1076,8 @@ pub enum ServerMsg {
     /// A message was edited: the whole message as it is now, with [`TextMessage::edited_at`]
     /// set. Replace the copy you have; it isn't new, so nobody is notified.
     MessageEdited(TextMessage),
+    /// Answer to [`AdminAction::ServerUpdate`].
+    ServerUpdate(ServerUpdateState),
 }
 
 /// What a browser's `Hello` signs instead of TLS keying material: the server's nonce, bound to

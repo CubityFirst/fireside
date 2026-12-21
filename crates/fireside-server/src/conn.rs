@@ -1157,6 +1157,10 @@ impl Client {
                     ctx.hub.broadcast(&ServerMsg::MembersRemoved { uids: removed }, None);
                 }
             }
+            AdminAction::ServerUpdate { install } => {
+                check!(self.need(&rank, Permissions::ADMINISTRATOR));
+                crate::update::request(&ctx, self.tx.clone(), install);
+            }
         }
         Ok(())
     }
@@ -1449,6 +1453,7 @@ pub(crate) mod tests {
             video: Default::default(),
             irc: Default::default(),
             scheduler: Default::default(),
+            updater: Default::default(),
         });
         Server { ctx, path }
     }
@@ -1534,6 +1539,17 @@ pub(crate) mod tests {
         assert_eq!(kicked(&pc.received()), Some(false));
         assert_eq!(kicked(&misty.received()), None);
         assert_eq!(kicked(&admin.received()), None);
+    }
+
+    #[tokio::test]
+    async fn only_administrators_can_update_the_server() {
+        let s = server().await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        ash.send(ClientMsg::Admin(AdminAction::ServerUpdate { install: true })).await;
+        tokio::task::yield_now().await;
+        let msgs = ash.received();
+        assert!(msgs.iter().any(|m| matches!(m, ServerMsg::Error { .. })), "{msgs:?}");
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMsg::ServerUpdate(_))), "{msgs:?}");
     }
 
     #[tokio::test]
