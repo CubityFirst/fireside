@@ -92,6 +92,9 @@ pub struct Server {
     /// Every role on the server, `@everyone` included, in no particular order.
     pub roles: Vec<Role>,
     pub messages: HashMap<ChannelId, Vec<TextMessage>>,
+    /// Each channel's pinned messages, most recently pinned first, once fetched (see
+    /// [`crate::pins`]).
+    pub pins: HashMap<ChannelId, Vec<TextMessage>>,
     pub text_channel: Option<ChannelId>,
     /// Sessions transmitting voice right now.
     pub speaking: HashSet<SessionId>,
@@ -163,6 +166,7 @@ impl Server {
             users: Vec::new(),
             roles: Vec::new(),
             messages: HashMap::new(),
+            pins: HashMap::new(),
             text_channel: None,
             speaking: HashSet::new(),
             notice: None,
@@ -820,6 +824,8 @@ pub struct State {
     pub replies: crate::replies::Replies,
     /// The "Send later" menu and the list of scheduled messages.
     pub schedule: crate::schedule::ScheduleUi,
+    /// The pinned messages panel.
+    pub pins: crate::pins::PinsUi,
     /// The message being edited in place.
     pub edit: crate::editing::Editing,
 }
@@ -1031,6 +1037,7 @@ impl State {
             chosen_pings: Vec::new(),
             who: None,
             schedule: Default::default(),
+            pins: Default::default(),
             tab_cycle: None,
             replies: Default::default(),
         }
@@ -1355,6 +1362,7 @@ impl State {
         let Some(server) = self.current_mut() else { return };
         server.text_channel = Some(channel);
         self.stop_editing();
+        self.close_pins();
         if self.call_visible() {
             self.close_call();
         }
@@ -2753,14 +2761,15 @@ impl State {
         self.send(ClientMsg::DeleteMessage { channel, message });
     }
 
-    /// Right-click on a chat message: copy it, edit it if it's yours, and delete it if it's yours
-    /// or you may.
+    /// Right-click on a chat message: copy it, pin it if you may, edit it if it's yours, and
+    /// delete it if it's yours or you may.
     pub fn message_menu(&mut self, channel: ChannelId, message: MessageId, at: PointerPress, tx: &mut Tx) {
         let Some(server) = self.current() else { return };
         let Some(m) = server.messages.get(&channel).and_then(|l| l.iter().find(|m| m.id == message)) else { return };
         // The server's emoji as `:name:`, which pastes back in as the same emoji.
         let body = fireside_proto::emoji::untag(&m.body, crate::ui::custom_emoji::current(self));
         let uid = m.author_uid.clone();
+        let pin = m.pinned.is_none();
         let mut menu = PopupMenu::new();
         if server.status == Status::Online
             && server.can_in(channel, Permissions::SEND_MESSAGES)
@@ -2770,8 +2779,13 @@ impl State {
         }
         menu = menu.item(PopupItem::new("copy", "Copy text")).item(PopupItem::new("copy-uid", "Copy author UID"));
         let can_edit = server.can_edit(m) && !self.is_editing(channel, message);
-        if can_edit || server.can_delete(m) {
+        let can_pin = server.can_pin(channel);
+        if can_edit || can_pin || server.can_delete(m) {
             menu = menu.separator();
+        }
+        if can_pin {
+            let pinned = m.pinned.is_some();
+            menu = menu.item(PopupItem::new("pin", if pinned { "Unpin message" } else { "Pin message" }));
         }
         if can_edit {
             menu = menu.item(PopupItem::new("edit", "Edit message"));
@@ -2783,6 +2797,7 @@ impl State {
             Some("reply") => s.reply_to(channel, message, tx),
             Some("copy") => tx.copy(body.clone()),
             Some("copy-uid") => tx.copy(uid.clone()),
+            Some("pin") => s.set_pinned(channel, message, pin),
             Some("edit") => s.start_editing(channel, message, tx),
             // Rune doesn't promise modifier state for a native menu pick; when it has Shift, use it.
             Some("delete") => s.request_delete_message(channel, message, tx.mods().shift),
@@ -3023,6 +3038,7 @@ impl State {
             ServerEvent::Message(msg) => {
                 self.apply_video_message(id, msg);
                 self.replies_saw(index, msg);
+                self.servers[index].pins_saw(msg);
             }
             ServerEvent::Connected { .. } | ServerEvent::Disconnected { .. } => {
                 self.video_disconnected(id);
@@ -3069,6 +3085,7 @@ impl State {
                     s.users = users;
                     s.roles = roles;
                     s.messages.clear();
+                    s.pins.clear();
                     s.speaking.clear();
                     s.typing.clear();
                     s.channels = channels;
@@ -3139,6 +3156,7 @@ impl State {
                         s.channels = channels;
                         let channels = &s.channels;
                         s.messages.retain(|id, _| channels.iter().any(|c| c.id == *id));
+                        s.pins.retain(|id, _| channels.iter().any(|c| c.id == *id));
                         let before = s.pings.len();
                         s.pings.retain(|id, _| channels.iter().any(|c| c.id == *id));
                         pings_dropped = s.pings.len() != before;
@@ -3269,6 +3287,7 @@ impl State {
                     s.session = None;
                     s.protocol = 0;
                     s.users.clear();
+                    s.pins.clear();
                     s.scheduled.clear();
                     s.speaking.clear();
                     s.typing.clear();
@@ -3288,6 +3307,7 @@ impl State {
         }
         if fetch && self.selected == Some(index) {
             self.request_history();
+            self.request_pins();
             // The channel on screen may have changed under you.
             self.mark_read();
         }
@@ -3683,6 +3703,7 @@ mod tests {
             role_pings: Vec::new(),
             reply: None,
             edited_at: None,
+            pinned: None,
         };
         let general = fireside_proto::Channel {
             id: 9,

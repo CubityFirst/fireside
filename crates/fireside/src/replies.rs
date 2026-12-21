@@ -316,6 +316,7 @@ mod tests {
             role_pings: Vec::new(),
             reply,
             edited_at: None,
+            pinned: None,
         }
     }
 

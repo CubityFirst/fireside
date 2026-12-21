@@ -65,6 +65,7 @@ pub mod gifs;
 pub mod image;
 pub mod mention;
 pub mod perms;
+pub mod pins;
 pub mod profile;
 pub mod reply;
 pub mod scheduled;
@@ -74,7 +75,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -145,6 +146,7 @@ pub use perms::{
     CHANNEL_PERMISSIONS, EVERYONE_NAME, EVERYONE_ROLE, Hierarchy, MAX_ROLE_NAME_CHARS, MAX_ROLES, Overwrite,
     PERMISSIONS, PermissionInfo, Permissions, Role, RoleColor, RoleId, channel_permissions, effective_permissions,
 };
+pub use pins::{MAX_PINS, PINS_SINCE, Pin};
 pub use profile::{KnownUser, ProfileLink, UserProfile};
 pub use reply::{Original, Reply};
 pub use scheduled::{ScheduleFailure, ScheduledId, ScheduledText};
@@ -531,6 +533,8 @@ pub struct TextMessage {
     pub reply: Option<Reply>,
     /// When the author last edited it (Unix seconds), if they have.
     pub edited_at: Option<i64>,
+    /// Who pinned it to its channel and when, while it's pinned (see [`pins`]).
+    pub pinned: Option<Pin>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -720,6 +724,18 @@ pub enum ClientMsg {
     /// [`UserInfo::idle`] is set.
     SetIdle {
         idle: bool,
+    },
+    /// Pin a message to its channel (`pinned: true`) or unpin it. Needs `PIN_MESSAGES`, and a
+    /// channel holds at most [`MAX_PINS`]. Answered with a broadcast [`ServerMsg::PinChanged`];
+    /// pinning what's already pinned, or unpinning what isn't, changes nothing. See [`pins`].
+    SetPinned {
+        channel: ChannelId,
+        message: MessageId,
+        pinned: bool,
+    },
+    /// Ask for a text channel's pinned messages. Answered with [`ServerMsg::Pins`].
+    FetchPins {
+        channel: ChannelId,
     },
 }
 
@@ -1141,6 +1157,15 @@ pub enum ServerMsg {
     MessageEdited(TextMessage),
     /// Answer to [`AdminAction::ServerUpdate`].
     ServerUpdate(ServerUpdateState),
+    /// Answer to [`ClientMsg::FetchPins`]: the channel's pinned messages, most recently pinned
+    /// first.
+    Pins {
+        channel: ChannelId,
+        messages: Vec<TextMessage>,
+    },
+    /// A message was pinned or unpinned: the whole message as it is now, [`TextMessage::pinned`]
+    /// saying which. Replace the copy you have.
+    PinChanged(TextMessage),
 }
 
 /// What a browser's `Hello` signs instead of TLS keying material: the server's nonce, bound to

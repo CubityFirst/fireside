@@ -234,7 +234,7 @@ Over IRC:
     edited from the app. Clients without it get a `NOTICE` in the channel with the new text.
   - also: `account-tag`, `away-notify`, `batch`, `cap-notify`, `echo-message`, `extended-join`,
     `message-tags`, `multi-prefix`, `sasl`, `server-time`, `setname`, `userhost-in-names`
-- not available: voice, image uploads, direct messages (they're end-to-end encrypted and only
+- not available: voice, image uploads, pinned messages, direct messages (they're end-to-end encrypted and only
   kept until delivered, so a nickname's chat history is always empty)
 
 ## Screen sharing
@@ -525,6 +525,8 @@ notarised yet, so the first launch needs right-click → Open.
 - [ ] Screen and camera capture on macOS and Linux, and hardware video encoding
 - [x] Roles and permissions, `@mentions` of people, roles, `@everyone` and `@here`
 - [x] Editing your own messages (pencil on hover, right-click, or Up in an empty message box)
+- [x] Pinned messages: the pin in a channel's header lists them; people with the Pin messages
+  permission pin from a message's hover bar or right-click menu
 - [ ] Per-channel permission overrides
 - [ ] Identity export/import screen
 - [x] Server side of browser support: WebTransport, a site to put behind a tunnel

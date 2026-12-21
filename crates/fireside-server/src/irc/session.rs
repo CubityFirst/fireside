@@ -1058,6 +1058,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::MembersRemoved { .. }
             | ServerMsg::MessageDeleted { .. }
             | ServerMsg::ScheduledTexts(_)
+            // IRC has no pins; the app shows them.
+            | ServerMsg::Pins { .. }
+            | ServerMsg::PinChanged(_)
             // Browsers only.
             | ServerMsg::Challenge { .. }
             // IRC pages history with CHATHISTORY instead.

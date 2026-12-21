@@ -143,7 +143,10 @@ fn role_editor(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleE
     if !everyone {
         out = out.child(display(form, editable, p));
     }
-    out = out.child(permissions(hierarchy, form, editable, p));
+    // An older server drops a permission it doesn't know, so it isn't offered there.
+    let hidden =
+        if server.supports(fireside_proto::PINS_SINCE) { Permissions::NONE } else { Permissions::PIN_MESSAGES };
+    out = out.child(permissions(hierarchy, form, editable, hidden, p));
     if editable && form.dirty() {
         out = out.child(save_bar(form, p));
     }
@@ -332,7 +335,7 @@ fn perm_state(raw: Permissions, info: &PermissionInfo) -> PermState {
     if raw.has(info.perm) { PermState::On } else { PermState::Off }
 }
 
-fn permissions(hierarchy: &Hierarchy, form: &RoleEditor, editable: bool, p: &Palette) -> El {
+fn permissions(hierarchy: &Hierarchy, form: &RoleEditor, editable: bool, hidden: Permissions, p: &Palette) -> El {
     let raw = form.permissions;
     let row_for = |info: &PermissionInfo, child: bool| {
         perm_row(info, perm_state(raw, info), editable && hierarchy.may_grant(info.perm), child, p)
@@ -352,7 +355,7 @@ fn permissions(hierarchy: &Hierarchy, form: &RoleEditor, editable: bool, p: &Pal
     }
     for group in GROUPS {
         body = body.child(separator(p).my(8.0)).child(row_for(group, false));
-        for child in PERMISSIONS.iter().filter(|i| i.parent == Some(group.perm)) {
+        for child in PERMISSIONS.iter().filter(|i| i.parent == Some(group.perm) && !hidden.has(i.perm)) {
             body = body.child(row_for(child, true));
         }
     }

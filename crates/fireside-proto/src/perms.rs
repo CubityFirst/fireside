@@ -9,7 +9,8 @@
 //! ├─ SERVER_MANAGEMENT          EDIT_SERVER, MANAGE_ROLES, ASSIGN_ROLES
 //! ├─ CHANNEL_MANAGEMENT         CREATE_CHANNELS, EDIT_CHANNELS, DELETE_CHANNELS,
 //! │                             MANAGE_CATEGORIES, ARRANGE_CHANNELS
-//! ├─ TEXT_MANAGEMENT            DELETE_MESSAGES, SET_TOPICS, MENTION_EVERYONE
+//! ├─ TEXT_MANAGEMENT            DELETE_MESSAGES, SET_TOPICS, MENTION_EVERYONE,
+//! │                             BYPASS_SLOW_MODE, PIN_MESSAGES
 //! ├─ VOICE_MANAGEMENT           MUTE_MEMBERS, DEAFEN_MEMBERS
 //! └─ MEMBER_MANAGEMENT          KICK_MEMBERS, BAN_MEMBERS, PRUNE_MEMBERS
 //! base (on @everyone by default) VIEW_CHANNELS, SEND_MESSAGES, CONNECT_VOICE, SPEAK
@@ -91,6 +92,8 @@ impl Permissions {
     pub const MENTION_EVERYONE: Self = Self(1 << 26);
     /// Send as often as the flood limit allows, ignoring channels' slow mode.
     pub const BYPASS_SLOW_MODE: Self = Self(1 << 27);
+    /// Pin and unpin messages in the channels you can see (see [`crate::ClientMsg::SetPinned`]).
+    pub const PIN_MESSAGES: Self = Self(1 << 28);
 
     // Voice management.
     /// Server-mute someone ranked below you.
@@ -353,6 +356,14 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
         false,
     ),
     info(
+        P::PIN_MESSAGES,
+        "pin_messages",
+        "Pin messages",
+        "Pin messages to a channel, and unpin them.",
+        Some(P::TEXT_MANAGEMENT),
+        false,
+    ),
+    info(
         P::VOICE_MANAGEMENT,
         "voice_management",
         "Voice management",
@@ -434,8 +445,8 @@ pub const GROUPS: &[PermissionInfo] = &[
     PERMISSIONS[1],  // SERVER_MANAGEMENT
     PERMISSIONS[6],  // CHANNEL_MANAGEMENT
     PERMISSIONS[12], // TEXT_MANAGEMENT
-    PERMISSIONS[17], // VOICE_MANAGEMENT
-    PERMISSIONS[21], // MEMBER_MANAGEMENT
+    PERMISSIONS[18], // VOICE_MANAGEMENT
+    PERMISSIONS[22], // MEMBER_MANAGEMENT
 ];
 
 /// Looks up the metadata for a single permission bit.

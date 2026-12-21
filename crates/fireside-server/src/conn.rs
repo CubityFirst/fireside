@@ -11,7 +11,7 @@ use fireside_proto::perms::permission_info;
 use fireside_proto::{
     AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, CategoryId, Channel, ChannelId, ChannelKind, ClientMsg,
     EVERYONE_NAME, Hierarchy, ImageHash, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS,
-    MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PRUNE_DAYS, MAX_ROLE_NAME_CHARS, MAX_ROLES,
+    MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PINS, MAX_PRUNE_DAYS, MAX_ROLE_NAME_CHARS, MAX_ROLES,
     MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member, Overwrite, PROTOCOL_VERSION,
     Permissions, Presence, RejectReason, Reply, Role, RoleId, ServerMsg, SessionId, UserInfo, UserProfile, VoiceState,
     clean_color, clean_name, clean_nickname, clean_topic, emoji, image, mention, profile, read_frame, voice,
@@ -741,6 +741,49 @@ impl Client {
                 if let Some(edited) = ctx.db.edit_message(channel, message, &self.uid, &tagged, pings).await? {
                     self.sent_text(edited.id);
                     ctx.broadcast_in(channel, &ServerMsg::MessageEdited(edited), None);
+                }
+            }
+            ClientMsg::SetPinned { channel, message, pinned } => {
+                // A channel you can't see is as good as missing, and so are its messages.
+                let Some((c, perms)) = self.channel_access(channel) else {
+                    self.error("no such message");
+                    return Ok(());
+                };
+                if !self.need_in(&c, perms, Permissions::PIN_MESSAGES) {
+                    return Ok(());
+                }
+                let Some(current) = ctx.db.message(channel, message).await? else {
+                    self.error("no such message");
+                    return Ok(());
+                };
+                if current.pinned.is_some() == pinned {
+                    return Ok(());
+                }
+                let by = pinned.then(|| self.me().map(|me| me.nickname)).flatten();
+                let by = by.as_deref().map(|nickname| (self.uid.as_str(), nickname));
+                if pinned && by.is_none() {
+                    return Ok(());
+                }
+                match ctx.db.set_pinned(channel, message, by).await? {
+                    Some(changed) => {
+                        let verb = if pinned { "pinned" } else { "unpinned" };
+                        tracing::info!(uid = %self.uid, channel, message, "{verb} a message");
+                        ctx.broadcast_in(channel, &ServerMsg::PinChanged(changed), None);
+                    }
+                    // Someone else got there first, or the channel is full.
+                    None if pinned && ctx.db.pin_count(channel).await? >= MAX_PINS => {
+                        self.error(format!("#{} already has {MAX_PINS} pinned messages; unpin one first", c.name))
+                    }
+                    None => {}
+                }
+            }
+            ClientMsg::FetchPins { channel } => {
+                // As FetchHistory: nothing for a channel you can't see, checked again after reading.
+                if self.channel_access(channel).is_some() {
+                    let messages = ctx.db.pins(channel).await?;
+                    if self.channel_access(channel).is_some() {
+                        self.send(ServerMsg::Pins { channel, messages });
+                    }
                 }
             }
             ClientMsg::SendDm { to, sealed } => {
@@ -2578,6 +2621,76 @@ pub(crate) mod tests {
         admin.send(ClientMsg::Admin(AdminAction::SetMemberRole { uid: "ash".into(), role: mods, granted: true })).await;
         assert!(last_list(&ash.received()).unwrap().contains(&"staff".to_owned()));
         assert_eq!(last_list(&modr.received()), None);
+    }
+
+    /// Every `PinChanged` a device was sent: (message id, pinned by).
+    fn pin_changes(msgs: &[ServerMsg]) -> Vec<(i64, Option<String>)> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerMsg::PinChanged(t) => Some((t.id, t.pinned.as_ref().map(|p| p.by_uid.clone()))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn pinning_needs_the_permission_and_everyone_who_can_see_hears_of_it() {
+        let s = server().await;
+        let general = channel_named(&s.ctx, "general").await;
+        let staff = s.ctx.db.create_channel("staff", ChannelKind::Text, None).await.unwrap();
+        let pinners = s.ctx.db.create_role("Pinners", None, Permissions::PIN_MESSAGES, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        s.ctx.channels_changed(None).await.unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut pinner = Device::with_roles(&s.ctx, "pinner", &[pinners]).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        admin.send(overwrite(staff, EVERYONE_ROLE, Permissions::NONE, Permissions::VIEW_CHANNELS)).await;
+        admin.send(say(general, "the rules")).await;
+        admin.send(say(staff, "staff only")).await;
+        let rules = s.ctx.db.history(general).await.unwrap()[0].id;
+        let secret = s.ctx.db.history(staff).await.unwrap()[0].id;
+        for d in [&mut admin, &mut pinner, &mut ash] {
+            d.received();
+        }
+        let pin = |channel, message, pinned| ClientMsg::SetPinned { channel, message, pinned };
+
+        // Without the permission, nothing happens.
+        ash.send(pin(general, rules, true)).await;
+        let got = ash.received();
+        assert_eq!(errors(&got), ["you need the Pin messages permission in #general to do that"]);
+        assert!(pin_changes(&got).is_empty());
+
+        // With it, everyone who can see the channel hears, once.
+        pinner.send(pin(general, rules, true)).await;
+        pinner.send(pin(general, rules, true)).await;
+        let by = Some("pinner".to_owned());
+        assert_eq!(pin_changes(&ash.received()), [(rules, by.clone())]);
+        assert_eq!(pin_changes(&pinner.received()), [(rules, by.clone())]);
+        ash.send(ClientMsg::FetchPins { channel: general }).await;
+        let listed = ash.received().into_iter().find_map(|m| match m {
+            ServerMsg::Pins { channel, messages } => Some((channel, messages)),
+            _ => None,
+        });
+        let (channel, messages) = listed.unwrap();
+        assert_eq!((channel, messages.len(), messages[0].id), (general, 1, rules));
+        assert_eq!(messages[0].pinned.as_ref().map(|p| p.by_nickname.as_str()), Some("pinner"));
+
+        // A channel you can't see has nothing to pin or list.
+        pinner.send(pin(staff, secret, true)).await;
+        pinner.send(ClientMsg::FetchPins { channel: staff }).await;
+        let got = pinner.received();
+        assert_eq!(errors(&got), ["no such message"]);
+        assert!(!got.iter().any(|m| matches!(m, ServerMsg::Pins { .. })));
+        // Those who can see it hear of its pins; others don't.
+        admin.received();
+        admin.send(pin(staff, secret, true)).await;
+        assert_eq!(pin_changes(&admin.received()), [(secret, Some("admin".to_owned()))]);
+        assert!(pin_changes(&ash.received()).is_empty());
+
+        // Unpinning is heard too.
+        pinner.send(pin(general, rules, false)).await;
+        assert_eq!(pin_changes(&ash.received()), [(rules, None)]);
+        assert!(s.ctx.db.pins(general).await.unwrap().is_empty());
     }
 
     #[tokio::test]
