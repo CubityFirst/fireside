@@ -66,8 +66,12 @@ pub fn snippet(body: &str) -> (String, u8) {
     if line.chars().count() <= SNIPPET_CHARS {
         return (line, images);
     }
-    let cut: String = line.chars().take(SNIPPET_CHARS - 1).collect();
-    (format!("{}…", cut.trim_end()), images)
+    let mut cut = line.char_indices().nth(SNIPPET_CHARS - 1).map_or(line.len(), |(i, _)| i);
+    // Not through the middle of one of the server's emoji.
+    if let Some((range, ..)) = crate::emoji::tokens(&line).into_iter().find(|(r, ..)| r.start < cut && cut < r.end) {
+        cut = range.start;
+    }
+    (format!("{}…", line[..cut].trim_end()), images)
 }
 
 /// Whether one whitespace-free word is a link to a picture: an `http(s)` URL whose path ends in
@@ -103,6 +107,9 @@ mod tests {
         assert!(cut.ends_with('…'));
         assert_eq!(cut.chars().count(), SNIPPET_CHARS);
         assert_eq!(snippet(&"é".repeat(SNIPPET_CHARS)).0.chars().count(), SNIPPET_CHARS);
+        // A server emoji across the cut goes whole.
+        let (cut, _) = snippet(&format!("{} <:parrot:1> end", "x".repeat(SNIPPET_CHARS - 5)));
+        assert!(cut.ends_with(&format!("{}…", "x".repeat(SNIPPET_CHARS - 5))), "{cut}");
     }
 
     #[test]

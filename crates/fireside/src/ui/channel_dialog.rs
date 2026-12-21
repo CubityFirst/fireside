@@ -96,7 +96,13 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                         .shrink()
                         .gap(3.0)
                         .child(text(name).font(theme::TITLE).color(color).single_line())
-                        .child(text(clip(&m.body, 280)).font(theme::BODY).color(p.text).w_full().wrap()),
+                        .child(
+                            text(clip(&fireside_proto::emoji::untag(&m.body, super::custom_emoji::current(s)), 280))
+                                .font(theme::BODY)
+                                .color(p.text)
+                                .w_full()
+                                .wrap(),
+                        ),
                 );
             body = body
                 .child(text(what).font(theme::BODY).color(p.muted).w_full().wrap())

@@ -153,6 +153,16 @@ async fn main() -> anyhow::Result<()> {
     let config_path = cli.data.join("config.toml");
     let mut config = Config::load_or_create(&config_path)?;
     let db = Db::open(&cli.data.join("fireside.db")).await?;
+    // Emoji from before they had ids: give them ids, and the messages that have them their
+    // tokens, so they survive a rename. Messages first, so a failure leaves it to try again.
+    let mut ided = config.clone();
+    if ided.assign_emoji_ids() {
+        let list = ided.custom_emoji();
+        let changed = db.rewrite_bodies(|body| fireside_proto::emoji::tag(body, &list)).await?;
+        config = ided;
+        config.save(&config_path)?;
+        tracing::info!("gave custom emoji ids, and {changed} messages that have them");
+    }
 
     match cli.command.unwrap_or(Command::Run) {
         Command::Token { group } => {

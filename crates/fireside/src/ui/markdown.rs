@@ -8,6 +8,7 @@
 //!
 //! [`parse`] is pure (and tested below); [`message`] turns its blocks into Rune elements.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -528,10 +529,16 @@ fn styled_text(
     let mut images = Vec::new();
     let custom = custom_emoji::of(s, id.0);
     for run in runs {
-        let start = content.len();
-        content.push_str(&run.text);
-        let end = content.len();
         let st = run.style;
+        // The server's emoji read as `:name:` (code and links stay as written).
+        let (run_text, emoji) = if st.code || run.link.is_some() {
+            (Cow::Borrowed(run.text.as_str()), Vec::new())
+        } else {
+            custom_emoji::shown(&run.text, custom)
+        };
+        let start = content.len();
+        content.push_str(&run_text);
+        let end = content.len();
         let hidden = st.spoiler.is_some_and(|n| !s.chat.revealed.contains(&(id.0, id.1, n)));
         // The run's style over `a..b`, before any mention chip.
         let styled = |a: usize, b: usize| {
@@ -572,7 +579,7 @@ fn styled_text(
         let found = if st.code || hidden || run.link.is_some() {
             Vec::new()
         } else {
-            chip_ranges(&run.text, at_start && start == 0, chips, p)
+            chip_ranges(&run_text, at_start && start == 0, chips, p)
         };
         let mut push = |span: Span, a: usize, b: usize| {
             if span != Span::new(a, b) {
@@ -592,8 +599,8 @@ fn styled_text(
             push(styled(from, end), from, end);
         }
         // The server's own emoji, in plain text (not code, links or closed spoilers).
-        if !st.code && !hidden && run.link.is_none() {
-            for (range, e) in custom_emoji::ranges(&run.text, custom) {
+        if !hidden {
+            for (range, e) in emoji {
                 images.extend(
                     custom_emoji::inline(s, e, INLINE_EMOJI).map(|i| (start + range.start..start + range.end, i)),
                 );
@@ -631,9 +638,9 @@ fn styled_text(
 /// A message of only 1–3 emoji, drawn large. `server` is its server's bookmark id, for its own
 /// emoji.
 pub fn jumbo(s: &State, server: u64, body: &str) -> El {
-    let body = body.trim();
-    let mut t = text(body.to_owned()).font(rune::TextStyle::new(44.0, 400.0)).selectable(true);
-    for (range, e) in custom_emoji::ranges(body, custom_emoji::of(s, server)) {
+    let (body, emoji) = custom_emoji::shown(body.trim(), custom_emoji::of(s, server));
+    let mut t = text(body.into_owned()).font(rune::TextStyle::new(44.0, 400.0)).selectable(true);
+    for (range, e) in emoji {
         if let Some(image) = custom_emoji::inline(s, e, JUMBO_EMOJI) {
             t = t.inline_image(range, image);
         }

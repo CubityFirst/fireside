@@ -9,7 +9,7 @@
 //! platform, flags included.
 
 use emojis::{Emoji, Group, UnicodeVersion};
-use fireside_proto::CustomEmoji;
+use fireside_proto::{CustomEmoji, EmojiId};
 
 /// Picker categories in display order: the group, its tab label and the emoji on its tab.
 pub const GROUPS: &[(Group, &str, &str)] = &[
@@ -220,13 +220,14 @@ pub fn search(query: &str, custom: &[CustomEmoji], limit: usize) -> Vec<Choice> 
 }
 
 /// How many emoji `text` is made of, ignoring whitespace between them, or `None` if it holds
-/// anything else (or nothing). The server's own `:name:`s (`is_custom`) count too. Messages of 1–3
-/// emoji draw large, like Discord's jumbo emoji.
-pub fn emoji_only_count(text: &str, is_custom: impl Fn(&str) -> bool) -> Option<usize> {
+/// anything else (or nothing). Tokens of the server's own emoji (`is_custom` says which ids it
+/// still has) count too. Messages of 1–3 emoji draw large, like Discord's jumbo emoji.
+pub fn emoji_only_count(text: &str, is_custom: impl Fn(EmojiId) -> bool) -> Option<usize> {
     let mut count = 0;
     let mut rest = text.trim_start();
     while !rest.is_empty() {
-        let len = custom_at(rest, &is_custom).map(|(len, _)| len).or_else(|| longest_emoji_prefix(rest))?;
+        let custom = fireside_proto::emoji::token_at(rest).filter(|(_, _, id)| is_custom(*id)).map(|(len, ..)| len);
+        let len = custom.or_else(|| longest_emoji_prefix(rest))?;
         count += 1;
         rest = rest[len..].trim_start();
     }
@@ -264,13 +265,16 @@ mod tests {
         assert_eq!(custom_at(":nope:", party), None);
         // A server's own emoji wins over the shortcode of the same name.
         assert_eq!(replace_shortcodes(":party_parrot: :fire: :tada:", party), ":party_parrot: :fire: 🎉");
-        assert_eq!(emoji_only_count(":party_parrot: 🔥 :Fire:", party), Some(3));
-        assert_eq!(emoji_only_count(":party_parrot:x", party), None);
-        assert_eq!(emoji_only_count(":tada:", party), None, "shortcodes are replaced before sending");
+        let have = |id| id == 1 || id == 2;
+        assert_eq!(emoji_only_count("<:party_parrot:1> 🔥 <:fire:2>", have), Some(3));
+        assert_eq!(emoji_only_count("<:party_parrot:1>x", have), None);
+        assert_eq!(emoji_only_count("<:gone:3>", have), None);
+        assert_eq!(emoji_only_count(":party_parrot:", have), None, "the server sends its emoji as tokens");
+        assert_eq!(emoji_only_count(":tada:", have), None, "shortcodes are replaced before sending");
 
         let custom = vec![
-            CustomEmoji { name: "fireside".into(), image: [1; 32] },
-            CustomEmoji { name: "campfire".into(), image: [2; 32] },
+            CustomEmoji { id: 1, name: "fireside".into(), image: [1; 32] },
+            CustomEmoji { id: 2, name: "campfire".into(), image: [2; 32] },
         ];
         let found = suggest("fir", &custom, 8);
         assert_eq!(found[0].1, "fireside", "the server's own come first");
@@ -352,16 +356,16 @@ mod tests {
 
     #[test]
     fn counts_emoji_only_messages() {
-        assert_eq!(emoji_only_count("🔥", none), Some(1));
-        assert_eq!(emoji_only_count(" 🔥 🎉👍🏽 ", none), Some(3));
-        assert_eq!(emoji_only_count("👩‍💻", none), Some(1), "a ZWJ sequence is one emoji");
-        assert_eq!(emoji_only_count("🇬🇧🇫🇷", none), Some(2), "flags pair up");
-        assert_eq!(emoji_only_count("❤️", none), Some(1));
-        assert_eq!(emoji_only_count("1️⃣", none), Some(1));
-        assert_eq!(emoji_only_count("hi 🔥", none), None);
-        assert_eq!(emoji_only_count("1", none), None);
-        assert_eq!(emoji_only_count("#", none), None);
-        assert_eq!(emoji_only_count("", none), None);
-        assert_eq!(emoji_only_count("   ", none), None);
+        assert_eq!(emoji_only_count("🔥", |_| false), Some(1));
+        assert_eq!(emoji_only_count(" 🔥 🎉👍🏽 ", |_| false), Some(3));
+        assert_eq!(emoji_only_count("👩‍💻", |_| false), Some(1), "a ZWJ sequence is one emoji");
+        assert_eq!(emoji_only_count("🇬🇧🇫🇷", |_| false), Some(2), "flags pair up");
+        assert_eq!(emoji_only_count("❤️", |_| false), Some(1));
+        assert_eq!(emoji_only_count("1️⃣", |_| false), Some(1));
+        assert_eq!(emoji_only_count("hi 🔥", |_| false), None);
+        assert_eq!(emoji_only_count("1", |_| false), None);
+        assert_eq!(emoji_only_count("#", |_| false), None);
+        assert_eq!(emoji_only_count("", |_| false), None);
+        assert_eq!(emoji_only_count("   ", |_| false), None);
     }
 }

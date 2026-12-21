@@ -1360,7 +1360,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     /// `message-tags`.
     fn irc_lines(&self, message: &TextMessage, chan: &str) -> Vec<String> {
         let budget = self.line_budget(message, chan);
-        text::to_irc(&message.body).iter().flat_map(|piece| text::split(piece, budget)).map(str::to_owned).collect()
+        let body = fireside_proto::emoji::untag(&message.body, &self.ctx.config().custom_emoji());
+        text::to_irc(&body).iter().flat_map(|piece| text::split(piece, budget)).map(str::to_owned).collect()
     }
 
     /// A Fireside message as PRIVMSG lines, sent at `ms`, in `batch` if given. Every line gets a
@@ -1379,7 +1380,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         if let Some(reply) = message.reply.as_ref().filter(|_| !tags) {
             pieces.extend(text::to_irc(&self.quote(reply)));
         }
-        pieces.extend(text::to_irc(&message.body));
+        // The server's emoji as `:name:`, by the name they have now.
+        let body = fireside_proto::emoji::untag(&message.body, &self.ctx.config().custom_emoji());
+        pieces.extend(text::to_irc(&body));
         let mut n = 0;
         for piece in pieces {
             for chunk in text::split(&piece, budget) {
@@ -1461,7 +1464,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             1 => "[image]".to_owned(),
             n => format!("[{n} images]"),
         };
-        let said = [original.snippet.as_str(), images.as_str()].join(" ");
+        let snippet = fireside_proto::emoji::untag(&original.snippet, &self.ctx.config().custom_emoji());
+        let said = [snippet.as_str(), images.as_str()].join(" ");
         format!("> {nick}: {}", said.trim())
     }
 

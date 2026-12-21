@@ -52,19 +52,25 @@ fn snippet(s: &State, server: Option<u64>, snippet: &str, images: u8, p: &Palett
         let t = rich(words, vec![Span::new(0, words.len()).italic()]).font(theme::LABEL).color(p.muted).single_line();
         return vec![t, picture()];
     }
-    let mut t = text(snippet.to_owned()).font(theme::LABEL).color(p.muted).truncate_fade().shrink();
-    if let Some(server) = server {
-        for (range, e) in custom_emoji::ranges(snippet, custom_emoji::of(s, server)) {
-            if let Some(image) = custom_emoji::inline(s, e, EMOJI_H) {
-                t = t.inline_image(range, image);
-            }
+    let with_picture = |t: El| if images > 0 { vec![t, picture()] } else { vec![t] };
+    let Some(server) = server.and_then(|id| s.servers.iter().find(|x| x.bookmark.id == id)) else {
+        return with_picture(text(snippet.to_owned()).font(theme::LABEL).color(p.muted).truncate_fade().shrink());
+    };
+    // The server's emoji as `:name:` with their images (an older server sends names: tag them).
+    let list = custom_emoji::of(s, server.bookmark.id);
+    let tagged = if server.supports(fireside_proto::emoji::TOKENS_SINCE) {
+        std::borrow::Cow::Borrowed(snippet)
+    } else {
+        std::borrow::Cow::Owned(fireside_proto::emoji::tag(snippet, list))
+    };
+    let (shown, emoji) = custom_emoji::shown(&tagged, list);
+    let mut t = text(shown.into_owned()).font(theme::LABEL).color(p.muted).truncate_fade().shrink();
+    for (range, e) in emoji {
+        if let Some(image) = custom_emoji::inline(s, e, EMOJI_H) {
+            t = t.inline_image(range, image);
         }
     }
-    let mut out = vec![t];
-    if images > 0 {
-        out.push(picture());
-    }
-    out
+    with_picture(t)
 }
 
 /// "Original message was deleted", with a stand-in for the picture.

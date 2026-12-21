@@ -660,7 +660,7 @@ fn message_edit(s: &mut State) {
     }
     let mut field = rune::TextEdit::new("I'll write up the levels in #rules tonight");
     field.focused = true;
-    s.edit = editing::Editing { target: Some((1, 1, 7)), field };
+    s.edit = editing::Editing { target: Some((1, 1, 7)), field, opened: String::new() };
     s.hovered_message = Some(6);
 }
 
@@ -1419,7 +1419,7 @@ fn demo_custom_emoji(s: &mut State) {
             let _ = image.wait();
             s.images.insert(hash, image);
         }
-        list.push(fireside_proto::CustomEmoji { name: name.into(), image: hash });
+        list.push(fireside_proto::CustomEmoji { id: list.len() as u32 + 1, name: name.into(), image: hash });
     }
     if let Some(info) = &mut s.servers[0].info {
         info.emoji = list;
@@ -1480,12 +1480,14 @@ fn emoji_png(shape: u32, w: u32, h: u32) -> Vec<u8> {
 fn custom_emoji_chat(s: &mut State) {
     chat_formatting(s);
     demo_custom_emoji(s);
+    let list = ui::custom_emoji::current(s).to_vec();
     let message = |id, nick: &str, body: &str| TextMessage {
         id,
         channel: 1,
         author_uid: format!("{nick}-uid-0000000000000000000"),
         author_nickname: nick.into(),
-        body: body.into(),
+        // As the server stores them: each of its emoji as a `<:name:id>` token.
+        body: fireside_proto::emoji::tag(body, &list),
         sent_at: 0,
         pings: Vec::new(),
         mass: None,
