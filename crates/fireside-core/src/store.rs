@@ -203,6 +203,28 @@ pub struct Settings {
     pub mention_sound: bool,
     /// Flash the taskbar button when someone mentions you while the window is in the background.
     pub mention_flash: bool,
+    /// Emoji put in the composer lately, newest first, for the picker's first tab.
+    pub recent_emoji: Vec<SavedEmoji>,
+    /// Emoji marked as favourites in the picker, in the order they were added.
+    pub favourite_emoji: Vec<SavedEmoji>,
+}
+
+/// An emoji kept in [`Settings`]: a standard one, or one of a server's own.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct SavedEmoji {
+    /// The emoji itself, or a server emoji's name (as it was when saved).
+    pub emoji: String,
+    /// For a server's own emoji, the [`Bookmark::id`] of that server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<u64>,
+    /// For a server's own emoji, its id there (0 from servers that don't give ids).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub id: fireside_proto::EmojiId,
+}
+
+fn is_zero(id: &fireside_proto::EmojiId) -> bool {
+    *id == 0
 }
 
 impl Default for Settings {
@@ -227,6 +249,8 @@ impl Default for Settings {
             show_link_images: false,
             mention_sound: true,
             mention_flash: true,
+            recent_emoji: Vec::new(),
+            favourite_emoji: Vec::new(),
         }
     }
 }
@@ -465,6 +489,22 @@ mod tests {
         assert!(!paths.dms(other.uid()).exists());
         assert!(paths.dms(me.uid()).join("peer.toml").exists());
         std::fs::remove_dir_all(&paths.dir).unwrap();
+    }
+
+    #[test]
+    fn saved_emoji_round_trip_through_toml() {
+        let settings = Settings {
+            recent_emoji: vec![
+                SavedEmoji { emoji: "🔥".into(), server: None, id: 0 },
+                SavedEmoji { emoji: "campfire".into(), server: Some(3), id: 7 },
+            ],
+            favourite_emoji: vec![SavedEmoji { emoji: "parrot".into(), server: Some(2), id: 0 }],
+            ..Settings::default()
+        };
+        let text = toml::to_string_pretty(&settings).unwrap();
+        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), settings);
+        // Settings saved before there were any still load.
+        assert!(toml::from_str::<Settings>("mention_sound = false").unwrap().recent_emoji.is_empty());
     }
 
     #[test]
