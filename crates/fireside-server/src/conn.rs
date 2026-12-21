@@ -295,8 +295,8 @@ pub(crate) struct Client {
     dm_limiter: crate::dm::Limiter,
     /// When the last typing notice was passed on.
     last_typing: Option<std::time::Instant>,
-    /// Ids of text messages this session posted, for the IRC gateway to tell its own echoes from
-    /// the same identity's messages sent from another device. Drained with
+    /// Ids of text messages this session posted or edited, for the IRC gateway to tell its own
+    /// echoes from the same identity's messages sent from another device. Drained with
     /// [`Client::take_sent_texts`].
     sent_texts: Vec<i64>,
 }
@@ -317,9 +317,17 @@ impl Client {
         }
     }
 
-    /// Ids of the text messages posted since the last call.
+    /// Ids of the text messages posted or edited since the last call.
     pub(crate) fn take_sent_texts(&mut self) -> Vec<i64> {
         std::mem::take(&mut self.sent_texts)
+    }
+
+    fn sent_text(&mut self, id: i64) {
+        // Only the IRC gateway drains these; keep the app's from piling up.
+        if self.sent_texts.len() >= MAX_SENT_TEXTS {
+            self.sent_texts.remove(0);
+        }
+        self.sent_texts.push(id);
     }
 
     async fn run(&mut self, recv: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<()> {
@@ -460,11 +468,7 @@ impl Client {
                         roles: checked_role_pings(body, role_pings, &roles, everyone),
                     };
                     let message = ctx.db.insert_message(channel, &self.uid, &me.nickname, body, pings, reply).await?;
-                    // Only the IRC gateway drains these; keep the app's from piling up.
-                    if self.sent_texts.len() >= MAX_SENT_TEXTS {
-                        self.sent_texts.remove(0);
-                    }
-                    self.sent_texts.push(message.id);
+                    self.sent_text(message.id);
                     ctx.hub.broadcast(&ServerMsg::Text(message), None);
                 }
             }
@@ -621,6 +625,46 @@ impl Client {
                     crate::scheduled::push_list(&ctx, &self.uid).await?;
                 } else {
                     self.error("that scheduled message was already sent or cancelled");
+                }
+            }
+            ClientMsg::EditMessage { channel, message, body, pings, role_pings } => {
+                if !self.require(Permissions::SEND_MESSAGES) {
+                    return Ok(());
+                }
+                let body = body.trim();
+                if body.is_empty() || body.len() > MAX_TEXT_LEN {
+                    self.error("message is empty or too long");
+                    return Ok(());
+                }
+                let Some(current) = ctx.db.message(channel, message).await? else {
+                    self.error("no such message");
+                    return Ok(());
+                };
+                if current.author_uid != self.uid {
+                    self.error("you can only edit your own messages");
+                    return Ok(());
+                }
+                if current.body == body {
+                    return Ok(());
+                }
+                // Not TextTooSoon: clients take that as the answer to a message they sent.
+                if let Err(wait) = ctx.slow_mode.flood(&self.uid, std::time::Instant::now()) {
+                    self.error(format!("you're sending too fast; try again in {}s", wait.div_ceil(1000)));
+                    return Ok(());
+                }
+                let mut pings = self.checked(body, pings, role_pings).await?;
+                // A reply pings the person it answers without naming them; an edit keeps that.
+                let answered = current.reply.as_ref().and_then(|r| r.original.as_ref()).map(|o| &o.author_uid);
+                if let Some(uid) = answered
+                    && current.pings.contains(uid)
+                    && !pings.people.contains(uid)
+                    && pings.people.len() < MAX_PINGS
+                {
+                    pings.people.push(uid.clone());
+                }
+                if let Some(edited) = ctx.db.edit_message(channel, message, &self.uid, body, pings).await? {
+                    self.sent_text(edited.id);
+                    ctx.hub.broadcast(&ServerMsg::MessageEdited(edited), None);
                 }
             }
             ClientMsg::SendDm { to, sealed } => {
@@ -1103,6 +1147,18 @@ impl Client {
             }
             None => Ok(true),
         }
+    }
+
+    /// Who a message from us may ping, of those it asks to.
+    async fn checked(&self, body: &str, people: Vec<String>, roles: Vec<RoleId>) -> anyhow::Result<Pings> {
+        let all_roles = self.ctx.roles();
+        let everyone = self.me().is_some_and(|me| me.permissions(&all_roles).has(Permissions::MENTION_EVERYONE));
+        Ok(Pings {
+            people: checked_pings(&self.ctx, body, people).await?,
+            // Without the permission `@everyone` stays plain text, as on Discord.
+            mass: mention::mass(body).filter(|_| everyone),
+            roles: checked_role_pings(body, roles, &all_roles, everyone),
+        })
     }
 
     /// True if I hold `need` under the current roles; otherwise tells the client what's missing.

@@ -18,6 +18,8 @@
 //! - `draft/chathistory` serves channel history (every message has a stable `msgid`: its id); a
 //!   nickname's history is empty, as direct messages are end-to-end encrypted and only kept until
 //!   delivered
+//! - `draft/message-edit` edits your own messages (one IRC line long) and shows everyone's edits;
+//!   clients without it get a NOTICE with the new text
 //! - `draft/read-marker` read markers are per identity, shared by all of its IRC connections
 //!   ([`Peers`] carries changes between them); the Fireside app keeps its read state locally
 //!

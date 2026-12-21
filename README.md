@@ -206,6 +206,9 @@ Over IRC:
     stable `msgid` and a millisecond `time`. Clients that use it don't get the replay on join.
   - `draft/read-marker` (`MARKREAD`): how far you've read each channel is kept per identity, so
     your IRC clients on different devices share it. The Fireside app doesn't use it yet.
+  - `draft/message-edit` (`EDIT`, from the IRCv3 work-in-progress spec): edit your own messages,
+    and see others' edits in place. A message that's more than one line on IRC can only be
+    edited from the app. Clients without it get a `NOTICE` in the channel with the new text.
   - also: `account-tag`, `batch`, `cap-notify`, `echo-message`, `extended-join`,
     `message-tags`, `multi-prefix`, `sasl`, `server-time`, `setname`, `userhost-in-names`
 - not available: voice, image uploads, direct messages (they're end-to-end encrypted and only
@@ -446,6 +449,7 @@ notarised yet, so the first launch needs right-click → Open.
 - [x] Screen sharing on Windows (H.264 over QUIC streams)
 - [ ] Screen capture on macOS and Linux, and hardware video encoding
 - [x] Roles and permissions, `@mentions` of people, roles, `@everyone` and `@here`
+- [x] Editing your own messages (pencil on hover, right-click, or Up in an empty message box)
 - [ ] Per-channel permission overrides
 - [ ] Identity export/import screen
 - [x] Server side of browser support: WebTransport, a site to put behind a tunnel

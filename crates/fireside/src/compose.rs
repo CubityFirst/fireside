@@ -62,6 +62,36 @@ pub fn resolve(
     me: Option<&str>,
     chosen: &[(String, Target)],
 ) -> Resolved {
+    resolve_with(body, people, roles, me, chosen, true)
+}
+
+/// [`resolve`] for an edited message, which can't stop to ask: a name that could mean more than
+/// one thing pings whoever of them the message pinged before (`before`), or nobody. People it
+/// pinged who are offline now are kept; the server drops any the text no longer names.
+pub fn resolve_edit(body: &str, people: &[Person], roles: &[RoleName], me: Option<&str>, before: &Pings) -> Pings {
+    let chosen: Vec<(String, Target)> = people
+        .iter()
+        .filter(|p| before.uids.iter().any(|uid| uid == p.uid))
+        .map(|p| (p.nickname.to_owned(), Target::Person(p.uid.to_owned())))
+        .chain(roles.iter().filter(|r| before.roles.contains(&r.id)).map(|r| (r.name.to_owned(), Target::Role(r.id))))
+        .collect();
+    let Resolved::Pings(mut pings) = resolve_with(body, people, roles, me, &chosen, false) else {
+        unreachable!("never asks")
+    };
+    let offline = before.uids.iter().filter(|uid| !people.iter().any(|p| p.uid == *uid));
+    pings.uids.extend(offline.filter(|uid| !pings.uids.contains(uid)).cloned().collect::<Vec<_>>());
+    pings
+}
+
+/// [`resolve`], which asks about a name that could mean several things (`ask`) or leaves it out.
+fn resolve_with(
+    body: &str,
+    people: &[Person],
+    roles: &[RoleName],
+    me: Option<&str>,
+    chosen: &[(String, Target)],
+    ask: bool,
+) -> Resolved {
     let names: Vec<&str> = people.iter().map(|p| p.nickname).chain(roles.iter().map(|r| r.name)).collect();
     // Each name once (ignoring case), and whether any mention of it used `@`.
     let mut mentioned: Vec<(&str, bool)> = Vec::new();
@@ -91,7 +121,7 @@ pub fn resolve(
                 .filter(|(n, target)| same_name(n, name) && options.contains(target))
                 .map(|(_, target)| target.clone())
                 .collect();
-            if picked.is_empty() {
+            if picked.is_empty() && ask {
                 return Resolved::Ambiguous { name: name.to_owned(), options };
             }
             picked
@@ -221,6 +251,19 @@ mod tests {
         // Both picked: both pinged.
         let both = [("kestrel".to_owned(), person("k1")), ("kestrel".to_owned(), person("k2"))];
         assert_eq!(resolve("kestrel: hi", &people(), &[], Some("me"), &both), Resolved::Pings(uids(&["k1", "k2"])));
+    }
+
+    #[test]
+    fn edits_keep_earlier_picks_and_never_ask() {
+        let before = uids(&["k2"]);
+        let r = resolve_edit("@kestrel, fixed it @Juniper", &people(), &[], Some("me"), &before);
+        assert_eq!(r, uids(&["k2", "j"]));
+        // A shared name nobody was picked for before pings nobody.
+        assert_eq!(resolve_edit("@kestrel", &people(), &[], Some("me"), &Pings::default()), Pings::default());
+        let role = Pings { uids: Vec::new(), roles: vec![5] };
+        assert_eq!(resolve_edit("@Juniper look", &people(), &roles(), Some("me"), &role), role);
+        // Someone pinged who's offline now stays pinged; the server checks the text names them.
+        assert_eq!(resolve_edit("@gone typo fixed", &people(), &[], Some("me"), &uids(&["gone"])), uids(&["gone"]));
     }
 
     #[test]

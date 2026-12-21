@@ -432,18 +432,21 @@ pub struct Chips<'a> {
 }
 
 /// A message body: styled text, quotes, code blocks. `id` keys which spoilers are revealed.
-pub fn message(s: &State, id: MessageKey, body: &str, chips: &Chips, p: &Palette) -> El {
+/// An `edited` message ends with a faint "(edited)", after its last line of text where it ends
+/// with one.
+pub fn message(s: &State, id: MessageKey, body: &str, chips: &Chips, edited: bool, p: &Palette) -> El {
     let blocks = parsed(body);
     let mut out = col().w_full().gap(4.0);
     for (i, block) in blocks.iter().enumerate() {
+        let mark = edited && i + 1 == blocks.len();
         out = out.child(match block {
             // An IRC-style `name:` only counts where the message starts.
-            Block::Text(runs) => styled_text(s, id, runs, chips, i == 0, p),
+            Block::Text(runs) => styled_text(s, id, runs, chips, i == 0, mark, p),
             Block::Quote(runs) => row()
                 .w_full()
                 .gap(10.0)
                 .child(el().w(4.0).h_full().radius(2.0).fill(p.faint))
-                .child(col().grow(1.0).shrink().child(styled_text(s, id, runs, chips, false, p))),
+                .child(col().grow(1.0).shrink().child(styled_text(s, id, runs, chips, false, mark, p))),
             Block::Code(code) => el().w_full().padding(10.0).radius(6.0).fill(p.chrome).border(1.0, p.separator).child(
                 rich(code.clone(), vec![Span::new(0, code.len()).mono().size(13.0)])
                     .font(theme::BODY)
@@ -453,8 +456,19 @@ pub fn message(s: &State, id: MessageKey, body: &str, chips: &Chips, p: &Palette
             ),
         });
     }
+    if edited && matches!(blocks.last(), None | Some(Block::Code(_))) {
+        out = out.child(edited_mark(p));
+    }
     out
 }
+
+/// The "(edited)" after a message that has no line of text for it to end.
+pub fn edited_mark(p: &Palette) -> El {
+    text(EDITED.trim_start()).font(theme::LABEL).color(p.faint).help("This message was edited")
+}
+
+/// What follows the last line of an edited message.
+const EDITED: &str = " (edited)";
 
 /// Where mention chips fall in one run of text, as (range, text colour, background), in order.
 /// `at_start` is true when the run opens the message, where an IRC-style `name:` counts.
@@ -497,7 +511,16 @@ fn chip_ranges(text: &str, at_start: bool, chips: &Chips, p: &Palette) -> Vec<(R
 
 /// One text element for `runs`, with spans, strikethrough, links, spoilers and mention chips.
 /// `at_start` is true for the message's first block.
-fn styled_text(s: &State, id: MessageKey, runs: &[Run], chips: &Chips, at_start: bool, p: &Palette) -> El {
+#[allow(clippy::too_many_arguments)]
+fn styled_text(
+    s: &State,
+    id: MessageKey,
+    runs: &[Run],
+    chips: &Chips,
+    at_start: bool,
+    edited: bool,
+    p: &Palette,
+) -> El {
     let mut content = String::new();
     let mut spans = Vec::new();
     let mut strikes = Vec::new();
@@ -576,6 +599,11 @@ fn styled_text(s: &State, id: MessageKey, runs: &[Run], chips: &Chips, at_start:
                 );
             }
         }
+    }
+    if edited {
+        let start = content.len();
+        content.push_str(EDITED);
+        spans.push(Span::new(start, content.len()).color(p.faint).size(theme::LABEL.size));
     }
     let mut t = rich(content, spans).font(theme::BODY).color(p.text).w_full().selectable(true);
     for (range, image) in images {

@@ -49,6 +49,7 @@ const CAPS: &[&str] = &[
     "batch",
     "cap-notify",
     "draft/chathistory",
+    "draft/message-edit",
     "draft/read-marker",
     "echo-message",
     "extended-join",
@@ -121,10 +122,12 @@ struct Irc<S> {
     users: BTreeMap<SessionId, UserInfo>,
     /// IRC nicknames by UID: one per person, however many devices they're on.
     nicks: HashMap<String, String>,
-    /// Ids of messages this connection sent, until their live copy comes back. Those are only
-    /// shown to clients with `echo-message`; our identity's messages from other devices always
-    /// are.
+    /// Ids of messages this connection sent or edited, until their live copy comes back. Those
+    /// are only shown to clients with `echo-message`; our identity's messages from other devices
+    /// always are.
     own_sent: HashSet<i64>,
+    /// Ids of messages shown as more than one line, whose edits a single EDIT can't replace.
+    long_messages: HashSet<i64>,
     /// The latest read marker shown per target. Another connection's notice can arrive after a
     /// newer one, and a marker must never be shown moving back.
     markers: HashMap<Target, i64>,
@@ -181,6 +184,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             roles: Arc::default(),
             nicks: HashMap::new(),
             own_sent: HashSet::new(),
+            long_messages: HashSet::new(),
             markers: HashMap::new(),
             channels: Vec::new(),
             chan_names: HashMap::new(),
@@ -795,7 +799,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
 
     async fn command(&mut self, raw: &str) -> anyhow::Result<Flow> {
         let Some(msg) = line::parse(raw) else { return Ok(Flow::Continue) };
-        let cost = if matches!(msg.command.as_str(), "PRIVMSG" | "NOTICE") { MESSAGE_COST } else { 1.0 };
+        let cost = if matches!(msg.command.as_str(), "PRIVMSG" | "NOTICE" | "EDIT") { MESSAGE_COST } else { 1.0 };
         self.throttle(cost).await;
         match msg.command.as_str() {
             "PING" => self.pong(&msg),
@@ -807,6 +811,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             "CAP" => self.cap(&msg),
             "PRIVMSG" => self.privmsg(&msg, false).await?,
             "NOTICE" => self.privmsg(&msg, true).await?,
+            "EDIT" => self.edit(&msg).await?,
             "JOIN" => self.join(&msg).await?,
             "PART" => self.part(&msg),
             "NAMES" => self.names_cmd(&msg),
@@ -895,6 +900,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                 self.person_changed(&uid, before);
             }
             ServerMsg::Text(message) => self.live_text(&message).await?,
+            ServerMsg::MessageEdited(message) => self.edited(&message),
             ServerMsg::RolesUpdated(roles) => {
                 let roles = Arc::new(roles);
                 let admin = |u: &UserInfo, roles: &[Role]| u.permissions(roles).has(Permissions::ADMINISTRATOR);
@@ -1212,6 +1218,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         Ok(())
     }
 
+    /// How much of a line a message's text gets. Cut as if nick and channel were their longest,
+    /// so a message is cut the same way live and in history after a rename, and each `<id>-<n>`
+    /// msgid always names the same text.
+    fn line_budget(&self, message: &TextMessage, chan: &str) -> usize {
+        let nick = self.author_nick(&message.author_uid, &message.author_nickname);
+        let source = Self::hostmask(&nick, &message.author_uid);
+        let longest = Self::hostmask(&"x".repeat(NICKLEN), &message.author_uid).len().max(source.len());
+        line::MAX_OUTPUT.saturating_sub(longest + CHANNELLEN.max(chan.len()) + 14)
+    }
+
+    /// The text of a Fireside message as the PRIVMSG lines it's sent in to clients with
+    /// `message-tags`.
+    fn irc_lines(&self, message: &TextMessage, chan: &str) -> Vec<String> {
+        let budget = self.line_budget(message, chan);
+        text::to_irc(&message.body).iter().flat_map(|piece| text::split(piece, budget)).map(str::to_owned).collect()
+    }
+
     /// A Fireside message as PRIVMSG lines, sent at `ms`, in `batch` if given. Every line gets a
     /// msgid: the message id, then `<id>-<n>` for the second and later lines of a long one.
     ///
@@ -1221,10 +1244,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         let Some(chan) = self.chan_names.get(&message.channel).cloned() else { return };
         let nick = self.author_nick(&message.author_uid, &message.author_nickname);
         let source = Self::hostmask(&nick, &message.author_uid);
-        // Split as if nick and channel were their longest, so a message is cut the same way live
-        // and in history after a rename, and each `<id>-<n>` msgid always names the same text.
-        let longest = Self::hostmask(&"x".repeat(NICKLEN), &message.author_uid).len().max(source.len());
-        let budget = line::MAX_OUTPUT.saturating_sub(longest + CHANNELLEN.max(chan.len()) + 14);
+        let budget = self.line_budget(message, &chan);
         let time = text::server_time_ms(ms);
         let tags = self.has("message-tags");
         let mut pieces = Vec::new();
@@ -1258,6 +1278,49 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                 self.push(line);
                 n += 1;
             }
+        }
+        if n > 1 {
+            self.long_messages.insert(message.id);
+        }
+    }
+
+    /// A message was edited (draft/message-edit). Clients with the capability get an EDIT if it
+    /// was and still is one line; the rest get a NOTICE from the server saying what it says now,
+    /// as they'd otherwise never see the change.
+    fn edited(&mut self, message: &TextMessage) {
+        let Some(chan) = self.chan_names.get(&message.channel).cloned() else { return };
+        if self.parted.contains(&message.channel) {
+            return;
+        }
+        if self.own_sent.remove(&message.id) && !self.has("echo-message") {
+            return;
+        }
+        let nick = self.author_nick(&message.author_uid, &message.author_nickname);
+        let lines = self.irc_lines(message, &chan);
+        let was_long = self.long_messages.contains(&message.id);
+        if lines.len() > 1 {
+            self.long_messages.insert(message.id);
+        }
+        if self.has("draft/message-edit") && self.has("message-tags") && lines.len() == 1 && !was_long {
+            let text = &lines[0];
+            let mut line = Line::new(&Self::hostmask(&nick, &message.author_uid), "EDIT");
+            if self.has("server-time") {
+                line = line.tag("time", &text::server_time(message.edited_at.unwrap_or_else(crate::db::now)));
+            }
+            if self.has("account-tag") {
+                line = line.tag("account", &message.author_uid);
+            }
+            let line =
+                line.tag("draft/target-msgid", &message.id.to_string()).tag("draft/edit-text", text).arg(&chan).done();
+            self.push(line);
+            return;
+        }
+        let ago = text::ago(crate::db::now() - message.sent_at);
+        let notice = format!("{nick} edited a message from {ago}: {}", text::to_irc(&message.body).join(" "));
+        let budget = line::MAX_OUTPUT.saturating_sub(self.server.len() + chan.len() + 14);
+        for chunk in text::split(&notice, budget) {
+            let line = Line::new(&self.server, "NOTICE").arg(&chan).text(chunk);
+            self.push(line);
         }
     }
 
@@ -1338,12 +1401,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             }
             return Ok(());
         }
-        let body = match text::action(text) {
-            Some(action) if !action.trim().is_empty() => format!("*{}*", text::from_irc(action).trim()),
-            Some(_) => return Ok(()),
-            None if text::is_ctcp(text) => return Ok(()),
-            None => text::from_irc(text),
-        };
+        let Some(body) = Self::body_from_irc(text) else { return Ok(()) };
         for target in targets.split(',').take(4) {
             if target.starts_with('#') {
                 match self.channel_by_name(target) {
@@ -1374,6 +1432,71 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             }
         }
         Ok(())
+    }
+
+    /// What an IRC line of chat says, as a Fireside message body. `/me waves` becomes `*waves*`;
+    /// other CTCP and empty actions aren't chat, so `None`.
+    fn body_from_irc(text: &str) -> Option<String> {
+        match text::action(text) {
+            Some(action) if !action.trim().is_empty() => Some(format!("*{}*", text::from_irc(action).trim())),
+            Some(_) => None,
+            None if text::is_ctcp(text) => None,
+            None => Some(text::from_irc(text)),
+        }
+    }
+
+    /// `@draft/target-msgid=<msgid>;draft/edit-text=<text> EDIT <#channel>` (draft/message-edit):
+    /// edit one of your own messages, from any of your devices. Only a message IRC shows as one
+    /// line can be edited here: one line of text can't stand in for several.
+    async fn edit(&mut self, msg: &Message) -> anyhow::Result<()> {
+        if !self.has("draft/message-edit") {
+            self.reply("421", &["EDIT"], "Unknown command");
+            return Ok(());
+        }
+        let tag = |key: &str| msg.tags.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        let target = msg.param(0).unwrap_or("").to_owned();
+        let (Some(msgid), Some(new_text)) = (tag("draft/target-msgid"), tag("draft/edit-text")) else {
+            self.fail("EDIT", "INVALID_EDIT", &[&target], "Missing draft/target-msgid or draft/edit-text");
+            return Ok(());
+        };
+        let Some(channel) = self.channel_by_name(&target).filter(|_| target.starts_with('#')) else {
+            if target.starts_with('#') || self.uid_by_nick(&target).is_none() {
+                self.reply("403", &[&target], "No such channel");
+            } else {
+                self.fail("EDIT", "EDIT_FORBIDDEN", &[&target, &msgid], "Direct messages aren't available over IRC");
+            }
+            return Ok(());
+        };
+        if self.parted.contains(&channel) {
+            self.reply("404", &[&target], "Cannot send to channel (join it first)");
+            return Ok(());
+        }
+        // The second and later lines of a long message are `<id>-<n>`.
+        let (id, part) = msgid.split_once('-').unwrap_or((&msgid, "0"));
+        let message = match (id.parse(), part.parse::<u32>()) {
+            (Ok(id), Ok(part)) => self.ctx.db.message(channel, id).await?.map(|m| (m, part)),
+            _ => None,
+        };
+        let Some((message, part)) = message else {
+            self.fail("EDIT", "UNKNOWN_MSGID", &[&target, &msgid], "This message does not exist");
+            return Ok(());
+        };
+        if message.author_uid != self.uid {
+            self.fail("EDIT", "EDIT_FORBIDDEN", &[&target, &msgid], "You can only edit your own messages");
+            return Ok(());
+        }
+        let chan = self.chan_names.get(&channel).cloned().unwrap_or(target.clone());
+        if part != 0 || self.irc_lines(&message, &chan).len() > 1 {
+            let why = "This message is more than one line on IRC; edit it in the Fireside app";
+            self.fail("EDIT", "EDIT_FORBIDDEN", &[&target, &msgid], why);
+            return Ok(());
+        }
+        let Some(body) = Self::body_from_irc(&new_text).filter(|b| !b.trim().is_empty()) else {
+            self.fail("EDIT", "INVALID_EDIT", &[&target, &msgid], "Invalid edit text");
+            return Ok(());
+        };
+        let (body, pings, role_pings) = self.pings(&body);
+        self.fireside(ClientMsg::EditMessage { channel, message: message.id, body, pings, role_pings }).await
     }
 
     async fn join(&mut self, msg: &Message) -> anyhow::Result<()> {
@@ -2267,6 +2390,19 @@ mod tests {
             self.send(line).await;
             self.sync().await
         }
+
+        /// Everything the server sent until a line `wanted` matches has come. For our own echoes,
+        /// which can come back after the PONG of the command that caused them.
+        async fn until(&mut self, wanted: impl Fn(&str) -> bool) -> Vec<String> {
+            let mut lines = Vec::new();
+            for _ in 0..20 {
+                lines.extend(self.sync().await);
+                if lines.iter().any(|l| wanted(l)) {
+                    return lines;
+                }
+            }
+            panic!("never came: {lines:#?}");
+        }
     }
 
     const CAPS: &str = "batch server-time message-tags account-tag draft/chathistory draft/read-marker";
@@ -2466,6 +2602,76 @@ mod tests {
         assert!(bodies(&welcome).is_empty(), "{welcome:#?}");
         modern.ask("PART #general").await;
         assert!(bodies(&modern.ask("JOIN #general").await).is_empty());
+    }
+
+    #[tokio::test]
+    async fn edits_reach_everyone_as_edit_or_notice() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", "message-tags echo-message draft/message-edit").await;
+        let (mut misty, _) = Client::connect(&s.ctx, "misty", "message-tags draft/message-edit").await;
+        let (mut plain, _) = Client::connect(&s.ctx, "brock", "").await;
+        ash.send("PRIVMSG #general :helo").await;
+        let echo = ash.until(|l| l.contains("PRIVMSG #general :helo")).await;
+        let sent = echo.iter().filter_map(|l| line::parse(l)).find(|m| m.command == "PRIVMSG").unwrap();
+        let id = tag(&sent, "msgid").unwrap().to_owned();
+        misty.sync().await;
+        plain.sync().await;
+
+        ash.send(&format!("@draft/target-msgid={id};draft/edit-text=hello\\sthere EDIT #general")).await;
+        let is_edit = |l: &str| line::parse(l).is_some_and(|m| m.command == "EDIT");
+        for got in [ash.until(is_edit).await, misty.until(is_edit).await] {
+            let edit = got.iter().filter_map(|l| line::parse(l)).find(|m| m.command == "EDIT").unwrap();
+            assert_eq!(edit.source.as_deref(), Some("ash!fs@ash"));
+            assert_eq!(edit.params, ["#general"]);
+            assert_eq!(tag(&edit, "draft/target-msgid"), Some(id.as_str()));
+            assert_eq!(tag(&edit, "draft/edit-text"), Some("hello there"));
+        }
+        let notice = plain.until(|l| l.contains(" NOTICE #general ")).await;
+        assert!(
+            notice.iter().any(|l| l.ends_with("NOTICE #general :ash edited a message from just now: hello there")),
+            "{notice:#?}"
+        );
+        let stored = s.ctx.db.message(general, id.parse().unwrap()).await.unwrap().unwrap();
+        assert_eq!(stored.body, "hello there");
+        assert!(stored.edited_at.is_some());
+
+        // Only your own messages, and only ones that exist.
+        let theirs = post(&s.ctx, general, 1).await[0];
+        let got = ash.ask(&format!("@draft/target-msgid={theirs};draft/edit-text=mine EDIT #general")).await;
+        assert!(fails(&got).iter().any(|l| l.contains(&format!("FAIL EDIT EDIT_FORBIDDEN #general {theirs} "))));
+        let got = ash.ask("@draft/target-msgid=999999;draft/edit-text=x EDIT #general").await;
+        assert!(fails(&got).iter().any(|l| l.contains("FAIL EDIT UNKNOWN_MSGID #general 999999 ")), "{got:#?}");
+        let got = ash.ask(&format!("@draft/target-msgid={id} EDIT #general")).await;
+        assert!(fails(&got).iter().any(|l| l.contains("FAIL EDIT INVALID_EDIT #general ")), "{got:#?}");
+        assert_eq!(s.ctx.db.message(general, theirs).await.unwrap().unwrap().body, "m0");
+        // Not without the capability.
+        let got = plain.ask(&format!("@draft/target-msgid={id};draft/edit-text=x EDIT #general")).await;
+        assert!(got.iter().any(|l| l.contains(" 421 brock EDIT ")), "{got:#?}");
+    }
+
+    #[tokio::test]
+    async fn messages_of_several_lines_cant_be_edited_from_irc() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        s.ctx.db.insert_message(general, "ash", "ash", "one\ntwo", crate::db::Pings::default(), None).await.unwrap();
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", "message-tags draft/message-edit").await;
+        let id = s.ctx.db.history(general).await.unwrap()[0].id;
+        let got = ash.ask(&format!("@draft/target-msgid={id};draft/edit-text=three EDIT #general")).await;
+        assert!(fails(&got).iter().any(|l| l.contains(&format!("FAIL EDIT EDIT_FORBIDDEN #general {id} "))));
+        assert_eq!(s.ctx.db.message(general, id).await.unwrap().unwrap().body, "one\ntwo");
+
+        // Edited in the app, its second line would linger under an EDIT, so it's a NOTICE.
+        let (mut misty, _) = Client::connect(&s.ctx, "misty", "message-tags draft/message-edit").await;
+        let long =
+            s.ctx.db.insert_message(general, "ash", "ash", "three\nfour", Default::default(), None).await.unwrap();
+        s.ctx.hub.broadcast(&ServerMsg::Text(long.clone()), None);
+        misty.until(|l| l.contains("PRIVMSG #general :four")).await;
+        let edited = s.ctx.db.edit_message(general, long.id, "ash", "five", Default::default()).await.unwrap();
+        s.ctx.hub.broadcast(&ServerMsg::MessageEdited(edited.unwrap()), None);
+        let got = misty.until(|l| l.contains(" NOTICE #general ")).await;
+        assert!(got.iter().any(|l| l.ends_with(":ash edited a message from just now: five")), "{got:#?}");
+        assert!(!got.iter().any(|l| line::parse(l).is_some_and(|m| m.command == "EDIT")), "{got:#?}");
     }
 
     #[tokio::test]

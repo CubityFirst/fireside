@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use fireside_core::Command;
 use fireside_core::dm::MessageId as DmId;
-use fireside_proto::{ChannelId, ClientMsg, MessageId, ServerMsg};
+use fireside_proto::{ChannelId, ClientMsg, MessageId, Original, ServerMsg};
 use rune::{Key, KeyEvent, Tx};
 
 use crate::state::{Page, State};
@@ -222,7 +222,7 @@ impl State {
     }
 
     /// Before the server at `index` applies `msg`: older pages, and replies whose original was
-    /// deleted.
+    /// edited or deleted.
     pub(crate) fn replies_saw(&mut self, index: usize, msg: &ServerMsg) {
         let id = self.servers[index].bookmark.id;
         match msg {
@@ -241,6 +241,13 @@ impl State {
                 }
                 if self.replies.to.as_ref().is_some_and(|r| r.server == id && r.message == *message) {
                     self.replies.to = None;
+                }
+            }
+            ServerMsg::MessageEdited(edited) => {
+                for m in self.servers[index].messages.get_mut(&edited.channel).into_iter().flatten() {
+                    if let Some(reply) = m.reply.as_mut().filter(|r| r.to == edited.id) {
+                        reply.original = Some(Original::of(&edited.author_uid, &edited.author_nickname, &edited.body));
+                    }
                 }
             }
             _ => {}
@@ -291,7 +298,7 @@ impl State {
 mod tests {
     use fireside_core::ServerEvent;
     use fireside_core::store::{Bookmark, Settings};
-    use fireside_proto::{Original, Reply, TextMessage};
+    use fireside_proto::{Reply, TextMessage};
 
     use super::*;
     use crate::state::Server;
@@ -308,6 +315,7 @@ mod tests {
             mass: None,
             role_pings: Vec::new(),
             reply,
+            edited_at: None,
         }
     }
 
@@ -381,6 +389,19 @@ mod tests {
         apply(&mut s, ServerMsg::MessageDeleted { channel: 1, message: 1 });
         assert_eq!(s.servers[0].messages[&1][0].reply, Some(Reply { to: 1, original: None }));
         assert_eq!(s.replies.to, None);
+    }
+
+    #[test]
+    fn editing_an_original_updates_its_previews() {
+        let mut s = state();
+        let reply = Reply { to: 1, original: Some(Original::of("them", "them", "m1")) };
+        apply(&mut s, ServerMsg::History { channel: 1, messages: vec![message(1, None), message(2, Some(reply))] });
+        apply(
+            &mut s,
+            ServerMsg::MessageEdited(TextMessage { body: "fixed".into(), edited_at: Some(5), ..message(1, None) }),
+        );
+        let preview = Original::of("them", "them", "fixed");
+        assert_eq!(s.servers[0].messages[&1][1].reply, Some(Reply { to: 1, original: Some(preview) }));
     }
 
     #[test]
