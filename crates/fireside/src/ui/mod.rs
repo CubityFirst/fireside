@@ -8,6 +8,7 @@ mod call;
 mod call;
 mod call_stats;
 mod channel_dialog;
+mod channel_perms;
 pub mod custom_emoji;
 mod dms;
 pub(crate) mod embeds;

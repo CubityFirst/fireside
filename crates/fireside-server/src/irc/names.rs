@@ -189,6 +189,7 @@ mod tests {
             topic: String::new(),
             category: None,
             slow_mode_secs: 0,
+            overwrites: Vec::new(),
         }
     }
 

@@ -259,7 +259,15 @@ async fn session(
     let link = NEXT_LINK.fetch_add(1, Ordering::Relaxed);
     let datagrams = transport.0.datagrams();
     let voice = VoiceLink { id: link, writer: datagrams.datagrams_writable().get_writer().map_err(js_error)? };
-    shared.audio.connected(server, voice, welcome.session, &welcome.channels, &welcome.users, shared.self_voice());
+    shared.audio.connected(
+        server,
+        voice,
+        welcome.session,
+        &welcome.roles,
+        &welcome.channels,
+        &welcome.users,
+        shared.self_voice(),
+    );
     // Unregisters from voice routing however this function exits, aborts included.
     let _voice = super::VoiceGuard { shared: shared.clone(), server, conn: link };
     let version = welcome.version;

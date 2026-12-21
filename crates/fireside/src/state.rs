@@ -194,6 +194,29 @@ impl Server {
         self.perms().has(p)
     }
 
+    /// What you may do in `channel`, after its overrides. Nothing while offline or for a channel
+    /// you don't have.
+    pub fn channel_perms(&self, channel: ChannelId) -> Permissions {
+        match (self.me(), self.channel(channel)) {
+            (Some(me), Some(c)) => me.channel_permissions(&self.roles, c),
+            _ => Permissions::NONE,
+        }
+    }
+
+    /// May you do `p` in `channel`? Like [`Self::can`], it only picks which controls to show.
+    pub fn can_in(&self, channel: ChannelId, p: Permissions) -> bool {
+        self.channel_perms(channel).has(p)
+    }
+
+    /// Whether `user` has `SPEAK` in their voice channel. The server drops their voice if not,
+    /// so they show as muted. Out of voice, or in a channel you can't see, counts as yes.
+    pub fn may_speak(&self, user: &UserInfo) -> bool {
+        match user.voice_channel.and_then(|id| self.channel(id)) {
+            Some(c) => user.channel_permissions(&self.roles, c).has(Permissions::SPEAK),
+            None => true,
+        }
+    }
+
     /// Your rank here, for comparing against roles and other members.
     pub fn hierarchy(&self) -> Hierarchy {
         match self.me() {
@@ -1671,9 +1694,9 @@ impl State {
             self.send(ClientMsg::LeaveVoice);
             return;
         }
-        if !server.can(Permissions::CONNECT_VOICE) {
+        if !server.can_in(channel, Permissions::CONNECT_VOICE) {
             if let Some(server) = self.current_mut() {
-                server.notice = Some("You don't have permission to join voice channels here.".into());
+                server.notice = Some("You don't have permission to join this voice channel.".into());
             }
             return;
         }
@@ -2730,7 +2753,7 @@ impl State {
         let uid = m.author_uid.clone();
         let mut menu = PopupMenu::new();
         if server.status == Status::Online
-            && server.can(Permissions::SEND_MESSAGES)
+            && server.can_in(channel, Permissions::SEND_MESSAGES)
             && server.supports(crate::replies::SINCE)
         {
             menu = menu.item(PopupItem::new("reply", "Reply")).separator();
@@ -3516,6 +3539,98 @@ mod tests {
     }
 
     #[test]
+    fn channel_overrides_decide_what_you_can_do_and_losing_every_channel_empties_the_chat() {
+        use fireside_proto::{Channel, ChannelKind, Overwrite, VoiceSettings};
+        let roles = vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE), role(2, 1, Permissions::NONE)];
+        let mut s = online(roles, vec![user(1, &[]), user(2, &[2])]);
+        let channel = |id, name: &str, overwrites: Vec<Overwrite>| Channel {
+            id,
+            name: name.into(),
+            kind: ChannelKind::Text,
+            position: id as i32,
+            voice: VoiceSettings::default(),
+            topic: String::new(),
+            category: None,
+            slow_mode_secs: 30,
+            overwrites,
+        };
+        let read_only = Overwrite { role: EVERYONE_ROLE, allow: Permissions::NONE, deny: Permissions::SEND_MESSAGES };
+        let skip = Overwrite { role: 2, allow: Permissions::BYPASS_SLOW_MODE, deny: Permissions::NONE };
+        let channels = vec![channel(1, "news", vec![read_only, skip]), channel(2, "chat", vec![])];
+        s.apply(Event::Server { server: 1, event: ServerEvent::Message(ServerMsg::ChannelsUpdated(channels)) });
+        let server = s.current().unwrap();
+        assert_eq!(server.text_channel, Some(1));
+        assert!(!server.can_in(1, Permissions::SEND_MESSAGES) && server.can_in(2, Permissions::SEND_MESSAGES));
+        // The bypass is role 2's, in news only; slow mode still applies to us.
+        assert!(!server.can_in(1, Permissions::BYPASS_SLOW_MODE));
+        assert!(!server.can_in(99, Permissions::VIEW_CHANNELS), "channels we don't have");
+
+        // The server stops sending news: chat is picked instead.
+        let only_chat = vec![channel(2, "chat", vec![])];
+        s.apply(Event::Server { server: 1, event: ServerEvent::Message(ServerMsg::ChannelsUpdated(only_chat)) });
+        assert_eq!(s.current().unwrap().text_channel, Some(2));
+        // And then nothing at all: no channel is selected, which shows the empty state.
+        s.apply(Event::Server { server: 1, event: ServerEvent::Message(ServerMsg::ChannelsUpdated(vec![])) });
+        assert_eq!(s.current().unwrap().text_channel, None);
+    }
+
+    #[test]
+    fn no_connect_means_no_watching_and_no_speak_shows_as_muted() {
+        use fireside_proto::video::{SCREEN_STREAM, ShareSource, VideoStream};
+        use fireside_proto::{Channel, ChannelKind, Overwrite, VoiceSettings};
+        let roles = vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE), role(2, 1, Permissions::NONE)];
+        let mut sharer = user(2, &[2]);
+        sharer.voice_channel = Some(3);
+        let mut s = online(roles, vec![user(1, &[]), sharer]);
+        let deny = |deny| Overwrite { role: EVERYONE_ROLE, allow: Permissions::NONE, deny };
+        let lounge = Channel {
+            id: 3,
+            name: "Lounge".into(),
+            kind: ChannelKind::Voice,
+            position: 0,
+            voice: VoiceSettings::default(),
+            topic: String::new(),
+            category: None,
+            slow_mode_secs: 0,
+            overwrites: vec![deny(Permissions::CONNECT_VOICE | Permissions::SPEAK)],
+        };
+        let msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
+        s.apply(msg(ServerMsg::ChannelsUpdated(vec![lounge.clone()])));
+        let share = VideoStream {
+            session: 2,
+            stream: SCREEN_STREAM,
+            channel: 3,
+            source: ShareSource::Screen,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            viewers: vec![],
+        };
+        s.apply(msg(ServerMsg::VideoStreams(vec![share])));
+        let server = s.current().unwrap();
+        assert!(!server.may_speak(server.user(2).unwrap()));
+        assert!(server.may_speak(server.user(1).unwrap()), "out of voice");
+
+        // Watching (or seeing cameras) would mean joining, which is refused: say so instead of
+        // opening a call that waits for streams that never come.
+        let refused = Some("You don't have permission to join this voice channel.");
+        s.focus_stream(2, SCREEN_STREAM);
+        assert!(s.video.focus.is_none() && s.video.call_open.is_none());
+        assert_eq!(s.current().unwrap().notice.as_deref(), refused);
+        s.current_mut().unwrap().notice = None;
+        s.see_cameras(3);
+        assert!(s.video.call_open.is_none());
+        assert_eq!(s.current().unwrap().notice.as_deref(), refused);
+
+        // Role 2 may speak there.
+        let mut lounge = lounge;
+        lounge.overwrites.push(Overwrite { role: 2, allow: Permissions::SPEAK, deny: Permissions::NONE });
+        s.apply(msg(ServerMsg::ChannelsUpdated(vec![lounge])));
+        let server = s.current().unwrap();
+        assert!(server.may_speak(server.user(2).unwrap()));
+    }
+
+    #[test]
     fn roles_updated_strips_deleted_roles_and_edits_and_deletes_apply() {
         let roles = vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE), role(5, 1, Permissions::ADMINISTRATOR)];
         let mut s = online(roles, vec![user(1, &[5])]);
@@ -3533,6 +3648,18 @@ mod tests {
             reply: None,
             edited_at: None,
         };
+        let general = fireside_proto::Channel {
+            id: 9,
+            name: "general".into(),
+            kind: fireside_proto::ChannelKind::Text,
+            position: 0,
+            voice: Default::default(),
+            topic: String::new(),
+            category: None,
+            slow_mode_secs: 0,
+            overwrites: Vec::new(),
+        };
+        s.servers[0].channels.push(general);
         s.servers[0].messages.insert(9, vec![msg(1), msg(2)]);
         let server_msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
         s.apply(server_msg(ServerMsg::MessageDeleted { channel: 9, message: 1 }));
@@ -3700,6 +3827,7 @@ mod tests {
             topic: String::new(),
             category: None,
             slow_mode_secs: 0,
+            overwrites: Vec::new(),
         };
         let server_msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
         s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![text(1, "general"), text(2, "staff")])));

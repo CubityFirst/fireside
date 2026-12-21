@@ -6,14 +6,17 @@
 //! session per identity is in voice at a time.
 //!
 //! Not everyone sees every session: an identity that picked [`Presence::Invisible`] is left out
-//! of everyone else's view unless it's in voice (see [`visible_to`]). The hub announces changes
-//! as each session sees them, so going invisible reads as leaving and coming back as joining.
+//! of everyone else's view unless it's in a voice channel they can see, and a voice channel
+//! someone can't see is left out of what they're told about the people in it (see [`view`]).
+//! The hub announces changes as each session sees them, so going invisible reads as leaving and
+//! coming back as joining.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
-use fireside_proto::{ChannelId, Permissions, Presence, Role, RoleId, ServerMsg, SessionId, UserInfo};
+use fireside_proto::{Channel, ChannelId, Permissions, Presence, Role, RoleId, ServerMsg, SessionId, UserInfo};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::link::Link;
@@ -28,7 +31,54 @@ struct Session {
     idle: bool,
 }
 
-type Sessions = HashMap<SessionId, Session>;
+/// Every channel with its overrides, and every role: who may see which voice channel.
+pub struct Access {
+    pub channels: Arc<Vec<Channel>>,
+    pub roles: Arc<Vec<Role>>,
+}
+
+impl Access {
+    fn sees(&self, member_roles: &[RoleId], channel: ChannelId) -> bool {
+        let Some(c) = self.channels.iter().find(|c| c.id == channel) else { return false };
+        c.permissions(&self.roles, member_roles).has(Permissions::VIEW_CHANNELS)
+    }
+}
+
+/// The sessions, and the [`Access`] they're seen by (`None` until the server sets one, when
+/// every voice channel shows).
+#[derive(Default)]
+struct Sessions {
+    map: HashMap<SessionId, Session>,
+    access: Option<Arc<Access>>,
+}
+
+impl Deref for Sessions {
+    type Target = HashMap<SessionId, Session>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl DerefMut for Sessions {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.map
+    }
+}
+
+/// Who's looking: an identity and its roles. [`Viewer::ANYONE`] is anyone at all.
+#[derive(Clone, Copy)]
+struct Viewer<'a> {
+    uid: &'a str,
+    roles: &'a [RoleId],
+}
+
+impl<'a> Viewer<'a> {
+    const ANYONE: Viewer<'static> = Viewer { uid: "", roles: &[] };
+
+    fn of(info: &'a UserInfo) -> Self {
+        Viewer { uid: &info.uid, roles: &info.roles }
+    }
+}
 
 #[derive(Default)]
 pub struct Hub {
@@ -59,10 +109,30 @@ pub struct VoiceJoin {
     pub moved: Vec<(UserInfo, UnboundedSender<ServerMsg>)>,
 }
 
-/// Whether someone signed in as `viewer` can see the session `info`: always their own
-/// identity's, otherwise anyone not invisible, and an invisible session while it's in voice.
-pub fn visible_to(info: &UserInfo, viewer: &str) -> bool {
-    info.uid == viewer || info.presence != Presence::Invisible || info.voice_channel.is_some()
+/// The session `info` as `viewer` sees it, or `None` if they can't: their own identity's always
+/// as it is; anyone else's without a voice channel the viewer can't see, and then only if it isn't
+/// invisible or is (still) in voice.
+fn view(info: &UserInfo, viewer: Viewer, access: Option<&Access>) -> Option<UserInfo> {
+    if info.uid == viewer.uid {
+        return Some(info.clone());
+    }
+    let mut seen = info.clone();
+    if let (Some(channel), Some(access)) = (info.voice_channel, access)
+        && !access.sees(viewer.roles, channel)
+    {
+        seen.voice_channel = None;
+    }
+    (seen.presence != Presence::Invisible || seen.voice_channel.is_some()).then_some(seen)
+}
+
+/// What `viewer` should be told when its view of a session goes from `was` to `now`.
+fn change_message(was: Option<UserInfo>, now: Option<UserInfo>) -> Option<ServerMsg> {
+    match (was, now) {
+        (None, Some(now)) => Some(ServerMsg::UserJoined(now)),
+        (Some(was), None) => Some(ServerMsg::UserLeft { session: was.session }),
+        (Some(was), Some(now)) if was != now => Some(ServerMsg::UserUpdated(now)),
+        _ => None,
+    }
 }
 
 impl Hub {
@@ -122,7 +192,8 @@ impl Hub {
 
     /// How many sessions are connected, as anyone can see: invisible ones aren't counted.
     pub fn online(&self) -> usize {
-        self.sessions.lock().unwrap().values().filter(|s| visible_to(&s.info, "")).count()
+        let sessions = self.sessions.lock().unwrap();
+        sessions.values().filter(|s| view(&s.info, Viewer::ANYONE, sessions.access.as_deref()).is_some()).count()
     }
 
     /// Takes a session out and tells everyone who could see it that it left. Returns its info if
@@ -145,10 +216,35 @@ impl Hub {
         self.sessions.lock().unwrap().values().find(|s| s.info.uid == uid).map(|s| s.info.clone())
     }
 
-    /// True if `uid` is connected and everyone can see it (it isn't invisible, or it's in voice).
+    /// True if `uid` is connected and everyone can see it (it isn't invisible, or it's in a voice
+    /// channel that everyone connected, and anyone with no roles, can see).
     pub fn seen_online(&self, uid: &str) -> bool {
         let sessions = self.sessions.lock().unwrap();
-        sessions.values().any(|s| s.info.uid == uid && visible_to(&s.info, ""))
+        let access = sessions.access.as_deref();
+        let everyone_sees = |info: &UserInfo| {
+            view(info, Viewer::ANYONE, access).is_some()
+                && sessions.values().all(|v| view(info, Viewer::of(&v.info), access).is_some())
+        };
+        sessions.values().any(|s| s.info.uid == uid && everyone_sees(&s.info))
+    }
+
+    /// Replaces who may see which voice channel (after a channel, override or role changed) with
+    /// `access()`, read under the lock so the last call always leaves the newest, and tells
+    /// everyone whatever that changes about the people they see.
+    pub fn set_access(&self, access: impl FnOnce() -> Access) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let old = sessions.access.replace(Arc::new(access()));
+        let new = sessions.access.clone();
+        // Only where someone is in voice can it change.
+        for viewer in sessions.values() {
+            for subject in sessions.values().filter(|s| s.info.voice_channel.is_some()) {
+                let was = view(&subject.info, Viewer::of(&viewer.info), old.as_deref());
+                let now = view(&subject.info, Viewer::of(&viewer.info), new.as_deref());
+                if let Some(msg) = change_message(was, now) {
+                    let _ = viewer.tx.send(msg);
+                }
+            }
+        }
     }
 
     /// Applies `change` to a session's info and, if anything changed, tells everyone who can see
@@ -285,8 +381,16 @@ impl Hub {
     /// Takes a deleted role from everyone connected. Clients drop it themselves on
     /// [`ServerMsg::RolesUpdated`], so nobody is told.
     pub fn strip_role(&self, role: RoleId) {
-        for s in self.sessions.lock().unwrap().values_mut() {
+        let mut sessions = self.sessions.lock().unwrap();
+        let mut changed = Vec::new();
+        for s in sessions.values_mut().filter(|s| s.info.roles.contains(&role)) {
+            let was = s.info.clone();
             s.info.roles.retain(|r| *r != role);
+            changed.push(was);
+        }
+        // Not announced, but what they see may change.
+        for was in changed {
+            review(&sessions, &was);
         }
     }
 
@@ -327,23 +431,50 @@ impl Hub {
     /// Sends a message about `session` (say, that it's typing) to every other session that can
     /// see it.
     pub fn broadcast_about(&self, session: SessionId, msg: &ServerMsg) {
+        self.broadcast_about_if(session, msg, |_| true);
+    }
+
+    /// [`Self::broadcast_about`], only to sessions whose info passes `keep` (checked under the
+    /// lock), for what only some may see.
+    pub fn broadcast_about_if(&self, session: SessionId, msg: &ServerMsg, keep: impl Fn(&UserInfo) -> bool) {
         let sessions = self.sessions.lock().unwrap();
         let Some(subject) = sessions.get(&session) else { return };
+        let access = sessions.access.as_deref();
         for (id, s) in sessions.iter() {
-            if *id != session && visible_to(&subject.info, &s.info.uid) {
+            if *id != session && view(&subject.info, Viewer::of(&s.info), access).is_some() && keep(&s.info) {
                 let _ = s.tx.send(msg.clone());
             }
         }
     }
 
+    /// Sends a message to every session but `except` whose info passes `keep`, checked under
+    /// the lock (for what only some may see, like a channel's messages).
+    pub fn broadcast_if(&self, msg: &ServerMsg, except: Option<SessionId>, keep: impl Fn(&UserInfo) -> bool) {
+        for (id, s) in self.sessions.lock().unwrap().iter() {
+            if Some(*id) != except && keep(&s.info) {
+                let _ = s.tx.send(msg.clone());
+            }
+        }
+    }
+
+    /// Sends every session (or just those of identity `only`) its own message, made from its
+    /// info under the lock.
+    pub fn send_each(&self, only: Option<&str>, make: impl Fn(&UserInfo) -> ServerMsg) {
+        for s in self.sessions.lock().unwrap().values() {
+            if only.is_none_or(|uid| s.info.uid == uid) {
+                let _ = s.tx.send(make(&s.info));
+            }
+        }
+    }
+
     /// Connections that should hear `session`: everyone else in its voice channel who isn't
-    /// deafened. Empty when the sender is muted (by themselves or an admin) or lacks `SPEAK`
-    /// under `roles`, so a muted client can't talk by sending packets anyway.
-    pub fn voice_peers(&self, session: SessionId, roles: &[Role]) -> Vec<Link> {
+    /// deafened. Empty when the sender is muted (by themselves or an admin) or `may_speak` says
+    /// no (they lack `SPEAK` there), so a muted client can't talk by sending packets anyway.
+    pub fn voice_peers(&self, session: SessionId, may_speak: impl FnOnce(&UserInfo) -> bool) -> Vec<Link> {
         let sessions = self.sessions.lock().unwrap();
         let Some(sender) = sessions.get(&session) else { return Vec::new() };
         let Some(channel) = sender.info.voice_channel else { return Vec::new() };
-        if sender.info.voice.silenced() || !sender.info.permissions(roles).has(Permissions::SPEAK) {
+        if sender.info.voice.silenced() || !may_speak(&sender.info) {
             return Vec::new();
         }
         sessions
@@ -354,12 +485,28 @@ impl Hub {
     }
 }
 
-/// Everyone `viewer` can see, sorted by session.
+/// Everyone someone signed in as `viewer` can see, as they see them, sorted by session.
 fn visible(sessions: &Sessions, viewer: &str) -> Vec<UserInfo> {
+    let roles = sessions.values().find(|s| s.info.uid == viewer).map_or(&[][..], |s| &s.info.roles);
+    let viewer = Viewer { uid: viewer, roles };
     let mut users: Vec<UserInfo> =
-        sessions.values().map(|s| &s.info).filter(|u| visible_to(u, viewer)).cloned().collect();
+        sessions.values().filter_map(|s| view(&s.info, viewer, sessions.access.as_deref())).collect();
     users.sort_by_key(|u| u.session);
     users
+}
+
+/// A session's roles changed from `was`'s: tells it whatever that changes about the people it
+/// sees. Call with the sessions lock held.
+fn review(sessions: &Sessions, was: &UserInfo) {
+    let Some(me) = sessions.get(&was.session) else { return };
+    let access = sessions.access.as_deref();
+    for subject in sessions.values().filter(|s| s.info.voice_channel.is_some()) {
+        let before = view(&subject.info, Viewer::of(was), access);
+        let after = view(&subject.info, Viewer::of(&me.info), access);
+        if let Some(msg) = change_message(before, after) {
+            let _ = me.tx.send(msg);
+        }
+    }
 }
 
 /// Tells every session what changed about one session, as it sees it: [`ServerMsg::UserJoined`]
@@ -367,15 +514,14 @@ fn visible(sessions: &Sessions, viewer: &str) -> Vec<UserInfo> {
 /// [`ServerMsg::UserUpdated`] when it stays in view and changed, and nothing otherwise. `None`
 /// means not connected. Call with the sessions lock held.
 fn announce(sessions: &Sessions, before: Option<&UserInfo>, after: Option<&UserInfo>) {
+    let access = sessions.access.as_deref();
     for s in sessions.values() {
-        let viewer = s.info.uid.as_str();
-        let msg = match (before.filter(|u| visible_to(u, viewer)), after.filter(|u| visible_to(u, viewer))) {
-            (None, Some(now)) => ServerMsg::UserJoined(now.clone()),
-            (Some(was), None) => ServerMsg::UserLeft { session: was.session },
-            (Some(was), Some(now)) if was != now => ServerMsg::UserUpdated(now.clone()),
-            _ => continue,
-        };
-        let _ = s.tx.send(msg);
+        let viewer = Viewer::of(&s.info);
+        let was = before.and_then(|u| view(u, viewer, access));
+        let now = after.and_then(|u| view(u, viewer, access));
+        if let Some(msg) = change_message(was, now) {
+            let _ = s.tx.send(msg);
+        }
     }
 }
 
@@ -396,6 +542,9 @@ fn modify(sessions: &mut Sessions, uid: &str, mut change: impl FnMut(&mut Sessio
         let now = &sessions[&was.session].info;
         if *now != was {
             announce(sessions, Some(&was), Some(now));
+            if now.roles != was.roles {
+                review(sessions, &was);
+            }
             changed.push(now.clone());
         }
     }

@@ -227,6 +227,7 @@ mod tests {
             topic: String::new(),
             category: None,
             slow_mode_secs,
+            overwrites: Vec::new(),
         }
     }
 

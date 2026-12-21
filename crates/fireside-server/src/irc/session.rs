@@ -656,7 +656,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         self.users = users.into_iter().filter(|u| !self.hidden(u)).map(|u| (u.session, u)).collect();
         self.roles = ctx.roles();
         self.nicks = self.assign_nicks();
-        let channels = ctx.db.channels().await?;
+        // The channels this identity can see. Changes since registering are queued as events.
+        let channels = ctx.hub.user(session).map(|u| ctx.visible_channels(&u)).unwrap_or_default();
         self.chan_names = names::channel_names(&channels);
         self.channels = channels;
         let server = ctx.config().server_info();
@@ -820,6 +821,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     fn channel_by_name(&self, name: &str) -> Option<ChannelId> {
         let name = fold(name);
         self.chan_names.iter().find(|(_, n)| fold(n) == name).map(|(id, _)| *id)
+    }
+
+    /// May this session see `id` right now? `chan_names` can lag a queued channel list, so
+    /// anything read straight from the database checks this too.
+    fn sees(&self, id: ChannelId) -> bool {
+        self.ctx.hub.user(self.session).is_some_and(|u| self.ctx.can_view(&u, id))
     }
 
     /// The UID of whoever has this IRC nickname.
@@ -1273,10 +1280,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     /// with `draft/chathistory`, which fetch what they're missing themselves.
     async fn replay(&mut self, id: ChannelId) -> anyhow::Result<()> {
         let n = self.ctx.config().irc.history_on_join;
-        if n == 0 || !self.has("server-time") || self.has("draft/chathistory") {
+        if n == 0 || !self.has("server-time") || self.has("draft/chathistory") || !self.sees(id) {
             return Ok(());
         }
         let messages = self.ctx.db.history_between(id, START, END, n, true).await?;
+        // Checked again: access may have gone while reading.
+        if !self.sees(id) {
+            return Ok(());
+        }
         let (Some(oldest), Some(newest)) = (messages.first(), messages.last()) else { return Ok(()) };
         self.replayed.insert(id, (oldest.message.id, newest.message.id));
         let chan = self.chan_names.get(&id).cloned().unwrap_or_default();
@@ -1479,7 +1490,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             match self.chan_names.get(id).cloned() {
                 None => {
                     if here {
-                        let line = Line::new(&me, "PART").arg(old_name).text("This channel was deleted");
+                        let line =
+                            Line::new(&me, "PART").arg(old_name).text("This channel was deleted or hidden from you");
                         self.push(line);
                     }
                     self.parted.remove(id);
@@ -2093,7 +2105,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         }
         let target = args[0].clone();
         let channel = if target.starts_with('#') {
-            match self.channel_by_name(&target) {
+            match self.channel_by_name(&target).filter(|id| self.sees(*id)) {
                 Some(id) => Some(id),
                 None => {
                     self.fail("CHATHISTORY", "INVALID_TARGET", &[&sub, &target], "Messages could not be retrieved");
@@ -2114,6 +2126,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             return;
         };
         match self.chathistory_query(&sub, id, &args[1..wanted - 1], limit).await {
+            // Access went while reading.
+            Ok(Ok(_)) if !self.sees(id) => {
+                self.fail("CHATHISTORY", "INVALID_TARGET", &[&sub, &target], "Messages could not be retrieved")
+            }
             Ok(Ok(messages)) => {
                 let chan = self.chan_names[&id].clone();
                 let batch = self.open_batch("chathistory", &chan);
@@ -2227,7 +2243,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         let (lo, hi) = (from_ms.min(to_ms), from_ms.max(to_ms));
         let mut found: Vec<(i64, String)> = latest
             .into_iter()
-            .filter(|&(_, ms)| lo < ms && ms < hi)
+            .filter(|&(id, ms)| lo < ms && ms < hi && self.sees(id))
             .filter_map(|(id, ms)| self.chan_names.get(&id).map(|name| (ms, name.clone())))
             .collect();
         found.sort();
@@ -2420,8 +2436,6 @@ impl Ref {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::RwLock;
-
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 
     use super::*;
@@ -2447,19 +2461,7 @@ mod tests {
         getrandom::fill(&mut tag).unwrap();
         let path = std::env::temp_dir().join(format!("fireside-irc-test-{}.db", hex::encode(tag)));
         let db = Db::open(&path).await.unwrap();
-        let ctx = Arc::new(Ctx {
-            config: RwLock::new(Config::default()),
-            config_path: path.with_extension("toml"),
-            roles: RwLock::new(Arc::new(db.roles().await.unwrap())),
-            role_lock: Default::default(),
-            db,
-            hub: Default::default(),
-            slow_mode: Default::default(),
-            video: Default::default(),
-            irc: Default::default(),
-            scheduler: Default::default(),
-            updater: Default::default(),
-        });
+        let ctx = Arc::new(Ctx::new(Config::default(), path.with_extension("toml"), db).await.unwrap());
         Server { ctx, path }
     }
 
@@ -2657,6 +2659,7 @@ mod tests {
         let s = server().await;
         let general = general(&s.ctx).await;
         let other = s.ctx.db.create_channel("other", ChannelKind::Text, None).await.unwrap();
+        s.ctx.channels_changed(None).await.unwrap();
         post(&s.ctx, general, 2).await;
         let elsewhere = post(&s.ctx, other, 1).await[0];
         let (mut c, _) = Client::connect(&s.ctx, "ash", CAPS).await;

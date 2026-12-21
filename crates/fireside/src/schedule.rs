@@ -421,8 +421,7 @@ impl State {
         self.current().is_some_and(|s| {
             s.status == Status::Online
                 && s.supports(SINCE)
-                && s.text_channel.is_some()
-                && s.can(fireside_proto::Permissions::SEND_MESSAGES)
+                && s.text_channel.is_some_and(|c| s.can_in(c, fireside_proto::Permissions::SEND_MESSAGES))
         })
     }
 }

@@ -7,8 +7,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fireside_proto::{
     Category, CategoryId, Channel, ChannelId, ChannelKind, EVERYONE_ROLE, Hierarchy, ImageHash, JOIN_KEY_PREFIX,
-    JoinMethod, KnownUser, MassMention, Member, MessageId, Original, Permissions, Presence, Reply, Role, RoleColor,
-    RoleId, TextMessage, UserProfile, VoiceCodec, VoiceSettings,
+    JoinMethod, KnownUser, MassMention, Member, MessageId, Original, Overwrite, Permissions, Presence, Reply, Role,
+    RoleColor, RoleId, TextMessage, UserProfile, VoiceCodec, VoiceSettings,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
@@ -207,6 +207,7 @@ fn channel_from_row((id, name, kind, position, codec, bitrate, topic, category, 
         } else {
             0
         },
+        overwrites: Vec::new(),
     }
 }
 
@@ -268,13 +269,28 @@ impl Db {
     }
 
     pub async fn channels(&self) -> anyhow::Result<Vec<Channel>> {
+        // One read, so the overrides match the channels.
+        let mut tx = self.pool.begin().await?;
         let rows: Vec<ChannelRow> = sqlx::query_as(
             "SELECT id, name, kind, position, codec, bitrate, topic, category_id, slow_mode_secs FROM channels
                  ORDER BY category_id, position, id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        Ok(rows.into_iter().map(channel_from_row).collect())
+        let overwrites: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT channel_id, role_id, allow, deny FROM channel_overwrites ORDER BY channel_id, role_id",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut channels: Vec<Channel> = rows.into_iter().map(channel_from_row).collect();
+        for (channel, role, allow, deny) in overwrites {
+            if let Some(c) = channels.iter_mut().find(|c| c.id == channel) {
+                let o = Overwrite { role, allow: Permissions(allow as u64), deny: Permissions(deny as u64) };
+                c.overwrites.push(o);
+            }
+        }
+        Ok(channels)
     }
 
     pub async fn channel(&self, id: ChannelId) -> anyhow::Result<Option<Channel>> {
@@ -284,7 +300,57 @@ impl Db {
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(channel_from_row))
+        let Some(mut channel) = row.map(channel_from_row) else { return Ok(None) };
+        let overwrites: Vec<(i64, i64, i64)> =
+            sqlx::query_as("SELECT role_id, allow, deny FROM channel_overwrites WHERE channel_id = ? ORDER BY role_id")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?;
+        channel.overwrites = overwrites
+            .into_iter()
+            .map(|(role, allow, deny)| Overwrite {
+                role,
+                allow: Permissions(allow as u64),
+                deny: Permissions(deny as u64),
+            })
+            .collect();
+        Ok(Some(channel))
+    }
+
+    /// Sets `o.role`'s override in `channel`, or removes it when it overrides nothing. Only
+    /// overridable bits are stored. False if the channel or role doesn't exist.
+    pub async fn set_overwrite(&self, channel: ChannelId, o: Overwrite) -> anyhow::Result<bool> {
+        let o = o.clean();
+        let mut tx = self.pool.begin().await?;
+        let found: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM channels WHERE id = ? AND EXISTS (SELECT 1 FROM roles WHERE id = ?)")
+                .bind(channel)
+                .bind(o.role)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if found.is_none() {
+            return Ok(false);
+        }
+        if o.is_empty() {
+            sqlx::query("DELETE FROM channel_overwrites WHERE channel_id = ? AND role_id = ?")
+                .bind(channel)
+                .bind(o.role)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO channel_overwrites (channel_id, role_id, allow, deny) VALUES (?, ?, ?, ?)
+                 ON CONFLICT (channel_id, role_id) DO UPDATE SET allow = excluded.allow, deny = excluded.deny",
+            )
+            .bind(channel)
+            .bind(o.role)
+            .bind(o.allow.0 as i64)
+            .bind(o.deny.0 as i64)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn channel_kind(&self, id: ChannelId) -> anyhow::Result<Option<ChannelKind>> {
@@ -1759,6 +1825,36 @@ mod tests {
         assert_eq!(db.channel(general.id).await.unwrap().unwrap().slow_mode_secs, max);
         db.update_channel(lounge.id, "Lounge", lounge.voice, "", 30).await.unwrap();
         assert_eq!(db.channel(lounge.id).await.unwrap().unwrap().slow_mode_secs, 0);
+    }
+
+    #[tokio::test]
+    async fn channel_overrides_are_stored_cleaned_and_go_with_their_channel_or_role() {
+        let (db, _guard) = open().await;
+        let general = db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap().id;
+        let role = db.create_role("Mods", None, Permissions::NONE, false, false).await.unwrap();
+        let ow = |role, allow, deny| Overwrite { role, allow, deny };
+        let hidden = ow(EVERYONE_ROLE, Permissions::NONE, Permissions::VIEW_CHANNELS);
+        // Unknown channels and roles are refused.
+        assert!(!db.set_overwrite(9999, hidden).await.unwrap());
+        assert!(!db.set_overwrite(general, ow(9999, Permissions::NONE, Permissions::SPEAK)).await.unwrap());
+        assert!(db.set_overwrite(general, hidden).await.unwrap());
+        // Bits that can't be overridden are dropped.
+        let mods = ow(role, Permissions::VIEW_CHANNELS | Permissions::KICK_MEMBERS, Permissions::NONE);
+        assert!(db.set_overwrite(general, mods).await.unwrap());
+        let stored = db.channel(general).await.unwrap().unwrap().overwrites;
+        assert_eq!(stored, [hidden, ow(role, Permissions::VIEW_CHANNELS, Permissions::NONE)]);
+        assert_eq!(db.channels().await.unwrap().iter().find(|c| c.id == general).unwrap().overwrites, stored);
+        // Changing one replaces it; an empty one removes it.
+        assert!(
+            db.set_overwrite(general, ow(EVERYONE_ROLE, Permissions::NONE, Permissions::SEND_MESSAGES)).await.unwrap()
+        );
+        assert!(db.set_overwrite(general, ow(role, Permissions::NONE, Permissions::NONE)).await.unwrap());
+        let stored = db.channel(general).await.unwrap().unwrap().overwrites;
+        assert_eq!(stored, [ow(EVERYONE_ROLE, Permissions::NONE, Permissions::SEND_MESSAGES)]);
+        // Deleting the role takes its overrides with it.
+        assert!(db.set_overwrite(general, mods).await.unwrap());
+        db.delete_role(role).await.unwrap();
+        assert_eq!(db.channel(general).await.unwrap().unwrap().overwrites.len(), 1);
     }
 
     #[tokio::test]

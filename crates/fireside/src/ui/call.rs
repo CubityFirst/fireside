@@ -524,6 +524,10 @@ pub fn voice_user(s: &State, server: &Server, session: SessionId, r: El, p: &Pal
     if mine_elsewhere {
         return r.child(badge.help("Your camera, on another device"));
     }
+    if server.my_voice_channel() != Some(channel) && !server.can_in(channel, fireside_proto::Permissions::CONNECT_VOICE)
+    {
+        return r.child(badge.help("Cameras on. You don't have permission to join this channel to see them."));
+    }
     r.child(badge.key(format!("cameras-{session}")).role("button").label(help).help(help).hover_fill(p.hover).on_press(
         move |s: &mut State, tx: &mut Tx| {
             tx.instant();
@@ -538,7 +542,12 @@ impl State {
         let Some(server) = self.current() else { return };
         let id = server.bookmark.id;
         if server.my_voice_channel() != Some(channel) {
+            let allowed = server.can_in(channel, fireside_proto::Permissions::CONNECT_VOICE);
             self.toggle_voice(channel);
+            // Refused (toggle_voice said why): nothing to open.
+            if !allowed {
+                return;
+            }
             // The old channel's stream goes, and mustn't close this call when it does.
             self.unfocus();
         }

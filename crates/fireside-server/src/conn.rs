@@ -9,12 +9,13 @@ use bytes::Bytes;
 use fireside_identity::PublicIdentity;
 use fireside_proto::perms::permission_info;
 use fireside_proto::{
-    AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, CategoryId, ChannelId, ChannelKind, ClientMsg, EVERYONE_NAME,
-    Hierarchy, ImageHash, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS,
+    AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, CategoryId, Channel, ChannelId, ChannelKind, ClientMsg,
+    EVERYONE_NAME, Hierarchy, ImageHash, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS,
     MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PRUNE_DAYS, MAX_ROLE_NAME_CHARS, MAX_ROLES,
-    MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member, PROTOCOL_VERSION, Permissions,
-    Presence, RejectReason, Reply, Role, RoleId, ServerMsg, SessionId, UserInfo, UserProfile, VoiceState, clean_color,
-    clean_name, clean_nickname, clean_topic, emoji, image, mention, profile, read_frame, voice, write_frame,
+    MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member, Overwrite, PROTOCOL_VERSION,
+    Permissions, Presence, RejectReason, Reply, Role, RoleId, ServerMsg, SessionId, UserInfo, UserProfile, VoiceState,
+    clean_color, clean_name, clean_nickname, clean_topic, emoji, image, mention, profile, read_frame, voice,
+    write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -134,8 +135,10 @@ where
     ctx.db.set_profile(&uid, &profile).await?;
     let roles = ctx.db.member_roles(&uid).await?;
     // A privilege key may just have granted a role: the identity's other sessions get it too,
-    // whether or not this one gets in.
-    ctx.hub.update_identity(&uid, |u| u.roles.clone_from(&roles));
+    // whether or not this one gets in, with the channels it shows them.
+    if !ctx.hub.update_identity(&uid, |u| u.roles.clone_from(&roles)).is_empty() {
+        ctx.resend_channels(Some(&uid)).await;
+    }
 
     // An avatar the server hasn't seen is uploaded after the welcome; until then, none.
     let avatar_known = match &avatar {
@@ -163,9 +166,10 @@ where
     // Config guards are taken into locals so none is held across an await.
     let max_clients = ctx.config().max_clients;
     let server = ctx.config().server_info();
-    let (channels, categories) = (ctx.db.channels().await?, ctx.db.categories().await?);
-    let snapshot = (channels.clone(), categories.clone());
     let all_roles = ctx.roles().to_vec();
+    // Only the channels they can see.
+    let (channels, categories) = (crate::visible(&ctx.channels(), &all_roles, &me), ctx.db.categories().await?);
+    let snapshot = (channels.clone(), categories.clone());
     // Other devices of the same identity stay connected: each connection is its own session.
     // The welcome is queued under the registration lock, so it's this session's first message.
     let welcome = |users: &[UserInfo]| {
@@ -196,10 +200,15 @@ where
     }
     // A channel change between reading the snapshot and registering reached neither the welcome
     // nor this session's broadcasts, so it's sent now. Later changes arrive by broadcast.
-    let (channels, categories) = (ctx.db.channels().await?, ctx.db.categories().await?);
-    if (&channels, &categories) != (&snapshot.0, &snapshot.1) {
-        let _ = tx.send(ServerMsg::CategoriesUpdated(categories));
-        let _ = tx.send(ServerMsg::ChannelsUpdated(channels));
+    let categories = ctx.db.categories().await?;
+    {
+        // Under the lock channel lists go out under, so a newer one can't be overtaken by this.
+        let _channels = ctx.channel_lock.lock().await;
+        let channels = ctx.hub.user(session).map(|u| ctx.visible_channels(&u)).unwrap_or_default();
+        if (&channels, &categories) != (&snapshot.0, &snapshot.1) {
+            let _ = tx.send(ServerMsg::CategoriesUpdated(categories));
+            let _ = tx.send(ServerMsg::ChannelsUpdated(channels));
+        }
     }
     if let Some(gifs) = ctx.config().gifs.offer() {
         let _ = tx.send(ServerMsg::GifSearch(gifs));
@@ -208,7 +217,8 @@ where
         let _ = tx.send(ServerMsg::Error { message });
     }
     let _ = tx.send(ServerMsg::VideoLimits(ctx.video_limits()));
-    let _ = tx.send(ServerMsg::VideoStreams(ctx.video.list()));
+    // Under the video lock, so a newer list (say, after a role change) can't be overtaken by this.
+    ctx.video.announce_to(&ctx, Some(&uid));
     crate::dm::deliver_pending(&ctx, &uid, &tx).await?;
     let _ = tx.send(ServerMsg::ScheduledTexts(ctx.db.scheduled_for(&uid).await?));
     // The newest connection's nickname and profile are the identity's now, as they are in the
@@ -247,7 +257,10 @@ where
                 if voice::decode_outgoing(&packet).is_none() || packet.len() > 2 + voice::MAX_OPUS_PAYLOAD {
                     continue;
                 }
-                let peers = ctx.hub.voice_peers(session, &ctx.roles());
+                let peers = ctx.hub.voice_peers(session, |u| {
+                    let perms = u.voice_channel.and_then(|c| ctx.channel_permissions(u, c));
+                    perms.is_some_and(|p| p.has(Permissions::SPEAK))
+                });
                 if peers.is_empty() {
                     continue;
                 }
@@ -274,7 +287,7 @@ where
     if let Some(video_task) = video_task {
         video_task.abort();
     }
-    ctx.video.moved(&ctx.hub, session, None);
+    ctx.video.moved(&ctx, session, None);
     drop(client);
     drop(tx);
     // Tells whoever could see it.
@@ -373,7 +386,7 @@ impl Client {
 
     fn update_me(&self, change: impl FnOnce(&mut UserInfo)) {
         if let Some(info) = self.ctx.hub.update(self.session, change) {
-            self.ctx.video.moved(&self.ctx.hub, self.session, info.voice_channel);
+            self.ctx.video.moved(&self.ctx, self.session, info.voice_channel);
         }
     }
 
@@ -405,16 +418,18 @@ impl Client {
     /// tells everyone, in order.
     fn join_voice(&self, channel: ChannelId) {
         let ctx = &self.ctx;
-        // Checked again under the hub lock, with the roles as they are then: a role change reloads
-        // them before evicting under the same lock, so one of the two always sees the other.
+        // Checked again under the hub lock, with the roles and overrides as they are then: a
+        // change reloads them before evicting under the same lock, so one of the two always sees
+        // the other.
+        let need = Permissions::VIEW_CHANNELS | Permissions::CONNECT_VOICE;
         let change = ctx
             .hub
-            .join_voice_if(self.session, channel, |u| u.permissions(&ctx.roles()).has(Permissions::CONNECT_VOICE));
+            .join_voice_if(self.session, channel, |u| ctx.channel_permissions(u, channel).is_some_and(|p| p.has(need)));
         for (info, _) in change.moved {
-            ctx.video.moved(&ctx.hub, info.session, None);
+            ctx.video.moved(ctx, info.session, None);
         }
         if change.joined.is_some() {
-            ctx.video.moved(&ctx.hub, self.session, Some(channel));
+            ctx.video.moved(ctx, self.session, Some(channel));
         }
     }
 
@@ -442,28 +457,30 @@ impl Client {
         let ctx = self.ctx.clone();
         match msg {
             ClientMsg::Hello { .. } | ClientMsg::Challenge => self.error("already authenticated"),
-            ClientMsg::JoinVoice { channel } => {
-                if !self.require(Permissions::CONNECT_VOICE) {
-                    return Ok(());
+            ClientMsg::JoinVoice { channel } => match self.channel_access(channel) {
+                Some((c, _)) if c.kind != ChannelKind::Voice => self.error("not a voice channel"),
+                None => self.error("not a voice channel"),
+                Some((c, perms)) => {
+                    if self.need_in(&c, perms, Permissions::CONNECT_VOICE) {
+                        self.join_voice(channel);
+                    }
                 }
-                if ctx.db.channel_kind(channel).await? != Some(ChannelKind::Voice) {
-                    self.error("not a voice channel");
-                } else {
-                    self.join_voice(channel);
-                }
-            }
+            },
             ClientMsg::LeaveVoice => self.update_me(|u| u.voice_channel = None),
             ClientMsg::SendText { channel, body, pings, role_pings, reply_to } => {
-                if !self.require(Permissions::SEND_MESSAGES) {
+                // A channel you can't see is as good as missing.
+                let Some((c, perms)) = self.channel_access(channel).filter(|(c, _)| c.kind == ChannelKind::Text) else {
+                    self.error("not a text channel");
+                    return Ok(());
+                };
+                if !self.need_in(&c, perms, Permissions::SEND_MESSAGES) {
                     return Ok(());
                 }
                 let body = body.trim();
                 if body.is_empty() || body.len() > MAX_TEXT_LEN {
                     self.error("message is empty or too long");
-                } else if !self.text_allowed(channel).await? {
+                } else if !self.text_allowed(channel, perms.has(Permissions::BYPASS_SLOW_MODE)).await? {
                     // Refused with the wait; nothing stored.
-                } else if ctx.db.channel_kind(channel).await? != Some(ChannelKind::Text) {
-                    self.error("not a text channel");
                 } else if let Some(me) = self.me() {
                     let roles = ctx.roles();
                     let everyone = me.permissions(&roles).has(Permissions::MENTION_EVERYONE);
@@ -495,17 +512,28 @@ impl Client {
                     let body = emoji::tag(body, &ctx.config().custom_emoji());
                     let message = ctx.db.insert_message(channel, &self.uid, &me.nickname, &body, pings, reply).await?;
                     self.sent_text(message.id);
-                    ctx.hub.broadcast(&ServerMsg::Text(message), None);
+                    ctx.broadcast_in(channel, &ServerMsg::Text(message), None);
                 }
             }
             ClientMsg::FetchHistory { channel } => {
-                let messages = ctx.db.history(channel).await?;
-                self.send(ServerMsg::History { channel, messages });
+                // Nothing for a channel you can't see; you've been sent a list without it.
+                if self.channel_access(channel).is_some() {
+                    let messages = ctx.db.history(channel).await?;
+                    // Checked again: access may have gone while reading.
+                    if self.channel_access(channel).is_some() {
+                        self.send(ServerMsg::History { channel, messages });
+                    }
+                }
             }
             ClientMsg::FetchHistoryBefore { channel, before } => {
-                let messages = ctx.db.history_page(channel, before).await?;
-                let start = (messages.len() as i64) < crate::db::HISTORY_LIMIT;
-                self.send(ServerMsg::HistoryBefore { channel, before, messages, start });
+                // As FetchHistory: nothing for a channel you can't see, checked again after reading.
+                if self.channel_access(channel).is_some() {
+                    let messages = ctx.db.history_page(channel, before).await?;
+                    let start = (messages.len() as i64) < crate::db::HISTORY_LIMIT;
+                    if self.channel_access(channel).is_some() {
+                        self.send(ServerMsg::HistoryBefore { channel, before, messages, start });
+                    }
+                }
             }
             ClientMsg::SetProfile { ref nickname, avatar, ref profile } => {
                 let Some(nickname) = clean_nickname(nickname) else {
@@ -566,17 +594,17 @@ impl Client {
             }
             ClientMsg::StartVideo { stream, request } => {
                 let limits = ctx.video_limits();
-                if let Err(e) = ctx.video.start(&ctx.hub, (self.session, stream), request, &limits) {
+                if let Err(e) = ctx.video.start(&ctx, (self.session, stream), request, &limits) {
                     self.send(ServerMsg::VideoStopped { stream, reason: e.to_string() });
                 }
             }
-            ClientMsg::StopVideo { stream } => ctx.video.stop(&ctx.hub, (self.session, stream), None),
+            ClientMsg::StopVideo { stream } => ctx.video.stop(&ctx, (self.session, stream), None),
             ClientMsg::WatchVideo { session, stream } => {
                 if let Err(e) = ctx.video.watch(&ctx, self.session, (session, stream)) {
                     self.error(e.to_string());
                 }
             }
-            ClientMsg::UnwatchVideo { session, stream } => ctx.video.unwatch(&ctx.hub, self.session, (session, stream)),
+            ClientMsg::UnwatchVideo { session, stream } => ctx.video.unwatch(&ctx, self.session, (session, stream)),
             ClientMsg::RequestKeyframe { session, stream } => {
                 ctx.video.viewer_wants_keyframe(&ctx.hub, self.session, (session, stream))
             }
@@ -606,7 +634,8 @@ impl Client {
                 self.send(ServerMsg::Members(members));
             }
             ClientMsg::DeleteMessage { channel, message } => {
-                let Some(author) = ctx.db.message_author(channel, message).await? else {
+                let visible = self.channel_access(channel).is_some();
+                let Some(author) = ctx.db.message_author(channel, message).await?.filter(|_| visible) else {
                     self.error("no such message");
                     return Ok(());
                 };
@@ -617,20 +646,23 @@ impl Client {
                     if author != self.uid {
                         tracing::info!(uid = %self.uid, channel, message, "deleted a message by {author}");
                     }
-                    ctx.hub.broadcast(&ServerMsg::MessageDeleted { channel, message }, None);
+                    ctx.broadcast_in(channel, &ServerMsg::MessageDeleted { channel, message }, None);
                 }
             }
             ClientMsg::ScheduleText { channel, body, pings, role_pings, send_at } => {
                 use fireside_proto::scheduled::{MAX_SCHEDULED, check_time};
-                if !self.require(Permissions::SEND_MESSAGES) {
+                // As SendText; checked again when it's posted.
+                let Some((c, perms)) = self.channel_access(channel).filter(|(c, _)| c.kind == ChannelKind::Text) else {
+                    self.error("not a text channel");
+                    return Ok(());
+                };
+                if !self.need_in(&c, perms, Permissions::SEND_MESSAGES) {
                     return Ok(());
                 }
                 let body = body.trim();
                 let send_at = check_time(send_at, crate::db::now());
                 let refusal = if body.is_empty() || body.len() > MAX_TEXT_LEN {
                     Some("message is empty or too long".to_owned())
-                } else if ctx.db.channel_kind(channel).await? != Some(ChannelKind::Text) {
-                    Some("not a text channel".to_owned())
                 } else if let Err(why) = send_at {
                     Some(why.to_owned())
                 } else if ctx.db.scheduled_count(&self.uid).await? >= MAX_SCHEDULED as i64 {
@@ -657,7 +689,11 @@ impl Client {
                 }
             }
             ClientMsg::EditMessage { channel, message, body, pings, role_pings } => {
-                if !self.require(Permissions::SEND_MESSAGES) {
+                let Some((c, perms)) = self.channel_access(channel) else {
+                    self.error("no such message");
+                    return Ok(());
+                };
+                if !self.need_in(&c, perms, Permissions::SEND_MESSAGES) {
                     return Ok(());
                 }
                 let body = body.trim();
@@ -697,7 +733,7 @@ impl Client {
                 }
                 if let Some(edited) = ctx.db.edit_message(channel, message, &self.uid, &tagged, pings).await? {
                     self.sent_text(edited.id);
-                    ctx.hub.broadcast(&ServerMsg::MessageEdited(edited), None);
+                    ctx.broadcast_in(channel, &ServerMsg::MessageEdited(edited), None);
                 }
             }
             ClientMsg::SendDm { to, sealed } => {
@@ -712,10 +748,15 @@ impl Client {
                 if self.last_typing.is_some_and(|at| now.duration_since(at) < TYPING_MIN_GAP) {
                     return Ok(());
                 }
-                if ctx.db.channel_kind(channel).await? == Some(ChannelKind::Text) {
+                let may_post = self
+                    .channel_access(channel)
+                    .is_some_and(|(c, perms)| c.kind == ChannelKind::Text && perms.has(Permissions::SEND_MESSAGES));
+                if may_post {
                     self.last_typing = Some(now);
-                    // Not to those who can't see us: an invisible session stays out of sight.
-                    ctx.hub.broadcast_about(self.session, &ServerMsg::Typing { channel, session: self.session });
+                    // Not to those who can't see us (an invisible session stays out of sight) or
+                    // the channel.
+                    let typing = ServerMsg::Typing { channel, session: self.session };
+                    ctx.hub.broadcast_about_if(self.session, &typing, |u| ctx.can_view(u, channel));
                 }
             }
             ClientMsg::SetPresence { presence } => {
@@ -743,6 +784,8 @@ impl Client {
                 | AdminAction::Ban { .. }
                 // So is a prune, which also reads members' roles.
                 | AdminAction::PruneMembers { .. }
+                // Overrides too: each merges into the stored one, so they mustn't interleave.
+                | AdminAction::SetChannelOverwrite { .. }
         );
         let _guard = if role_change { Some(ctx.role_lock.lock().await) } else { None };
         let roles = ctx.roles();
@@ -792,10 +835,11 @@ impl Client {
                     return Ok(());
                 }
                 ctx.db.create_channel(&name, kind, category).await?;
-                self.broadcast_channels().await?;
+                ctx.channels_changed(None).await?;
             }
             AdminAction::UpdateChannel { channel, name, voice, topic, slow_mode_secs } => {
-                let Some(current) = ctx.db.channel(channel).await? else {
+                let Some(current) = ctx.db.channel(channel).await?.filter(|_| self.channel_access(channel).is_some())
+                else {
                     self.error("no such channel");
                     return Ok(());
                 };
@@ -817,7 +861,7 @@ impl Client {
                     return Ok(());
                 }
                 if ctx.db.update_channel(channel, &name, voice, &topic, slow_mode_secs).await? {
-                    self.broadcast_channels().await?;
+                    ctx.channels_changed(None).await?;
                 } else {
                     self.error("no such channel");
                 }
@@ -825,7 +869,9 @@ impl Client {
             AdminAction::DeleteChannel { channel } => {
                 check!(self.need(&rank, Permissions::DELETE_CHANNELS));
                 let channels = ctx.db.channels().await?;
-                let Some(target) = channels.iter().find(|c| c.id == channel) else {
+                let Some(target) =
+                    channels.iter().find(|c| c.id == channel).filter(|_| self.channel_access(channel).is_some())
+                else {
                     self.error("no such channel");
                     return Ok(());
                 };
@@ -837,9 +883,9 @@ impl Client {
                 }
                 ctx.db.delete_channel(channel).await?;
                 for info in ctx.hub.evict_channel(channel) {
-                    ctx.video.moved(&ctx.hub, info.session, None);
+                    ctx.video.moved(&ctx, info.session, None);
                 }
-                self.broadcast_channels().await?;
+                ctx.channels_changed(None).await?;
             }
             // Server mute and deafen are the person's, so another device doesn't get around them.
             AdminAction::SetUserVoice { session, server_mute, server_deaf } => {
@@ -891,18 +937,23 @@ impl Client {
                 check!(self.need(&rank, Permissions::MANAGE_CATEGORIES));
                 if ctx.db.delete_category(category).await? {
                     self.broadcast_categories().await?;
-                    self.broadcast_channels().await?;
+                    ctx.channels_changed(None).await?;
                 } else {
                     self.error("no such category");
                 }
             }
             AdminAction::MoveChannel { channel, category, index } => {
                 check!(self.need(&rank, Permissions::ARRANGE_CHANNELS));
+                if self.channel_access(channel).is_none() {
+                    self.error("no such channel");
+                    return Ok(());
+                }
                 if !self.category_ok(category).await? {
                     return Ok(());
                 }
-                if ctx.db.move_channel(channel, category, index as usize).await? {
-                    self.broadcast_channels().await?;
+                let index = self.index_among_all(channel, category, index as usize);
+                if ctx.db.move_channel(channel, category, index).await? {
+                    ctx.channels_changed(None).await?;
                 } else {
                     self.error("no such channel");
                 }
@@ -924,7 +975,7 @@ impl Client {
                 check!(self.outranks_member(&rank, &target.nickname, &target.hierarchy(&roles)));
                 // Whichever of their devices is in voice.
                 for info in ctx.hub.update_identity(&target.uid, |u| u.voice_channel = None) {
-                    ctx.video.moved(&ctx.hub, info.session, None);
+                    ctx.video.moved(&ctx, info.session, None);
                 }
             }
             AdminAction::AddEmoji { name, image: hash } => {
@@ -1050,8 +1101,7 @@ impl Client {
                 check!(!loses_admin || self.keeps_an_admin(Without { role: Some(role), ..Default::default() }).await?);
                 if ctx.db.update_role(role, &name, color, permissions, hoist, mentionable).await? {
                     tracing::info!(uid = %self.uid, role, "updated role '{name}'");
-                    let roles = self.roles_changed().await?;
-                    self.enforce_connect_voice(&roles);
+                    self.roles_changed().await?;
                 }
             }
             AdminAction::DeleteRole { role } => {
@@ -1068,8 +1118,9 @@ impl Client {
                     tracing::info!(uid = %self.uid, role, "deleted role '{}'", old.name);
                     // RolesUpdated tells clients to drop it from members too.
                     ctx.hub.strip_role(role);
-                    let roles = self.roles_changed().await?;
-                    self.enforce_connect_voice(&roles);
+                    // Its overrides went with it.
+                    ctx.channels_changed(None).await?;
+                    self.roles_changed().await?;
                 }
             }
             AdminAction::MoveRole { role, position } => {
@@ -1138,6 +1189,9 @@ impl Client {
                         u.roles.push(role);
                     }
                 });
+                // Out of a voice channel they may no longer be in right away, not after the
+                // awaits below.
+                ctx.enforce_voice();
                 if stored || !live.is_empty() {
                     member.roles = ctx.db.member_roles(&uid).await?;
                     // Everyone hears this, so not for someone invisible.
@@ -1147,7 +1201,9 @@ impl Client {
                     ctx.hub.broadcast(&ServerMsg::MemberUpdated(member), None);
                 }
                 if !live.is_empty() {
-                    self.enforce_connect_voice(&roles);
+                    // What they can see may have changed; this also takes them out of voice if
+                    // they may no longer be there.
+                    ctx.resend_channels(Some(&uid)).await;
                 }
             }
             AdminAction::PruneMembers { days, include_roles, dry_run } => {
@@ -1177,6 +1233,58 @@ impl Client {
                     ctx.hub.broadcast(&ServerMsg::MembersRemoved { uids: removed }, None);
                 }
             }
+            AdminAction::SetChannelOverwrite { channel, role, change, allow, deny } => {
+                check!(self.need(&rank, Permissions::EDIT_CHANNELS));
+                let Some((c, mine)) = self.channel_access(channel) else {
+                    self.error("no such channel");
+                    return Ok(());
+                };
+                let Some(role_info) = self.find_role(&roles, role) else { return Ok(()) };
+                check!(self.outranks_role(&rank, role_info));
+                let old = c
+                    .overwrite(role)
+                    .map_or(Overwrite { role, allow: Permissions::NONE, deny: Permissions::NONE }, Overwrite::clean);
+                // Only the bits being changed; the rest stay as stored.
+                let keep = Permissions::ALL.difference(change);
+                let new = Overwrite {
+                    role,
+                    allow: old.allow.intersection(keep).union(allow.intersection(change)),
+                    deny: old.deny.intersection(keep).union(deny.intersection(change)),
+                }
+                .clean();
+                if new == old {
+                    return Ok(());
+                }
+                // Like granting a role a permission: only ones you have, here.
+                let changed = Permissions((new.allow.0 ^ old.allow.0) | (new.deny.0 ^ old.deny.0));
+                if let Some(p) = changed.iter().find(|p| !mine.has(p.perm)) {
+                    self.error(format!("you can't change {} here because you don't have it", p.label));
+                    return Ok(());
+                }
+                let Some(me) = self.me() else { return Ok(()) };
+                let mut after = c.clone();
+                after.overwrites.retain(|o| o.role != role);
+                after.overwrites.push(new);
+                if !me.channel_permissions(&roles, &after).has(Permissions::VIEW_CHANNELS) {
+                    self.error(format!("that would hide #{} from you", c.name));
+                    return Ok(());
+                }
+                if ctx.db.set_overwrite(channel, new).await? {
+                    tracing::info!(
+                        uid = %self.uid,
+                        channel,
+                        role,
+                        "set the '{}' override in #{}: allow {:#x}, deny {:#x}",
+                        role_info.name,
+                        c.name,
+                        new.allow.0,
+                        new.deny.0
+                    );
+                    ctx.channels_changed(None).await?;
+                } else {
+                    self.error("no such channel");
+                }
+            }
             AdminAction::ServerUpdate { install } => {
                 check!(self.need(&rank, Permissions::ADMINISTRATOR));
                 crate::update::request(&ctx, self.tx.clone(), install);
@@ -1185,10 +1293,43 @@ impl Client {
         Ok(())
     }
 
-    /// The flood limit and the channel's slow mode, checked in memory. Refuses with
-    /// [`ServerMsg::TextTooSoon`] and returns false when it's too soon.
-    async fn text_allowed(&self, channel: ChannelId) -> anyhow::Result<bool> {
-        let bypass = self.me().is_some_and(|u| u.permissions(&self.ctx.roles()).has(Permissions::BYPASS_SLOW_MODE));
+    /// The channel `id` if I can see it, with what I may do there. A channel I can't see is
+    /// treated like one that doesn't exist.
+    fn channel_access(&self, id: ChannelId) -> Option<(Channel, Permissions)> {
+        let me = self.me()?;
+        let channels = self.ctx.channels();
+        let channel = channels.iter().find(|c| c.id == id)?;
+        let perms = me.channel_permissions(&self.ctx.roles(), channel);
+        perms.has(Permissions::VIEW_CHANNELS).then(|| (channel.clone(), perms))
+    }
+
+    /// True if `perms` (mine in `channel`) include `need`; otherwise tells the client.
+    fn need_in(&self, channel: &Channel, perms: Permissions, need: Permissions) -> bool {
+        if perms.has(need) {
+            return true;
+        }
+        let label = permission_info(need).map_or("required", |p| p.label);
+        self.error(format!("you need the {label} permission in #{} to do that", channel.name));
+        false
+    }
+
+    /// A [`AdminAction::MoveChannel`] index counts the channels the mover can see. This turns it
+    /// into one among all of them: just before the channel it would land before, or the end.
+    fn index_among_all(&self, moving: ChannelId, category: Option<CategoryId>, index: usize) -> usize {
+        let Some(me) = self.me() else { return index };
+        let (channels, roles) = (self.ctx.channels(), self.ctx.roles());
+        // The cache is in sidebar order, as the database orders a category for moving.
+        let all: Vec<&Channel> = channels.iter().filter(|c| c.category == category && c.id != moving).collect();
+        let seen: Vec<usize> = (0..all.len())
+            .filter(|&i| me.channel_permissions(&roles, all[i]).has(Permissions::VIEW_CHANNELS))
+            .collect();
+        seen.get(index).copied().unwrap_or(all.len())
+    }
+
+    /// The flood limit and the channel's slow mode, checked in memory. `bypass` (Bypass slow mode
+    /// in this channel) skips the slow mode. Refuses with [`ServerMsg::TextTooSoon`] and returns
+    /// false when it's too soon.
+    async fn text_allowed(&self, channel: ChannelId, bypass: bool) -> anyhow::Result<bool> {
         match crate::slow_mode::check(&self.ctx, &self.uid, channel, bypass).await? {
             Some((retry_after_ms, reason)) => {
                 self.send(ServerMsg::TextTooSoon { channel, retry_after_ms, reason });
@@ -1280,18 +1421,13 @@ impl Client {
         Ok(false)
     }
 
-    /// Reloads the role cache and sends everyone the new list.
+    /// Reloads the role cache and sends everyone the new list, then the channels they can now
+    /// see. Anyone who may no longer be in their voice channel is taken out.
     async fn roles_changed(&self) -> anyhow::Result<Arc<Vec<Role>>> {
         let roles = self.ctx.reload_roles().await?;
         self.ctx.hub.broadcast(&ServerMsg::RolesUpdated(roles.to_vec()), None);
+        self.ctx.resend_channels(None).await;
         Ok(roles)
-    }
-
-    /// Takes anyone who can no longer connect to voice out of their voice channel.
-    fn enforce_connect_voice(&self, roles: &[Role]) {
-        for info in self.ctx.hub.evict_voice_unless(|u| u.permissions(roles).has(Permissions::CONNECT_VOICE)) {
-            self.ctx.video.moved(&self.ctx.hub, info.session, None);
-        }
     }
 
     /// True for no category or one that exists. Otherwise tells the client and returns false.
@@ -1354,13 +1490,6 @@ impl Client {
     async fn broadcast_categories(&self) -> anyhow::Result<()> {
         let categories = self.ctx.db.categories().await?;
         self.ctx.hub.broadcast(&ServerMsg::CategoriesUpdated(categories), None);
-        Ok(())
-    }
-
-    async fn broadcast_channels(&self) -> anyhow::Result<()> {
-        let channels = self.ctx.db.channels().await?;
-        self.ctx.slow_mode.set_channels(&channels);
-        self.ctx.hub.broadcast(&ServerMsg::ChannelsUpdated(channels), None);
         Ok(())
     }
 }
@@ -1454,11 +1583,10 @@ pub(crate) fn checked_role_pings(body: &str, asked: Vec<RoleId>, roles: &[Role],
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::RwLock;
-
     use super::*;
     use crate::config::Config;
     use crate::db::Db;
+    use fireside_proto::EVERYONE_ROLE;
 
     /// A server with a fresh database in a temp file, removed when the guard drops.
     pub(crate) struct Server {
@@ -1479,19 +1607,7 @@ pub(crate) mod tests {
         getrandom::fill(&mut tag).unwrap();
         let path = std::env::temp_dir().join(format!("fireside-conn-test-{}.db", hex::encode(tag)));
         let db = Db::open(&path).await.unwrap();
-        let ctx = Arc::new(Ctx {
-            config: RwLock::new(Config::default()),
-            config_path: path.with_extension("toml"),
-            roles: RwLock::new(Arc::new(db.roles().await.unwrap())),
-            role_lock: Default::default(),
-            db,
-            hub: Default::default(),
-            slow_mode: Default::default(),
-            video: Default::default(),
-            irc: Default::default(),
-            scheduler: Default::default(),
-            updater: Default::default(),
-        });
+        let ctx = Arc::new(Ctx::new(Config::default(), path.with_extension("toml"), db).await.unwrap());
         Server { ctx, path }
     }
 
@@ -1506,9 +1622,13 @@ pub(crate) mod tests {
 
     impl Device {
         pub(crate) async fn connect(ctx: &Arc<Ctx>, uid: &str, admin: bool) -> Self {
+            Self::with_roles(ctx, uid, if admin { &[ADMIN_ROLE] } else { &[] }).await
+        }
+
+        pub(crate) async fn with_roles(ctx: &Arc<Ctx>, uid: &str, roles: &[RoleId]) -> Self {
             let first_seen = ctx.db.upsert_user(uid, &[0; 32], uid, 8).await.unwrap().first_seen;
-            if admin {
-                ctx.db.set_member_role(uid, ADMIN_ROLE, true).await.unwrap();
+            for role in roles {
+                ctx.db.set_member_role(uid, *role, true).await.unwrap();
             }
             let session = ctx.hub.next_session_id();
             let info = UserInfo {
@@ -1516,7 +1636,7 @@ pub(crate) mod tests {
                 uid: uid.into(),
                 nickname: uid.into(),
                 avatar: None,
-                roles: if admin { vec![ADMIN_ROLE] } else { Vec::new() },
+                roles: roles.to_vec(),
                 first_seen,
                 voice_channel: None,
                 voice: VoiceState::default(),
@@ -1680,6 +1800,7 @@ pub(crate) mod tests {
     async fn joining_voice_moves_you_off_your_other_device() {
         let s = server().await;
         let lounge = s.ctx.db.create_channel("Lounge", ChannelKind::Voice, None).await.unwrap();
+        s.ctx.channels_changed(None).await.unwrap();
         let (mut phone, mut pc) =
             (Device::connect(&s.ctx, "ash", false).await, Device::connect(&s.ctx, "ash", false).await);
         let mut misty = Device::connect(&s.ctx, "misty", false).await;
@@ -1734,5 +1855,375 @@ pub(crate) mod tests {
             .await;
         assert!(s.ctx.hub.user(pc.session()).unwrap().voice.server_mute);
         assert!(!s.ctx.hub.user(misty.session()).unwrap().voice.server_mute);
+    }
+    // ---- Channel overrides ----
+
+    async fn channel_named(ctx: &Ctx, name: &str) -> ChannelId {
+        ctx.db.channels().await.unwrap().into_iter().find(|c| c.name == name).unwrap().id
+    }
+
+    fn overwrite(channel: ChannelId, role: RoleId, allow: Permissions, deny: Permissions) -> ClientMsg {
+        ClientMsg::Admin(AdminAction::SetChannelOverwrite {
+            channel,
+            role,
+            change: fireside_proto::CHANNEL_PERMISSIONS,
+            allow,
+            deny,
+        })
+    }
+
+    fn say(channel: ChannelId, body: &str) -> ClientMsg {
+        ClientMsg::SendText { channel, body: body.into(), pings: Vec::new(), role_pings: Vec::new(), reply_to: None }
+    }
+
+    /// Bodies of the messages a device was sent.
+    fn texts(msgs: &[ServerMsg]) -> Vec<String> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerMsg::Text(t) => Some(t.body.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Names in the last channel list a device was sent.
+    fn last_list(msgs: &[ServerMsg]) -> Option<Vec<String>> {
+        msgs.iter().rev().find_map(|m| match m {
+            ServerMsg::ChannelsUpdated(list) => Some(list.iter().map(|c| c.name.clone()).collect()),
+            _ => None,
+        })
+    }
+
+    fn errors(msgs: &[ServerMsg]) -> Vec<String> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerMsg::Error { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn private_channels_are_only_seen_and_heard_by_their_roles() {
+        let s = server().await;
+        let general = channel_named(&s.ctx, "general").await;
+        let staff = s.ctx.db.create_channel("staff", ChannelKind::Text, None).await.unwrap();
+        let mods = s.ctx.db.create_role("Mods", None, Permissions::NONE, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        s.ctx.channels_changed(None).await.unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut modr = Device::with_roles(&s.ctx, "mod", &[mods]).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+
+        admin.send(overwrite(staff, EVERYONE_ROLE, Permissions::NONE, Permissions::VIEW_CHANNELS)).await;
+        admin.send(overwrite(staff, mods, Permissions::VIEW_CHANNELS, Permissions::NONE)).await;
+        assert_eq!(errors(&admin.received()), Vec::<String>::new());
+        // Each is sent the channels they can see.
+        let ash_got = ash.received();
+        assert_eq!(last_list(&ash_got).unwrap(), ["general", "Lounge", "Gaming", "AFK"]);
+        assert!(last_list(&modr.received()).unwrap().contains(&"staff".to_owned()));
+
+        // Only those who can see it hear what's said in it.
+        modr.send(say(staff, "secret")).await;
+        admin.send(say(general, "hello")).await;
+        assert_eq!(texts(&admin.received()), ["secret", "hello"]);
+        assert_eq!(texts(&modr.received()), ["secret", "hello"]);
+        assert_eq!(texts(&ash.received()), ["hello"]);
+
+        // To someone who can't see it, it's as if it didn't exist.
+        ash.send(say(staff, "let me in")).await;
+        ash.send(ClientMsg::FetchHistory { channel: staff }).await;
+        ash.send(ClientMsg::FetchHistoryBefore { channel: staff, before: i64::MAX }).await;
+        ash.send(ClientMsg::Typing { channel: staff }).await;
+        let hello = s.ctx.db.history(staff).await.unwrap()[0].id;
+        let edit = ClientMsg::EditMessage {
+            channel: staff,
+            message: hello,
+            body: "boo".into(),
+            pings: Vec::new(),
+            role_pings: Vec::new(),
+        };
+        ash.send(edit).await;
+        let got = ash.received();
+        assert_eq!(errors(&got), ["not a text channel", "no such message"]);
+        assert!(!got.iter().any(|m| matches!(m, ServerMsg::History { .. } | ServerMsg::HistoryBefore { .. })));
+        assert!(modr.received().is_empty());
+        assert_eq!(s.ctx.db.history(staff).await.unwrap().len(), 1);
+
+        // Giving them the role shows it to them (and only them).
+        admin.send(ClientMsg::Admin(AdminAction::SetMemberRole { uid: "ash".into(), role: mods, granted: true })).await;
+        assert!(last_list(&ash.received()).unwrap().contains(&"staff".to_owned()));
+        assert_eq!(last_list(&modr.received()), None);
+    }
+
+    #[tokio::test]
+    async fn read_only_channels_and_per_channel_slow_mode_bypass() {
+        let s = server().await;
+        let general = channel_named(&s.ctx, "general").await;
+        let posters = s.ctx.db.create_role("Posters", None, Permissions::NONE, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        let mut poster = Device::with_roles(&s.ctx, "poster", &[posters]).await;
+
+        // Read-only for everyone but Posters.
+        admin.send(overwrite(general, EVERYONE_ROLE, Permissions::NONE, Permissions::SEND_MESSAGES)).await;
+        admin.send(overwrite(general, posters, Permissions::SEND_MESSAGES, Permissions::NONE)).await;
+        ash.send(say(general, "hi")).await;
+        assert_eq!(errors(&ash.received()), ["you need the Send messages permission in #general to do that"]);
+        // Nor do they show as typing there.
+        let _ = poster.received();
+        ash.send(ClientMsg::Typing { channel: general }).await;
+        assert!(!poster.received().iter().any(|m| matches!(m, ServerMsg::Typing { .. })));
+        poster.send(say(general, "news")).await;
+        assert_eq!(texts(&ash.received()), ["news"]);
+
+        // Slow mode, which Posters skip here (and only here).
+        let c = s.ctx.db.channel(general).await.unwrap().unwrap();
+        admin
+            .send(ClientMsg::Admin(AdminAction::UpdateChannel {
+                channel: general,
+                name: c.name,
+                voice: c.voice,
+                topic: c.topic,
+                slow_mode_secs: 60,
+            }))
+            .await;
+        admin
+            .send(overwrite(
+                general,
+                posters,
+                Permissions::SEND_MESSAGES | Permissions::BYPASS_SLOW_MODE,
+                Permissions::NONE,
+            ))
+            .await;
+        let _ = poster.received();
+        poster.send(say(general, "one")).await;
+        poster.send(say(general, "two")).await;
+        let got = poster.received();
+        assert_eq!(texts(&got), ["one", "two"]);
+        assert!(!got.iter().any(|m| matches!(m, ServerMsg::TextTooSoon { .. })));
+        // Without the override they'd wait.
+        admin.send(overwrite(general, posters, Permissions::SEND_MESSAGES, Permissions::NONE)).await;
+        let _ = poster.received();
+        poster.send(say(general, "three")).await;
+        assert!(poster.received().iter().any(|m| matches!(m, ServerMsg::TextTooSoon { .. })));
+    }
+
+    #[tokio::test]
+    async fn changing_overrides_needs_permission_rank_and_keeps_you_in() {
+        let s = server().await;
+        let general = channel_named(&s.ctx, "general").await;
+        // Editors can edit channels and skip slow mode, but can't kick.
+        let editors = s
+            .ctx
+            .db
+            .create_role("Editors", None, Permissions::EDIT_CHANNELS | Permissions::BYPASS_SLOW_MODE, false, false)
+            .await
+            .unwrap();
+        let low = s.ctx.db.create_role("Low", None, Permissions::NONE, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        // Low is at 1, Editors at 2 (above it), Admin at 3.
+        let mut editor = Device::with_roles(&s.ctx, "editor", &[editors]).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+
+        ash.send(overwrite(general, EVERYONE_ROLE, Permissions::NONE, Permissions::SEND_MESSAGES)).await;
+        assert_eq!(errors(&ash.received()), ["you need the Edit channels permission to do that"]);
+
+        // Not a role level with or above your own.
+        editor.send(overwrite(general, editors, Permissions::NONE, Permissions::SEND_MESSAGES)).await;
+        assert_eq!(errors(&editor.received()), ["the Editors role is ranked level with your highest role"]);
+        // Not one you can't hide it from yourself with.
+        editor.send(overwrite(general, EVERYONE_ROLE, Permissions::NONE, Permissions::VIEW_CHANNELS)).await;
+        assert_eq!(errors(&editor.received()), ["that would hide #general from you"]);
+        // Only permissions you have there: denied Bypass slow mode in #general, they can't hand it out.
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        admin.send(overwrite(general, editors, Permissions::VIEW_CHANNELS, Permissions::BYPASS_SLOW_MODE)).await;
+        assert!(errors(&admin.received()).is_empty());
+        editor.send(overwrite(general, low, Permissions::BYPASS_SLOW_MODE, Permissions::NONE)).await;
+        assert_eq!(errors(&editor.received()), ["you can't change Bypass slow mode here because you don't have it"]);
+        // Hiding it from @everyone is fine with a role that still shows it to you.
+        editor.send(overwrite(general, EVERYONE_ROLE, Permissions::NONE, Permissions::VIEW_CHANNELS)).await;
+        assert!(errors(&editor.received()).is_empty());
+        // An edit changes only the bits it names, so one sent before the last is confirmed keeps it.
+        let change = Permissions::SEND_MESSAGES;
+        editor
+            .send(ClientMsg::Admin(AdminAction::SetChannelOverwrite {
+                channel: general,
+                role: EVERYONE_ROLE,
+                change,
+                allow: Permissions::NONE,
+                deny: change,
+            }))
+            .await;
+        let everyone = s.ctx.db.channel(general).await.unwrap().unwrap().overwrite(EVERYONE_ROLE).unwrap();
+        assert_eq!(everyone.deny, Permissions::VIEW_CHANNELS | Permissions::SEND_MESSAGES);
+        // Bits that can't be overridden are dropped, not stored.
+        editor
+            .send(overwrite(general, low, Permissions::VIEW_CHANNELS | Permissions::EDIT_CHANNELS, Permissions::NONE))
+            .await;
+        assert!(errors(&editor.received()).is_empty());
+        let low_ow = s.ctx.db.channel(general).await.unwrap().unwrap().overwrite(low).unwrap();
+        assert_eq!(low_ow.allow, Permissions::VIEW_CHANNELS);
+        // Clearing removes it.
+        editor.send(overwrite(general, low, Permissions::NONE, Permissions::NONE)).await;
+        assert!(s.ctx.db.channel(general).await.unwrap().unwrap().overwrite(low).is_none());
+        // Hidden channels can't be edited by someone who can't see them.
+        admin.send(overwrite(general, editors, Permissions::NONE, Permissions::VIEW_CHANNELS)).await;
+        assert!(errors(&admin.received()).is_empty());
+        let _ = editor.received();
+        editor.send(overwrite(general, low, Permissions::SEND_MESSAGES, Permissions::NONE)).await;
+        assert_eq!(errors(&editor.received()), ["no such channel"]);
+    }
+
+    #[tokio::test]
+    async fn hiding_a_voice_channel_takes_people_out_of_it() {
+        let s = server().await;
+        let lounge = channel_named(&s.ctx, "Lounge").await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        admin.send(ClientMsg::JoinVoice { channel: lounge }).await;
+        ash.send(ClientMsg::JoinVoice { channel: lounge }).await;
+        assert_eq!(s.ctx.hub.user(ash.session()).unwrap().voice_channel, Some(lounge));
+
+        // No connecting: out of voice, but it's still listed.
+        admin.send(overwrite(lounge, EVERYONE_ROLE, Permissions::NONE, Permissions::CONNECT_VOICE)).await;
+        assert_eq!(s.ctx.hub.user(ash.session()).unwrap().voice_channel, None);
+        assert_eq!(s.ctx.hub.user(admin.session()).unwrap().voice_channel, Some(lounge));
+        let _ = ash.received();
+        ash.send(ClientMsg::JoinVoice { channel: lounge }).await;
+        assert_eq!(errors(&ash.received()), ["you need the Connect to voice permission in #Lounge to do that"]);
+
+        // Hidden: no joining at all, and it's gone from their list.
+        admin.send(overwrite(lounge, EVERYONE_ROLE, Permissions::NONE, Permissions::VIEW_CHANNELS)).await;
+        let got = ash.received();
+        assert!(!last_list(&got).unwrap().contains(&"Lounge".to_owned()));
+        ash.send(ClientMsg::JoinVoice { channel: lounge }).await;
+        assert_eq!(errors(&ash.received()), ["not a voice channel"]);
+    }
+
+    /// Senders in the last video stream list a device was sent.
+    fn last_shares(msgs: &[ServerMsg]) -> Option<Vec<SessionId>> {
+        msgs.iter().rev().find_map(|m| match m {
+            ServerMsg::VideoStreams(list) => Some(list.iter().map(|s| s.session).collect()),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn shares_in_channels_you_cant_see_stay_off_your_list() {
+        use fireside_proto::video::{SCREEN_STREAM, ShareRequest, ShareSource};
+
+        let s = server().await;
+        let lounge = channel_named(&s.ctx, "Lounge").await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        admin.send(ClientMsg::JoinVoice { channel: lounge }).await;
+        let request = ShareRequest { source: ShareSource::Screen, width: 1280, height: 720, fps: 30 };
+        s.ctx.video.start_unlinked(&s.ctx, (admin.session(), SCREEN_STREAM), request);
+        assert_eq!(last_shares(&ash.received()), Some(vec![admin.session()]));
+
+        // Hidden from @everyone: the share goes from ash's list, but not the admin's.
+        admin.send(overwrite(lounge, EVERYONE_ROLE, Permissions::NONE, Permissions::VIEW_CHANNELS)).await;
+        assert_eq!(last_shares(&ash.received()), Some(vec![]));
+        assert_eq!(last_shares(&admin.received()), Some(vec![admin.session()]));
+        // Nor does a later announcement (or a fresh sign-in) show it.
+        let mut bo = Device::connect(&s.ctx, "bo", false).await;
+        s.ctx.video.announce_to(&s.ctx, Some("bo"));
+        assert_eq!(last_shares(&bo.received()), Some(vec![]));
+        admin.send(ClientMsg::StopVideo { stream: SCREEN_STREAM }).await;
+        s.ctx.video.start_unlinked(&s.ctx, (admin.session(), SCREEN_STREAM), request);
+        assert!(ash.received().iter().all(|m| !matches!(m, ServerMsg::VideoStreams(l) if !l.is_empty())));
+
+        // Shown again: back on the list.
+        admin.send(overwrite(lounge, EVERYONE_ROLE, Permissions::NONE, Permissions::NONE)).await;
+        assert_eq!(last_shares(&ash.received()), Some(vec![admin.session()]));
+    }
+
+    /// What a device was last told about `session`, if anything: `Some(None)` gone from view,
+    /// otherwise in view with that voice channel.
+    #[allow(clippy::option_option)]
+    fn last_seen_of(msgs: &[ServerMsg], session: SessionId) -> Option<Option<Option<ChannelId>>> {
+        msgs.iter().rev().find_map(|m| match m {
+            ServerMsg::UserJoined(u) | ServerMsg::UserUpdated(u) if u.session == session => Some(Some(u.voice_channel)),
+            ServerMsg::UserLeft { session: gone } if *gone == session => Some(None),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn people_in_voice_channels_you_cant_see_show_without_them() {
+        use fireside_proto::Presence;
+        let s = server().await;
+        let den = s.ctx.db.create_channel("Den", ChannelKind::Voice, None).await.unwrap();
+        let mods = s.ctx.db.create_role("Mods", None, Permissions::NONE, false, false).await.unwrap();
+        let outsiders = s.ctx.db.create_role("Outsiders", None, Permissions::NONE, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        s.ctx.channels_changed(None).await.unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        admin.send(overwrite(den, EVERYONE_ROLE, Permissions::NONE, Permissions::VIEW_CHANNELS)).await;
+        admin.send(overwrite(den, mods, Permissions::VIEW_CHANNELS, Permissions::NONE)).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        let mut mo = Device::with_roles(&s.ctx, "mo", &[mods]).await;
+        mo.send(ClientMsg::JoinVoice { channel: den }).await;
+        let got = ash.received();
+        assert_eq!(last_seen_of(&got, mo.session()), Some(Some(None)), "in view, but not in Den");
+        assert!(!got.iter().any(
+            |m| matches!(m, ServerMsg::UserJoined(u) | ServerMsg::UserUpdated(u) if u.voice_channel == Some(den))
+        ));
+
+        // Invisible: being in voice doesn't show them to someone who can't see the channel.
+        mo.send(ClientMsg::SetPresence { presence: Presence::Invisible }).await;
+        assert_eq!(last_seen_of(&ash.received(), mo.session()), Some(None));
+        assert!(!s.ctx.hub.users_visible_to("ash").iter().any(|u| u.uid == "mo"));
+        assert!(!s.ctx.hub.seen_online("mo"));
+        let admin_view = s.ctx.hub.users_visible_to("admin");
+        assert_eq!(admin_view.iter().find(|u| u.uid == "mo").unwrap().voice_channel, Some(den));
+
+        // Given the role, ash sees them there; without it again, not.
+        let grant = |granted| ClientMsg::Admin(AdminAction::SetMemberRole { uid: "ash".into(), role: mods, granted });
+        admin.send(grant(true)).await;
+        assert_eq!(last_seen_of(&ash.received(), mo.session()), Some(Some(Some(den))));
+        admin.send(grant(false)).await;
+        assert_eq!(last_seen_of(&ash.received(), mo.session()), Some(None));
+
+        // Opened to everyone: they come into view, in Den.
+        admin.send(overwrite(den, EVERYONE_ROLE, Permissions::NONE, Permissions::NONE)).await;
+        assert_eq!(last_seen_of(&ash.received(), mo.session()), Some(Some(Some(den))));
+        assert!(s.ctx.hub.seen_online("mo"));
+        // Unless someone connected can't see Den: then they aren't seen online by everyone.
+        admin.send(overwrite(den, outsiders, Permissions::NONE, Permissions::VIEW_CHANNELS)).await;
+        let _bo = Device::with_roles(&s.ctx, "bo", &[outsiders]).await;
+        assert!(!s.ctx.hub.seen_online("mo"));
+    }
+
+    #[tokio::test]
+    async fn moving_a_channel_counts_only_the_channels_you_see() {
+        let s = server().await;
+        let general = channel_named(&s.ctx, "general").await;
+        let text = s.ctx.db.channel(general).await.unwrap().unwrap().category;
+        let hidden = s.ctx.db.create_channel("hidden", ChannelKind::Text, text).await.unwrap();
+        let rules = s.ctx.db.create_channel("rules", ChannelKind::Text, text).await.unwrap();
+        let arrangers =
+            s.ctx.db.create_role("Arrangers", None, Permissions::ARRANGE_CHANNELS, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        s.ctx.channels_changed(None).await.unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        admin.send(overwrite(hidden, EVERYONE_ROLE, Permissions::NONE, Permissions::VIEW_CHANNELS)).await;
+        let mut arranger = Device::with_roles(&s.ctx, "arranger", &[arrangers]).await;
+        // They see general, rules. Putting rules first lands it before general, not before hidden.
+        arranger.send(ClientMsg::Admin(AdminAction::MoveChannel { channel: rules, category: text, index: 0 })).await;
+        assert!(errors(&arranger.received()).is_empty());
+        let order: Vec<String> =
+            s.ctx.channels().iter().filter(|c| c.category == text).map(|c| c.name.clone()).collect();
+        assert_eq!(order, ["rules", "general", "hidden"]);
+        // Past the end of what they see goes to the very end.
+        arranger.send(ClientMsg::Admin(AdminAction::MoveChannel { channel: rules, category: text, index: 1 })).await;
+        let order: Vec<String> =
+            s.ctx.channels().iter().filter(|c| c.category == text).map(|c| c.name.clone()).collect();
+        assert_eq!(order, ["general", "hidden", "rules"]);
+        // Channels they can't see can't be moved.
+        arranger.send(ClientMsg::Admin(AdminAction::MoveChannel { channel: hidden, category: text, index: 0 })).await;
+        assert_eq!(errors(&arranger.received()), ["no such channel"]);
     }
 }

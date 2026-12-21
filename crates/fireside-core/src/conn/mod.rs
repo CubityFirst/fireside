@@ -143,10 +143,11 @@ async fn read_reply<R: AsyncRead + Unpin>(
         ServerMsg::Welcome { version, .. } if version < MIN_PROTOCOL_VERSION => {
             bail!("{}", too_old_server(Some(version)))
         }
-        ServerMsg::Welcome { version, session, server: info, roles, channels, users, categories } => {
+        ServerMsg::Welcome { version, session, server: info, mut roles, channels, users, categories } => {
             if closed.load(Ordering::Relaxed) {
                 return Ok(Reply::Ended("closed".to_owned()));
             }
+            fireside_proto::perms::upgrade_roles(version, &mut roles);
             Ok(Reply::Welcomed(Welcome { version, session, info, roles, channels, users, categories }))
         }
         ServerMsg::Rejected(reason) => {
@@ -240,7 +241,12 @@ where
         async move {
             let reason = loop {
                 match read_frame::<_, ServerMsg>(&mut recv).await {
-                    Ok(msg) => deliver(&shared, server, uid, msg, &internal_tx),
+                    Ok(mut msg) => {
+                        if let ServerMsg::RolesUpdated(roles) = &mut msg {
+                            fireside_proto::perms::upgrade_roles(version, roles);
+                        }
+                        deliver(&shared, server, uid, msg, &internal_tx)
+                    }
                     // Most likely something from a newer server: leave it be.
                     Err(FrameError::Unknown(why)) => tracing::debug!("skipped an unknown message: {why}"),
                     Err(FrameError::Closed) => break "the server closed the connection".to_owned(),

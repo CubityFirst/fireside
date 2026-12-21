@@ -2,7 +2,8 @@
 //! to reorder.
 
 use fireside_proto::{
-    AdminAction, Category, CategoryId, Channel, ChannelId, ChannelKind, MessageId, Permissions, RoleId, VoiceSettings,
+    AdminAction, Category, CategoryId, Channel, ChannelId, ChannelKind, EVERYONE_ROLE, MessageId, Overwrite,
+    Permissions, RoleId, VoiceSettings,
 };
 use rune::{PayloadHover, PayloadHoverPhase, PointerEvent, PointerPress, PopupItem, PopupMenu, TextEdit, Tx};
 
@@ -23,6 +24,8 @@ pub enum DialogKind {
     DeleteMessage(ChannelId, MessageId),
     /// Remove long-unseen members (from the Members settings tab).
     Prune,
+    /// Per-role overrides for a channel.
+    ChannelPermissions(ChannelId),
 }
 
 /// The modal dialog for channel and category changes. One at a time.
@@ -38,6 +41,8 @@ pub struct ChannelDialog {
     pub slow_mode_secs: u32,
     /// For pruning members.
     pub prune: PruneOptions,
+    /// The role whose overrides the channel permissions dialog shows.
+    pub override_role: RoleId,
 }
 
 impl Default for ChannelDialog {
@@ -50,9 +55,52 @@ impl Default for ChannelDialog {
             kind: ChannelKind::Text,
             slow_mode_secs: 0,
             prune: PruneOptions { days: 30, include_roles: false },
+            override_role: EVERYONE_ROLE,
         }
     }
 }
+
+/// One permission in one role's channel override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverrideState {
+    Deny,
+    /// No override: the role's server-wide permissions decide.
+    Inherit,
+    Allow,
+}
+
+impl OverrideState {
+    pub const ALL: [Self; 3] = [Self::Deny, Self::Inherit, Self::Allow];
+
+    pub fn of(o: Option<Overwrite>, perm: Permissions) -> Self {
+        match o.map(Overwrite::clean) {
+            Some(o) if o.deny.has(perm) => Self::Deny,
+            Some(o) if o.allow.has(perm) => Self::Allow,
+            _ => Self::Inherit,
+        }
+    }
+
+    /// `o` with `perm` set to this.
+    pub fn apply(self, o: Overwrite, perm: Permissions) -> Overwrite {
+        let (allow, deny) = (o.allow.difference(perm), o.deny.difference(perm));
+        match self {
+            Self::Deny => Overwrite { deny: deny | perm, allow, ..o },
+            Self::Inherit => Overwrite { allow, deny, ..o },
+            Self::Allow => Overwrite { allow: allow | perm, deny, ..o },
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Deny => "Deny",
+            Self::Inherit => "Inherit",
+            Self::Allow => "Allow",
+        }
+    }
+}
+
+/// Key the permissions dialog's "Add a role" menu is anchored to.
+pub const OVERRIDE_MENU: &str = "perms/add-role";
 
 /// Drag payload: a channel row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,21 +148,73 @@ impl Server {
         list
     }
 
-    /// The whole sidebar, in order.
+    /// The whole sidebar, in order. Categories with no channels you can see are left out, unless
+    /// you could put channels in them.
     pub fn sections(&self) -> Vec<Section<'_>> {
+        let fills = self.can(Permissions::CREATE_CHANNELS)
+            || self.can(Permissions::ARRANGE_CHANNELS)
+            || self.can(Permissions::MANAGE_CATEGORIES);
         let mut out = vec![Section { category: None, channels: self.channels_in(None) }];
         out.extend(
             self.sorted_categories()
                 .into_iter()
-                .map(|c| Section { category: Some(c), channels: self.channels_in(Some(c.id)) }),
+                .map(|c| Section { category: Some(c), channels: self.channels_in(Some(c.id)) })
+                .filter(|s| fills || !s.channels.is_empty()),
         );
         out
+    }
+
+    /// Hidden from `@everyone`: only some roles (and administrators) can see it.
+    pub fn is_private(channel: &Channel) -> bool {
+        channel.overwrite(fireside_proto::EVERYONE_ROLE).is_some_and(|o| o.clean().deny.has(Permissions::VIEW_CHANNELS))
     }
 
     /// May you open the edit dialog on `channel`? Its name and voice settings need
     /// `EDIT_CHANNELS`; a text channel's topic needs `SET_TOPICS`.
     pub fn can_edit_channel(&self, channel: &Channel) -> bool {
         self.can(Permissions::EDIT_CHANNELS) || (channel.kind == ChannelKind::Text && self.can(Permissions::SET_TOPICS))
+    }
+
+    /// May you change `role`'s overrides in `channel` at all? Needs `EDIT_CHANNELS` and to
+    /// outrank the role, as the server checks.
+    pub fn can_override(&self, role: RoleId) -> bool {
+        self.can(Permissions::EDIT_CHANNELS) && self.role(role).is_some_and(|r| self.hierarchy().outranks_role(r))
+    }
+
+    /// Why setting `perm` to `state` for `role` in `channel` would be refused, if it would: you
+    /// can only change permissions you have there, and not hide the channel from yourself.
+    pub fn override_refusal(
+        &self,
+        channel: &Channel,
+        role: RoleId,
+        perm: Permissions,
+        state: OverrideState,
+    ) -> Option<&'static str> {
+        if !self.can_override(role) {
+            return Some("You can only change roles ranked below your highest role.");
+        }
+        if !self.can_in(channel.id, perm) {
+            return Some("You don't have this permission in this channel yourself.");
+        }
+        let me = self.me()?;
+        let mut after = channel.clone();
+        let o =
+            channel.overwrite(role).unwrap_or(Overwrite { role, allow: Permissions::NONE, deny: Permissions::NONE });
+        after.overwrites.retain(|o| o.role != role);
+        after.overwrites.push(state.apply(o, perm));
+        if !me.channel_permissions(&self.roles, &after).has(Permissions::VIEW_CHANNELS) {
+            return Some("That would hide this channel from you.");
+        }
+        None
+    }
+
+    /// Roles for the permissions dialog's list: those with an override in `channel` and the one
+    /// being looked at, highest first, then `@everyone`.
+    pub fn override_roles(&self, channel: &Channel, selected: RoleId) -> Vec<&fireside_proto::Role> {
+        self.sorted_roles()
+            .into_iter()
+            .filter(|r| r.is_everyone() || r.id == selected || channel.overwrite(r.id).is_some())
+            .collect()
     }
 
     /// Channel ids of `category` in order, without `skip` (the one being dragged).
@@ -144,11 +244,15 @@ impl State {
         let edit = server.can_edit_channel(c);
         let create = server.can(Permissions::CREATE_CHANNELS);
         let delete = server.can(Permissions::DELETE_CHANNELS);
+        // Older servers have no overrides to edit.
+        let overrides = server.can(Permissions::EDIT_CHANNELS)
+            && server.hierarchy().top > 0
+            && server.supports(fireside_proto::perms::CHANNEL_PERMISSIONS_SINCE);
         let mut menu = PopupMenu::new();
         let mut any = false;
         if c.kind == ChannelKind::Voice {
             let here = server.my_voice_channel() == Some(channel);
-            let allowed = here || server.can(Permissions::CONNECT_VOICE);
+            let allowed = here || server.can_in(channel, Permissions::CONNECT_VOICE);
             menu = if here {
                 #[cfg(not(target_arch = "wasm32"))]
                 let menu = menu.item(PopupItem::new("call", "Open call"));
@@ -164,6 +268,9 @@ impl State {
             }
             if edit {
                 menu = menu.item(PopupItem::new("edit", "Edit channel…"));
+            }
+            if overrides {
+                menu = menu.item(PopupItem::new("permissions", "Permissions…"));
             }
             if create {
                 menu = menu.item(PopupItem::new("new", "Create channel…"));
@@ -187,6 +294,7 @@ impl State {
             Some("call") => s.open_call(),
             Some("leave") => s.leave_voice(),
             Some("edit") => s.open_channel_dialog(DialogKind::EditChannel(channel)),
+            Some("permissions") => s.open_channel_dialog(DialogKind::ChannelPermissions(channel)),
             Some("new") => s.open_channel_dialog(DialogKind::NewChannel(category)),
             Some("delete") => s.open_channel_dialog(DialogKind::DeleteChannel(channel)),
             _ => {}
@@ -257,10 +365,12 @@ impl State {
         let Some(server) = self.current() else { return };
         let id = server.bookmark.id;
         let channel = match kind {
-            DialogKind::EditChannel(c) | DialogKind::DeleteChannel(c) => match server.channel(c) {
-                Some(c) => Some(c.clone()),
-                None => return,
-            },
+            DialogKind::EditChannel(c) | DialogKind::DeleteChannel(c) | DialogKind::ChannelPermissions(c) => {
+                match server.channel(c) {
+                    Some(c) => Some(c.clone()),
+                    None => return,
+                }
+            }
             _ => None,
         };
         let category_name = match kind {
@@ -280,7 +390,58 @@ impl State {
         if let Some(c) = &channel {
             d.kind = c.kind;
         }
+        d.override_role = EVERYONE_ROLE;
         d.open = Some((id, kind));
+    }
+
+    /// Shows `role`'s overrides in the channel permissions dialog.
+    pub fn select_override_role(&mut self, role: RoleId) {
+        self.channel_dialog.override_role = role;
+    }
+
+    /// Sets one permission of `role`'s override in `channel`. The server answers with the new
+    /// channel list.
+    pub fn set_override(&mut self, channel: ChannelId, role: RoleId, perm: Permissions, state: OverrideState) {
+        let Some(c) = self.current().and_then(|s| s.channel(channel)) else { return };
+        let o = c.overwrite(role).unwrap_or(Overwrite { role, allow: Permissions::NONE, deny: Permissions::NONE });
+        let o = state.apply(o, perm);
+        // Just this permission: another click still on its way isn't undone.
+        self.admin(AdminAction::SetChannelOverwrite { channel, role, change: perm, allow: o.allow, deny: o.deny });
+    }
+
+    /// Removes `role`'s override in `channel`: it follows its server-wide permissions again.
+    pub fn clear_override(&mut self, channel: ChannelId, role: RoleId) {
+        let none = Permissions::NONE;
+        let change = fireside_proto::CHANNEL_PERMISSIONS;
+        self.admin(AdminAction::SetChannelOverwrite { channel, role, change, allow: none, deny: none });
+        if role != EVERYONE_ROLE && self.channel_dialog.override_role == role {
+            self.channel_dialog.override_role = EVERYONE_ROLE;
+        }
+    }
+
+    /// The permissions dialog's "Add a role" menu: roles you could override that don't have one
+    /// here yet.
+    pub fn override_role_menu(&mut self, channel: ChannelId, tx: &mut Tx) {
+        let Some(server) = self.current() else { return };
+        let Some(c) = server.channel(channel) else { return };
+        let shown: Vec<RoleId> =
+            server.override_roles(c, self.channel_dialog.override_role).iter().map(|r| r.id).collect();
+        let mut menu = PopupMenu::new();
+        for role in server.sorted_roles() {
+            if shown.contains(&role.id) {
+                continue;
+            }
+            menu =
+                menu.item(PopupItem::new(role.id.to_string(), role.name.clone()).enabled(server.can_override(role.id)));
+        }
+        if menu.entries().is_empty() {
+            menu = menu.item(PopupItem::new("none", "Every role is listed").enabled(false));
+        }
+        tx.popup_menu(menu, OVERRIDE_MENU.to_owned(), |s: &mut State, pick, _| {
+            if let Some(role) = pick.and_then(|p| p.parse::<RoleId>().ok()) {
+                s.select_override_role(role);
+            }
+        });
     }
 
     pub fn close_channel_dialog(&mut self) {
@@ -306,8 +467,13 @@ impl State {
             self.close_channel_dialog();
             return;
         }
+        if let DialogKind::ChannelPermissions(_) = kind {
+            // Changes apply as they're made; this is "Done".
+            self.close_channel_dialog();
+            return;
+        }
         let action = match kind {
-            DialogKind::DeleteMessage(..) => return,
+            DialogKind::DeleteMessage(..) | DialogKind::ChannelPermissions(_) => return,
             DialogKind::Prune => {
                 // Nothing to prune, or the count isn't back yet for these options.
                 if self.prune_count().is_none_or(|n| n == 0) {
@@ -467,6 +633,7 @@ mod tests {
             topic: String::new(),
             category,
             slow_mode_secs: 0,
+            overwrites: Vec::new(),
         }
     }
 
@@ -481,15 +648,61 @@ mod tests {
         s
     }
 
-    #[test]
-    fn sections_follow_positions_and_orphans_go_top() {
-        let s = server();
-        let sections: Vec<(Option<CategoryId>, Vec<ChannelId>)> = s
-            .sections()
+    fn layout(s: &Server) -> Vec<(Option<CategoryId>, Vec<ChannelId>)> {
+        s.sections()
             .iter()
             .map(|sec| (sec.category.map(|c| c.id), sec.channels.iter().map(|c| c.id).collect()))
-            .collect();
-        assert_eq!(sections, vec![(None, vec![3, 4]), (Some(11), vec![]), (Some(10), vec![2, 1])]);
+            .collect()
+    }
+
+    /// Signs in to `s` holding a role with `perms`.
+    fn signed_in(s: &mut Server, perms: Permissions) {
+        s.roles = vec![
+            fireside_proto::Role {
+                id: fireside_proto::EVERYONE_ROLE,
+                name: "@everyone".into(),
+                color: None,
+                permissions: Permissions::DEFAULT_EVERYONE,
+                position: 0,
+                hoist: false,
+                mentionable: false,
+            },
+            fireside_proto::Role {
+                id: 1,
+                name: "r".into(),
+                color: None,
+                permissions: perms,
+                position: 1,
+                hoist: false,
+                mentionable: false,
+            },
+        ];
+        s.session = Some(1);
+        s.users = vec![fireside_proto::UserInfo {
+            session: 1,
+            uid: "me".into(),
+            nickname: "me".into(),
+            avatar: None,
+            roles: vec![1],
+            first_seen: 0,
+            voice_channel: None,
+            voice: Default::default(),
+            security_level: 8,
+            profile: Default::default(),
+            public_key: [0; 32],
+            presence: Default::default(),
+            idle: false,
+        }];
+    }
+
+    #[test]
+    fn sections_follow_positions_and_orphans_go_top() {
+        let mut s = server();
+        // Empty categories are left out for people who can't put channels in them...
+        assert_eq!(layout(&s), vec![(None, vec![3, 4]), (Some(10), vec![2, 1])]);
+        // ...and shown to those who can.
+        signed_in(&mut s, Permissions::ARRANGE_CHANNELS);
+        assert_eq!(layout(&s), vec![(None, vec![3, 4]), (Some(11), vec![]), (Some(10), vec![2, 1])]);
     }
 
     #[test]

@@ -74,7 +74,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 24;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -138,8 +138,8 @@ pub use emoji::{CustomEmoji, EmojiId};
 pub use image::{ImageFormat, ImageHash, MAX_IMAGE_BYTES};
 pub use mention::MassMention;
 pub use perms::{
-    EVERYONE_NAME, EVERYONE_ROLE, Hierarchy, MAX_ROLE_NAME_CHARS, MAX_ROLES, PERMISSIONS, PermissionInfo, Permissions,
-    Role, RoleColor, RoleId, effective_permissions,
+    CHANNEL_PERMISSIONS, EVERYONE_NAME, EVERYONE_ROLE, Hierarchy, MAX_ROLE_NAME_CHARS, MAX_ROLES, Overwrite,
+    PERMISSIONS, PermissionInfo, Permissions, Role, RoleColor, RoleId, channel_permissions, effective_permissions,
 };
 pub use profile::{KnownUser, ProfileLink, UserProfile};
 pub use reply::{Original, Reply};
@@ -260,6 +260,22 @@ pub struct Channel {
     /// Text channels: seconds each identity must wait between messages (see [`slow_mode`]).
     /// `0` is off. Always `0` for voice channels.
     pub slow_mode_secs: u32,
+    /// Per-role permission overrides, at most one per role (see [`perms`]). Servers only send a
+    /// channel to people who can see it. Since [`perms::CHANNEL_PERMISSIONS_SINCE`].
+    #[serde(default)]
+    pub overwrites: Vec<Overwrite>,
+}
+
+impl Channel {
+    /// What someone holding `member_roles` may do here (see [`perms::channel_permissions`]).
+    pub fn permissions(&self, roles: &[Role], member_roles: &[RoleId]) -> Permissions {
+        perms::channel_permissions(roles, member_roles, &self.overwrites)
+    }
+
+    /// The override for `role`, if it has one.
+    pub fn overwrite(&self, role: RoleId) -> Option<Overwrite> {
+        self.overwrites.iter().find(|o| o.role == role).copied()
+    }
 }
 
 /// A named group of channels in the sidebar. Text and voice channels mix freely inside one.
@@ -405,6 +421,11 @@ impl UserInfo {
 
     pub fn hierarchy(&self, roles: &[Role]) -> Hierarchy {
         Hierarchy::of(roles, &self.roles)
+    }
+
+    /// What they may do in `channel`, given the server's roles.
+    pub fn channel_permissions(&self, roles: &[Role], channel: &Channel) -> Permissions {
+        channel.permissions(roles, &self.roles)
     }
 }
 
@@ -864,6 +885,21 @@ pub enum AdminAction {
         include_roles: bool,
         dry_run: bool,
     },
+    /// Sets the `change` bits of `role`'s override in `channel` (see [`perms::Overwrite`]) from
+    /// `allow` and `deny`, keeping the rest as stored, so quick edits made before the last one is
+    /// confirmed don't undo it. An override left empty is removed. Only
+    /// [`perms::CHANNEL_PERMISSIONS`] bits are kept.
+    ///
+    /// Needs `EDIT_CHANNELS` and to outrank the role, and you may only allow or deny permissions
+    /// you have in that channel. Refused if it would hide the channel from you. Answered with
+    /// [`ServerMsg::ChannelsUpdated`].
+    SetChannelOverwrite {
+        channel: ChannelId,
+        role: RoleId,
+        change: Permissions,
+        allow: Permissions,
+        deny: Permissions,
+    },
     /// Check GitHub Releases for a newer server, and with `install`, install it and restart.
     /// Answered with [`ServerMsg::ServerUpdate`]. Needs `ADMINISTRATOR`.
     ServerUpdate {
@@ -934,6 +970,7 @@ pub enum ServerMsg {
         server: ServerInfo,
         /// Every role on the server, `@everyone` included. Your own are in your entry in `users`.
         roles: Vec<Role>,
+        /// The channels you can see.
         channels: Vec<Channel>,
         users: Vec<UserInfo>,
         categories: Vec<Category>,
@@ -965,7 +1002,8 @@ pub enum ServerMsg {
         hash: ImageHash,
     },
     ServerUpdated(ServerInfo),
-    /// The full channel list, after any channel was created, changed or deleted.
+    /// The channels you can see, after any channel was created, changed or deleted, or what you
+    /// can see changed (roles or overrides).
     ChannelsUpdated(Vec<Channel>),
     /// You were removed by an admin. The connection closes right after.
     Kicked {

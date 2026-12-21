@@ -200,15 +200,19 @@ async fn post(ctx: &Ctx, uid: &str, s: ScheduledText) -> anyhow::Result<()> {
         ctx.db.cancel_scheduled(uid, s.id).await?;
         return Ok(());
     }
-    if ctx.db.channel_kind(s.channel).await? != Some(ChannelKind::Text) {
+    let channels = ctx.channels();
+    let Some(channel) = channels.iter().find(|c| c.id == s.channel && c.kind == ChannelKind::Text) else {
         return ctx.db.fail_scheduled(s.id, ScheduleFailure::ChannelGone).await;
-    }
+    };
     let roles = ctx.roles();
-    let perms = effective_permissions(&roles, &ctx.db.member_roles(uid).await?);
-    if !perms.has(Permissions::SEND_MESSAGES) {
+    let member_roles = ctx.db.member_roles(uid).await?;
+    // What they may do in that channel now: it may have been hidden or made read-only since.
+    let here = channel.permissions(&roles, &member_roles);
+    if !here.has(Permissions::VIEW_CHANNELS | Permissions::SEND_MESSAGES) {
         return ctx.db.fail_scheduled(s.id, ScheduleFailure::NoPermission).await;
     }
-    let exempt = perms.has(Permissions::BYPASS_SLOW_MODE);
+    let perms = effective_permissions(&roles, &member_roles);
+    let exempt = here.has(Permissions::BYPASS_SLOW_MODE);
     if let Some((wait_ms, _)) = crate::slow_mode::check(ctx, uid, s.channel, exempt).await? {
         // Too soon after their last message here: it waits its turn, like they'd have to.
         let wait = i64::from(wait_ms.div_ceil(1000)).max(1);
@@ -232,7 +236,7 @@ async fn post(ctx: &Ctx, uid: &str, s: ScheduledText) -> anyhow::Result<()> {
     let body = fireside_proto::emoji::tag(&s.body, &ctx.config().custom_emoji());
     let message = ctx.db.insert_message(s.channel, uid, &nickname, &body, pings, None).await?;
     tracing::debug!(%uid, channel = s.channel, "posted scheduled message {}", s.id);
-    ctx.hub.broadcast(&ServerMsg::Text(message), None);
+    ctx.broadcast_in(s.channel, &ServerMsg::Text(message), None);
     Ok(())
 }
 
@@ -367,6 +371,7 @@ mod tests {
         let mut alice = Device::connect(ctx, "alice", false).await;
         let mut admin = Device::connect(ctx, "admin", true).await;
         let doomed = ctx.db.create_channel("doomed", ChannelKind::Text, None).await.unwrap();
+        ctx.channels_changed(None).await.unwrap();
         alice.send(schedule(doomed, "into the void", now() + 600)).await;
         alice.send(schedule(channel, "muted", now() + 600)).await;
         admin.send(ClientMsg::Admin(fireside_proto::AdminAction::DeleteChannel { channel: doomed })).await;
@@ -402,6 +407,37 @@ mod tests {
         assert_eq!(ctx.db.next_scheduled().await.unwrap(), None);
         alice.send(ClientMsg::CancelScheduled { id: list[0].id }).await;
         assert_eq!(lists(&alice.received())[0].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn goes_by_the_channels_permissions_when_posted() {
+        let t = server().await;
+        let ctx = &t.ctx;
+        let channel = general(ctx).await;
+        let mut alice = Device::connect(ctx, "alice", false).await;
+        let mut admin = Device::connect(ctx, "admin", true).await;
+        alice.send(schedule(channel, "read only now", now() + 600)).await;
+        // The channel goes read-only for @everyone after it was scheduled.
+        let send = Permissions::SEND_MESSAGES;
+        let read_only = fireside_proto::AdminAction::SetChannelOverwrite {
+            channel,
+            role: EVERYONE_ROLE,
+            change: send,
+            allow: Permissions::NONE,
+            deny: send,
+        };
+        admin.send(ClientMsg::Admin(read_only)).await;
+        admin.received();
+        alice.received();
+
+        make_due(ctx).await;
+        post_due(ctx).await.unwrap();
+        assert!(texts(&admin.received()).is_empty());
+        let list = lists(&alice.received()).pop().unwrap();
+        assert_eq!(list[0].failed, Some(ScheduleFailure::NoPermission));
+        // Nor can more be scheduled there.
+        alice.send(schedule(channel, "again", now() + 600)).await;
+        assert_eq!(errors(&alice.received()), ["you need the Send messages permission in #general to do that"]);
     }
 
     #[tokio::test]

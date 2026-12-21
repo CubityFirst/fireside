@@ -12,7 +12,7 @@
 //! ├─ TEXT_MANAGEMENT            DELETE_MESSAGES, SET_TOPICS, MENTION_EVERYONE
 //! ├─ VOICE_MANAGEMENT           MUTE_MEMBERS, DEAFEN_MEMBERS
 //! └─ MEMBER_MANAGEMENT          KICK_MEMBERS, BAN_MEMBERS, PRUNE_MEMBERS
-//! base (on @everyone by default) SEND_MESSAGES, CONNECT_VOICE, SPEAK
+//! base (on @everyone by default) VIEW_CHANNELS, SEND_MESSAGES, CONNECT_VOICE, SPEAK
 //! ```
 //!
 //! Granting a group bit (say `TEXT_MANAGEMENT`) grants every child, including ones added to that
@@ -21,6 +21,15 @@
 //!
 //! Roles are ranked by [`Role::position`]: higher outranks lower, `@everyone` is always 0. You can
 //! only manage roles, and moderate members, ranked below you (see [`Hierarchy`]).
+//!
+//! # Channel overrides
+//!
+//! A channel can override a few permissions per role (see [`Overwrite`] and
+//! [`CHANNEL_PERMISSIONS`]): hide it from everyone but some roles, make it read-only, let a role
+//! skip its slow mode. [`channel_permissions`] works out what someone may do in a channel, the way
+//! Discord does: server-wide permissions, then the `@everyone` override, then the overrides of
+//! every role they hold (allow beats deny between roles). Administrators ignore overrides. Without
+//! `VIEW_CHANNELS` in a channel, none of its permissions apply.
 
 use serde::{Deserialize, Serialize};
 
@@ -103,9 +112,12 @@ impl Permissions {
     pub const CONNECT_VOICE: Self = Self(1 << 49);
     /// Without it the server drops your voice.
     pub const SPEAK: Self = Self(1 << 50);
+    /// See channels and read their messages. Channels hide themselves from roles by denying it.
+    pub const VIEW_CHANNELS: Self = Self(1 << 51);
 
     /// What a fresh `@everyone` role gets.
-    pub const DEFAULT_EVERYONE: Self = Self(Self::SEND_MESSAGES.0 | Self::CONNECT_VOICE.0 | Self::SPEAK.0);
+    pub const DEFAULT_EVERYONE: Self =
+        Self(Self::VIEW_CHANNELS.0 | Self::SEND_MESSAGES.0 | Self::CONNECT_VOICE.0 | Self::SPEAK.0);
 
     /// Every permission this version knows.
     pub const ALL: Self = {
@@ -124,6 +136,10 @@ impl Permissions {
 
     pub const fn difference(self, other: Self) -> Self {
         Self(self.0 & !other.0)
+    }
+
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
     }
 
     /// True if every bit of `other` is set. Use on an *effective* set (see
@@ -400,6 +416,14 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
         Some(P::MEMBER_MANAGEMENT),
         false,
     ),
+    info(
+        P::VIEW_CHANNELS,
+        "view_channels",
+        "View channels",
+        "See channels and read their messages. Channels can hide themselves from some roles.",
+        None,
+        false,
+    ),
     info(P::SEND_MESSAGES, "send_messages", "Send messages", "Post in text channels.", None, false),
     info(P::CONNECT_VOICE, "connect_voice", "Connect to voice", "Join voice channels.", None, false),
     info(P::SPEAK, "speak", "Speak", "Be heard in voice channels.", None, false),
@@ -417,6 +441,83 @@ pub const GROUPS: &[PermissionInfo] = &[
 /// Looks up the metadata for a single permission bit.
 pub fn permission_info(perm: Permissions) -> Option<&'static PermissionInfo> {
     PERMISSIONS.iter().find(|p| p.perm == perm)
+}
+
+/// The permissions a channel can override (see [`Overwrite`]). The rest are server-wide only.
+pub const CHANNEL_PERMISSIONS: Permissions =
+    Permissions(P::VIEW_CHANNELS.0 | P::SEND_MESSAGES.0 | P::BYPASS_SLOW_MODE.0 | P::CONNECT_VOICE.0 | P::SPEAK.0);
+
+/// The overridable permissions that mean something in a channel of `kind`, in display order.
+pub fn channel_permissions_for(kind: crate::ChannelKind) -> &'static [Permissions] {
+    match kind {
+        crate::ChannelKind::Text => &[P::VIEW_CHANNELS, P::SEND_MESSAGES, P::BYPASS_SLOW_MODE],
+        crate::ChannelKind::Voice => &[P::VIEW_CHANNELS, P::CONNECT_VOICE, P::SPEAK],
+    }
+}
+
+/// Protocol version that added [`Permissions::VIEW_CHANNELS`] and channel overrides.
+pub const CHANNEL_PERMISSIONS_SINCE: u32 = 24;
+
+/// Makes roles from a server on protocol `version` mean what they meant there. Before
+/// [`CHANNEL_PERMISSIONS_SINCE`] there was no `VIEW_CHANNELS` and everyone saw every channel they
+/// were sent, so `@everyone` gets it; without it every channel permission would read as denied.
+pub fn upgrade_roles(version: u32, roles: &mut [Role]) {
+    if version < CHANNEL_PERMISSIONS_SINCE {
+        for role in roles.iter_mut().filter(|r| r.is_everyone()) {
+            role.permissions = role.permissions.union(P::VIEW_CHANNELS);
+        }
+    }
+}
+
+/// One role's override in one channel. A permission in neither set follows the role's
+/// server-wide permissions. Only [`CHANNEL_PERMISSIONS`] bits mean anything; a bit in both sets is
+/// denied.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Overwrite {
+    pub role: RoleId,
+    pub allow: Permissions,
+    pub deny: Permissions,
+}
+
+impl Overwrite {
+    /// The sets as they apply: only overridable bits, and deny winning a bit in both.
+    pub fn clean(self) -> Self {
+        let deny = self.deny.intersection(CHANNEL_PERMISSIONS);
+        Self { role: self.role, allow: self.allow.intersection(CHANNEL_PERMISSIONS).difference(deny), deny }
+    }
+
+    /// Overrides nothing.
+    pub fn is_empty(self) -> bool {
+        let clean = self.clean();
+        clean.allow.is_empty() && clean.deny.is_empty()
+    }
+}
+
+/// What someone holding `member_roles` (plus `@everyone`) may do in a channel with `overwrites`:
+/// their server-wide permissions, then the `@everyone` override, then their roles' overrides
+/// together, where an allow from any role beats a deny from another. Administrators ignore
+/// overrides. Without `VIEW_CHANNELS` none of the channel permissions are left.
+pub fn channel_permissions(roles: &[Role], member_roles: &[RoleId], overwrites: &[Overwrite]) -> Permissions {
+    let base = effective_permissions(roles, member_roles);
+    if base.has(P::ADMINISTRATOR) {
+        return base;
+    }
+    let mut perms = base;
+    if let Some(o) = overwrites.iter().find(|o| o.role == EVERYONE_ROLE) {
+        let o = o.clean();
+        perms = perms.difference(o.deny).union(o.allow);
+    }
+    let (mut allow, mut deny) = (P::NONE, P::NONE);
+    for o in overwrites.iter().filter(|o| o.role != EVERYONE_ROLE && member_roles.contains(&o.role)) {
+        let o = o.clean();
+        allow |= o.allow;
+        deny |= o.deny;
+    }
+    perms = perms.difference(deny).union(allow);
+    if !perms.has(P::VIEW_CHANNELS) {
+        perms = perms.difference(CHANNEL_PERMISSIONS);
+    }
+    perms
 }
 
 /// An RGB colour, `0xRRGGBB`.
@@ -591,6 +692,70 @@ mod tests {
         assert!(modr.may_grant(P::KICK_MEMBERS) && !modr.may_grant(P::BAN_MEMBERS));
         assert!(!modr.may_grant(P::MEMBER_MANAGEMENT));
         assert!(admin.may_grant(P::ADMINISTRATOR));
+    }
+
+    #[test]
+    fn roles_from_servers_before_channel_permissions_see_every_channel() {
+        let old = || vec![role(EVERYONE_ROLE, 0, P::SEND_MESSAGES), role(2, 1, P::NONE)];
+        let mut roles = old();
+        upgrade_roles(CHANNEL_PERMISSIONS_SINCE - 1, &mut roles);
+        assert_eq!(roles[0].permissions, P::SEND_MESSAGES | P::VIEW_CHANNELS);
+        assert_eq!(roles[1].permissions, P::NONE);
+        assert!(channel_permissions(&roles, &[2], &[]).has(P::SEND_MESSAGES));
+        // A current server's roles mean what they say.
+        let mut roles = old();
+        upgrade_roles(CHANNEL_PERMISSIONS_SINCE, &mut roles);
+        assert_eq!(roles, old());
+    }
+
+    #[test]
+    fn channel_overrides() {
+        let roles = [
+            role(EVERYONE_ROLE, 0, P::DEFAULT_EVERYONE),
+            role(1, 1, P::NONE),
+            role(2, 2, P::BYPASS_SLOW_MODE),
+            role(3, 3, P::ADMINISTRATOR),
+        ];
+        let ow = |role, allow: P, deny: P| Overwrite { role, allow, deny };
+        let none: [Overwrite; 0] = [];
+        // No overrides: server-wide permissions.
+        assert_eq!(channel_permissions(&roles, &[], &none), effective_permissions(&roles, &[]));
+
+        // Private to role 1: @everyone can't see it, role 1 can, and admins always can.
+        let private = [ow(EVERYONE_ROLE, P::NONE, P::VIEW_CHANNELS), ow(1, P::VIEW_CHANNELS, P::NONE)];
+        let outsider = channel_permissions(&roles, &[], &private);
+        assert!(!outsider.has(P::VIEW_CHANNELS));
+        // Nothing else in it applies either.
+        assert!(!outsider.has(P::SEND_MESSAGES) && !outsider.has(P::CONNECT_VOICE));
+        // Server-wide permissions that aren't about channels stay.
+        let modr = channel_permissions(&[role(EVERYONE_ROLE, 0, P::DEFAULT_EVERYONE | P::KICK_MEMBERS)], &[], &private);
+        assert!(modr.has(P::KICK_MEMBERS) && !modr.has(P::SEND_MESSAGES));
+        let member = channel_permissions(&roles, &[1], &private);
+        assert!(member.has(P::VIEW_CHANNELS) && member.has(P::SEND_MESSAGES));
+        assert!(channel_permissions(&roles, &[3], &private).has(P::ALL));
+
+        // Read-only for @everyone, but role 2 may post and skip slow mode anyway.
+        let announcements = [ow(EVERYONE_ROLE, P::NONE, P::SEND_MESSAGES), ow(2, P::SEND_MESSAGES, P::NONE)];
+        assert!(!channel_permissions(&roles, &[1], &announcements).has(P::SEND_MESSAGES));
+        let poster = channel_permissions(&roles, &[2], &announcements);
+        assert!(poster.has(P::SEND_MESSAGES) && poster.has(P::BYPASS_SLOW_MODE));
+
+        // Between roles, allow beats deny; a role override beats the @everyone one.
+        let mixed = [ow(1, P::NONE, P::SEND_MESSAGES), ow(2, P::SEND_MESSAGES, P::NONE)];
+        assert!(channel_permissions(&roles, &[1, 2], &mixed).has(P::SEND_MESSAGES));
+        assert!(!channel_permissions(&roles, &[1], &mixed).has(P::SEND_MESSAGES));
+        let slow = [ow(1, P::BYPASS_SLOW_MODE, P::NONE)];
+        assert!(channel_permissions(&roles, &[1], &slow).has(P::BYPASS_SLOW_MODE));
+        assert!(!channel_permissions(&roles, &[], &slow).has(P::BYPASS_SLOW_MODE));
+
+        // Only overridable bits count, and deny wins a bit in both sets.
+        let sneaky = [ow(EVERYONE_ROLE, P::KICK_MEMBERS | P::ADMINISTRATOR, P::NONE)];
+        let got = channel_permissions(&roles, &[], &sneaky);
+        assert!(!got.has(P::KICK_MEMBERS) && !got.has(P::ADMINISTRATOR));
+        let both = [ow(EVERYONE_ROLE, P::SEND_MESSAGES, P::SEND_MESSAGES)];
+        assert!(!channel_permissions(&roles, &[], &both).has(P::SEND_MESSAGES));
+        assert!(both[0].clean().allow.is_empty());
+        assert!(ow(1, P::KICK_MEMBERS, P::NONE).is_empty() && !ow(1, P::NONE, P::SPEAK).is_empty());
     }
 
     #[test]

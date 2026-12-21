@@ -312,13 +312,19 @@ pub fn user_picture_presence(s: &State, u: &UserInfo, size: f32, speaking: bool,
 }
 
 /// Mute and deafen icons to the right of a name. Grey for self-applied, red when a server
-/// admin applied it.
-pub fn voice_badges(v: VoiceState, p: &Palette) -> Option<El> {
+/// admin applied it or they lack `SPEAK` in their channel (`may_speak` false).
+pub fn voice_badges(v: VoiceState, may_speak: bool, p: &Palette) -> Option<El> {
     let mut badges = row().gap(2.0).center_y();
     let mut any = false;
-    if v.server_mute || (v.self_mute && !v.self_deaf && !v.server_deaf) {
-        let color = if v.server_mute { p.danger } else { p.faint };
-        let help = if v.server_mute { "Muted by the server" } else { "Muted" };
+    if v.server_mute || !may_speak || (v.self_mute && !v.self_deaf && !v.server_deaf) {
+        let color = if v.server_mute || !may_speak { p.danger } else { p.faint };
+        let help = if v.server_mute {
+            "Muted by the server"
+        } else if !may_speak {
+            "Can't speak in this channel"
+        } else {
+            "Muted"
+        };
         badges = badges.child(icon(&icons::MIC_OFF, 15.0).color(color).help(help));
         any = true;
     }

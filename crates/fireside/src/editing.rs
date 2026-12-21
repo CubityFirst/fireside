@@ -33,10 +33,12 @@ impl Default for Editing {
 pub const SINCE: u32 = 19;
 
 impl Server {
-    /// May you edit this message? Only your own, only while you may send messages, and only on
-    /// a server new enough to edit.
+    /// May you edit this message? Only your own, only while you may send messages in its channel,
+    /// and only on a server new enough to edit.
     pub fn can_edit(&self, message: &TextMessage) -> bool {
-        self.supports(SINCE) && self.is_my_uid(&message.author_uid) && self.can(Permissions::SEND_MESSAGES)
+        self.supports(SINCE)
+            && self.is_my_uid(&message.author_uid)
+            && self.can_in(message.channel, Permissions::SEND_MESSAGES)
     }
 
     /// Your latest message in `channel`, if you may edit it.

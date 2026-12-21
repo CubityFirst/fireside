@@ -129,7 +129,7 @@ impl State {
         let server = self.current()?;
         let channel = server.channel(server.text_channel?)?;
         let key = (server.bookmark.id, channel.id);
-        self.slow_mode.wait(key, channel.slow_mode_secs, server.can(Permissions::BYPASS_SLOW_MODE), now)
+        self.slow_mode.wait(key, channel.slow_mode_secs, server.can_in(channel.id, Permissions::BYPASS_SLOW_MODE), now)
     }
 
     /// Notes a message you just sent in the selected channel.
@@ -314,6 +314,7 @@ mod tests {
             topic: String::new(),
             category: None,
             slow_mode_secs: 21_600,
+            overwrites: Vec::new(),
         });
         s
     }
