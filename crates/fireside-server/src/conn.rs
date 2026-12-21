@@ -10,12 +10,12 @@ use fireside_identity::PublicIdentity;
 use fireside_proto::perms::permission_info;
 use fireside_proto::{
     AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, CategoryId, Channel, ChannelId, ChannelKind, ClientMsg,
-    EVERYONE_NAME, Hierarchy, ImageHash, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS,
-    MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PINS, MAX_PRUNE_DAYS, MAX_ROLE_NAME_CHARS, MAX_ROLES,
-    MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member, Overwrite, PROTOCOL_VERSION,
-    Permissions, Presence, RejectReason, Reply, Role, RoleId, ServerMsg, SessionId, UserInfo, UserProfile, VoiceState,
-    clean_color, clean_name, clean_nickname, clean_topic, emoji, image, mention, profile, read_frame, sound, voice,
-    write_frame,
+    EVERYONE_NAME, Hierarchy, ImageHash, JoinMethod, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS,
+    MAX_CHANNELS, MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PINS, MAX_PRUNE_DAYS, MAX_ROLE_NAME_CHARS,
+    MAX_ROLES, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member, Overwrite,
+    PROTOCOL_VERSION, Permissions, Presence, RejectReason, Reply, Role, RoleId, ServerMsg, SessionId, UserInfo,
+    UserProfile, VoiceState, clean_color, clean_name, clean_nickname, clean_topic, emoji, image, mention, profile,
+    read_frame, sound, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -622,9 +622,10 @@ impl Client {
             }
             ClientMsg::Admin(ref action) => self.admin(action.clone(), &msg).await?,
             ClientMsg::FetchMembers => {
-                if !self.require(Permissions::ASSIGN_ROLES) {
-                    return Ok(());
-                }
+                // Anyone may list members (the sidebar shows who's offline); how each joined is
+                // for those who manage roles, since it names privilege keys.
+                let roles = ctx.roles();
+                let manager = self.me().is_some_and(|u| u.hierarchy(&roles).perms.has(Permissions::ASSIGN_ROLES));
                 let mut members: Vec<Member> = ctx.db.members(MAX_MEMBERS_LISTED).await?;
                 // Online members count as seen now, so they lead the list even if they connected
                 // long ago (and one that fell past the limit is brought back).
@@ -643,6 +644,11 @@ impl Client {
                 }
                 members.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| a.uid.cmp(&b.uid)));
                 members.truncate(MAX_MEMBERS_LISTED);
+                if !manager {
+                    for m in &mut members {
+                        m.joined_via = JoinMethod::Unknown;
+                    }
+                }
                 self.send(ServerMsg::Members(members));
             }
             ClientMsg::DeleteMessage { channel, message } => {
@@ -2038,6 +2044,31 @@ pub(crate) mod tests {
         pub(crate) fn received(&mut self) -> Vec<ServerMsg> {
             std::iter::from_fn(|| self.rx.try_recv().ok()).collect()
         }
+    }
+
+    #[tokio::test]
+    async fn anyone_may_list_members_but_only_role_managers_see_how_they_joined() {
+        let s = server().await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        s.ctx.db.upsert_user("gone", &[0; 32], "gone", 8).await.unwrap();
+        let listed = |d: &mut Device| {
+            d.received().into_iter().find_map(|m| match m {
+                ServerMsg::Members(list) => Some(list),
+                _ => None,
+            })
+        };
+
+        ash.send(ClientMsg::FetchMembers).await;
+        let list = listed(&mut ash).expect("members listed without ASSIGN_ROLES");
+        let mut uids: Vec<&str> = list.iter().map(|m| m.uid.as_str()).collect();
+        uids.sort();
+        assert_eq!(uids, ["admin", "ash", "gone"], "offline ones too");
+        assert!(list.iter().all(|m| m.joined_via == JoinMethod::Unknown));
+
+        admin.send(ClientMsg::FetchMembers).await;
+        let list = listed(&mut admin).unwrap();
+        assert!(list.iter().all(|m| m.joined_via == JoinMethod::Invite));
     }
 
     fn kicked(msgs: &[ServerMsg]) -> Option<bool> {

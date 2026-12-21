@@ -147,6 +147,8 @@ const SCENES: &[Scene] = &[
     ("role-delete", role_delete),
     ("members", members),
     ("members-hidden", members_hidden),
+    ("members-offline", members_offline),
+    ("members-offline-folded", members_offline_folded),
     ("readonly", readonly),
     ("members-tab", members_tab),
     ("members-mod", members_mod),
@@ -555,6 +557,21 @@ fn members(s: &mut State) {
 fn members_hidden(s: &mut State) {
     members(s);
     s.settings.show_members = false;
+}
+
+/// The member list with everyone who's been here before under Offline, faded, by name.
+fn members_offline(s: &mut State) {
+    members(s);
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::Members(demo_members())),
+    });
+}
+
+/// The same with the Offline section folded shut.
+fn members_offline_folded(s: &mut State) {
+    members_offline(s);
+    s.toggle_offline_members();
 }
 
 /// A plain member on a server where @everyone may not post or join voice: no management

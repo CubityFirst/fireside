@@ -351,6 +351,13 @@ impl State {
         });
     }
 
+    /// Folds or unfolds the member list's Offline section.
+    pub fn toggle_offline_members(&mut self) {
+        if let Some(server) = self.current_mut() {
+            server.offline_collapsed = !server.offline_collapsed;
+        }
+    }
+
     pub fn toggle_category(&mut self, category: CategoryId) {
         let Some(server) = self.current_mut() else { return };
         if !server.collapsed.remove(&category) {

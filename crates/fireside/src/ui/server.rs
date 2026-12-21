@@ -5,8 +5,8 @@ use std::f32::consts::FRAC_PI_2;
 
 use fireside_proto::perms::hoisted_role;
 use fireside_proto::{
-    Category, CategoryId, Channel, ChannelId, ChannelKind, MassMention, MessageId, Permissions, Presence, RoleId,
-    TextMessage, UserInfo,
+    Category, CategoryId, Channel, ChannelId, ChannelKind, MassMention, Member, MessageId, Permissions, Presence,
+    RoleId, TextMessage, UserInfo,
 };
 use rune::{
     Align, Color, DragPayload, El, PayloadHover, PointerPress, ScrollSpec, Side, Tx, col, el, icon, row, spacer, text,
@@ -1206,7 +1206,85 @@ fn members(s: &State, server: &Server, p: &Palette) -> El {
             list = list.child(member_row(s, server, u, p));
         }
     }
+    list = offline_members(s, server, list, p);
     list.child(spacer())
+}
+
+/// Most offline members the list draws; the rest are only counted.
+const OFFLINE_SHOWN: usize = 200;
+
+/// Everyone who has connected before and shows as offline now, by name, under a header that
+/// folds. Nothing until the server has sent the list (older servers send it only to people who
+/// manage roles).
+fn offline_members(s: &State, server: &Server, mut list: El, p: &Palette) -> El {
+    let offline = server.offline_members();
+    if offline.is_empty() {
+        return list;
+    }
+    let folded = server.offline_collapsed;
+    list = list.child(
+        row()
+            .key("members/section-offline")
+            .role("button")
+            .label(if folded { "Show offline members" } else { "Hide offline members" })
+            .w_full()
+            .pt(14.0)
+            .pb(4.0)
+            .px(8.0)
+            .gap(4.0)
+            .center_y()
+            .child(
+                text(format!("Offline — {}", offline.len()).to_uppercase())
+                    .font(theme::SECTION)
+                    .color(p.faint)
+                    .single_line()
+                    .shrink(),
+            )
+            .child(icon(&icons::CHEVRON_DOWN, 14.0).color(p.faint).rotate(if folded { -FRAC_PI_2 } else { 0.0 }))
+            .on_press(|s: &mut State| s.toggle_offline_members()),
+    );
+    if folded {
+        return list;
+    }
+    let now = crate::state::unix_now();
+    for m in offline.iter().take(OFFLINE_SHOWN) {
+        list = list.child(offline_row(s, server, m, now, p));
+    }
+    if offline.len() > OFFLINE_SHOWN {
+        list = list.child(
+            text(format!("and {} more", offline.len() - OFFLINE_SHOWN))
+                .font(theme::LABEL)
+                .color(p.faint)
+                .px(8.0)
+                .py(6.0),
+        );
+    }
+    list
+}
+
+/// Someone offline: picture and name, faded, and their card (what the server remembers) on click.
+fn offline_row(s: &State, server: &Server, m: &Member, now: i64, p: &Palette) -> El {
+    let color = fireside_proto::perms::display_color(&server.roles, &m.roles).map_or(p.text, Color::srgb);
+    let key = format!("member-offline-{}", m.uid);
+    let (uid, nickname, anchor) = (m.uid.clone(), m.nickname.clone(), key.clone());
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("{}, offline", m.nickname))
+        .w_full()
+        .h(42.0)
+        .px(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(6.0)
+        .hover_fill(p.hover)
+        .help(format!("Last seen {}", super::members::ago(now - m.last_seen)))
+        .child(widgets::picture(s, m.avatar, &m.nickname, &m.uid, 32.0, false, p).dim(0.45))
+        .child(text(m.nickname.clone()).font(theme::BODY).color(color).single_line().grow(1.0).shrink().dim(0.45))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.open_offline_card(uid.clone(), nickname.clone(), anchor.clone(), Side::Left)
+        })
 }
 
 fn member_row(s: &State, server: &Server, u: &UserInfo, p: &Palette) -> El {
