@@ -2957,6 +2957,94 @@ pub(crate) mod tests {
         assert_eq!(errors(&ash.received()), ["not a voice channel"]);
     }
 
+    fn sounds_played(msgs: &[ServerMsg]) -> Vec<(SessionId, sound::SoundId)> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerMsg::SoundPlayed { session, sound } => Some((*session, *sound)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn sounds_play_to_the_voice_channel_and_can_be_your_entry_sound() {
+        let s = server().await;
+        let lounge = channel_named(&s.ctx, "Lounge").await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        let mut misty = Device::connect(&s.ctx, "misty", false).await;
+
+        // Adding needs Manage emoji and sounds, and a real clip.
+        let clip = sound::pack([&[31u8 << 3, 1, 2][..]; 10]);
+        let add = |clip: Vec<u8>| ClientMsg::Admin(AdminAction::AddSound { name: " air horn ".into(), clip });
+        ash.send(add(clip.clone())).await;
+        assert_eq!(errors(&ash.received()), ["you need the Manage emoji and sounds permission to do that"]);
+        admin.send(add(b"RIFF....WAVE".to_vec())).await;
+        assert_eq!(errors(&admin.received()).len(), 1);
+        admin.send(add(clip.clone())).await;
+        let sounds = s.ctx.config().sounds();
+        assert_eq!(sounds.len(), 1, "{:?}", admin.received());
+        let (horn, hash) = (sounds[0].id, sounds[0].clip);
+        assert_eq!(sounds[0].name, "air horn");
+        assert!(ash.received().iter().any(|m| matches!(m, ServerMsg::ServerUpdated(i) if i.sounds == sounds)));
+
+        // Anyone can fetch a listed clip, and nothing else from the store.
+        ash.send(ClientMsg::FetchSound { hash }).await;
+        assert_eq!(ash.received(), [ServerMsg::SoundClip { hash, bytes: Some(clip.clone()) }]);
+        ash.send(ClientMsg::FetchSound { hash: [7; 32] }).await;
+        assert_eq!(ash.received(), [ServerMsg::SoundClip { hash: [7; 32], bytes: None }]);
+
+        // Playing goes to everyone in your voice channel, you included, and nobody else.
+        ash.send(ClientMsg::PlaySound { sound: horn }).await;
+        assert_eq!(errors(&ash.received()), ["join a voice channel to play sounds"]);
+        ash.send(ClientMsg::JoinVoice { channel: lounge }).await;
+        admin.send(ClientMsg::JoinVoice { channel: lounge }).await;
+        let _ = (ash.received(), admin.received(), misty.received());
+        ash.send(ClientMsg::PlaySound { sound: horn }).await;
+        assert_eq!(sounds_played(&ash.received()), [(ash.session(), horn)]);
+        assert_eq!(sounds_played(&admin.received()), [(ash.session(), horn)]);
+        assert!(misty.received().is_empty());
+        // Again within the cooldown: dropped without a word.
+        ash.send(ClientMsg::PlaySound { sound: horn }).await;
+        assert!(ash.received().is_empty() && admin.received().is_empty());
+
+        // Self-muted is fine, deafened isn't, and neither is no Speak in the channel.
+        ash.send(ClientMsg::SetVoiceState { self_mute: true, self_deaf: true }).await;
+        let _ = (ash.received(), admin.received());
+        ash.client.last_sound = None;
+        ash.send(ClientMsg::PlaySound { sound: horn }).await;
+        assert_eq!(errors(&ash.received()), ["you can't play sounds while deafened or muted by a moderator"]);
+        ash.send(ClientMsg::SetVoiceState { self_mute: true, self_deaf: false }).await;
+        admin.send(overwrite(lounge, EVERYONE_ROLE, Permissions::NONE, Permissions::SPEAK)).await;
+        let _ = (ash.received(), admin.received());
+        ash.send(ClientMsg::PlaySound { sound: horn }).await;
+        assert_eq!(errors(&ash.received()), ["you need the Speak permission in #Lounge to do that"]);
+        assert!(sounds_played(&admin.received()).is_empty());
+        admin.send(overwrite(lounge, EVERYONE_ROLE, Permissions::NONE, Permissions::NONE)).await;
+        let _ = (ash.received(), admin.received());
+        ash.send(ClientMsg::PlaySound { sound: horn }).await;
+        assert_eq!(sounds_played(&admin.received()), [(ash.session(), horn)]);
+
+        // The entry sound is saved with the identity and shown to everyone.
+        misty.send(ClientMsg::SetEntrySound { sound: Some(horn + 1) }).await;
+        assert_eq!(errors(&misty.received()), ["no such sound"]);
+        misty.send(ClientMsg::SetEntrySound { sound: Some(horn) }).await;
+        assert_eq!(s.ctx.db.entry_sound("misty").await.unwrap(), Some(horn));
+        assert_eq!(s.ctx.hub.user(misty.session()).unwrap().entry_sound, Some(horn));
+        assert!(admin.received().iter().any(
+            |m| matches!(m, ServerMsg::UserUpdated(u) if u.session == misty.session() && u.entry_sound == Some(horn))
+        ));
+
+        // Deleted: gone from the list and can't be played; ids aren't reused.
+        admin.send(ClientMsg::Admin(AdminAction::DeleteSound { sound: horn })).await;
+        assert!(s.ctx.config().sounds().is_empty());
+        ash.client.last_sound = None;
+        ash.send(ClientMsg::PlaySound { sound: horn }).await;
+        assert_eq!(errors(&ash.received()), ["no such sound"]);
+        admin.send(add(clip)).await;
+        assert!(s.ctx.config().sounds()[0].id > horn);
+    }
+
     /// Senders in the last video stream list a device was sent.
     fn last_shares(msgs: &[ServerMsg]) -> Option<Vec<SessionId>> {
         msgs.iter().rev().find_map(|m| match m {

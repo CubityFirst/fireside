@@ -585,6 +585,17 @@ fn by_id(channels: &[Channel]) -> HashMap<ChannelId, Channel> {
     channels.iter().map(|c| (c.id, c.clone())).collect()
 }
 
+fn sound_clips(sounds: &[Sound]) -> HashMap<SoundId, ImageHash> {
+    sounds.iter().map(|s| (s.id, s.clip)).collect()
+}
+
+impl ConnVoice {
+    /// The clip of `user`'s entry sound, if they have one and the server still lists it.
+    fn entry_clip(&self, user: &UserInfo) -> Option<ImageHash> {
+        user.entry_sound.and_then(|id| self.sounds.get(&id)).copied()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use fireside_proto::{ChannelKind, EVERYONE_ROLE, Overwrite, Role};
@@ -618,16 +629,5 @@ mod tests {
         assert!(may_speak(&roles, &[5], Some(&channel)));
         // A channel that's gone from your list: no.
         assert!(!may_speak(&roles, &[5], None));
-    }
-}
-
-fn sound_clips(sounds: &[Sound]) -> HashMap<SoundId, ImageHash> {
-    sounds.iter().map(|s| (s.id, s.clip)).collect()
-}
-
-impl ConnVoice {
-    /// The clip of `user`'s entry sound, if they have one and the server still lists it.
-    fn entry_clip(&self, user: &UserInfo) -> Option<ImageHash> {
-        user.entry_sound.and_then(|id| self.sounds.get(&id)).copied()
     }
 }
