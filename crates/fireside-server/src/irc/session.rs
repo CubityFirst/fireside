@@ -955,7 +955,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::MemberUpdated(_)
             | ServerMsg::PruneResult { .. }
             | ServerMsg::MembersRemoved { .. }
-            | ServerMsg::MessageDeleted { .. } => {}
+            | ServerMsg::MessageDeleted { .. }
+            // Browsers only.
+            | ServerMsg::Challenge { .. } => {}
         }
         Ok(Flow::Continue)
     }

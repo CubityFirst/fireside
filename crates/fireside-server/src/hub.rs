@@ -12,12 +12,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use fireside_proto::{ChannelId, Permissions, Role, RoleId, ServerMsg, SessionId, UserInfo};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::link::Link;
+
 struct Session {
     info: UserInfo,
     /// Outbound control messages; a writer task drains it into the control stream.
     tx: UnboundedSender<ServerMsg>,
-    /// For voice datagrams. `None` for IRC sessions, which have no voice.
-    conn: Option<quinn::Connection>,
+    /// For voice datagrams and closing. `None` for IRC sessions, which have no voice.
+    conn: Option<Link>,
 }
 
 #[derive(Default)]
@@ -36,7 +38,7 @@ pub struct Full;
 pub struct Handle {
     pub session: SessionId,
     pub tx: UnboundedSender<ServerMsg>,
-    pub conn: Option<quinn::Connection>,
+    pub conn: Option<Link>,
 }
 
 /// What [`Hub::join_voice`] changed.
@@ -63,7 +65,7 @@ impl Hub {
         &self,
         info: UserInfo,
         tx: UnboundedSender<ServerMsg>,
-        conn: Option<quinn::Connection>,
+        conn: Option<Link>,
         max_clients: usize,
     ) -> Result<Vec<UserInfo>, Full> {
         self.register_with(info, tx, conn, max_clients, |_| None)
@@ -76,7 +78,7 @@ impl Hub {
         &self,
         mut info: UserInfo,
         tx: UnboundedSender<ServerMsg>,
-        conn: Option<quinn::Connection>,
+        conn: Option<Link>,
         max_clients: usize,
         first: impl FnOnce(&[UserInfo]) -> Option<ServerMsg>,
     ) -> Result<Vec<UserInfo>, Full> {
@@ -97,6 +99,11 @@ impl Hub {
             let _ = sessions[&session].tx.send(msg);
         }
         Ok(users)
+    }
+
+    /// How many sessions are connected.
+    pub fn online(&self) -> usize {
+        self.sessions.lock().unwrap().len()
     }
 
     pub fn remove(&self, session: SessionId) -> Option<UserInfo> {
@@ -247,10 +254,7 @@ impl Hub {
     }
 
     /// How to reach a session, and its info.
-    pub fn handle(
-        &self,
-        session: SessionId,
-    ) -> Option<(UnboundedSender<ServerMsg>, Option<quinn::Connection>, UserInfo)> {
+    pub fn handle(&self, session: SessionId) -> Option<(UnboundedSender<ServerMsg>, Option<Link>, UserInfo)> {
         let sessions = self.sessions.lock().unwrap();
         sessions.get(&session).map(|s| (s.tx.clone(), s.conn.clone(), s.info.clone()))
     }
@@ -281,7 +285,7 @@ impl Hub {
     /// Connections that should hear `session`: everyone else in its voice channel who isn't
     /// deafened. Empty when the sender is muted (by themselves or an admin) or lacks `SPEAK`
     /// under `roles`, so a muted client can't talk by sending packets anyway.
-    pub fn voice_peers(&self, session: SessionId, roles: &[Role]) -> Vec<quinn::Connection> {
+    pub fn voice_peers(&self, session: SessionId, roles: &[Role]) -> Vec<Link> {
         let sessions = self.sessions.lock().unwrap();
         let Some(sender) = sessions.get(&session) else { return Vec::new() };
         let Some(channel) = sender.info.voice_channel else { return Vec::new() };

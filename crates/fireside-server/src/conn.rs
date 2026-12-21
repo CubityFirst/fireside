@@ -16,11 +16,13 @@ use fireside_proto::{
     RoleId, ServerMsg, SessionId, TextLimit, UserInfo, UserProfile, VoiceState, clean_color, clean_name,
     clean_nickname, clean_topic, emoji, image, mention, profile, read_frame, voice, write_frame,
 };
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::Ctx;
 use crate::db::{Pings, Redeemed, Without};
+use crate::link::Link;
 use crate::slow_mode::Verdict;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -33,9 +35,38 @@ const MAX_SENT_TEXTS: usize = 32;
 
 pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<()> {
     let conn = incoming.await.context("QUIC handshake")?;
-    let remote = conn.remote_address();
-    let (mut send, mut recv) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await.context("no control stream")??;
+    let alpn = conn
+        .handshake_data()
+        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|data| data.protocol);
+    if alpn.as_deref() == Some(fireside_proto::H3_ALPN) {
+        return crate::web::transport::handle(conn, ctx).await;
+    }
+
+    let (send, mut recv) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await.context("no control stream")??;
     let hello: ClientMsg = timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv)).await.context("no hello")??;
+    let mut keying = [0u8; AUTH_EXPORTER_LEN];
+    conn.export_keying_material(&mut keying, AUTH_EXPORTER_LABEL, b"")
+        .map_err(|_| anyhow::anyhow!("TLS keying material export failed"))?;
+    session(Link::quic(conn), send, recv, hello, &keying, ctx).await
+}
+
+/// Authenticates a client from its `Hello`, then serves it until it leaves. `keying` is what the
+/// `Hello` signature has to cover: TLS exported keying material for native clients, or
+/// [`fireside_proto::web_auth_material`] for browsers.
+pub async fn session<S, R>(
+    link: Link,
+    mut send: S,
+    mut recv: R,
+    hello: ClientMsg,
+    keying: &[u8],
+    ctx: Arc<Ctx>,
+) -> anyhow::Result<()>
+where
+    S: AsyncWrite + Unpin + Send + 'static,
+    R: AsyncRead + Unpin + Send,
+{
+    let remote = link.remote_address();
     let ClientMsg::Hello { version, public_key, counter, nickname, avatar, signature, privilege_key, profile } = hello
     else {
         bail!("first message wasn't Hello");
@@ -44,7 +75,7 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     // Everything below either rejects with a reason or ends in Welcome.
     macro_rules! reject {
         ($reason:expr) => {
-            return reject(&mut send, &conn, $reason).await
+            return reject(&mut send, &link, $reason).await
         };
     }
 
@@ -57,10 +88,7 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let Ok(identity) = PublicIdentity::new(&public_key, counter) else {
         reject!(RejectReason::BadSignature);
     };
-    let mut keying = [0u8; AUTH_EXPORTER_LEN];
-    conn.export_keying_material(&mut keying, AUTH_EXPORTER_LABEL, b"")
-        .map_err(|_| anyhow::anyhow!("TLS keying material export failed"))?;
-    if identity.verify_session(&keying, &signature).is_err() {
+    if identity.verify_session(keying, &signature).is_err() {
         reject!(RejectReason::BadSignature);
     }
     let level = identity.security_level();
@@ -138,7 +166,7 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         let users = users.to_vec();
         Some(ServerMsg::Welcome { session, server, roles: all_roles, channels, users, categories })
     };
-    if ctx.hub.register_with(me, tx.clone(), Some(conn.clone()), max_clients, welcome).is_err() {
+    if ctx.hub.register_with(me, tx.clone(), Some(link.clone()), max_clients, welcome).is_err() {
         drop(role_guard);
         reject!(RejectReason::ServerFull);
     }
@@ -181,7 +209,8 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
         }
     });
     ctx.db.set_avatar(&uid, &nickname, avatar.as_ref().filter(|_| avatar_known)).await?;
-    tracing::info!(%remote, %uid, session, "{nickname} connected (security level {level})");
+    let via = if link.is_web() { "browser" } else { "app" };
+    tracing::info!(%remote, %uid, session, "{nickname} connected from the {via} (security level {level})");
 
     // Writer: drains the outbound queue into the control stream.
     let writer = tokio::spawn(async move {
@@ -193,9 +222,9 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     });
     // Voice: forward each datagram to the sender's voice channel.
     let voice_task = tokio::spawn({
-        let (conn, ctx) = (conn.clone(), ctx.clone());
+        let (link, ctx) = (link.clone(), ctx.clone());
         async move {
-            while let Ok(packet) = conn.read_datagram().await {
+            while let Some(packet) = link.read_datagram().await {
                 if voice::decode_outgoing(&packet).is_none() || packet.len() > 2 + voice::MAX_OPUS_PAYLOAD {
                     continue;
                 }
@@ -205,15 +234,14 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
                 }
                 let relayed = Bytes::from(voice::relay(session, &packet));
                 for peer in peers {
-                    // Datagrams are fire-and-forget: a full buffer just drops the packet.
-                    let _ = peer.send_datagram(relayed.clone());
+                    peer.send_datagram(relayed.clone());
                 }
             }
         }
     });
 
-    // Screen share frames: one unidirectional stream each.
-    let video_task = tokio::spawn(crate::video::receive(conn.clone(), session, ctx.clone()));
+    // Screen share frames: one unidirectional stream each. Browsers can't share or watch yet.
+    let video_task = link.native().map(|conn| tokio::spawn(crate::video::receive(conn.clone(), session, ctx.clone())));
 
     let mut client = Client::new(session, uid.clone(), tx.clone(), ctx.clone());
     client.public_key = public_key;
@@ -224,7 +252,9 @@ pub async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) -> anyhow::Result<
     let result = client.run(&mut recv).await;
 
     voice_task.abort();
-    video_task.abort();
+    if let Some(video_task) = video_task {
+        video_task.abort();
+    }
     ctx.video.moved(&ctx.hub, session, None);
     drop(client);
     drop(tx);
@@ -280,7 +310,7 @@ impl Client {
         std::mem::take(&mut self.sent_texts)
     }
 
-    async fn run(&mut self, recv: &mut quinn::RecvStream) -> anyhow::Result<()> {
+    async fn run(&mut self, recv: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<()> {
         loop {
             let msg: ClientMsg = match read_frame(recv).await {
                 Ok(msg) => msg,
@@ -359,7 +389,7 @@ impl Client {
     pub(crate) async fn handle(&mut self, msg: ClientMsg, queue: &mut VecDeque<ClientMsg>) -> anyhow::Result<()> {
         let ctx = self.ctx.clone();
         match msg {
-            ClientMsg::Hello { .. } => self.error("already authenticated"),
+            ClientMsg::Hello { .. } | ClientMsg::Challenge => self.error("already authenticated"),
             ClientMsg::JoinVoice { channel } => {
                 if !self.require(Permissions::CONNECT_VOICE) {
                     return Ok(());
@@ -1192,20 +1222,20 @@ fn now_ms() -> i64 {
 
 /// Closes a connection after a moment, so a [`ServerMsg::Kicked`] queued just before gets out.
 /// IRC sessions (`None`) close themselves when they see the `Kicked`.
-pub(crate) fn close_soon(conn: Option<quinn::Connection>, why: &'static [u8]) {
-    let Some(conn) = conn else { return };
+pub(crate) fn close_soon(link: Option<Link>, why: &'static [u8]) {
+    let Some(link) = link else { return };
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        conn.close(1u32.into(), why);
+        link.close(why);
     });
 }
 
-async fn reject(send: &mut quinn::SendStream, conn: &quinn::Connection, reason: RejectReason) -> anyhow::Result<()> {
-    tracing::info!(remote = %conn.remote_address(), "rejected: {reason}");
+async fn reject(send: &mut (impl AsyncWrite + Unpin), link: &Link, reason: RejectReason) -> anyhow::Result<()> {
+    tracing::info!(remote = %link.remote_address(), "rejected: {reason}");
     let _ = write_frame(send, &ServerMsg::Rejected(reason)).await;
-    let _ = send.finish();
+    let _ = send.shutdown().await;
     // Give the frame time to arrive before the connection drops.
-    let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+    let _ = timeout(Duration::from_secs(2), link.closed()).await;
     Ok(())
 }
 

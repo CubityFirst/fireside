@@ -84,6 +84,8 @@ pub enum ShareError {
     OtherChannel,
     #[error("you can't watch your own screen share")]
     OwnShare,
+    #[error("screen sharing needs the Fireside app")]
+    NoVideoLink,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,6 +302,10 @@ impl Video {
         request: ShareRequest,
         limits: VideoLimits,
     ) -> Result<(), ShareError> {
+        // Frames arrive on QUIC streams, which browsers and IRC sessions don't have.
+        if hub.handle(sharer).and_then(|(_, link, _)| link?.native().cloned()).is_none() {
+            return Err(ShareError::NoVideoLink);
+        }
         let accepted = {
             let mut state = self.state.lock().unwrap();
             // Read under the lock, so a voice change can't slip in between and miss this share.
@@ -342,8 +348,8 @@ impl Video {
 
     pub fn watch(&self, ctx: &Arc<crate::Ctx>, viewer: SessionId, sharer: SessionId) -> Result<(), ShareError> {
         let hub = &ctx.hub;
-        // IRC sessions have no QUIC connection to send video on.
-        let Some((_, Some(conn), _)) = hub.handle(viewer) else { return Ok(()) };
+        // IRC sessions and browsers have no QUIC connection to send video on.
+        let Some(conn) = hub.handle(viewer).and_then(|(_, link, _)| link?.native().cloned()) else { return Ok(()) };
         let added = {
             let mut state = self.state.lock().unwrap();
             // Read under the lock, so a voice change can't slip in between and miss this viewer.
