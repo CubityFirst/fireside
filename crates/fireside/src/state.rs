@@ -12,8 +12,8 @@ use fireside_proto::mention;
 use fireside_proto::perms::{self, Hierarchy};
 use fireside_proto::{
     AdminAction, Category, CategoryId, Channel, ChannelId, ChannelKind, ClientMsg, EVERYONE_ROLE, ImageHash,
-    JoinMethod, MassMention, Member, MessageId, Permissions, Role, RoleColor, RoleId, ServerInfo, ServerMsg, SessionId,
-    TextMessage, UserInfo, VoiceSettings,
+    JoinMethod, MassMention, Member, MessageId, PRESENCE_VERSION, Permissions, Presence, Role, RoleColor, RoleId,
+    ServerInfo, ServerMsg, SessionId, TextMessage, UserInfo, VoiceSettings,
 };
 use rune::{
     AppHandle, Color, FileDialogOptions, ImageCache, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, Shortcut,
@@ -351,9 +351,17 @@ impl Server {
             || self.roles.iter().any(|r| m.roles.contains(&r.id) && r.name.to_lowercase().contains(query))
     }
 
-    /// Is someone with this identity connected right now?
+    /// Does someone with this identity show as connected right now? Someone invisible doesn't,
+    /// even while in voice (you always do to yourself).
     pub fn online(&self, uid: &str) -> bool {
-        self.users.iter().any(|u| u.uid == uid)
+        self.presence(uid).is_some()
+    }
+
+    /// The status to show for whoever is signed in as `uid`, or `None` if they show as offline.
+    pub fn presence(&self, uid: &str) -> Option<Presence> {
+        let u = self.person(uid)?;
+        let shown = u.shown_presence();
+        (shown != Presence::Invisible || self.is_me(u)).then_some(shown)
     }
 
     /// Drops people from the members list.
@@ -1349,12 +1357,15 @@ impl State {
         }
     }
 
-    /// Someone mentioned you somewhere you aren't looking.
-    fn pinged(&mut self) {
-        if self.settings.mention_sound && !self.settings.self_deaf && !self.held_deaf {
+    /// Someone mentioned you on server `index`, somewhere you aren't looking. Do Not Disturb there
+    /// keeps it quiet: only the unread count shows.
+    fn pinged(&mut self, index: usize) {
+        let quiet = self.servers[index].me().is_some_and(|u| u.presence == Presence::DoNotDisturb);
+        if self.settings.mention_sound && !self.settings.self_deaf && !self.held_deaf && !quiet {
             self.command(Command::PlayMentionCue);
         }
         if self.settings.mention_flash
+            && !quiet
             && !self.window_focused
             && let Some(window) = &self.window
         {
@@ -1379,6 +1390,55 @@ impl State {
     pub fn set_mention_flash(&mut self, on: bool) {
         self.settings.mention_flash = on;
         self.save_settings();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Presence
+
+    /// You, as the selected server sees you, or else as the first server you're connected to,
+    /// counting only servers new enough for statuses.
+    pub fn my_info(&self) -> Option<&UserInfo> {
+        let statuses = |s: &&Server| s.supports(PRESENCE_VERSION);
+        let current = self.current().filter(statuses).and_then(Server::me);
+        current.or_else(|| self.servers.iter().filter(statuses).find_map(Server::me))
+    }
+
+    /// Sets your status on every server you're connected to. Each server remembers it for your
+    /// next connection, and shares it with your other devices there.
+    pub fn set_presence(&mut self, presence: Presence) {
+        for server in self.servers.iter().filter(|s| s.status == Status::Online && s.supports(PRESENCE_VERSION)) {
+            let msg = ClientMsg::SetPresence { presence };
+            self.command(Command::Send { server: server.bookmark.id, msg });
+        }
+    }
+
+    /// The status to show for someone outside any one server (a direct message contact): the
+    /// liveliest of what the servers you share show, or `None` if none shows them (they're
+    /// offline, or invisible).
+    pub fn presence_of(&self, uid: &str) -> Option<Presence> {
+        let rank = |p: Presence| match p {
+            Presence::Online => 3,
+            Presence::DoNotDisturb => 2,
+            Presence::Away => 1,
+            Presence::Invisible => 0,
+        };
+        self.servers
+            .iter()
+            .filter_map(|s| s.person(uid))
+            .map(UserInfo::shown_presence)
+            .filter(|p| *p != Presence::Invisible)
+            .max_by_key(|p| rank(*p))
+    }
+
+    /// The status picker, as a menu (right-click on your name at the bottom left).
+    pub fn presence_menu(&mut self, at: PointerPress, tx: &mut Tx) {
+        let Some(current) = self.my_info().map(|u| u.presence) else { return };
+        let items = Presence::ALL.map(|p| PopupItem::new(p.key(), p.label()).checked(p == current));
+        tx.popup_menu(PopupMenu::new().items(items), at, |s: &mut State, pick, _| {
+            if let Some(presence) = pick.and_then(Presence::from_key) {
+                s.set_presence(presence);
+            }
+        });
     }
 
     /// The `@` list for the draft: people online here (not you) whose nickname starts with what
@@ -3161,7 +3221,7 @@ impl State {
             form.member_selection.retain(|uid| !removed.contains(uid));
         }
         if pinged {
-            self.pinged();
+            self.pinged(index);
         } else if pings_dropped {
             self.sync_taskbar();
         }
@@ -3356,6 +3416,8 @@ mod tests {
             security_level: 8,
             profile: Default::default(),
             public_key: [0; 32],
+            presence: Default::default(),
+            idle: false,
         }
     }
 

@@ -13,7 +13,7 @@ use fireside_proto::{
     Hierarchy, ImageHash, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS,
     MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PRUNE_DAYS, MAX_ROLE_NAME_CHARS, MAX_ROLES,
     MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member, PROTOCOL_VERSION, Permissions,
-    RejectReason, Reply, Role, RoleId, ServerMsg, SessionId, UserInfo, UserProfile, VoiceState, clean_color,
+    Presence, RejectReason, Reply, Role, RoleId, ServerMsg, SessionId, UserInfo, UserProfile, VoiceState, clean_color,
     clean_name, clean_nickname, clean_topic, emoji, image, mention, profile, read_frame, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -142,6 +142,7 @@ where
         Some(hash) => ctx.db.has_image(hash).await?,
         None => true,
     };
+    let presence = ctx.db.presence(&uid).await?;
     let session = ctx.hub.next_session_id();
     let me = UserInfo {
         session,
@@ -155,6 +156,8 @@ where
         security_level: level,
         profile: profile.clone(),
         public_key,
+        presence,
+        idle: false,
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
     // Config guards are taken into locals so none is held across an await.
@@ -186,9 +189,7 @@ where
     // Nothing has been written yet, so it's refused like any banned connection.
     let banned = ctx.db.ban_reason(&uid).await;
     if !matches!(banned, Ok(None)) {
-        if ctx.hub.remove(session).is_some() {
-            ctx.hub.broadcast(&ServerMsg::UserLeft { session }, None);
-        }
+        ctx.hub.remove(session);
         if let Some(reason) = banned? {
             reject!(RejectReason::Banned { reason });
         }
@@ -270,9 +271,8 @@ where
     ctx.video.moved(&ctx.hub, session, None);
     drop(client);
     drop(tx);
-    if ctx.hub.remove(session).is_some() {
-        ctx.hub.broadcast(&ServerMsg::UserLeft { session }, None);
-    }
+    // Tells whoever could see it.
+    ctx.hub.remove(session);
     writer.abort();
     // So the member list's last_seen is when they left. Best effort: the session is over anyway.
     if let Err(e) = ctx.db.touch_user(&uid).await {
@@ -375,6 +375,24 @@ impl Client {
     /// sessions, so its other devices and everyone watching them see it too.
     fn update_identity(&self, change: impl Fn(&mut UserInfo)) {
         self.ctx.hub.update_identity(&self.uid, change);
+    }
+
+    /// Sets this identity's status to what `choose` makes of the stored one, on every device
+    /// (going invisible reads as leaving to everyone else), and returns the one before. One
+    /// change at a time, under `role_lock` (which registration holds while reading the status),
+    /// so the database and the hub agree on which came last.
+    pub(crate) async fn set_presence_with(
+        &self,
+        choose: impl FnOnce(Presence) -> Presence,
+    ) -> anyhow::Result<Presence> {
+        let _guard = self.ctx.role_lock.lock().await;
+        let current = self.ctx.db.presence(&self.uid).await?;
+        let wanted = choose(current);
+        if wanted != current {
+            self.ctx.db.set_presence(&self.uid, wanted).await?;
+            self.update_identity(|u| u.presence = wanted);
+        }
+        Ok(current)
     }
 
     /// Joins a voice channel, taking this identity's other devices out of voice first. The hub
@@ -561,7 +579,8 @@ impl Client {
                 // Online members count as seen now, so they lead the list even if they connected
                 // long ago (and one that fell past the limit is brought back).
                 let now = crate::db::now();
-                for user in ctx.hub.users() {
+                // Not someone invisible: they look offline here too.
+                for user in ctx.hub.users_visible_to(&self.uid) {
                     match members.iter_mut().find(|m| m.uid == user.uid) {
                         Some(m) => m.last_seen = now,
                         None => {
@@ -681,9 +700,14 @@ impl Client {
                 }
                 if ctx.db.channel_kind(channel).await? == Some(ChannelKind::Text) {
                     self.last_typing = Some(now);
-                    ctx.hub.broadcast(&ServerMsg::Typing { channel, session: self.session }, Some(self.session));
+                    // Not to those who can't see us: an invisible session stays out of sight.
+                    ctx.hub.broadcast_about(self.session, &ServerMsg::Typing { channel, session: self.session });
                 }
             }
+            ClientMsg::SetPresence { presence } => {
+                self.set_presence_with(|_| presence).await?;
+            }
+            ClientMsg::SetIdle { idle } => ctx.hub.set_idle(self.session, idle),
         }
         Ok(())
     }
@@ -1096,7 +1120,8 @@ impl Client {
                 });
                 if stored || !live.is_empty() {
                     member.roles = ctx.db.member_roles(&uid).await?;
-                    if online.is_some() {
+                    // Everyone hears this, so not for someone invisible.
+                    if ctx.hub.seen_online(&uid) {
                         member.last_seen = crate::db::now();
                     }
                     ctx.hub.broadcast(&ServerMsg::MemberUpdated(member), None);
@@ -1456,6 +1481,8 @@ pub(crate) mod tests {
                 security_level: 8,
                 profile: UserProfile::default(),
                 public_key: [0; 32],
+                presence: Default::default(),
+                idle: false,
             };
             let (tx, rx) = mpsc::unbounded_channel();
             ctx.hub.register(info, tx.clone(), None, 100).unwrap();

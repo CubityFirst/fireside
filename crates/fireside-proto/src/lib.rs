@@ -73,10 +73,13 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers.
 pub const MIN_PROTOCOL_VERSION: u32 = 16;
+/// First version with statuses: [`Presence`], [`ClientMsg::SetPresence`] and
+/// [`ClientMsg::SetIdle`]. Older servers get neither message.
+pub const PRESENCE_VERSION: u32 = 20;
 /// QUIC ALPN identifier for the self-describing control stream (version 16 on). Stays put as
 /// features are added; see the crate docs on mixed versions.
 pub const ALPN: &[u8] = b"fireside/2";
@@ -290,11 +293,64 @@ impl VoiceState {
     }
 }
 
+/// The status someone picks. The default, and what a newcomer starts with, is `Online`.
+///
+/// Others see it through [`UserInfo::shown_presence`]. An identity that picked `Invisible` looks
+/// offline to everyone else: the server leaves its sessions out of their user lists, and announces
+/// them leaving when it goes invisible. The one exception is a session in a voice channel, which
+/// everyone in the server can see, because people in a call should know who can hear them.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum Presence {
+    /// Picked by hand. Someone `Online` whose devices have all gone idle also shows as `Away`.
+    Away,
+    /// Your own client stays quiet: no mention sound or window flash. Others see the status.
+    DoNotDisturb,
+    /// Look offline to everyone else while staying connected.
+    Invisible,
+    /// Also what a status from a newer peer that this build doesn't know reads as (so it stays
+    /// last: serde wants its catch-all there).
+    #[default]
+    #[serde(other)]
+    Online,
+}
+
+impl Presence {
+    pub const ALL: [Self; 4] = [Self::Online, Self::Away, Self::DoNotDisturb, Self::Invisible];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Online => "Online",
+            Self::Away => "Away",
+            Self::DoNotDisturb => "Do Not Disturb",
+            Self::Invisible => "Invisible",
+        }
+    }
+
+    /// A stable name for storage and logs.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Away => "away",
+            Self::DoNotDisturb => "dnd",
+            Self::Invisible => "invisible",
+        }
+    }
+
+    /// The inverse of [`Presence::key`]. Unknown names are `None`.
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.key() == key)
+    }
+}
+
+/// A device with no keyboard or mouse input for this long reports itself idle with
+/// [`ClientMsg::SetIdle`].
+pub const IDLE_AFTER_SECS: u64 = 10 * 60;
+
 /// One connected session, as other users see it.
 ///
 /// An identity can be connected from several devices at once (and over IRC), each with its own
 /// session. The server keeps what belongs to the identity (nickname, avatar, profile, groups,
-/// server mute and deafen) the same on all of them; the rest (`voice_channel`, self mute and
+/// server mute and deafen, presence and idleness) the same on all of them; the rest (`voice_channel`, self mute and
 /// deafen, `security_level`) is per device. Only one session per identity is ever in voice.
 /// Clients show one row per person; see [`people`].
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -319,9 +375,27 @@ pub struct UserInfo {
     /// `uid` (never take a server's word for a key).
     #[serde(with = "serde_bytes")]
     pub public_key: [u8; 32],
+    /// The status they picked (see [`Presence`]). Belongs to the identity, so it's the same on
+    /// every one of its sessions, and the server remembers it between connections. Show
+    /// [`UserInfo::shown_presence`] rather than this.
+    #[serde(default)]
+    pub presence: Presence,
+    /// Every one of the identity's sessions has gone idle (see [`ClientMsg::SetIdle`]). Same on
+    /// all of them.
+    #[serde(default)]
+    pub idle: bool,
 }
 
 impl UserInfo {
+    /// What to show next to them: their chosen [`Presence`], except that someone online whose
+    /// devices have all gone idle shows as away.
+    pub fn shown_presence(&self) -> Presence {
+        match self.presence {
+            Presence::Online if self.idle => Presence::Away,
+            p => p,
+        }
+    }
+
     /// Their effective permissions, given the server's roles.
     pub fn permissions(&self, roles: &[Role]) -> Permissions {
         effective_permissions(roles, &self.roles)
@@ -599,6 +673,18 @@ pub enum ClientMsg {
         body: String,
         pings: Vec<String>,
         role_pings: Vec<RoleId>,
+    },
+    /// Pick your status, for every session of your identity. The server remembers it for your
+    /// next connection; everyone who can see you gets [`ServerMsg::UserUpdated`] (or, going
+    /// invisible or coming back, [`ServerMsg::UserLeft`] and [`ServerMsg::UserJoined`]).
+    SetPresence {
+        presence: Presence,
+    },
+    /// This device has had no input for [`IDLE_AFTER_SECS`] (`true`), or has again (`false`).
+    /// Every session starts out active. When all of an identity's sessions are idle, its
+    /// [`UserInfo::idle`] is set.
+    SetIdle {
+        idle: bool,
     },
 }
 
@@ -1141,6 +1227,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_statuses_read_as_online() {
+        #[derive(Serialize)]
+        enum Newer {
+            Away,
+            Streaming,
+        }
+        let buf = frames(&[Newer::Streaming, Newer::Away]).await;
+        let mut r = buf.as_slice();
+        assert_eq!(read_frame::<_, Presence>(&mut r).await.unwrap(), Presence::Online);
+        assert_eq!(read_frame::<_, Presence>(&mut r).await.unwrap(), Presence::Away);
+    }
+
+    #[tokio::test]
     async fn fields_come_and_go() {
         // A newer peer added a field; this build ignores it.
         #[derive(Serialize)]
@@ -1199,7 +1298,25 @@ mod tests {
             security_level: 8,
             profile: UserProfile::default(),
             public_key: [0; 32],
+            presence: Presence::Online,
+            idle: false,
         }
+    }
+
+    #[test]
+    fn shown_presence_turns_idle_online_into_away() {
+        let mut u = user(1, "a", None);
+        assert_eq!(u.shown_presence(), Presence::Online);
+        u.idle = true;
+        assert_eq!(u.shown_presence(), Presence::Away);
+        for p in [Presence::DoNotDisturb, Presence::Invisible, Presence::Away] {
+            u.presence = p;
+            assert_eq!(u.shown_presence(), p, "idle doesn't change a status picked by hand");
+        }
+        for p in Presence::ALL {
+            assert_eq!(Presence::from_key(p.key()), Some(p));
+        }
+        assert_eq!(Presence::from_key("busy"), None);
     }
 
     #[test]

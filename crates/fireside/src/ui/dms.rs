@@ -82,7 +82,7 @@ fn conversation_row(s: &State, c: &Conversation, selected: bool, p: &Palette) ->
         .radius(6.0)
         .fill(if selected { p.selected } else { Color::TRANSPARENT })
         .hover_fill(if selected { p.selected } else { p.hover })
-        .child(widgets::picture(s, c.contact.avatar, &c.contact.nickname, &uid, 32.0, false, p))
+        .child(contact_picture(s, c, 32.0, if selected { p.selected } else { p.sidebar }, p))
         .child(
             col()
                 .grow(1.0)
@@ -109,6 +109,14 @@ fn conversation_row(s: &State, c: &Conversation, selected: bool, p: &Palette) ->
         tx.instant();
         s.select_dm(&uid)
     })
+}
+
+/// A contact's picture with their status dot, as the servers you share with them show it. No
+/// dot while none does.
+fn contact_picture(s: &State, c: &Conversation, size: f32, bezel: Color, p: &Palette) -> El {
+    let picture = widgets::picture(s, c.contact.avatar, &c.contact.nickname, &c.contact.uid, size, false, p);
+    let presence = s.presence_of(&c.contact.uid).map(|presence| (presence, presence.label()));
+    widgets::with_presence(picture, size, presence, bezel, p)
 }
 
 /// A red count, like the badge on the rail's direct messages button.
@@ -160,7 +168,7 @@ fn chat(s: &State, p: &Palette) -> El {
         .px(16.0)
         .gap(10.0)
         .center_y()
-        .child(widgets::picture(s, c.contact.avatar, &c.contact.nickname, uid, 26.0, false, p))
+        .child(contact_picture(s, c, 26.0, p.bg, p))
         .child(text(c.contact.nickname.clone()).font(theme::TITLE).color(p.text).single_line())
         .child(
             row()

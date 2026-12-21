@@ -921,6 +921,8 @@ mod tests {
             security_level: identity.security_level(),
             profile: Default::default(),
             public_key: identity.public_key(),
+            presence: Default::default(),
+            idle: false,
         }
     }
 

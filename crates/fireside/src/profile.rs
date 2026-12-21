@@ -352,6 +352,8 @@ mod tests {
             security_level: 9,
             profile: UserProfile::default(),
             public_key: [0; 32],
+            presence: Default::default(),
+            idle: false,
         });
         s.open_profile_card(Some(7), "msg-1/author".into(), Side::Right);
         assert!(s.card_is_live());

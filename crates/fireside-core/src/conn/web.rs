@@ -262,6 +262,7 @@ async fn session(
     shared.audio.connected(server, voice, welcome.session, &welcome.channels, &welcome.users, shared.self_voice());
     // Unregisters from voice routing however this function exits, aborts included.
     let _voice = super::VoiceGuard { shared: shared.clone(), server, conn: link };
+    let version = welcome.version;
     let internal = welcome.start(&mut send, shared, server, link, uid).await?;
     let _dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: link };
     // Voice packets: played by the audio engine, and they drive the speaking indicators.
@@ -278,7 +279,7 @@ async fn session(
         }
     };
     let _voice_rx = super::AbortOnDrop(rt::spawn(super::receive_voice(next, shared.clone(), server)));
-    match super::run(&mut send, recv, shared, server, uid, rx, internal).await? {
+    match super::run(&mut send, recv, shared, server, version, uid, rx, internal).await? {
         End::Closed => Ok("disconnected".to_owned()),
         End::Lost(reason) => Ok(reason),
     }

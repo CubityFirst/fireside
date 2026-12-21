@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use anyhow::bail;
 use fireside_proto::{
-    Category, Channel, ClientMsg, FrameError, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, Role, ServerInfo, ServerMsg,
-    SessionId, UserInfo, read_frame, voice, write_frame,
+    Category, Channel, ClientMsg, FrameError, MIN_PROTOCOL_VERSION, PRESENCE_VERSION, PROTOCOL_VERSION, Role,
+    ServerInfo, ServerMsg, SessionId, UserInfo, read_frame, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
@@ -169,7 +169,7 @@ fn too_old_server(version: Option<u32>) -> String {
 
 impl Welcome {
     /// Tells the UI, registers the connection for direct messages, and sends what the session
-    /// starts with: voice state and image fetches. Returns the channel for replies the core makes
+    /// starts with: voice state, idleness and image fetches. Returns the channel for replies the core makes
     /// itself (image fetches and uploads, DMs), separate from the UI's because the UI dropping its
     /// sender is what closes the connection.
     async fn start<W: AsyncWrite + Unpin>(
@@ -190,6 +190,10 @@ impl Welcome {
         let (self_mute, self_deaf) = shared.self_voice();
         if self_mute || self_deaf {
             write_frame(send, &ClientMsg::SetVoiceState { self_mute, self_deaf }).await?;
+        }
+        // Every session starts out active.
+        if version >= PRESENCE_VERSION && shared.idle.load(Ordering::Relaxed) {
+            write_frame(send, &ClientMsg::SetIdle { idle: true }).await?;
         }
         for msg in fetches {
             write_frame(send, &msg).await?;
@@ -213,11 +217,13 @@ enum End {
 
 /// Pumps a signed-in session until it ends: server messages to the UI (on their own task, so a
 /// read is never cancelled midway), and the UI's and the core's messages to the server.
+#[allow(clippy::too_many_arguments)]
 async fn run<W, R>(
     send: &mut W,
     mut recv: R,
     shared: &Arc<Shared>,
     server: ServerId,
+    version: u32,
     uid: fireside_identity::Uid,
     rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
     internal: (mpsc::UnboundedSender<ClientMsg>, mpsc::UnboundedReceiver<ClientMsg>),
@@ -244,7 +250,7 @@ where
             let _ = ended_tx.send(reason);
         }
     }));
-    pump(send, rx, &mut internal_rx, ended).await
+    pump(send, version, rx, &mut internal_rx, ended).await
 }
 
 /// Someone counts as speaking until this long after their last voice packet.
@@ -316,6 +322,7 @@ impl Drop for AbortOnDrop {
 
 async fn pump<W: AsyncWrite + Unpin>(
     send: &mut W,
+    version: u32,
     rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
     internal_rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
     ended: impl Future<Output = Result<String, oneshot::error::RecvError>>,
@@ -325,7 +332,8 @@ async fn pump<W: AsyncWrite + Unpin>(
         tokio::select! {
             Some(msg) = internal_rx.recv() => write_frame(send, &msg).await?,
             msg = rx.recv() => match msg {
-                Some(msg) => write_frame(send, &msg).await?,
+                Some(msg) if understood(&msg, version) => write_frame(send, &msg).await?,
+                Some(_) => {}
                 None => return Ok(End::Closed),
             },
             reason = &mut ended => {
@@ -333,6 +341,12 @@ async fn pump<W: AsyncWrite + Unpin>(
             }
         }
     }
+}
+
+/// Whether a server on protocol `version` knows `msg`. Statuses are sent to every server at once
+/// (idleness by the core itself), so they're left out here for servers too old for them.
+fn understood(msg: &ClientMsg, version: u32) -> bool {
+    !matches!(msg, ClientMsg::SetPresence { .. } | ClientMsg::SetIdle { .. }) || version >= PRESENCE_VERSION
 }
 
 /// Hands one server message to whatever needs it, and to the UI if it should see it.
@@ -396,4 +410,21 @@ fn handle_images(shared: &Shared, msg: ServerMsg, out: &mpsc::UnboundedSender<Cl
 /// The server icon and custom emoji.
 fn server_images(info: &fireside_proto::ServerInfo) -> impl Iterator<Item = fireside_proto::ImageHash> + '_ {
     info.icon.into_iter().chain(info.emoji.iter().map(|e| e.image))
+}
+
+#[cfg(test)]
+mod tests {
+    use fireside_proto::Presence;
+
+    use super::*;
+
+    #[test]
+    fn servers_too_old_for_statuses_dont_get_them() {
+        let idle = ClientMsg::SetIdle { idle: true };
+        let away = ClientMsg::SetPresence { presence: Presence::Away };
+        let leave = ClientMsg::LeaveVoice;
+        assert!(!understood(&idle, PRESENCE_VERSION - 1) && !understood(&away, PRESENCE_VERSION - 1));
+        assert!(understood(&idle, PRESENCE_VERSION) && understood(&away, PRESENCE_VERSION));
+        assert!(understood(&leave, PRESENCE_VERSION - 1));
+    }
 }

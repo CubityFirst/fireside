@@ -7,8 +7,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fireside_proto::{
     Category, CategoryId, Channel, ChannelId, ChannelKind, EVERYONE_ROLE, Hierarchy, ImageHash, JOIN_KEY_PREFIX,
-    JoinMethod, KnownUser, MassMention, Member, MessageId, Original, Permissions, Reply, Role, RoleColor, RoleId,
-    TextMessage, UserProfile, VoiceCodec, VoiceSettings,
+    JoinMethod, KnownUser, MassMention, Member, MessageId, Original, Permissions, Presence, Reply, Role, RoleColor,
+    RoleId, TextMessage, UserProfile, VoiceCodec, VoiceSettings,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
@@ -524,6 +524,23 @@ impl Db {
                 .await?;
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// The status `uid` last picked. `Online` for someone the server doesn't know, or a value it
+    /// doesn't recognise.
+    pub async fn presence(&self, uid: &str) -> anyhow::Result<Presence> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT presence FROM users WHERE uid = ?").bind(uid).fetch_optional(&self.pool).await?;
+        Ok(row.and_then(|(key,)| Presence::from_key(&key)).unwrap_or_default())
+    }
+
+    pub async fn set_presence(&self, uid: &str, presence: Presence) -> anyhow::Result<()> {
+        sqlx::query("UPDATE users SET presence = ? WHERE uid = ?")
+            .bind(presence.key())
+            .bind(uid)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

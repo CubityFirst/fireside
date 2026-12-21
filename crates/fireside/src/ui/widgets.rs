@@ -1,6 +1,6 @@
 //! Small building blocks shared by every page.
 
-use fireside_proto::{ImageHash, UserInfo, VoiceState};
+use fireside_proto::{ImageHash, Presence, UserInfo, VoiceState};
 use rune::{Color, Drag, El, Icon, Phase, SurfaceFit, Tx, col, el, icon, row, spacer, text, text_input};
 
 use crate::icons;
@@ -229,6 +229,66 @@ pub fn picture(s: &State, hash: Option<ImageHash>, name: &str, seed: &str, size:
 
 pub fn user_picture(s: &State, u: &UserInfo, size: f32, speaking: bool, p: &Palette) -> El {
     picture(s, u.avatar, &u.nickname, &u.uid, size, speaking, p)
+}
+
+/// The colour of a status: green online, amber away, red do not disturb, grey invisible.
+pub fn presence_color(presence: Presence, p: &Palette) -> Color {
+    match presence {
+        Presence::Online => p.live,
+        Presence::Away => p.warn,
+        Presence::DoNotDisturb => p.danger,
+        Presence::Invisible => p.faint,
+    }
+}
+
+/// What a status dot says in words: "Idle" for someone away because their devices are.
+pub fn presence_words(u: &UserInfo) -> &'static str {
+    match u.shown_presence() {
+        Presence::Away if u.presence == Presence::Online => "Idle",
+        p => p.label(),
+    }
+}
+
+/// A status dot `dot` across, ringed in `bezel` (the colour behind the picture it sits on) so it
+/// stands off the picture. Each status has its own shape as well as its colour: a full dot, a
+/// crescent moon, a bar, and a hollow ring for invisible (and offline).
+pub fn presence_dot(presence: Presence, dot: f32, bezel: Color, p: &Palette) -> El {
+    let ring = if dot >= 10.0 { 3.0 } else { 2.0 };
+    let mut mark = el().size(dot, dot).radius(dot / 2.0).fill(presence_color(presence, p)).center();
+    mark = match presence {
+        Presence::Online => mark,
+        // A bite out of the top left makes a moon.
+        Presence::Away => {
+            let bite = (dot * 0.62).round();
+            mark.child(el().size(bite, bite).radius(bite / 2.0).fill(bezel).absolute(-dot * 0.12, -dot * 0.12))
+        }
+        Presence::DoNotDisturb => {
+            mark.child(el().w((dot * 0.6).round()).h((dot * 0.22).round().max(2.0)).radius(1.0).fill(bezel))
+        }
+        Presence::Invisible => {
+            let hole = (dot * 0.44).round();
+            mark.child(el().size(hole, hole).radius(hole / 2.0).fill(bezel))
+        }
+    };
+    let outer = dot + 2.0 * ring;
+    el().size(outer, outer).radius(outer / 2.0).fill(bezel).center().child(mark)
+}
+
+/// A round picture `size` across with a status dot on its bottom right corner (none for `None`),
+/// which says `words` on hover. `bezel` is the colour behind the picture.
+pub fn with_presence(picture: El, size: f32, presence: Option<(Presence, &str)>, bezel: Color, p: &Palette) -> El {
+    let Some((presence, words)) = presence else { return picture };
+    let dot = (size * 0.3).round().clamp(8.0, 16.0);
+    let marker = presence_dot(presence, dot, bezel, p).help(words.to_owned()).label(words.to_owned());
+    let ring = if dot >= 10.0 { 3.0 } else { 2.0 };
+    let at = size - dot - ring;
+    el().size(size, size).child(picture).child(marker.absolute(at, at))
+}
+
+/// [`user_picture`] with their status dot.
+pub fn user_picture_presence(s: &State, u: &UserInfo, size: f32, speaking: bool, bezel: Color, p: &Palette) -> El {
+    let presence = Some((u.shown_presence(), presence_words(u)));
+    with_presence(user_picture(s, u, size, speaking, p), size, presence, bezel, p)
 }
 
 /// Mute and deafen icons to the right of a name. Grey for self-applied, red when a server

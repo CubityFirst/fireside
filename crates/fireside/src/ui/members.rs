@@ -6,7 +6,7 @@ use fireside_proto::{JoinMethod, Member, Permissions, Role};
 use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
 
 use super::settings::card;
-use super::widgets::{Kind, button, date, dropdown, input, picture};
+use super::widgets::{self, Kind, button, date, dropdown, input, picture};
 use crate::icons;
 use crate::state::{MemberColumn, MemberPage, Server, ServerForm, State, unix_now};
 use crate::theme::{self, Palette};
@@ -165,18 +165,10 @@ fn member_row(s: &State, server: &Server, form: &ServerForm, m: &Member, last: b
         check.disabled(true).dim(0.35).help(why)
     };
 
-    // Avatar with a presence dot, like the server rail's status dots.
-    let mut avatar = el().size(32.0, 32.0).child(picture(s, m.avatar, &m.nickname, &m.uid, 32.0, false, p));
-    if online {
-        avatar = avatar.child(
-            el().size(13.0, 13.0)
-                .radius(6.5)
-                .fill(p.sidebar)
-                .center()
-                .absolute(21.0, 21.0)
-                .child(el().size(8.0, 8.0).radius(4.0).fill(p.live)),
-        );
-    }
+    // Avatar with their status dot while they're online.
+    let presence = server.person(&m.uid).filter(|_| online).map(|u| (u.shown_presence(), widgets::presence_words(u)));
+    let avatar =
+        widgets::with_presence(picture(s, m.avatar, &m.nickname, &m.uid, 32.0, false, p), 32.0, presence, p.sidebar, p);
     let mut name_line = row()
         .w_full()
         .gap(6.0)

@@ -42,8 +42,8 @@ use std::collections::HashMap;
 use fireside_core::store::{self, Bookmark, Settings};
 use fireside_core::{IdentitySummary, ImproveEvent, ServerEvent};
 use fireside_proto::{
-    Category, Channel, ChannelKind, EVERYONE_NAME, EVERYONE_ROLE, Permissions, ProfileLink, Role, RoleId, ServerInfo,
-    ServerMsg, TextMessage, UserInfo, UserProfile, VoiceCodec, VoiceSettings, VoiceState,
+    Category, Channel, ChannelKind, EVERYONE_NAME, EVERYONE_ROLE, Permissions, Presence, ProfileLink, Role, RoleId,
+    ServerInfo, ServerMsg, TextMessage, UserInfo, UserProfile, VoiceCodec, VoiceSettings, VoiceState,
 };
 use rune::{App, AppSpec, ImageCache, Titlebar};
 
@@ -147,6 +147,9 @@ const SCENES: &[Scene] = &[
     ("mention-who", mention_who),
     ("send-later", send_later),
     ("scheduled", scheduled),
+    ("presence", presence),
+    ("presence-picker", presence_picker),
+    ("presence-dms", presence_dms),
 ];
 
 fn main() {
@@ -346,6 +349,8 @@ fn demo(s: &mut State) {
         security_level: 8 + session as u8 * 3,
         profile: Default::default(),
         public_key: [0; 32],
+        presence: Default::default(),
+        idle: false,
     };
     let quiet = VoiceState::default();
     let mut users = vec![
@@ -1865,6 +1870,45 @@ fn demo_conversations(s: &mut State) {
         s.apply(fireside_core::Event::Dm(DmEvent::Conversation(Box::new(c))));
     }
     s.apply(fireside_core::Event::Dm(DmEvent::Reachable(reachable)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Presence scenes
+
+/// Everyone's status: you on Do Not Disturb, Juniper too, kestrel idle (every device away from
+/// the keyboard), Wren away on purpose, and Bramble invisible: in the voice tree, since they're in
+/// a call, but not in the member list.
+fn presence(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+    let statuses = [
+        ("ember", Presence::DoNotDisturb, false),
+        ("Juniper", Presence::DoNotDisturb, false),
+        ("kestrel", Presence::Online, true),
+        ("Wren", Presence::Away, false),
+        ("Bramble", Presence::Invisible, false),
+    ];
+    for (nick, presence, idle) in statuses {
+        let mut user = s.servers[0].users.iter().find(|u| u.nickname == nick).expect("demo user").clone();
+        user.presence = presence;
+        user.idle = idle;
+        let msg = ServerMsg::UserUpdated(user);
+        s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    }
+}
+
+/// The status picker on your own card.
+fn presence_picker(s: &mut State) {
+    presence(s);
+    s.me.profile = ember_profile();
+    s.open_my_card("me/profile".into());
+}
+
+/// Direct messages show each contact's status from the servers you share.
+fn presence_dms(s: &mut State) {
+    presence(s);
+    demo_conversations(s);
+    s.select_dm("Juniper-uid-0000000000000000000");
 }
 
 fn dms(s: &mut State) {
