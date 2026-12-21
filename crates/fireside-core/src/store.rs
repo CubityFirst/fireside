@@ -293,7 +293,7 @@ pub const IMAGE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 const MIN_FILE_COST: u64 = 4096;
 
 /// Content-addressed image cache on disk, at most [`IMAGE_CACHE_BYTES`] of it. Also keeps
-/// soundboard clips ([`ImageStore::sounds`]), within the same limit.
+/// soundboard clips ([`ImageStore::sounds`]), with no limit.
 ///
 /// Once it's larger than that, the files unused for longest are deleted until it's an eighth
 /// under, so the next image doesn't set it off again. Anything a server sent can be fetched
@@ -340,9 +340,11 @@ impl ImageStore {
         Self { dir, check: image::validate, max_bytes, state: Default::default() }
     }
 
-    /// A cache of soundboard clips (see [`fireside_proto::sound`]) rather than images.
+    /// A cache of soundboard clips (see [`fireside_proto::sound`]) rather than images. It has no
+    /// limit: a clip that was deleted wouldn't be fetched again when someone played it, only
+    /// when its server next listed it.
     pub fn sounds(dir: PathBuf) -> Self {
-        Self { check: fireside_proto::sound::validate, ..Self::new(dir) }
+        Self { check: fireside_proto::sound::validate, ..Self::with_limit(dir, u64::MAX) }
     }
 
     fn path(&self, hash: &ImageHash) -> PathBuf {
