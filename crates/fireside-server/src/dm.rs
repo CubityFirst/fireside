@@ -571,41 +571,50 @@ mod tests {
         let (mallory, carol) = (uid("mallory"), uid("carol"));
         // Enough recipients that no inbox share runs out before the rate limit does.
         let mut victims = Vec::new();
-        for i in 0..4 {
+        for i in 0..8 {
             victims.push(uid(&format!("victim{i}")));
             s.ctx.db.upsert_user(&victims[i], &[0; 32], "victim", 8).await.unwrap();
         }
-        let refusals = |msgs: Vec<ServerMsg>| -> Vec<DmRejectReason> {
-            msgs.into_iter()
-                .filter_map(|m| match m {
-                    ServerMsg::DmRejected { reason, .. } => Some(reason),
-                    _ => None,
-                })
-                .collect()
+        // `(stored, refusals)` among what a device was sent.
+        let answers = |msgs: Vec<ServerMsg>| -> (usize, Vec<DmRejectReason>) {
+            let stored = msgs.iter().filter(|m| matches!(m, ServerMsg::DmStored { .. })).count();
+            let refused = msgs.into_iter().filter_map(|m| match m {
+                ServerMsg::DmRejected { reason, .. } => Some(reason),
+                _ => None,
+            });
+            (stored, refused.collect())
         };
         let dm = |n: usize| ClientMsg::SendDm { to: victims[n % victims.len()].clone(), sealed: sealed(n as u8) };
+        let burst = BURST as usize;
 
+        // A burst from each of two devices at once, then another from a new connection.
+        let started = Instant::now();
         let mut phone = Device::connect(&s.ctx, &mallory, false).await;
         let mut laptop = Device::connect(&s.ctx, &mallory, false).await;
-        for n in 0..BURST as usize {
-            if n % 2 == 0 { phone.send(dm(n)).await } else { laptop.send(dm(n)).await }
+        for n in 0..burst {
+            phone.send(dm(2 * n)).await;
+            laptop.send(dm(2 * n + 1)).await;
         }
-        assert!(refusals(phone.received()).is_empty());
-        assert!(refusals(laptop.received()).is_empty());
-        // The burst is spent, whichever device asks.
-        phone.send(dm(100)).await;
-        laptop.send(dm(101)).await;
-        assert_eq!(refusals(phone.received()), vec![DmRejectReason::RateLimited]);
-        assert_eq!(refusals(laptop.received()), vec![DmRejectReason::RateLimited]);
-        // Reconnecting, or adding a device, doesn't refill it.
-        drop(phone);
+        let (phone, laptop) = (answers(phone.received()), answers(laptop.received()));
         let mut again = Device::connect(&s.ctx, &mallory, false).await;
-        again.send(dm(102)).await;
-        assert_eq!(refusals(again.received()), vec![DmRejectReason::RateLimited]);
+        for n in 0..burst {
+            again.send(dm(2 * burst + n)).await;
+        }
+        let again = answers(again.received());
+
+        // Between them they got one burst, and what refilled while this ran: not three.
+        let allowed = BURST + 1.0 + started.elapsed().as_secs_f64() * REFILL_PER_SEC;
+        let stored = phone.0 + laptop.0 + again.0;
+        assert!(stored >= burst && stored as f64 <= allowed, "{stored} stored, {allowed:.1} allowed");
+        // Every device was told to slow down, the new connection included.
+        for (stored, refused) in [phone, laptop, again] {
+            assert_eq!(stored + refused.len(), burst);
+            assert!(!refused.is_empty() && refused.iter().all(|r| *r == DmRejectReason::RateLimited), "{refused:?}");
+        }
         // Someone else is unaffected.
         let mut other = Device::connect(&s.ctx, &carol, false).await;
-        other.send(dm(103)).await;
-        assert!(refusals(other.received()).is_empty());
+        other.send(dm(0)).await;
+        assert_eq!(answers(other.received()), (1, vec![]));
     }
 
     /// The newcomer limits as an owner sets them in `config.toml`, through a real connection.
