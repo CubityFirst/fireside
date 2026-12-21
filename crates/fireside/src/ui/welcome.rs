@@ -44,15 +44,7 @@ pub fn page(w: &Welcome, p: &Palette) -> El {
             .w_full()
             .wrap(),
     );
-    col()
-        .key("welcome/page")
-        .w_full()
-        .h_full()
-        .center()
-        .gap(20.0)
-        .fill(p.bg)
-        .child(brand(p))
-        .child(card)
+    col().key("welcome/page").w_full().h_full().center().gap(20.0).fill(p.bg).child(brand(p)).child(card)
 }
 
 /// The ember and name, as on the loading page the site shows while the app downloads.

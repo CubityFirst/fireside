@@ -35,12 +35,12 @@ mod state;
 mod theme;
 mod typing;
 mod ui;
-mod welcome;
 #[cfg(not(target_arch = "wasm32"))]
 mod video;
 #[cfg(target_arch = "wasm32")]
 #[path = "video_web.rs"]
 mod video;
+mod welcome;
 
 use std::collections::HashMap;
 
