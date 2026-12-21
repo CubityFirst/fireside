@@ -115,8 +115,8 @@ pub(super) async fn serve(
         && !fingerprint.as_ref().is_some_and(|seen| pinned.eq_ignore_ascii_case(seen))
     {
         bail!(
-            "the server's certificate doesn't match the one saved for it (it may have been reinstalled, or \
-             someone is intercepting the connection)"
+            "{} (it may have been reinstalled, or someone is intercepting the connection)",
+            crate::FINGERPRINT_MISMATCH
         );
     }
     if let Some(version) = info.protocol_version.filter(|&v| v < fireside_proto::MIN_PROTOCOL_VERSION) {

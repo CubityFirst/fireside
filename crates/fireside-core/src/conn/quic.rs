@@ -128,10 +128,10 @@ pub(super) async fn serve(
                 established = Some((endpoint, conn));
                 break;
             }
-            Ok(Err(e)) if e.to_string().contains(crate::tls::FINGERPRINT_MISMATCH) => {
+            Ok(Err(e)) if e.to_string().contains(crate::FINGERPRINT_MISMATCH) => {
                 bail!(
                     "{} (it may have been reinstalled, or someone is intercepting the connection)",
-                    crate::tls::FINGERPRINT_MISMATCH
+                    crate::FINGERPRINT_MISMATCH
                 )
             }
             Ok(Err(e)) => last_error = anyhow!(e).context(format!("couldn't reach {addr}")),

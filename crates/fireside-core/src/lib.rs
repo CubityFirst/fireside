@@ -55,6 +55,8 @@ pub type ServerId = u64;
 const UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How often a running identity search reports progress.
 const IMPROVE_REPORT_INTERVAL: Duration = Duration::from_millis(500);
+/// Starts the disconnect reason when a server's certificate isn't the one pinned for it.
+pub const FINGERPRINT_MISMATCH: &str = "the server's certificate doesn't match the pinned fingerprint";
 /// The highest security level the identity search will aim for.
 pub const MAX_SECURITY_LEVEL: u8 = 64;
 

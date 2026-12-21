@@ -112,6 +112,8 @@ pub struct Server {
     /// `@here` messages that arrived while you were connected. Only those ping you: `@here`
     /// means whoever is online when it's sent, so it doesn't flag history for latecomers.
     pub here_live: HashSet<MessageId>,
+    /// When to try again in the background after losing the connection.
+    pub retry: crate::reconnect::Retry,
 }
 
 /// What a prune would cover: members unseen for `days`, and whether those holding roles count.
@@ -153,6 +155,7 @@ impl Server {
             members_notice: None,
             pings: HashMap::new(),
             here_live: HashSet::new(),
+            retry: Default::default(),
         }
     }
 
@@ -1086,6 +1089,7 @@ impl State {
     pub fn connect(&mut self, index: usize) {
         let Some(server) = self.servers.get_mut(index) else { return };
         server.status = Status::Connecting;
+        server.retry.attempting();
         let command = Command::Connect {
             server: server.bookmark.id,
             address: server.bookmark.address.clone(),
@@ -2716,6 +2720,7 @@ impl State {
                     }
                     s.status = Status::Online;
                     s.protocol = version;
+                    s.retry.connected();
                     s.session = Some(session);
                     s.info = Some(info);
                     s.users = users;
@@ -2870,6 +2875,7 @@ impl State {
                     ServerMsg::Kicked { reason, banned } => {
                         let what = if banned { "Banned" } else { "Kicked" };
                         s.status = Status::Failed(format!("{what}: {reason}"));
+                        s.retry.give_up();
                     }
                     // The update taking you out of voice follows; the audio side already knows.
                     ServerMsg::VoiceMovedElsewhere { .. } => {
@@ -2888,8 +2894,15 @@ impl State {
                     }
                     _ => {}
                 },
-                ServerEvent::Rejected(reason) => s.status = Status::Failed(reason.to_string()),
+                ServerEvent::Rejected(reason) => {
+                    // A full server may have room later; the other refusals won't change.
+                    if reason != fireside_proto::RejectReason::ServerFull {
+                        s.retry.give_up();
+                    }
+                    s.status = Status::Failed(reason.to_string());
+                }
                 ServerEvent::Disconnected { reason } => {
+                    s.retry.ended(&reason, crate::slow_mode::now_ms());
                     if !matches!(s.status, Status::Failed(_)) {
                         s.status = if reason == "disconnected" { Status::Offline } else { Status::Failed(reason) };
                     }

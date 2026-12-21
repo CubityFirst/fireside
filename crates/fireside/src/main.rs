@@ -22,6 +22,7 @@ mod icons;
 mod identities;
 mod keybinds;
 mod profile;
+mod reconnect;
 #[cfg(not(target_arch = "wasm32"))]
 mod screen_share;
 #[cfg(target_arch = "wasm32")]
@@ -69,6 +70,7 @@ const SCENES: &[Scene] = &[
     ("demo", demo),
     ("add", add_page),
     ("failed", failed),
+    ("reconnecting", reconnecting),
     ("update", update_available),
     ("profile", profile_settings),
     ("identity", identity_settings),
@@ -170,7 +172,8 @@ fn main() {
         min_size: Some((940.0, 560.0)),
         setup: Some(|s: &mut State, waker| s.image_cache = Some(ImageCache::new(waker))),
         on_key: Some(|s: &mut State, event, tx| s.key(event, tx)),
-        poll: Some(|s: &mut State, _, _| s.gif_poll()),
+        // Not `||`: both run every time.
+        poll: Some(|s: &mut State, _, tx| s.gif_poll() | s.reconnect_due(tx)),
         ..AppSpec::new(title, (1240.0, 780.0), || unreachable!("state comes from App::init"), ui::view)
     })
     .emoji_family("Twemoji")
@@ -191,10 +194,12 @@ fn main() {
         audio: fireside_core::AudioConfig::from_settings(&settings),
     };
     let core = fireside_core::start(config, move |event| {
-        handle.update(move |s: &mut State, _| {
+        handle.update(move |s: &mut State, tx| {
             // Headless scenes swap in an offline state; keep live events out of it.
             if s.core.is_some() {
-                s.apply(event)
+                s.apply(event);
+                // A dropped connection schedules its retry here.
+                s.reconnect_due(tx);
             }
         });
     });
@@ -253,6 +258,15 @@ fn failed(s: &mut State) {
     }));
     s.servers[0].status = Status::Failed("couldn't reach workshop.example:7710: timed out".into());
     s.select(0);
+}
+
+/// Dropped a few times in a row: waiting to try again in the background.
+fn reconnecting(s: &mut State) {
+    failed(s);
+    s.servers[0].status = Status::Failed("connection lost: i/o error: connection lost".into());
+    for _ in 0..5 {
+        s.servers[0].retry.ended("connection lost", slow_mode::now_ms());
+    }
 }
 
 fn demo(s: &mut State) {
