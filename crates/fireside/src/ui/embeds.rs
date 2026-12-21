@@ -11,7 +11,7 @@ use std::sync::Arc;
 use fireside_core::link_images::{ImageLink, image_links};
 use fireside_core::{Command, ServerEvent};
 use fireside_proto::ServerMsg;
-use rune::{El, Icon, ImageLimits, SurfaceFit, Tx, col, el, icon, row, text};
+use rune::{El, Icon, ImageCache, ImageLimits, SurfaceFit, Tx, col, el, icon, row, text};
 
 use super::widgets;
 use crate::state::State;
@@ -22,10 +22,24 @@ pub const MAX_W: f32 = 400.0;
 pub const MAX_H: f32 = 300.0;
 const RADIUS: f32 = 8.0;
 
-/// Decode budget for linked images: big enough for any photo worth embedding, small enough that a
-/// tiny file claiming huge dimensions (or thousands of animation frames) can't eat the machine.
-pub(crate) const DECODE_LIMITS: ImageLimits =
-    ImageLimits::new().with_max_side(8192).with_max_pixels(40_000_000).with_max_alloc(192 * 1024 * 1024);
+/// How large a linked image's file may say it is: big enough for any photo worth embedding, small
+/// enough that a tiny file claiming huge dimensions can't eat the machine while it decodes. What
+/// stays decoded is far smaller (see [`decode`]), and an animation with more frames than fit in
+/// two megabytes keeps two of them decoded and decodes the rest as it plays.
+pub(crate) const DECODE_LIMITS: ImageLimits = ImageLimits::new()
+    .with_max_side(8192)
+    .with_max_pixels(40_000_000)
+    .with_max_alloc(192 * 1024 * 1024)
+    .with_stream_animations_over(2 * 1024 * 1024);
+
+/// Pixels to the point a linked image is decoded at, for sharp screens.
+const DECODE_SCALE: f32 = 2.0;
+
+/// Decodes a linked image no larger than it's drawn: scaled down to fit the embed box, so a
+/// forty-megapixel photo costs what a small one does for as long as its message is loaded.
+pub(crate) fn decode(cache: &ImageCache, bytes: impl Into<Arc<[u8]>>) -> rune::Image {
+    cache.load_resized_with_limits(bytes, [MAX_W, MAX_H], DECODE_SCALE, SurfaceFit::Fit, DECODE_LIMITS)
+}
 
 static IMAGE: Icon = Icon {
     name: "fireside-image",
@@ -121,7 +135,7 @@ impl State {
             return;
         }
         let entry = match (result, &self.image_cache) {
-            (Ok(bytes), Some(cache)) => LinkImage::Ready(cache.load_with_limits(bytes, DECODE_LIMITS)),
+            (Ok(bytes), Some(cache)) => LinkImage::Ready(decode(cache, bytes)),
             (Ok(_), None) => LinkImage::Failed("images aren't available yet".into()),
             (Err(e), _) => LinkImage::Failed(e),
         };
@@ -225,8 +239,9 @@ fn embed(s: &State, key: String, link: &ImageLink, p: &Palette) -> El {
             if let Some(e) = image.error() {
                 return failed(key, link, &format!("couldn't decode it ({e})"), p);
             }
-            match image.size() {
-                Some([w, h]) => picture(key, link, image, w, h, p),
+            // The size its file gives, not the smaller one it was decoded at.
+            match image.intrinsic_size() {
+                Some([w, h]) => picture(key, link, image, w.round() as u32, h.round() as u32, p),
                 None => notice(key, link, format!("Loading image from {}…", link.host), p),
             }
         }
@@ -405,9 +420,26 @@ mod tests {
     #[test]
     fn animated_gifs_animate() {
         let cache = rune::ImageCache::new(Arc::new(|| {}));
-        let image = cache.load_with_limits(two_frame_gif(), DECODE_LIMITS);
+        let image = decode(&cache, two_frame_gif());
         assert_eq!(image.wait(), Ok([1, 1]));
         assert!(image.is_animated());
         assert_eq!(image.frame_count(), 2);
+    }
+
+    #[test]
+    fn large_images_are_decoded_at_the_size_they_show() {
+        let cache = rune::ImageCache::new(Arc::new(|| {}));
+        let png = rune::encode_png_rgba8(3000, 1000, &[40, 80, 120, 255].repeat(3000 * 1000)).unwrap();
+        let image = decode(&cache, png);
+        // Twice the 400 by 300 box, for sharp screens, and no more.
+        assert_eq!(image.wait(), Ok([800, 267]));
+        assert!(image.decoded_bytes() < 1024 * 1024, "{} bytes", image.decoded_bytes());
+        // It's still laid out by the size its file gives.
+        assert_eq!(image.intrinsic_size(), Some([3000.0, 1000.0]));
+        // Small ones are left as they are.
+        let png = rune::encode_png_rgba8(120, 80, &[40, 80, 120, 255].repeat(120 * 80)).unwrap();
+        let image = decode(&cache, png);
+        assert_eq!(image.wait(), Ok([120, 80]));
+        assert_eq!(image.intrinsic_size(), Some([120.0, 80.0]));
     }
 }

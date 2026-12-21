@@ -13,7 +13,7 @@ use fireside_core::Command;
 use fireside_core::gifs::{Gif, GifPage, Request};
 use fireside_proto::gifs::GifSearch;
 use fireside_proto::{ClientMsg, ServerMsg};
-use rune::{Align, El, ImageLimits, ScrollSpec, Side, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, spacer, text};
+use rune::{Align, El, ImageCache, ScrollSpec, Side, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, spacer, text};
 
 use super::{embeds, widgets};
 use crate::state::{State, Status, UserTab};
@@ -29,8 +29,15 @@ const HEIGHT: f32 = 480.0;
 const PAD: f32 = 8.0;
 const GAP: f32 = 6.0;
 const COLUMN: f32 = (WIDTH - 2.0 * PAD - GAP) / 2.0;
-/// Previews are small, but 24 animations at once add up: big ones keep two frames decoded.
-const PREVIEW_LIMITS: ImageLimits = embeds::DECODE_LIMITS.with_stream_animations_over(2 * 1024 * 1024);
+/// Tallest a preview is drawn; they're decoded no larger than this (at two pixels to the point).
+const MAX_TILE: f32 = 320.0;
+
+/// Decodes a preview or its placeholder no larger than its tile. Previews are small, but 24
+/// animations at once add up, so big ones keep two frames decoded (see
+/// [`embeds::DECODE_LIMITS`]).
+fn decode(cache: &ImageCache, bytes: impl Into<Arc<[u8]>>) -> rune::Image {
+    cache.load_scaled_with_limits(bytes, MAX_TILE, 2.0, embeds::DECODE_LIMITS)
+}
 
 /// GIF search state: what each server offers and the open picker.
 #[derive(Default)]
@@ -261,7 +268,7 @@ impl State {
         self.gifs.placeholders.retain(|slug, _| slugs.contains(slug.as_str()));
         if let Some(cache) = &self.image_cache {
             for (slug, bytes) in placeholders {
-                self.gifs.placeholders.insert(slug, cache.load_with_limits(bytes, PREVIEW_LIMITS));
+                self.gifs.placeholders.insert(slug, decode(cache, bytes));
             }
         }
         let mut stale = Vec::new();
@@ -287,7 +294,7 @@ impl State {
     pub fn gif_preview_ready(&mut self, url: &str, result: &Result<Arc<[u8]>, String>) {
         let Some(Preview::Loading) = self.gifs.previews.get(url) else { return };
         let preview = match (result, &self.image_cache) {
-            (Ok(bytes), Some(cache)) => Preview::Ready(cache.load_with_limits(bytes.clone(), PREVIEW_LIMITS)),
+            (Ok(bytes), Some(cache)) => Preview::Ready(decode(cache, bytes.clone())),
             _ => Preview::Failed,
         };
         self.gifs.previews.insert(url.to_owned(), preview);
@@ -482,7 +489,7 @@ fn results(s: &State, picker: &GifPicker, p: &Palette) -> El {
     let mut heights = [0.0f32; 2];
     for (i, gif) in shown.gifs.iter().enumerate() {
         let (w, h) = (gif.preview.width.max(1) as f32, gif.preview.height.max(1) as f32);
-        let tile_h = (COLUMN * h / w).clamp(60.0, 320.0).round();
+        let tile_h = (COLUMN * h / w).clamp(60.0, MAX_TILE).round();
         let c = if heights[1] < heights[0] { 1 } else { 0 };
         heights[c] += tile_h + GAP;
         let column = std::mem::replace(&mut columns[c], col());

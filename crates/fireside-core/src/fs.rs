@@ -79,6 +79,17 @@ mod native {
         std::fs::read_dir(dir)?.map(|e| e.map(|e| e.path())).collect()
     }
 
+    /// A file's size and when it was last written or [`touch`]ed.
+    pub fn size_and_age(path: &Path) -> io::Result<(u64, std::time::SystemTime)> {
+        let meta = std::fs::metadata(path)?;
+        Ok((meta.len(), meta.modified()?))
+    }
+
+    /// Marks a file as just used, for caches that drop what's gone unused longest.
+    pub fn touch(path: &Path) -> io::Result<()> {
+        std::fs::File::options().write(true).open(path)?.set_modified(std::time::SystemTime::now())
+    }
+
     pub fn exists(path: &Path) -> bool {
         path.exists()
     }

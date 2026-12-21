@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use fireside_core::store::{self, Bookmark, LocalUser, Settings, VoiceMode};
 use fireside_core::{
@@ -26,6 +25,7 @@ use crate::channel_admin::{ChannelDialog, Dragged, DropSlot};
 use crate::compose::{self, TabCycle, Target};
 use crate::identities::Identities;
 use crate::keybinds::{self, Action, key_label};
+use crate::pictures::Pictures;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -755,7 +755,7 @@ pub struct State {
     pub image_cache: Option<ImageCache>,
     /// A new profile picture being framed before it's uploaded.
     pub cropper: Option<crate::ui::cropper::Cropper>,
-    pub images: HashMap<ImageHash, rune::Image>,
+    pub images: Pictures,
     pub improve: Option<ImproveStatus>,
     /// Shown next to the app name in the title bar (`FIRESIDE_LABEL`), to tell dev clients apart.
     pub label: Option<String>,
@@ -1016,7 +1016,7 @@ impl State {
             update: None,
             image_cache: None,
             cropper: None,
-            images: HashMap::new(),
+            images: Pictures::default(),
             improve: None,
             label: None,
             local_speaking: false,
@@ -1089,8 +1089,18 @@ impl State {
         self.servers.iter().find(|s| s.my_voice_channel().is_some())
     }
 
+    /// The picture for `hash`, to draw now. One that isn't here is asked of the core, in case
+    /// it was let go of to save memory (see [`Pictures`]), and draws once it's back. `None` too
+    /// for one that couldn't be decoded, so whatever stands in for a missing picture shows.
     pub fn image(&self, hash: Option<ImageHash>) -> Option<&rune::Image> {
-        hash.and_then(|h| self.images.get(&h))
+        let hash = hash?;
+        let Some(image) = self.images.get(&hash) else {
+            if self.images.ask(hash) {
+                self.command(Command::WantImages(vec![hash]));
+            }
+            return None;
+        };
+        image.error().is_none().then_some(image)
     }
 
     fn save_bookmarks(&self) {
@@ -2439,7 +2449,7 @@ impl State {
             let Some(bytes) = s.check_picked_image(picked, fireside_proto::MAX_IMAGE_BYTES, ICON_SIDE) else { return };
             let Ok(hash) = fireside_proto::image::validate(&bytes) else { return };
             if let Some(cache) = &s.image_cache {
-                s.images.insert(hash, cache.load(Arc::<[u8]>::from(bytes.as_slice())));
+                s.images.load(cache, hash, bytes.as_slice());
             }
             s.command(Command::StoreImage(bytes));
             if let Some(form) = &mut s.server_form {
@@ -3050,7 +3060,7 @@ impl State {
             }
             Event::ImageReady { hash, bytes } => {
                 if let Some(cache) = &self.image_cache {
-                    self.images.insert(hash, cache.load(bytes));
+                    self.images.load(cache, hash, bytes);
                 }
             }
             Event::Error(message) | Event::AudioError(message) => self.error = Some(message),

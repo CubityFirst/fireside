@@ -5,7 +5,6 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
-use std::sync::Arc;
 
 use fireside_core::Command;
 use fireside_proto::emoji::{self as limits, CustomEmoji, EmojiId};
@@ -71,7 +70,7 @@ pub fn shown<'a, 'e>(text: &'a str, list: &'e [CustomEmoji]) -> (Cow<'a, str>, V
 
 /// `e`'s image to stand on the text baseline, `height` points tall, or `None` until it has loaded.
 pub fn inline(s: &State, e: &CustomEmoji, height: f32) -> Option<InlineImage> {
-    let image = s.images.get(&e.image)?;
+    let image = s.image(Some(e.image))?;
     let aspect = image.size().map_or(1.0, |[w, h]| (w as f32 / h.max(1) as f32).clamp(0.25, 4.0));
     let name = format!(":{}:", e.name);
     Some(InlineImage::new(image.pixels().clone(), height * aspect, height * 0.8, height * 0.2).label(&name).help(name))
@@ -88,7 +87,7 @@ pub fn pill_images(s: &State) -> impl Fn(&str) -> Option<InlineImage> + 'static 
 
 /// `e`'s image in a `size` square (for the picker and settings), or its name until it loads.
 pub fn picture(s: &State, e: &CustomEmoji, size: f32, p: &Palette) -> El {
-    match s.images.get(&e.image) {
+    match s.image(Some(e.image)) {
         Some(image) => el().size(size, size).pixels_fit(image.pixels(), SurfaceFit::Fit),
         None => text(format!(":{}:", e.name)).font(theme::LABEL).color(p.faint).single_line(),
     }
@@ -136,7 +135,7 @@ impl State {
 
     fn add_custom_emoji(&mut self, name: String, hash: ImageHash, bytes: Vec<u8>) {
         if let Some(cache) = &self.image_cache {
-            self.images.insert(hash, cache.load(Arc::<[u8]>::from(bytes.as_slice())));
+            self.images.load(cache, hash, bytes.as_slice());
         }
         // Cached so the client can answer the server's request for the bytes.
         self.command(Command::StoreImage(bytes));

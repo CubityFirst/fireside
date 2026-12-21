@@ -182,8 +182,9 @@ impl Welcome {
         uid: fireside_identity::Uid,
     ) -> anyhow::Result<(mpsc::UnboundedSender<ClientMsg>, mpsc::UnboundedReceiver<ClientMsg>)> {
         let Welcome { version, session, info, roles, channels, users, categories } = self;
+        let (internal_tx, internal_rx) = mpsc::unbounded_channel::<ClientMsg>();
         let hashes = server_images(&info).chain(users.iter().filter_map(|u| u.avatar));
-        let mut fetches: Vec<ClientMsg> = hashes.filter_map(|h| shared.images.want(h)).collect();
+        let mut fetches: Vec<ClientMsg> = hashes.filter_map(|h| shared.images.want(h, &internal_tx)).collect();
         // Soundboard clips up front, so a sound plays as soon as someone plays it.
         fetches.extend(shared.audio.fetch_sounds(&info.sounds));
         let welcomed = (info.clone(), users.clone());
@@ -201,7 +202,6 @@ impl Welcome {
         for msg in fetches {
             write_frame(send, &msg).await?;
         }
-        let (internal_tx, internal_rx) = mpsc::unbounded_channel::<ClientMsg>();
         // Direct messages: send what's queued for people here, and stop when this connection ends.
         let identity = shared.identity.read().unwrap();
         anyhow::ensure!(identity.uid() == uid, "switched identities");
@@ -382,7 +382,7 @@ fn deliver(
 /// get it.
 fn handle_images(shared: &Shared, msg: ServerMsg, out: &mpsc::UnboundedSender<ClientMsg>) -> Option<ServerMsg> {
     let want = |hash: Option<fireside_proto::ImageHash>| {
-        if let Some(fetch) = hash.and_then(|h| shared.images.want(h)) {
+        if let Some(fetch) = hash.and_then(|h| shared.images.want(h, out)) {
             let _ = out.send(fetch);
         }
     };
@@ -397,11 +397,11 @@ fn handle_images(shared: &Shared, msg: ServerMsg, out: &mpsc::UnboundedSender<Cl
             return None;
         }
         ServerMsg::Image { hash, bytes } => {
-            shared.images.received(*hash, bytes);
+            shared.images.received(*hash, bytes, out);
             return None;
         }
         ServerMsg::ImageUnavailable { hash } => {
-            shared.images.unavailable(*hash);
+            shared.images.unavailable(*hash, out);
             return None;
         }
         ServerMsg::SoundClip { hash, bytes } => {
