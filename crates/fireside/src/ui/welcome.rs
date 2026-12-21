@@ -38,22 +38,11 @@ pub fn page(w: &Welcome, p: &Palette) -> El {
         card = card.child(text(err.clone()).font(theme::LABEL).color(p.danger).w_full().wrap());
     }
     card = card.child(separator(p)).child(
-        row()
+        text("Your identity lives in this browser, not in an account. To use one from another device, import it in Settings \u{203a} Identity.")
+            .font(theme::LABEL)
+            .color(p.faint)
             .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(
-                text("Your identity lives in this browser, not in an account. Used Fireside before?")
-                    .font(theme::LABEL)
-                    .color(p.faint)
-                    .grow(1.0)
-                    .shrink()
-                    .wrap(),
-            )
-            .child(
-                button("welcome/import", "Import an identity", Kind::Ghost, p)
-                    .on_press(|s: &mut State| s.welcome_import()),
-            ),
+            .wrap(),
     );
     col()
         .key("welcome/page")

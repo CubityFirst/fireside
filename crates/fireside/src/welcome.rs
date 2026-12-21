@@ -6,7 +6,7 @@ use fireside_core::Command;
 use fireside_core::store::DEFAULT_NICKNAME;
 use rune::TextEdit;
 
-use crate::state::{State, UserTab};
+use crate::state::State;
 
 /// The name field, focused when the page opens.
 pub const INPUT: &str = "welcome/name";
@@ -40,12 +40,6 @@ impl State {
             self.me.nickname = nick;
         }
         self.finish_welcome();
-    }
-
-    /// "I already have an identity": goes on to the Identity settings to import it.
-    pub fn welcome_import(&mut self) {
-        self.finish_welcome();
-        self.open_user_settings(UserTab::Identity);
     }
 
     fn finish_welcome(&mut self) {
