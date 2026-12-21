@@ -14,8 +14,12 @@ pub use native::*;
 #[cfg(web)]
 pub use web::*;
 
-/// Writes `bytes` via a temporary file, so a crash never leaves half a file.
+/// Writes `bytes` via a temporary file, so a crash never leaves half a file. In the browser one
+/// `localStorage` write is already all or nothing.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if cfg!(web) {
+        return write(path, bytes);
+    }
     if let Some(dir) = path.parent() {
         create_dir_all(dir)?;
     }

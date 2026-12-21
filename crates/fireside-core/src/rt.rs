@@ -48,7 +48,9 @@ pub async fn sleep(duration: Duration) {
 
 /// The future's output, or `Err` if it took longer than `duration`.
 pub async fn timeout<F: Future>(duration: Duration, future: F) -> Result<F::Output, TimedOut> {
+    // Like tokio's: an operation that's ready wins over the deadline.
     tokio::select! {
+        biased;
         output = future => Ok(output),
         () = sleep(duration) => Err(TimedOut),
     }

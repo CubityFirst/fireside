@@ -3,13 +3,13 @@
 //! A browser can't pin a self-signed certificate or reach TLS keying material, so:
 //!
 //! 1. The client fetches `/api/info` from the server's site over ordinary HTTPS, which says where
-//!    WebTransport is, the hashes of the certificates it presents, and the domain to sign in for.
-//!    The site's invite link carries the same certificate fingerprint the app pins, so a bookmark
-//!    pinned by the app (or by an earlier visit) is checked against it.
+//!    WebTransport is and the hashes of the certificates it presents. The site's invite link
+//!    carries the same certificate fingerprint the app pins, so a bookmark pinned by the app (or by
+//!    an earlier visit) is checked against it.
 //! 2. It opens WebTransport with `serverCertificateHashes`, then one bidirectional stream: the
 //!    control stream, as in the app.
-//! 3. It asks for a nonce ([`ClientMsg::Challenge`]) and signs it, bound to the site's domain
-//!    ([`fireside_proto::web_auth_material`]), in its `Hello`.
+//! 3. It asks for a nonce ([`ClientMsg::Challenge`]) and signs it, bound to the domain of the site
+//!    it fetched `/api/info` from ([`fireside_proto::web_auth_material`]), in its `Hello`.
 
 use std::io;
 use std::pin::Pin;
@@ -44,7 +44,7 @@ struct Info {
     /// Hex SHA-256 of each certificate WebTransport may present.
     #[serde(default)]
     cert_hashes: Vec<String>,
-    /// What `Hello` signs for.
+    /// The domain the server checks `Hello` against.
     domain: String,
     /// The app's invite link, with the certificate fingerprint it pins.
     #[serde(default)]
@@ -95,12 +95,21 @@ pub(super) async fn serve(
     let emit = |event| (shared.sink)(Event::Server { server, event });
 
     let url = crate::invite::site_info_url(&params.address);
+    // Signed in `Hello`. Taken from the address, never from the server, or a malicious server
+    // could name another server's domain and relay our signature to it.
+    let domain = url::Url::parse(&url)
+        .ok()
+        .and_then(|url| url.host_str().map(|host| host.trim_start_matches('[').trim_end_matches(']').to_owned()))
+        .with_context(|| format!("{} isn't a server address", params.address))?;
     let text = fetch_text(&url).await.with_context(|| format!("couldn't reach {}", params.address))?;
     let info: Info = serde_json::from_str(&text)
         .with_context(|| format!("{} doesn't look like a Fireside server's site", params.address))?;
+    if !info.domain.trim_end_matches('.').eq_ignore_ascii_case(&domain) {
+        bail!("{} is the site of {}; connect to that address instead", params.address, info.domain);
+    }
     let fingerprint = crate::invite::parse(&info.invite).ok().and_then(|invite| invite.fingerprint);
-    if let (Some(pinned), Some(seen)) = (&params.fingerprint, &fingerprint)
-        && !pinned.eq_ignore_ascii_case(seen)
+    if let Some(pinned) = &params.fingerprint
+        && !fingerprint.as_ref().is_some_and(|seen| pinned.eq_ignore_ascii_case(seen))
     {
         bail!(
             "the server's certificate doesn't match the one saved for it (it may have been reinstalled, or \
@@ -114,9 +123,16 @@ pub(super) async fn serve(
     {
         emit(ServerEvent::FingerprintLearned(fingerprint));
     }
-    let result = session(&transport, &info, params, shared, &mut rx, uid, closed).await;
-    transport.close();
-    result
+    session(&transport, &domain, params, shared, &mut rx, uid, closed).await
+}
+
+/// Closes the session however the connection ends, aborts included.
+struct Transport(WebTransport);
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 async fn fetch_text(url: &str) -> anyhow::Result<String> {
@@ -131,7 +147,7 @@ async fn fetch_text(url: &str) -> anyhow::Result<String> {
 }
 
 /// Opens WebTransport, checking the certificate against the published hashes.
-async fn open(info: &Info) -> anyhow::Result<WebTransport> {
+async fn open(info: &Info) -> anyhow::Result<Transport> {
     if !Reflect::has(&js_sys::global(), &"WebTransport".into()).unwrap_or(false) {
         bail!("this browser can't connect to Fireside servers (it doesn't support WebTransport)");
     }
@@ -147,29 +163,23 @@ async fn open(info: &Info) -> anyhow::Result<WebTransport> {
         }
         set(&options, "serverCertificateHashes", &hashes)?;
     }
-    let transport = WebTransport::new(&info.webtransport, &options).map_err(js_error)?;
+    let transport = Transport(WebTransport::new(&info.webtransport, &options).map_err(js_error)?);
     // Awaited so a lost connection isn't reported as an unhandled rejection.
-    let closed = transport.closed();
+    let closed = transport.0.closed();
     wasm_bindgen_futures::spawn_local(async move {
         let _ = JsFuture::from(closed).await;
     });
-    match rt::timeout(HANDSHAKE_TIMEOUT, JsFuture::from(transport.ready())).await {
+    match rt::timeout(HANDSHAKE_TIMEOUT, JsFuture::from(transport.0.ready())).await {
         Ok(Ok(_)) => Ok(transport),
-        Ok(Err(e)) => {
-            transport.close();
-            Err(js_error(e).context(format!("couldn't reach {}", info.webtransport)))
-        }
-        Err(_) => {
-            transport.close();
-            bail!("couldn't reach {}: timed out", info.webtransport)
-        }
+        Ok(Err(e)) => Err(js_error(e).context(format!("couldn't reach {}", info.webtransport))),
+        Err(_) => bail!("couldn't reach {}: timed out", info.webtransport),
     }
 }
 
 /// Signs in on a new control stream and runs the session.
 async fn session(
-    transport: &WebTransport,
-    info: &Info,
+    transport: &Transport,
+    domain: &str,
     params: Params,
     shared: &Arc<Shared>,
     rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
@@ -177,7 +187,7 @@ async fn session(
     closed: &AtomicBool,
 ) -> anyhow::Result<String> {
     let server = params.server;
-    let stream = JsFuture::from(transport.create_bidirectional_stream()).await.map_err(js_error)?;
+    let stream = JsFuture::from(transport.0.create_bidirectional_stream()).await.map_err(js_error)?;
     let stream: BidirectionalStream = stream.unchecked_into();
     let mut recv = StreamReader::new(stream.readable().get_reader().unchecked_into());
     let mut send = StreamWriter::new(stream.writable().get_writer().map_err(js_error)?);
@@ -189,7 +199,7 @@ async fn session(
     let ServerMsg::Challenge { nonce } = challenge else {
         bail!("unexpected answer to the challenge request: {challenge:?}");
     };
-    let material = web_auth_material(&nonce, &info.domain);
+    let material = web_auth_material(&nonce, domain);
     write_frame(&mut send, &super::hello(shared, uid, &material, params.privilege_key)?).await?;
     let reply = rt::timeout(HANDSHAKE_TIMEOUT, super::read_reply(&mut recv, shared, server, closed))
         .await

@@ -212,7 +212,8 @@ where
 {
     let (internal_tx, mut internal_rx) = internal;
     let (ended_tx, ended) = oneshot::channel::<String>();
-    let reader = rt::spawn({
+    // Aborted however this function exits, so a cancelled connection stops delivering events.
+    let _reader = AbortOnDrop(rt::spawn({
         let shared = shared.clone();
         async move {
             let reason = loop {
@@ -224,10 +225,16 @@ where
             };
             let _ = ended_tx.send(reason);
         }
-    });
-    let end = pump(send, rx, &mut internal_rx, ended).await;
-    reader.abort();
-    end
+    }));
+    pump(send, rx, &mut internal_rx, ended).await
+}
+
+struct AbortOnDrop(rt::Task);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 async fn pump<W: AsyncWrite + Unpin>(
