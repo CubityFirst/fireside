@@ -193,7 +193,14 @@ fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o755);
-    options.open(path)?.write_all(bytes)
+    let mut file = options.open(path)?;
+    let result = file.write_all(bytes);
+    drop(file);
+    if result.is_err() {
+        // Ours, so a retry can create it again.
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 /// The executable to relaunch: the one [`install`] replaced, else the running one.
