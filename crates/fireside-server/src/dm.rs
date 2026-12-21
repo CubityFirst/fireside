@@ -22,10 +22,10 @@ use fireside_identity::Uid;
 use fireside_proto::dm::{DM_BATCH, MAX_DM_ACKS, MAX_SEALED_DM};
 use fireside_proto::{Dm, DmRejectReason, SealedDm, ServerMsg};
 use sqlx::SqliteExecutor;
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::Ctx;
 use crate::db::{Db, now};
+use crate::outbox::Sender;
 
 /// Messages an identity can send in a burst.
 const BURST: f64 = 20.0;
@@ -339,7 +339,7 @@ async fn queue(
 pub async fn send(
     ctx: &Ctx,
     sender: (&str, [u8; 32]),
-    reply: &UnboundedSender<ServerMsg>,
+    reply: &Sender,
     to: String,
     sealed: SealedDm,
 ) -> anyhow::Result<()> {
@@ -360,10 +360,10 @@ pub async fn send(
 }
 
 /// Sends everything queued for `uid`, right after the welcome.
-pub async fn deliver_pending(ctx: &Ctx, uid: &str, tx: &UnboundedSender<ServerMsg>) -> anyhow::Result<()> {
+pub async fn deliver_pending(ctx: &Ctx, uid: &str, tx: &Sender) -> anyhow::Result<()> {
     let pending = ctx.db.pending_dms(uid).await?;
     for batch in pending.chunks(DM_BATCH) {
-        let _ = tx.send(ServerMsg::DirectMessages(batch.to_vec()));
+        let _ = tx.send_owed(ServerMsg::DirectMessages(batch.to_vec()));
     }
     Ok(())
 }

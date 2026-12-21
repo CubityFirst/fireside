@@ -1275,6 +1275,24 @@ where
     Ok(())
 }
 
+/// How many bytes [`write_frame`] would write for `msg`, without building the frame.
+pub fn frame_len<T: Serialize>(msg: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(4);
+    // Counting can't fail; a message that can't be encoded counts up to where it stopped.
+    let _ = ciborium::into_writer(msg, &mut count);
+    count.0
+}
+
 /// Reads one frame written by [`write_frame`]. A clean end of stream before a frame starts
 /// returns [`FrameError::Closed`]; a frame that isn't a known message returns
 /// [`FrameError::Unknown`] and leaves the stream ready for the next one.
@@ -1449,6 +1467,20 @@ mod tests {
         let buf = frames(&[ClientMsg::UploadImage { bytes: bytes.clone() }]).await;
         assert!(buf.len() < MAX_IMAGE_BYTES + 64, "{} bytes", buf.len());
         assert_eq!(read_frame::<_, ClientMsg>(&mut buf.as_slice()).await.unwrap(), ClientMsg::UploadImage { bytes });
+    }
+
+    #[tokio::test]
+    async fn frame_len_is_what_write_frame_writes() {
+        let text = ClientMsg::SendText {
+            channel: 3,
+            body: "hi".repeat(300),
+            pings: vec!["uid".into()],
+            role_pings: vec![2],
+            reply_to: None,
+        };
+        for msg in [text, ClientMsg::UploadImage { bytes: vec![0xAB; 70_000] }, ClientMsg::LeaveVoice] {
+            assert_eq!(frame_len(&msg), frames(std::slice::from_ref(&msg)).await.len(), "{msg:?}");
+        }
     }
 
     #[test]

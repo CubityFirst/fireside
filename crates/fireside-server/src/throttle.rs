@@ -1,0 +1,180 @@
+//! Pacing for the requests a client could otherwise repeat as fast as it can write them, each
+//! one a database read and an answer up to half a megabyte.
+//!
+//! Every connection has an allowance for each kind of request, sized to what the app really
+//! sends, so only a flood runs out. A request past its allowance isn't refused: it waits for its
+//! turn, as the IRC gateway holds back a flooding client's lines, so nothing a client asked for
+//! goes missing.
+
+use std::time::{Duration, Instant};
+
+use fireside_proto::emoji::MAX_EMOJI;
+use fireside_proto::scheduled::MAX_SCHEDULED;
+use fireside_proto::{ClientMsg, MAX_MEMBERS_LISTED};
+
+/// A kind of request that's paced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Costly {
+    /// A page of a channel's messages.
+    History,
+    /// An avatar, icon or emoji image.
+    Image,
+    /// What the server remembers about one identity.
+    User,
+    /// The whole member list.
+    Members,
+    /// A change to your scheduled messages, answered with the whole list.
+    Scheduled,
+}
+
+const KINDS: usize = 5;
+
+impl Costly {
+    /// The kind of `msg`, if it's paced.
+    pub fn of(msg: &ClientMsg) -> Option<Self> {
+        Some(match msg {
+            ClientMsg::FetchHistory { .. } | ClientMsg::FetchHistoryBefore { .. } => Self::History,
+            ClientMsg::FetchImage { .. } => Self::Image,
+            ClientMsg::FetchUser { .. } => Self::User,
+            ClientMsg::FetchMembers => Self::Members,
+            ClientMsg::ScheduleText { .. } | ClientMsg::CancelScheduled { .. } => Self::Scheduled,
+            _ => return None,
+        })
+    }
+
+    /// How many may come at once, and how many more each second after that.
+    pub(crate) const fn allowance(self) -> (f64, f64) {
+        match self {
+            // The app asks for a channel's newest page when it's first opened, and for older
+            // ones one at a time as each arrives: scrolling up, or following a reply to a
+            // message far back, which is the longest run it makes (50 pages is 2,500 messages).
+            Self::History => (50.0, 5.0),
+            // The app asks for every picture it lacks at once: the icon, the emoji and everyone
+            // online when it connects, and every listed member when the member list opens.
+            // After that it has them cached, so only new ones trickle in.
+            Self::Image => ((MAX_MEMBERS_LISTED + MAX_EMOJI + 1) as f64, 20.0),
+            // One for each profile card opened on someone who's offline.
+            Self::User => (20.0, 2.0),
+            // One each time the member list is opened.
+            Self::Members => (5.0, 0.5),
+            // Cancelling every scheduled message one after another fits.
+            Self::Scheduled => ((MAX_SCHEDULED + 5) as f64, 1.0),
+        }
+    }
+}
+
+/// One connection's allowances, a token bucket for each [`Costly`] kind.
+pub struct Throttle {
+    /// What's left of each kind's allowance. Below zero is requests still waiting their turn.
+    tokens: [f64; KINDS],
+    last: [Instant; KINDS],
+}
+
+impl Throttle {
+    pub fn new(now: Instant) -> Self {
+        let kinds = [Costly::History, Costly::Image, Costly::User, Costly::Members, Costly::Scheduled];
+        let mut tokens = [0.0; KINDS];
+        for kind in kinds {
+            tokens[kind as usize] = kind.allowance().0;
+        }
+        Self { tokens, last: [now; KINDS] }
+    }
+
+    /// Counts a request of `kind` at `now` and returns how long it has to wait for its turn:
+    /// not at all within the allowance.
+    pub fn take(&mut self, kind: Costly, now: Instant) -> Duration {
+        let (burst, per_sec) = kind.allowance();
+        let (tokens, last) = (&mut self.tokens[kind as usize], &mut self.last[kind as usize]);
+        let elapsed = now.saturating_duration_since(*last).as_secs_f64();
+        *last = now;
+        *tokens = (*tokens + elapsed * per_sec).min(burst) - 1.0;
+        if *tokens >= 0.0 { Duration::ZERO } else { Duration::from_secs_f64(-*tokens / per_sec) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [Costly; KINDS] = [Costly::History, Costly::Image, Costly::User, Costly::Members, Costly::Scheduled];
+
+    #[test]
+    fn every_kind_has_its_own_slot() {
+        for (i, kind) in ALL.into_iter().enumerate() {
+            assert_eq!(kind as usize, i);
+        }
+    }
+
+    #[test]
+    fn the_requests_with_big_answers_are_paced() {
+        let paced = [
+            (ClientMsg::FetchHistory { channel: 1 }, Costly::History),
+            (ClientMsg::FetchHistoryBefore { channel: 1, before: 9 }, Costly::History),
+            (ClientMsg::FetchImage { hash: [0; 32] }, Costly::Image),
+            (ClientMsg::FetchUser { uid: "ash".into() }, Costly::User),
+            (ClientMsg::FetchMembers, Costly::Members),
+            (ClientMsg::CancelScheduled { id: 1 }, Costly::Scheduled),
+        ];
+        for (msg, kind) in paced {
+            assert_eq!(Costly::of(&msg), Some(kind), "{msg:?}");
+        }
+        // Everything else has its own limits, or answers with next to nothing.
+        assert_eq!(Costly::of(&ClientMsg::LeaveVoice), None);
+        assert_eq!(Costly::of(&ClientMsg::Typing { channel: 1 }), None);
+    }
+
+    #[test]
+    fn a_flood_waits_its_turn() {
+        for kind in ALL {
+            let (burst, per_sec) = kind.allowance();
+            let start = Instant::now();
+            let mut throttle = Throttle::new(start);
+            // What the app sends at once goes straight through.
+            for n in 0..burst as usize {
+                assert_eq!(throttle.take(kind, start), Duration::ZERO, "{kind:?} #{n}");
+            }
+            // Past that, each request waits one turn longer than the one before it.
+            for n in 1..=10 {
+                let wait = throttle.take(kind, start).as_secs_f64();
+                assert!((wait - n as f64 / per_sec).abs() < 1e-6, "{kind:?}: #{n} waits {wait}s");
+            }
+        }
+    }
+
+    #[test]
+    fn the_allowance_comes_back_at_its_rate() {
+        let (burst, per_sec) = Costly::User.allowance();
+        let start = Instant::now();
+        let mut throttle = Throttle::new(start);
+        for _ in 0..burst as usize {
+            throttle.take(Costly::User, start);
+        }
+        // Served as each one's turn comes, a flood gets exactly the sustained rate.
+        let mut now = start;
+        for _ in 0..10 {
+            let wait = throttle.take(Costly::User, now);
+            assert!((wait.as_secs_f64() - 1.0 / per_sec).abs() < 1e-6, "{wait:?}");
+            now += wait;
+        }
+        assert!((now.duration_since(start).as_secs_f64() - 10.0 / per_sec).abs() < 1e-6);
+
+        // Left alone for long enough it's all back, and no more than that.
+        let later = now + Duration::from_secs(3600);
+        for _ in 0..burst as usize {
+            assert_eq!(throttle.take(Costly::User, later), Duration::ZERO);
+        }
+        assert!(throttle.take(Costly::User, later) > Duration::ZERO);
+    }
+
+    #[test]
+    fn one_kind_running_out_doesnt_hold_up_another() {
+        let start = Instant::now();
+        let mut throttle = Throttle::new(start);
+        for _ in 0..100 {
+            throttle.take(Costly::Members, start);
+        }
+        assert!(throttle.take(Costly::Members, start) > Duration::from_secs(60));
+        assert_eq!(throttle.take(Costly::History, start), Duration::ZERO);
+        assert_eq!(throttle.take(Costly::Image, start), Duration::ZERO);
+    }
+}

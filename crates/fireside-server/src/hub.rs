@@ -17,14 +17,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fireside_proto::{Channel, ChannelId, Permissions, Presence, Role, RoleId, ServerMsg, SessionId, UserInfo};
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::link::Link;
+use crate::outbox::Sender;
 
 struct Session {
     info: UserInfo,
     /// Outbound control messages; a writer task drains it into the control stream.
-    tx: UnboundedSender<ServerMsg>,
+    tx: Sender,
     /// For voice datagrams and closing. `None` for IRC sessions, which have no voice.
     conn: Option<Link>,
     /// This device says it's idle. `info.idle` is whether every device of the identity is.
@@ -98,7 +98,7 @@ pub struct Full;
 /// themselves when they get [`ServerMsg::Kicked`].
 pub struct Handle {
     pub session: SessionId,
-    pub tx: UnboundedSender<ServerMsg>,
+    pub tx: Sender,
     pub conn: Option<Link>,
 }
 
@@ -109,7 +109,7 @@ pub struct VoiceJoin {
     pub joined: Option<UserInfo>,
     /// Other sessions of the same identity taken out of voice, with their queues so they can be
     /// told why.
-    pub moved: Vec<(UserInfo, UnboundedSender<ServerMsg>)>,
+    pub moved: Vec<(UserInfo, Sender)>,
 }
 
 /// The session `info` as `viewer` sees it, or `None` if they can't: their own identity's always
@@ -154,7 +154,7 @@ impl Hub {
     pub fn register(
         &self,
         info: UserInfo,
-        tx: UnboundedSender<ServerMsg>,
+        tx: Sender,
         conn: Option<Link>,
         max_clients: usize,
     ) -> Result<Vec<UserInfo>, Full> {
@@ -167,7 +167,7 @@ impl Hub {
     pub fn register_with(
         &self,
         mut info: UserInfo,
-        tx: UnboundedSender<ServerMsg>,
+        tx: Sender,
         conn: Option<Link>,
         max_clients: usize,
         first: impl FnOnce(&[UserInfo]) -> Option<ServerMsg>,
@@ -330,7 +330,7 @@ impl Hub {
         let Some(uid) = sessions.get(&session).filter(|s| allowed(&s.info)).map(|s| s.info.uid.clone()) else {
             return VoiceJoin::default();
         };
-        let mut moved: Vec<(UserInfo, UserInfo, UnboundedSender<ServerMsg>)> = sessions
+        let mut moved: Vec<(UserInfo, UserInfo, Sender)> = sessions
             .iter_mut()
             .filter(|(id, s)| **id != session && s.info.uid == uid && s.info.voice_channel.is_some())
             .map(|(_, s)| {
@@ -420,7 +420,7 @@ impl Hub {
     }
 
     /// How to reach a session, and its info.
-    pub fn handle(&self, session: SessionId) -> Option<(UnboundedSender<ServerMsg>, Option<Link>, UserInfo)> {
+    pub fn handle(&self, session: SessionId) -> Option<(Sender, Option<Link>, UserInfo)> {
         let sessions = self.sessions.lock().unwrap();
         sessions.get(&session).map(|s| (s.tx.clone(), s.conn.clone(), s.info.clone()))
     }
@@ -438,7 +438,7 @@ impl Hub {
     }
 
     /// Outbound queues of every session signed in as `uid` (for direct messages).
-    pub fn senders_for_uid(&self, uid: &str) -> Vec<UnboundedSender<ServerMsg>> {
+    pub fn senders_for_uid(&self, uid: &str) -> Vec<Sender> {
         let sessions = self.sessions.lock().unwrap();
         sessions.values().filter(|s| s.info.uid == uid).map(|s| s.tx.clone()).collect()
     }
@@ -587,9 +587,9 @@ fn modify(sessions: &mut Sessions, uid: &str, mut change: impl FnMut(&mut Sessio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outbox::Receiver;
     use fireside_proto::Presence;
     use fireside_proto::{UserProfile, VoiceState};
-    use tokio::sync::mpsc;
 
     fn info(hub: &Hub, uid: &str, nickname: &str) -> UserInfo {
         UserInfo {
@@ -611,10 +611,10 @@ mod tests {
     }
 
     /// Registers a session and returns it with its queue.
-    fn join(hub: &Hub, uid: &str, nickname: &str) -> (SessionId, mpsc::UnboundedReceiver<ServerMsg>) {
+    fn join(hub: &Hub, uid: &str, nickname: &str) -> (SessionId, Receiver) {
         let me = info(hub, uid, nickname);
         let session = me.session;
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = crate::outbox::channel();
         hub.register(me, tx, None, 100).expect("room");
         (session, rx)
     }
@@ -641,7 +641,7 @@ mod tests {
     #[test]
     fn max_clients_counts_connections() {
         let hub = Hub::default();
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = crate::outbox::channel();
         hub.register(info(&hub, "ash", "Ash"), tx.clone(), None, 2).unwrap();
         hub.register(info(&hub, "ash", "Ash"), tx.clone(), None, 2).unwrap();
         assert!(hub.register(info(&hub, "ash", "Ash"), tx, None, 2).is_err());
@@ -750,7 +750,7 @@ mod tests {
         assert!(hub.join_voice(999, 8).joined.is_none());
     }
 
-    fn drain(rx: &mut mpsc::UnboundedReceiver<ServerMsg>) -> Vec<ServerMsg> {
+    fn drain(rx: &mut Receiver) -> Vec<ServerMsg> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
@@ -766,7 +766,7 @@ mod tests {
         // The welcome is the new session's first message, before anything else queued for it.
         let pc_info = info(&hub, "ash", "Ash");
         let pc = pc_info.session;
-        let (tx, mut pc_rx) = mpsc::unbounded_channel();
+        let (tx, mut pc_rx) = crate::outbox::channel();
         hub.register_with(pc_info, tx, None, 100, |users| {
             Some(ServerMsg::Error { message: format!("welcome {}", users.len()) })
         })
@@ -832,7 +832,7 @@ mod tests {
 
         // Someone joining now doesn't see them either.
         let brock = info(&hub, "brock", "Brock");
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = crate::outbox::channel();
         let seen = hub.register(brock, tx, None, 100).unwrap();
         assert!(seen.iter().all(|u| u.uid != "ash"));
         drain(&mut watcher);

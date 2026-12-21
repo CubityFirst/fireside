@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use fireside_proto::{ServerMsg, ServerUpdateState};
 use fireside_update::{CURRENT_VERSION, SERVER};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 
 use crate::Ctx;
+use crate::outbox::Sender;
 
 #[derive(Default)]
 pub struct Updater {
@@ -27,7 +28,7 @@ impl Updater {
 
 /// Checks for a newer server and, with `install`, installs it and asks for a restart. Answers
 /// on `tx` with [`ServerMsg::ServerUpdate`]. Runs in the background so the connection carries on.
-pub fn request(ctx: &Arc<Ctx>, tx: mpsc::UnboundedSender<ServerMsg>, install: bool) {
+pub fn request(ctx: &Arc<Ctx>, tx: Sender, install: bool) {
     let ctx = ctx.clone();
     tokio::spawn(async move {
         let reply = move |state| {
