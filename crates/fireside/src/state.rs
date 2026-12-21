@@ -22,6 +22,7 @@ use rune::{
 
 use crate::channel_admin::{ChannelDialog, Dragged, DropSlot};
 use crate::compose::{self, TabCycle, Target};
+use crate::identities::Identities;
 use crate::keybinds::{self, Action, key_label};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -684,6 +685,8 @@ pub struct State {
     pub held_deaf: bool,
     /// The Identity page's copy button was pressed (until you leave the page).
     pub uid_copied: bool,
+    /// Saved identities and the Identity page's import, export and delete state.
+    pub identities: Identities,
     /// Audio device names (inputs, outputs), once the engine has listed them.
     pub audio_devices: Option<(Vec<String>, Vec<String>)>,
     /// Latest voice connection numbers and their recent history, while the call stats page is
@@ -898,6 +901,7 @@ impl State {
             held_mute: false,
             held_deaf: false,
             uid_copied: false,
+            identities: Identities::default(),
             audio_devices: None,
             call_stats: CallStats::default(),
             channel_dialog: ChannelDialog::default(),
@@ -991,6 +995,7 @@ impl State {
     pub fn open_user_settings(&mut self, tab: UserTab) {
         self.close_call_stats();
         self.uid_copied = false;
+        self.identities.reset_page();
         if tab != UserTab::Keybinds {
             self.cancel_keybind_recording();
         }
@@ -2622,6 +2627,9 @@ impl State {
                     self.nick_input = TextEdit::new(&me.nickname);
                 }
                 self.me = me;
+            }
+            Event::SavedIdentities(_) | Event::IdentitySwitched | Event::IdentityAdded(_) => {
+                self.apply_identities(event)
             }
             Event::Server { server, event } => {
                 self.note_known_user(server, &event);

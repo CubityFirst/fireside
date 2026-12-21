@@ -22,14 +22,16 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use fireside_identity::{Identity, SearchProgress};
+use anyhow::Context;
+
+use fireside_identity::SearchProgress;
 use fireside_proto::{
     Category, Channel, ClientMsg, ImageHash, RejectReason, Role, ServerInfo, ServerMsg, SessionId, UserInfo,
     UserProfile,
 };
 use tokio::sync::mpsc;
 
-pub use fireside_identity::{DEFAULT_SECURITY_LEVEL, Uid};
+pub use fireside_identity::{DEFAULT_SECURITY_LEVEL, Identity, Uid};
 pub use voice::{AudioConfig, Traffic, VoiceStats};
 
 use crate::images::Images;
@@ -91,6 +93,26 @@ pub enum Command {
         target: u8,
     },
     StopImproving,
+    /// Makes the saved identity with this UID the active one, keeping the current one saved.
+    /// Every connection closes; the UI reconnects on [`Event::IdentitySwitched`].
+    SwitchIdentity {
+        uid: String,
+    },
+    /// Saves an identity file or export string (see `Identity::parse`). Strings carry no
+    /// nickname, so they get `nickname`. Importing one you already have keeps whichever copy has
+    /// the higher security level.
+    ImportIdentity {
+        text: String,
+        nickname: String,
+    },
+    /// Generates a new identity at the default security level and saves it, without switching.
+    CreateIdentity {
+        nickname: String,
+    },
+    /// Deletes a saved identity for good. The active one can't be deleted.
+    DeleteIdentity {
+        uid: String,
+    },
     /// Changes the nickname everywhere, including servers you're connected to.
     SetNickname(String),
     /// Sets (or with `None` clears) the profile picture everywhere. PNG, JPEG, WebP or GIF, at
@@ -198,6 +220,14 @@ pub enum Command {
 #[derive(Debug, Clone)]
 pub enum Event {
     Identity(IdentitySummary),
+    /// The saved identities you could switch to (not the active one), sorted by nickname. Sent
+    /// at startup and whenever the list changes.
+    SavedIdentities(Vec<IdentitySummary>),
+    /// The active identity changed (after its [`Event::Identity`]). Every connection was
+    /// closed, so reconnect.
+    IdentitySwitched,
+    /// An identity was imported or created and saved.
+    IdentityAdded(IdentitySummary),
     Server {
         server: ServerId,
         event: ServerEvent,
@@ -390,6 +420,82 @@ impl Shared {
         *self.voice.read().unwrap()
     }
 
+    /// Tells the UI which identities it could switch to, and shows their pictures.
+    fn send_saved(&self) {
+        let active = self.identity.read().unwrap().uid();
+        let saved = store::list_saved_identities(&self.paths, active);
+        let list = saved
+            .iter()
+            .map(|s| {
+                let avatar = s.profile.avatar_hash();
+                if let Some(hash) = avatar {
+                    self.images.announce_local(hash);
+                }
+                IdentitySummary::of(&s.identity, avatar)
+            })
+            .collect();
+        (self.sink)(Event::SavedIdentities(list));
+    }
+
+    /// Swaps the active identity and its profile for a saved one, keeping the old one saved.
+    /// Returns whether anything changed.
+    fn switch_identity(&self, uid: &str) -> anyhow::Result<bool> {
+        let uid = Uid::parse(uid).context("not a UID")?;
+        let mut identity = self.identity.write().unwrap();
+        if identity.uid() == uid {
+            return Ok(false);
+        }
+        let target = store::load_saved_identity(&self.paths, uid)?;
+        let mut profile = self.profile.lock().unwrap();
+        // Save the current one first, so stopping part-way leaves a copy of both on disk.
+        store::save_saved_identity(&self.paths, &identity, &profile)?;
+        target.identity.save(&self.paths.identity()).context("writing identity.toml")?;
+        // identity.toml decides who you are from here on, so carry on whatever happens next. The
+        // saved copy stays until profile.toml matches; startup finishes the job if it doesn't.
+        match target.profile.save(&self.paths.profile()) {
+            Ok(()) => {
+                if let Err(e) = store::delete_saved_identity(&self.paths, uid) {
+                    tracing::warn!("removing the saved copy of the new active identity: {e:#}");
+                }
+            }
+            Err(e) => tracing::error!("saving the profile after switching identities: {e:#}"),
+        }
+        // Under the identity lock, so nothing uses one identity's key with the other's DMs.
+        self.dms.switch(self.paths.dms(uid));
+        *identity = target.identity;
+        *profile = target.profile;
+        Ok(true)
+    }
+
+    /// Saves an imported identity. Returns it, or `None` if it was the active one at a higher
+    /// level (which then takes the better counter).
+    fn import_identity(&self, text: &str, nickname: &str) -> anyhow::Result<Option<IdentitySummary>> {
+        let mut new = Identity::parse(text, nickname).map_err(|_| anyhow::anyhow!("that isn't a Fireside identity"))?;
+        new.nickname = fireside_proto::clean_nickname(&new.nickname).unwrap_or_else(|| nickname.to_owned());
+        {
+            let mut active = self.identity.write().unwrap();
+            if active.uid() == new.uid() {
+                anyhow::ensure!(active.adopt_counter(new.counter()), "you're already using that identity");
+                self.save_identity(&active);
+                drop(active);
+                (self.sink)(Event::Identity(self.summary()));
+                return Ok(None);
+            }
+        }
+        let saved = match store::load_saved_identity(&self.paths, new.uid()) {
+            Ok(mut saved) => {
+                anyhow::ensure!(
+                    saved.identity.adopt_counter(new.counter()),
+                    "that identity is already saved on this device"
+                );
+                saved
+            }
+            Err(_) => store::SavedIdentity { identity: new, profile: Profile::default() },
+        };
+        store::save_saved_identity(&self.paths, &saved.identity, &saved.profile)?;
+        Ok(Some(IdentitySummary::of(&saved.identity, saved.profile.avatar_hash())))
+    }
+
     fn save_identity(&self, identity: &Identity) {
         if let Err(e) = identity.save(&self.paths.identity()) {
             tracing::error!("saving identity: {e}");
@@ -423,10 +529,24 @@ pub fn start(config: CoreConfig, sink: impl Fn(Event) + Send + Sync + 'static) -
 }
 
 async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Command>) {
-    let profile = Profile::load(&config.paths.profile()).unwrap_or_else(|e| {
+    let mut profile = Profile::load(&config.paths.profile()).unwrap_or_else(|e| {
         tracing::warn!("ignoring unreadable profile: {e:#}");
         Profile::default()
     });
+    // A saved copy of the active identity means a switch stopped before profile.toml was written.
+    if let Ok(saved) = store::load_saved_identity(&config.paths, config.identity.uid()) {
+        profile = saved.profile;
+        match profile.save(&config.paths.profile()) {
+            Ok(()) => {
+                if let Err(e) = store::delete_saved_identity(&config.paths, config.identity.uid()) {
+                    tracing::warn!("removing the saved copy of the active identity: {e:#}");
+                }
+            }
+            Err(e) => tracing::error!("finishing an identity switch: {e:#}"),
+        }
+    }
+    let uid = config.identity.uid();
+    store::migrate_dms(&config.paths, uid);
     let avatar = profile.avatar_hash();
     let shared = Arc::new(Shared {
         identity: RwLock::new(config.identity),
@@ -434,7 +554,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
         images: Images::new(store::ImageStore::new(config.paths.images()), sink.clone()),
         profile: Mutex::new(profile),
         audio: voice::Voice::start(&config.audio, sink.clone()),
-        dms: dm::Dms::load(config.paths.dms(), sink.clone()),
+        dms: dm::Dms::load(config.paths.dms(uid), sink.clone()),
         paths: config.paths,
         video: video::Video::new(sink.clone()),
         sink: sink.clone(),
@@ -445,6 +565,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
     sink(Event::Identity(shared.summary()));
     shared.dms.startup(&shared.images);
     dm::spawn_retry(shared.clone());
+    shared.send_saved();
 
     let mut connections: HashMap<ServerId, conn::Handle> = HashMap::new();
     let available: Arc<Mutex<Option<update::Release>>> = Arc::default();
@@ -487,6 +608,9 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
             Command::Disconnect { server } => {
                 if let Some(old) = connections.remove(&server) {
                     old.close();
+                    // A closed connection doesn't report its own end.
+                    let reason = "disconnected".to_owned();
+                    (shared.sink)(Event::Server { server, event: ServerEvent::Disconnected { reason } });
                 }
             }
             Command::Send { server, msg } => {
@@ -495,9 +619,57 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 }
             }
             Command::ImproveIdentity { target } => start_improving(&shared, &improving, target),
-            Command::StopImproving => {
-                if let Some(progress) = improving.lock().unwrap().as_ref() {
-                    progress.stop.store(true, Ordering::Relaxed);
+            Command::StopImproving => stop_improving(&improving),
+            Command::SwitchIdentity { uid } => match shared.switch_identity(&uid) {
+                Ok(false) => {}
+                Ok(true) => {
+                    // The search belongs to the old key; it'd only burn CPU now.
+                    stop_improving(&improving);
+                    // Servers know you by the identity you signed in with.
+                    for (_, c) in connections.drain() {
+                        c.close();
+                    }
+                    let avatar = shared.profile.lock().unwrap().avatar_hash();
+                    if let Some(avatar) = avatar {
+                        shared.images.announce_local(avatar);
+                    }
+                    sink(Event::Identity(shared.summary()));
+                    shared.send_saved();
+                    sink(Event::IdentitySwitched);
+                    shared.dms.startup(&shared.images);
+                }
+                Err(e) => sink(Event::Error(format!("Couldn't switch identities: {e:#}"))),
+            },
+            Command::ImportIdentity { text, nickname } => match shared.import_identity(&text, &nickname) {
+                Ok(Some(added)) => {
+                    sink(Event::IdentityAdded(added));
+                    shared.send_saved();
+                }
+                Ok(None) => {}
+                Err(e) => sink(Event::Error(format!("Couldn't import the identity: {e:#}"))),
+            },
+            Command::CreateIdentity { nickname } => {
+                let nickname = fireside_proto::clean_nickname(&nickname).unwrap_or_else(|| "Wanderer".to_owned());
+                let created = Identity::generate(nickname).map_err(anyhow::Error::from).and_then(|identity| {
+                    store::save_saved_identity(&shared.paths, &identity, &Profile::default())?;
+                    Ok(identity)
+                });
+                match created {
+                    Ok(identity) => {
+                        sink(Event::IdentityAdded(IdentitySummary::of(&identity, None)));
+                        shared.send_saved();
+                    }
+                    Err(e) => sink(Event::Error(format!("Couldn't create an identity: {e:#}"))),
+                }
+            }
+            Command::DeleteIdentity { uid } => {
+                let deleted = Uid::parse(&uid).context("not a UID").and_then(|uid| {
+                    anyhow::ensure!(uid != shared.identity.read().unwrap().uid(), "it's the one you're using");
+                    store::forget_identity(&shared.paths, uid)
+                });
+                match deleted {
+                    Ok(()) => shared.send_saved(),
+                    Err(e) => sink(Event::Error(format!("Couldn't delete the identity: {e:#}"))),
                 }
             }
             Command::SetNickname(nickname) => {
@@ -675,6 +847,12 @@ fn list_screen_sources(sink: &Sink) {
     }
 }
 
+fn stop_improving(slot: &Mutex<Option<Arc<SearchProgress>>>) {
+    if let Some(progress) = slot.lock().unwrap().as_ref() {
+        progress.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 fn broadcast(connections: &HashMap<ServerId, conn::Handle>, msg: ClientMsg) {
     for c in connections.values() {
         c.send(msg.clone());
@@ -726,22 +904,39 @@ fn start_improving(shared: &Arc<Shared>, slot: &Arc<Mutex<Option<Arc<SearchProgr
             let expected_secs = (rate > 0.0 && level < target).then(|| 2f64.powi(target as i32) / rate);
             (shared.sink)(Event::Improve(ImproveEvent::Progress { level, target, tried, rate, expected_secs }));
         };
-        report(best.0);
+        // Silent once you've switched to another identity: the search is for the old key. The
+        // lock is held while reporting, so a report can't follow the switch's events.
+        let report_current = || {
+            let identity = shared.identity.read().unwrap();
+            if identity.public_key() == public_key {
+                report(identity.security_level());
+            }
+        };
         let mut search = search;
         let mut tick = tokio::time::interval(IMPROVE_REPORT_INTERVAL);
+        // Report before the search can finish, so the UI has a status for `Finished` to end.
+        report_current();
+        tick.tick().await; // The first tick is immediate.
         let outcome = loop {
             tokio::select! {
                 outcome = &mut search => break outcome,
-                _ = tick.tick() => report(shared.identity.read().unwrap().security_level()),
+                _ = tick.tick() => report_current(),
             }
         };
         *slot.lock().unwrap() = None;
-        let level = shared.identity.read().unwrap().security_level();
-        if let Ok(outcome) = outcome {
-            let mut profile = shared.profile.lock().unwrap();
-            profile.search_from = outcome.resume_from;
-            shared.save_profile(&profile);
-        }
+        let level = {
+            // Held while saving, so a switch can't swap the profile out from under it.
+            let identity = shared.identity.read().unwrap();
+            if identity.public_key() != public_key {
+                return; // The UI dropped this search's status when the identity changed.
+            }
+            if let Ok(outcome) = outcome {
+                let mut profile = shared.profile.lock().unwrap();
+                profile.search_from = outcome.resume_from;
+                shared.save_profile(&profile);
+            }
+            identity.security_level()
+        };
         (shared.sink)(Event::Improve(ImproveEvent::Finished { level, reached: level >= target }));
     });
 }

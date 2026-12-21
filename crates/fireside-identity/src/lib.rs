@@ -335,17 +335,36 @@ impl Identity {
         Ok(Self { key: SigningKey::from_bytes(&seed), counter, nickname: nickname.into() })
     }
 
+    /// Reads an identity someone pasted or picked: either an identity file (as written by
+    /// [`Identity::save`], which keeps the nickname) or a bare export string, which gets
+    /// `nickname`.
+    pub fn parse(text: &str, nickname: impl Into<String>) -> Result<Self, IdentityError> {
+        let text = text.trim();
+        if text.starts_with(EXPORT_PREFIX) {
+            return Self::import_string(text, nickname);
+        }
+        Self::parse_file(text).map_err(|_| IdentityError::BadExport)
+    }
+
+    fn parse_file(text: &str) -> Result<Self, IdentityError> {
+        let file: IdentityFile = toml::from_str(text).map_err(|e| IdentityError::Parse(e.to_string()))?;
+        Self::import_string(&file.identity, file.nickname)
+    }
+
     /// Loads an identity file written by [`Identity::save`].
     pub fn load(path: &Path) -> Result<Self, IdentityError> {
-        let text = std::fs::read_to_string(path)?;
-        let file: IdentityFile = toml::from_str(&text).map_err(|e| IdentityError::Parse(e.to_string()))?;
-        Self::import_string(&file.identity, file.nickname)
+        Self::parse_file(&std::fs::read_to_string(path)?)
+    }
+
+    /// The identity file's contents: nickname and export string, as TOML. Contains the secret key.
+    pub fn to_file_string(&self) -> String {
+        let file = IdentityFile { nickname: self.nickname.clone(), identity: self.export_string() };
+        toml::to_string_pretty(&file).expect("two strings always serialize")
     }
 
     /// Writes the identity as TOML. The file contains the secret key.
     pub fn save(&self, path: &Path) -> Result<(), IdentityError> {
-        let file = IdentityFile { nickname: self.nickname.clone(), identity: self.export_string() };
-        let text = toml::to_string_pretty(&file).map_err(|e| IdentityError::Parse(e.to_string()))?;
+        let text = self.to_file_string();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -389,6 +408,17 @@ mod tests {
         assert_eq!(back.uid(), id.uid());
         assert_eq!(back.counter(), id.counter());
         assert_eq!(Uid::parse(&id.uid().to_string()), Some(id.uid()));
+    }
+
+    #[test]
+    fn parse_takes_files_and_bare_strings() {
+        let id = Identity::generate("tester").unwrap();
+        let from_file = Identity::parse(&id.to_file_string(), "fallback").unwrap();
+        assert_eq!((from_file.uid(), from_file.nickname.as_str()), (id.uid(), "tester"));
+        let from_string = Identity::parse(&format!("  {}\n", id.export_string()), "fallback").unwrap();
+        assert_eq!((from_string.uid(), from_string.nickname.as_str()), (id.uid(), "fallback"));
+        assert!(matches!(Identity::parse("hello", "x"), Err(IdentityError::BadExport)));
+        assert!(matches!(Identity::parse("nickname = \"a\"", "x"), Err(IdentityError::BadExport)));
     }
 
     #[test]

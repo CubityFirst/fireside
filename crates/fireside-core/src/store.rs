@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use fireside_identity::Identity;
+use fireside_identity::{Identity, Uid};
 use fireside_proto::{ImageHash, image};
 use serde::{Deserialize, Serialize};
 
@@ -25,8 +25,22 @@ impl Paths {
         Ok(Self { dir: dirs.config_dir().to_path_buf() })
     }
 
+    /// The identity in use. Other tools (the dev launcher, `gpu-identity`) read and write this
+    /// file too, so it always holds the active identity; the rest wait in [`Paths::saved`].
     pub fn identity(&self) -> PathBuf {
         self.dir.join("identity.toml")
+    }
+
+    /// Identities you've kept but aren't using: one directory each, holding its
+    /// `identity.toml` and `profile.toml`.
+    pub fn saved(&self) -> PathBuf {
+        self.dir.join("identities")
+    }
+
+    /// Where the saved identity with this UID lives. Named by the UID's hex bytes, since
+    /// base64url UIDs differ only by case on case-insensitive file systems.
+    fn saved_dir(&self, uid: Uid) -> PathBuf {
+        self.saved().join(uid_hex(uid))
     }
 
     pub fn servers(&self) -> PathBuf {
@@ -48,9 +62,31 @@ impl Paths {
         self.dir.join("images")
     }
 
-    /// Direct message history, one file per conversation.
-    pub fn dms(&self) -> PathBuf {
-        self.dir.join("dms")
+    /// Direct message history of the identity with this UID, one file per conversation.
+    pub fn dms(&self, uid: Uid) -> PathBuf {
+        self.dir.join("dms").join(uid_hex(uid))
+    }
+}
+
+/// A UID as a file name: its hex bytes, since base64url UIDs differ only by case on
+/// case-insensitive file systems.
+fn uid_hex(uid: Uid) -> String {
+    uid.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// DMs used to sit directly in `dms/`, from before you could have more than one identity. They
+/// belong to the identity that was in use, which is still the active one the first time this runs.
+pub fn migrate_dms(paths: &Paths, active: Uid) {
+    let Ok(entries) = std::fs::read_dir(paths.dir.join("dms")) else { return };
+    let into = paths.dms(active);
+    for path in entries.flatten().map(|e| e.path()) {
+        if path.is_file() && path.extension().is_some_and(|e| e == "toml") {
+            let moved = std::fs::create_dir_all(&into)
+                .and_then(|()| std::fs::rename(&path, into.join(path.file_name().unwrap_or_default())));
+            if let Err(e) = moved {
+                tracing::warn!("moving {} into {}: {e}", path.display(), into.display());
+            }
+        }
     }
 }
 
@@ -261,6 +297,79 @@ pub fn load_or_create_identity(path: &Path) -> anyhow::Result<Identity> {
     Ok(identity)
 }
 
+/// An identity kept on this device but not in use, with its own profile (picture and search
+/// position).
+#[derive(Debug, Clone)]
+pub struct SavedIdentity {
+    pub identity: Identity,
+    pub profile: Profile,
+}
+
+/// Every saved identity, sorted by nickname. Skips unreadable ones (with a warning) and any copy
+/// of the active identity left by an interrupted switch.
+pub fn list_saved_identities(paths: &Paths, active: Uid) -> Vec<SavedIdentity> {
+    let Ok(entries) = std::fs::read_dir(paths.saved()) else { return Vec::new() };
+    let mut out: Vec<SavedIdentity> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| match read_saved(&e.path()) {
+            Ok(saved) => Some(saved),
+            Err(err) => {
+                tracing::warn!("skipping saved identity in {}: {err:#}", e.path().display());
+                None
+            }
+        })
+        .filter(|s| s.identity.uid() != active)
+        .collect();
+    out.sort_by_cached_key(|s| (s.identity.nickname.to_lowercase(), s.identity.uid()));
+    out
+}
+
+fn read_saved(dir: &Path) -> anyhow::Result<SavedIdentity> {
+    let identity = Identity::load(&dir.join("identity.toml"))?;
+    let profile = Profile::load(&dir.join("profile.toml")).unwrap_or_default();
+    Ok(SavedIdentity { identity, profile })
+}
+
+pub fn load_saved_identity(paths: &Paths, uid: Uid) -> anyhow::Result<SavedIdentity> {
+    let saved = read_saved(&paths.saved_dir(uid)).context("that identity isn't saved on this device")?;
+    anyhow::ensure!(saved.identity.uid() == uid, "the saved identity for {uid} holds a different key");
+    Ok(saved)
+}
+
+/// Adds or overwrites a saved identity.
+pub fn save_saved_identity(paths: &Paths, identity: &Identity, profile: &Profile) -> anyhow::Result<()> {
+    let dir = paths.saved_dir(identity.uid());
+    identity.save(&dir.join("identity.toml")).with_context(|| format!("saving the identity in {}", dir.display()))?;
+    profile.save(&dir.join("profile.toml"))
+}
+
+pub fn delete_saved_identity(paths: &Paths, uid: Uid) -> anyhow::Result<()> {
+    let dir = paths.saved_dir(uid);
+    std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))
+}
+
+/// Deletes a saved identity and its direct messages.
+pub fn forget_identity(paths: &Paths, uid: Uid) -> anyhow::Result<()> {
+    delete_saved_identity(paths, uid)?;
+    let dms = paths.dms(uid);
+    match std::fs::remove_dir_all(&dms) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("deleting {}", dms.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The identity with this UID, active or saved, read fresh from disk (for exporting).
+pub fn find_identity(paths: &Paths, uid: Uid) -> anyhow::Result<Identity> {
+    let active = Identity::load(&paths.identity()).context("reading the active identity")?;
+    if active.uid() == uid {
+        return Ok(active);
+    }
+    Ok(load_saved_identity(paths, uid)?.identity)
+}
+
 /// A saved server.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Bookmark {
@@ -296,6 +405,26 @@ mod tests {
     use fireside_proto::{ProfileLink, UserProfile};
 
     use super::*;
+
+    #[test]
+    fn dms_belong_to_an_identity() {
+        let paths = Paths { dir: std::env::temp_dir().join(format!("fireside-test-dms-{}", std::process::id())) };
+        let me = Identity::generate("me").unwrap();
+        let other = Identity::generate("other").unwrap();
+        std::fs::create_dir_all(paths.dir.join("dms")).unwrap();
+        std::fs::write(paths.dir.join("dms").join("peer.toml"), "old").unwrap();
+        // DMs from before identities had their own folder are the active identity's.
+        migrate_dms(&paths, me.uid());
+        assert_eq!(std::fs::read_to_string(paths.dms(me.uid()).join("peer.toml")).unwrap(), "old");
+        assert!(!paths.dir.join("dms").join("peer.toml").exists());
+        // Forgetting an identity takes its DMs with it, and only its.
+        save_saved_identity(&paths, &other, &Profile::default()).unwrap();
+        std::fs::create_dir_all(paths.dms(other.uid())).unwrap();
+        forget_identity(&paths, other.uid()).unwrap();
+        assert!(!paths.dms(other.uid()).exists());
+        assert!(paths.dms(me.uid()).join("peer.toml").exists());
+        std::fs::remove_dir_all(&paths.dir).unwrap();
+    }
 
     #[test]
     fn profile_round_trips_through_toml() {

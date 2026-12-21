@@ -196,6 +196,10 @@ fn file_name(uid: &str) -> Option<String> {
     Uid::parse(uid).map(|u| format!("{}.toml", hex::encode(u.as_bytes())))
 }
 
+fn load_conversations(dir: &Path) -> HashMap<String, Conv> {
+    load_dir(dir).into_iter().map(|c| (c.contact.uid.clone(), Conv::new(c))).collect()
+}
+
 fn load_dir(dir: &Path) -> Vec<Conversation> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out = Vec::new();
@@ -275,7 +279,8 @@ struct Inner {
 }
 
 pub(crate) struct Dms {
-    dir: PathBuf,
+    /// The active identity's conversations. Another identity's replace them on a switch.
+    dir: Mutex<PathBuf>,
     inner: Mutex<Inner>,
     sink: Sink,
 }
@@ -390,9 +395,17 @@ impl Inner {
 
 impl Dms {
     pub fn load(dir: PathBuf, sink: Sink) -> Self {
-        let conversations =
-            load_dir(&dir).into_iter().map(|c| (c.contact.uid.clone(), Conv::new(c))).collect::<HashMap<_, _>>();
-        Self { dir, inner: Mutex::new(Inner { conversations, ..Default::default() }), sink }
+        let conversations = load_conversations(&dir);
+        Self { dir: Mutex::new(dir), inner: Mutex::new(Inner { conversations, ..Default::default() }), sink }
+    }
+
+    /// Swaps in another identity's conversations, after switching identities. Server links go
+    /// too, since every connection is being replaced. Call [`Dms::startup`] to show them.
+    pub fn switch(&self, dir: PathBuf) {
+        let conversations = load_conversations(&dir);
+        let mut inner = self.inner.lock().unwrap();
+        *inner = Inner { conversations, ..Default::default() };
+        *self.dir.lock().unwrap() = dir;
     }
 
     fn emit(&self, out: Out) {
@@ -405,7 +418,7 @@ impl Dms {
     fn save(&self, c: &Conversation) -> anyhow::Result<()> {
         let name = file_name(&c.contact.uid).ok_or_else(|| anyhow::anyhow!("bad uid"))?;
         let text = toml::to_string_pretty(&ConversationFile::of(c))?;
-        crate::store::write_atomic(&self.dir.join(name), &text)
+        crate::store::write_atomic(&self.dir.lock().unwrap().join(name), &text)
     }
 
     /// Saves and queues a UI update. Returns false (and logs) if the write failed.

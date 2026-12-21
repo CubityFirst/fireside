@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
@@ -32,6 +33,10 @@ pub struct Params {
 pub struct Handle {
     tx: mpsc::UnboundedSender<ClientMsg>,
     task: JoinHandle<()>,
+    /// Set by [`Handle::close`]. A connection the core closed itself (replaced, removed, or
+    /// dropped for an identity switch) doesn't report its end: a late `Disconnected` would
+    /// land after the replacement's `Connecting` and mark a live server offline.
+    closed: Arc<AtomicBool>,
 }
 
 impl Handle {
@@ -42,6 +47,7 @@ impl Handle {
     /// Dropping the sender makes the task close the connection cleanly. The abort is a backstop
     /// for a task still stuck connecting.
     pub fn close(self) {
+        self.closed.store(true, Ordering::Relaxed);
         drop(self.tx);
         let task = self.task;
         tokio::spawn(async move {
@@ -121,18 +127,25 @@ async fn resolve_srv(host: &str) -> anyhow::Result<Option<Vec<SocketAddr>>> {
 
 pub fn spawn(params: Params, shared: Arc<Shared>) -> Handle {
     let (tx, rx) = mpsc::unbounded_channel();
+    let closed = Arc::new(AtomicBool::new(false));
+    let quiet = closed.clone();
+    // Who this connection signs in as. A switch swaps the identity before closing connections,
+    // so one still connecting mustn't pick up the new identity.
+    let uid = shared.identity.read().unwrap().uid();
     let task = tokio::spawn(async move {
         let server = params.server;
         let sink = shared.sink.clone();
         let emit = |event| sink(Event::Server { server, event });
         emit(ServerEvent::Connecting);
-        let reason = match serve(params, &shared, rx).await {
+        let reason = match serve(params, &shared, rx, uid, &quiet).await {
             Ok(reason) => reason,
             Err(e) => format!("{e:#}"),
         };
-        emit(ServerEvent::Disconnected { reason });
+        if !quiet.load(Ordering::Relaxed) {
+            emit(ServerEvent::Disconnected { reason });
+        }
     });
-    Handle { tx, task }
+    Handle { tx, task, closed }
 }
 
 /// Runs until the connection ends. Returns why, for display.
@@ -140,6 +153,8 @@ async fn serve(
     params: Params,
     shared: &Arc<Shared>,
     mut rx: mpsc::UnboundedReceiver<ClientMsg>,
+    uid: fireside_identity::Uid,
+    closed: &AtomicBool,
 ) -> anyhow::Result<String> {
     let server = params.server;
     let sink = &shared.sink;
@@ -196,6 +211,7 @@ async fn serve(
     };
     let hello = {
         let id = shared.identity.read().unwrap();
+        anyhow::ensure!(id.uid() == uid, "switched identities");
         ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             public_key: id.public_key(),
@@ -213,6 +229,9 @@ async fn serve(
     let welcomed;
     match read_frame::<_, ServerMsg>(&mut recv).await? {
         ServerMsg::Welcome { session, server: info, roles, channels, users, categories } => {
+            if closed.load(Ordering::Relaxed) {
+                return Ok("closed".to_owned());
+            }
             my_session = session;
             welcomed = (info.clone(), users.clone());
             let hashes = server_images(&info).chain(users.iter().filter_map(|u| u.avatar));
@@ -242,19 +261,16 @@ async fn serve(
     // Replies the reader generates itself (image fetches and uploads). A separate channel from
     // `rx`, because the UI dropping its sender is what closes the connection.
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<ClientMsg>();
+    // Direct messages: send what's queued for people here, and stop when this connection ends.
+    {
+        let identity = shared.identity.read().unwrap();
+        anyhow::ensure!(identity.uid() == uid, "switched identities");
+        shared.dms.connected(server, conn.stable_id(), &welcomed.0, &welcomed.1, internal_tx.clone(), &identity);
+    }
+    let _dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: conn.stable_id() };
     // Screen sharing: registered for this connection's life, frames on their own task.
     let _video = shared.video.connected(server, conn.clone(), my_session, internal_tx.clone());
     let video_rx = tokio::spawn(crate::video::receive(conn.clone(), shared.video.clone(), server));
-    // Direct messages: send what's queued for people here, and stop when this connection ends.
-    shared.dms.connected(
-        server,
-        conn.stable_id(),
-        &welcomed.0,
-        &welcomed.1,
-        internal_tx.clone(),
-        &shared.identity.read().unwrap(),
-    );
-    let _dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: conn.stable_id() };
     // Control messages from the server, on their own task so reads are never cancelled midway.
     let mut reader = tokio::spawn({
         let shared = shared.clone();
@@ -264,8 +280,11 @@ async fn serve(
                     Ok(msg) => {
                         shared.audio.message(server, &msg, shared.self_voice());
                         shared.video.message(server, &msg);
-                        let msg = handle_images(&shared, msg, &internal_tx)
-                            .and_then(|msg| shared.dms.observe(server, msg, &shared.identity.read().unwrap()));
+                        let msg = handle_images(&shared, msg, &internal_tx).and_then(|msg| {
+                            let identity = shared.identity.read().unwrap();
+                            // Closing after a switch: this connection's DMs are the old identity's.
+                            (identity.uid() == uid).then(|| shared.dms.observe(server, msg, &identity)).flatten()
+                        });
                         if let Some(msg) = msg {
                             (shared.sink)(Event::Server { server, event: ServerEvent::Message(msg) });
                         }

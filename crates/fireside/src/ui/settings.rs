@@ -266,7 +266,143 @@ fn identity(s: &State, p: &Palette) -> El {
         }
         improve = improve.child(row_.child(text(line).font(theme::LABEL).color(p.muted).grow(1.0).shrink().wrap()));
     }
-    col().w_full().gap(16.0).child(uid).child(improve)
+    col().w_full().gap(16.0).child(uid).child(improve).child(identity_list(s, p))
+}
+
+/// Every identity on this device: the one in use, then the ones you can switch to.
+fn identity_list(s: &State, p: &Palette) -> El {
+    let ids = &s.identities;
+    let mut list = col().w_full().child(identity_row(s, &s.me, true, p));
+    for saved in &ids.saved {
+        list = list.child(widgets::separator(p)).child(identity_row(s, saved, false, p));
+    }
+
+    let mut actions = row().gap(8.0).child(
+        button("identities/new", "New identity", Kind::Secondary, p).on_press(|s: &mut State| s.create_identity()),
+    );
+    actions = actions.child(
+        button("identities/import-file", "Import file…", Kind::Secondary, p)
+            .on_press(|s: &mut State, tx: &mut Tx| s.import_identity_file(tx)),
+    );
+    if ids.import.is_none() {
+        actions = actions.child(
+            button("identities/paste", "Paste export key", Kind::Ghost, p)
+                .on_press(|s: &mut State| s.open_identity_import()),
+        );
+    }
+
+    let mut c = card(p)
+        .child(field(
+            "Identities",
+            Some("Each identity has its own UID, nickname, picture and security level. Switching signs you in again on every server. An export key is the identity itself: anyone holding it can sign in as you, so keep it somewhere safe, like a password manager."),
+            list,
+            p,
+        ))
+        .child(actions);
+    if let Some(edit) = &ids.import {
+        c = c.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    input(edit, "identities/import-input", "Export key", "fireside-identity:v1:…", p)
+                        .grow(1.0)
+                        .on_edit(|s: &mut State| s.identities.import.get_or_insert_with(|| rune::TextEdit::new("")))
+                        .on_submit(|s: &mut State, _| s.submit_identity_import()),
+                )
+                .child(
+                    button("identities/import", "Import", Kind::Primary, p)
+                        .h(40.0)
+                        .disabled(edit.text.trim().is_empty())
+                        .on_press(|s: &mut State| s.submit_identity_import()),
+                )
+                .child(
+                    button("identities/import-cancel", "Cancel", Kind::Ghost, p)
+                        .h(40.0)
+                        .on_press(|s: &mut State| s.cancel_identity_import()),
+                ),
+        );
+    }
+    if let Some(why) = &ids.import_error {
+        c = c.child(text(why.clone()).font(theme::LABEL).color(p.danger).w_full().wrap());
+    } else if let Some(notice) = &ids.notice {
+        c = c.child(text(notice.clone()).font(theme::LABEL).color(p.muted).w_full().wrap());
+    }
+    c
+}
+
+fn identity_row(s: &State, id: &fireside_core::IdentitySummary, active: bool, p: &Palette) -> El {
+    let uid = id.uid.clone();
+    let short: String = id.uid.chars().take(8).collect();
+    let confirming = !active && s.identities.confirm_delete.as_deref() == Some(id.uid.as_str());
+    let info = col()
+        .grow(1.0)
+        .shrink()
+        .gap(2.0)
+        .child(text(id.nickname.clone()).font(theme::TITLE).color(p.text).single_line())
+        .child(text(format!("Level {} · {short}", id.security_level)).font(theme::LABEL).color(p.muted).single_line());
+    let key = format!("identities/{}", id.uid);
+    let export_key = format!("{key}/export");
+    let export = {
+        let (uid, anchor) = (uid.clone(), export_key.clone());
+        button(&export_key, "Export", Kind::Secondary, p)
+            .on_press(move |s: &mut State, tx: &mut Tx| s.identity_export_menu(uid.clone(), anchor.clone(), tx))
+    };
+    let mut buttons = row().gap(8.0).center_y();
+    if active {
+        buttons = buttons
+            // A status, not a button: no fill or border to press.
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .pr(6.0)
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(p.live))
+                    .child(text("In use").font(theme::LABEL).color(p.muted).single_line()),
+            )
+            .child(export);
+    } else if confirming {
+        let (yes, no) = (uid.clone(), format!("{key}/delete-cancel"));
+        buttons = buttons
+            .child(
+                button(&format!("{key}/delete-confirm"), "Delete", Kind::Danger, p)
+                    .on_press(move |s: &mut State| s.delete_identity(&yes)),
+            )
+            .child(button(&no, "Cancel", Kind::Ghost, p).on_press(|s: &mut State| s.cancel_delete_identity()));
+    } else {
+        let (use_uid, delete_uid) = (uid.clone(), uid.clone());
+        buttons = buttons
+            .child(
+                button(&format!("{key}/use"), "Use", Kind::Primary, p)
+                    .on_press(move |s: &mut State| s.switch_identity(&use_uid)),
+            )
+            .child(export)
+            .child(
+                button(&format!("{key}/delete"), "Delete", Kind::Ghost, p)
+                    .on_press(move |s: &mut State| s.ask_delete_identity(&delete_uid)),
+            );
+    }
+    let line = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(picture(s, id.avatar, &id.nickname, &id.uid, 36.0, false, p))
+        .child(info)
+        .child(buttons);
+    let mut c = col().key(key).w_full().py(10.0).gap(8.0).child(line);
+    if confirming {
+        c = c.child(
+            text(format!(
+                "Delete {} and its direct messages from this device? Unless you've exported it, it's gone for good, and servers will never recognise you as {} again.",
+                id.nickname, id.nickname
+            ))
+            .font(theme::LABEL)
+            .color(p.danger)
+            .w_full()
+            .wrap(),
+        );
+    }
+    c
 }
 
 fn voice(s: &State, window_width: f32, p: &Palette) -> El {
