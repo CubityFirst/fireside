@@ -425,15 +425,15 @@ impl ImageStore {
     }
 
     /// Writes an image that isn't cached yet, then makes room if the cache has outgrown its
-    /// limit.
+    /// limit. One at a time, so each is counted once and none is deleted half written.
     #[cfg(not(web))]
     fn write(&self, hash: &ImageHash, bytes: &[u8]) -> anyhow::Result<()> {
+        let mut state = self.state.lock().unwrap();
         let path = self.path(hash);
         if fs::exists(&path) {
             return Ok(());
         }
         fs::write_atomic(&path, bytes)?;
-        let mut state = self.state.lock().unwrap();
         // Counted from the files the first time, which includes this one.
         let total = match state.bytes {
             Some(counted) => counted + (bytes.len() as u64).max(MIN_FILE_COST),
@@ -800,6 +800,24 @@ mod tests {
         // What's kept still counts: with nothing else left to delete, the cache stays over.
         let kept: Vec<ImageHash> = (100..110).map(|n| store.put_local(&tiny_gif(n)).unwrap()).collect();
         assert!(kept.iter().all(|hash| store.contains(hash)) && store.contains(&mine));
+    }
+
+    #[test]
+    fn image_cache_counts_each_image_once_when_several_arrive_together() {
+        let dir = CacheDir::new("together");
+        // Exactly room for these, so counting any of them twice would delete one.
+        let store = ImageStore::with_limit(dir.0.clone(), 16 * MIN_FILE_COST);
+        let start = std::sync::Barrier::new(16);
+        std::thread::scope(|scope| {
+            for n in 0..16 {
+                let (store, start) = (&store, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    store.put(&tiny_gif(n)).unwrap();
+                });
+            }
+        });
+        assert_eq!(dir.files(), 16);
     }
 
     #[test]
