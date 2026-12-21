@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 fireside-identity = { workspace = true }
+fireside-audio = { workspace = true }
 fireside-proto = { workspace = true }
 tokio = { workspace = true, features = ["sync", "macros", "io-util"] }
 sha2 = { workspace = true }
@@ -26,7 +27,6 @@ web-time = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-fireside-audio = { workspace = true }
 fireside-video = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time"] }
 quinn = { workspace = true }
@@ -50,6 +50,7 @@ web-sys = { version = "0.3", features = [
     "ReadableStreamDefaultReader",
     "WritableStream",
     "WritableStreamDefaultWriter",
+    "ReadableStreamReadResult",
 ] }
 
 [dev-dependencies]

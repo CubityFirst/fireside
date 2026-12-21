@@ -88,7 +88,7 @@ pub(super) fn card(p: &Palette) -> El {
 const KEYBINDS_HELP: &str = "These work everywhere, even while Fireside is in the background. Each needs Ctrl, Alt or Super, unless it's an F key, so it doesn't take a key away from typing in other apps.";
 /// A page only hears keys while it has focus.
 #[cfg(target_arch = "wasm32")]
-const KEYBINDS_HELP: &str = "These work while this tab has focus. Each needs Ctrl, Alt or Super, unless it's an F key, so it doesn't take a key away from typing.";
+const KEYBINDS_HELP: &str = "These work while this tab has focus, even while typing. Each needs Ctrl, Alt or Super, unless it's an F key, so it doesn't take a key away from typing.";
 
 pub fn page(s: &State, tab: UserTab, window_width: f32, p: &Palette) -> El {
     let tabs = [
@@ -506,11 +506,15 @@ fn push_to_talk_key(s: &State, p: &Palette) -> El {
     };
     let hint = match s.keybind_errors.get(&Action::PushToTalk) {
         Some(error) => text(error.clone()).font(theme::LABEL).color(p.danger).w_full().wrap(),
-        None => text("Hold it to talk, even while Fireside is in the background.")
-            .font(theme::LABEL)
-            .color(p.faint)
-            .w_full()
-            .wrap(),
+        None => text(if cfg!(target_arch = "wasm32") {
+            "Hold it to talk while this tab has focus."
+        } else {
+            "Hold it to talk, even while Fireside is in the background."
+        })
+        .font(theme::LABEL)
+        .color(p.faint)
+        .w_full()
+        .wrap(),
     };
     col()
         .w_full()

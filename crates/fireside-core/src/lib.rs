@@ -417,7 +417,6 @@ pub(crate) struct Shared {
     pub paths: Paths,
     pub sink: Sink,
     /// The audio engine and voice routing.
-    #[cfg(not(web))]
     pub audio: voice::Voice,
     /// Screen sharing: your share and the ones you watch.
     #[cfg(not(web))]
@@ -586,12 +585,13 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
     let uid = config.identity.uid();
     store::migrate_dms(&config.paths, uid);
     let avatar = profile.avatar_hash();
+    // The browser's audio engine lives on the page's one thread, so there `Shared` isn't `Send`.
+    #[cfg_attr(web, allow(clippy::arc_with_non_send_sync))]
     let shared = Arc::new(Shared {
         identity: RwLock::new(config.identity),
         voice: RwLock::new((config.self_mute, config.self_deaf)),
         images: Images::new(store::ImageStore::new(config.paths.images()), sink.clone()),
         profile: Mutex::new(profile),
-        #[cfg(not(web))]
         audio: voice::Voice::start(&config.audio, sink.clone()),
         dms: dm::Dms::load(config.paths.dms(uid), sink.clone()),
         paths: config.paths,
@@ -633,10 +633,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 Command::CheckForUpdate { manual: false }
             }
             _ = stats_ticker.tick(), if watching_stats => {
-                #[cfg(not(web))]
                 sink(Event::VoiceStats(shared.audio.stats()));
-                #[cfg(web)]
-                sink(Event::VoiceStats(None));
                 continue;
             }
         };
@@ -766,39 +763,21 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 *shared.voice.write().unwrap() = (self_mute, self_deaf);
                 // Stop transmitting first: the end-of-burst datagram must reach the server
                 // before the mute, or the server drops it and speaking indicators linger.
-                #[cfg(not(web))]
                 shared.audio.route((self_mute, self_deaf));
                 broadcast(&connections, ClientMsg::SetVoiceState { self_mute, self_deaf });
             }
-            #[cfg(not(web))]
             Command::SetAudio { mode, vad_threshold_db, input_device, output_device } => {
                 shared.audio.audio.set_mode(voice::transmit_mode(mode), vad_threshold_db);
                 shared.audio.audio.set_devices(input_device, output_device);
             }
-            #[cfg(not(web))]
             Command::SetVolumes { input, output } => shared.audio.audio.set_volumes(input, output),
-            #[cfg(not(web))]
             Command::PushToTalk(pressed) => shared.audio.audio.set_push_to_talk(pressed),
-            #[cfg(not(web))]
             Command::SetLocalUser { uid, muted, volume } => {
                 shared.audio.audio.set_local_user(uid, voice::local_user(store::LocalUser { muted, volume }));
             }
-            #[cfg(not(web))]
             Command::ListAudioDevices => shared.audio.audio.list_devices(),
-            #[cfg(not(web))]
             Command::PlayMentionCue => shared.audio.audio.play_cue(fireside_audio::Cue::Mention),
-            #[cfg(not(web))]
             Command::MonitorInputLevel(on) => shared.audio.audio.set_monitor(on),
-            // No audio in the browser yet.
-            #[cfg(web)]
-            Command::SetAudio { .. }
-            | Command::SetVolumes { .. }
-            | Command::PushToTalk(_)
-            | Command::SetLocalUser { .. }
-            | Command::PlayMentionCue
-            | Command::MonitorInputLevel(_) => {}
-            #[cfg(web)]
-            Command::ListAudioDevices => sink(Event::AudioDevices { inputs: Vec::new(), outputs: Vec::new() }),
             Command::WatchVoiceStats(on) => {
                 if on && !watching_stats {
                     stats_ticker.reset_immediately();

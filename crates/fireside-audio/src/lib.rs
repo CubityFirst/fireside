@@ -20,16 +20,26 @@
 pub mod capture;
 pub mod codec;
 pub mod cues;
+#[cfg(not(target_arch = "wasm32"))]
 mod device;
+#[cfg(not(target_arch = "wasm32"))]
 mod engine;
 pub mod jitter;
 pub mod mixer;
 pub mod resample;
+mod settings;
 pub mod vad;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 pub use cues::Cue;
+#[cfg(not(target_arch = "wasm32"))]
 pub use device::list_devices;
-pub use engine::{Audio, AudioEvent, AudioSettings};
+#[cfg(not(target_arch = "wasm32"))]
+pub use engine::Audio;
+pub use settings::{AudioEvent, AudioSettings};
+#[cfg(target_arch = "wasm32")]
+pub use web::{Audio, list_devices};
 
 /// Sample rate of everything between the device conversions.
 pub const SAMPLE_RATE: u32 = 48_000;

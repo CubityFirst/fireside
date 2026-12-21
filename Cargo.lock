@@ -882,8 +882,12 @@ dependencies = [
  "anyhow",
  "cpal",
  "fireside-proto",
+ "js-sys",
  "opus-rs",
  "tracing",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "windows",
 ]
 
