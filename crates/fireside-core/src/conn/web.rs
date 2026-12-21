@@ -99,7 +99,7 @@ pub(super) async fn serve(
     // could name another server's domain and relay our signature to it.
     let domain = url::Url::parse(&url)
         .ok()
-        .and_then(|url| url.host_str().map(|host| host.trim_start_matches('[').trim_end_matches(']').to_owned()))
+        .and_then(|url| url.host_str().map(|host| host.trim_matches(['[', ']']).trim_end_matches('.').to_owned()))
         .with_context(|| format!("{} isn't a server address", params.address))?;
     let text = fetch_text(&url).await.with_context(|| format!("couldn't reach {}", params.address))?;
     let info: Info = serde_json::from_str(&text)
