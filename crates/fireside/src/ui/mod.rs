@@ -55,6 +55,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::Server if s.current().is_some() => {
             slow_mode::wake(s, cx);
             crate::typing::wake(s, cx);
+            crate::reconnect::wake(s, cx);
             server::page(s, &p)
         }
         Page::Server | Page::Add => add::page(s, &p),
@@ -363,7 +364,8 @@ fn rail(s: &State, p: &Palette) -> El {
                     .child(
                         tile.on_press(move |s: &mut State, tx: &mut Tx| {
                             tx.instant();
-                            s.select(i)
+                            s.select(i);
+                            s.retry_now(i);
                         })
                         .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| s.server_menu(i, at, tx)),
                     )

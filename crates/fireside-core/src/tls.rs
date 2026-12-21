@@ -10,7 +10,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
 
-pub const FINGERPRINT_MISMATCH: &str = "the server's certificate doesn't match the pinned fingerprint";
+use crate::FINGERPRINT_MISMATCH;
 
 #[derive(Debug)]
 struct PinnedVerifier {

@@ -96,11 +96,18 @@ fn sidebar(s: &State, server: &Server, p: &Palette) -> El {
         list = channel_list(s, list, server, p);
     } else {
         let msg = match &server.status {
+            Status::Connecting if server.retry.retrying() => "Reconnecting…".to_owned(),
             Status::Connecting => "Connecting…".to_owned(),
             Status::Failed(reason) => format!("Couldn't connect: {reason}"),
             _ => "Offline".to_owned(),
         };
         list = list.child(text(msg).font(theme::BODY).color(p.muted).w_full().wrap().padding(8.0));
+        if !matches!(server.status, Status::Connecting)
+            && let Some(secs) = server.retry.seconds_left(crate::slow_mode::now_ms())
+        {
+            let when = if secs == 0 { "Trying again now…".to_owned() } else { format!("Trying again in {secs}s.") };
+            list = list.child(text(when).font(theme::LABEL).color(p.faint).w_full().wrap().px(8.0).pb(8.0));
+        }
         if !matches!(server.status, Status::Connecting) {
             list = list.child(
                 button("sidebar/reconnect", "Reconnect", Kind::Secondary, p)
