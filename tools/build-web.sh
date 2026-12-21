@@ -57,7 +57,7 @@ STYLE = (
     "@keyframes sweep{from{transform:translateX(-100%)}to{transform:translateX(290%)}}"
     "#status-note{margin:0;min-height:1.4em;font-size:13px;color:oklch(0.56 0 0);"
     "font-variant-numeric:tabular-nums;text-align:center;max-width:min(560px,90vw)}"
-    "#status.failed .track{display:none}"
+    "#status.failed .track{display:none}#status.failed .ember{animation:none}"
     "#status.failed #status-note{color:oklch(0.72 0.17 25)}"
     "@media (prefers-reduced-motion:reduce){#status .ember,#status-bar{animation:none!important;transition:none}}"
 )
