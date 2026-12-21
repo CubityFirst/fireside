@@ -124,6 +124,12 @@ impl Sender {
         }
     }
 
+    /// Resolves once the receiver is gone: the connection has ended, and nothing queued from
+    /// here on reaches the client.
+    pub async fn closed(&self) {
+        self.tx.closed().await;
+    }
+
     /// The cost of everything waiting.
     pub fn queued_bytes(&self) -> usize {
         self.shared.queued.load(Ordering::SeqCst)
