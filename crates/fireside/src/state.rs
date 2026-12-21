@@ -2985,7 +2985,10 @@ fn parse_invite(input: &str) -> Result<invite::Invite, String> {
     #[cfg(target_arch = "wasm32")]
     if !input.trim().starts_with("fireside://") {
         let input = input.trim();
-        let rest = input.strip_prefix("https://").or_else(|| input.strip_prefix("http://")).unwrap_or(input);
+        let rest = match input.split_once("://") {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") => rest,
+            _ => input,
+        };
         let address = rest.split(['/', '?', '#']).next().unwrap_or_default();
         if address.is_empty() {
             return Err("enter the server's website address".into());
