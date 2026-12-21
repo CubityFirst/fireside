@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use fireside_identity::Uid;
 use fireside_proto::{
     AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, Hierarchy, IDLE_AFTER_SECS, MAX_NICKNAME_CHARS,
     Permissions, Presence, Reply, Role, ServerInfo, ServerMsg, SessionId, TextLimit, TextMessage, UserInfo, VoiceState,
@@ -1912,7 +1913,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         Ok(())
     }
 
+    /// `MODE #any b`: the banned identities. The list names their UIDs, so it's only for people
+    /// who may ban.
     async fn ban_list(&mut self, chan: &str) -> anyhow::Result<()> {
+        // My roles as the hub has them now, not as this connection last heard.
+        let roles = self.ctx.roles();
+        let mine = self.ctx.hub.user(self.session).map(|u| u.permissions(&roles));
+        if !mine.is_some_and(|p| p.has(Permissions::BAN_MEMBERS)) {
+            self.reply("482", &[chan], "You need the Ban members permission to see the ban list");
+            return Ok(());
+        }
         for (uid, _, _) in self.ctx.db.banned().await? {
             let line = self.num("367").arg(chan).arg(&format!("*!*@{uid}")).done();
             self.push(line);
@@ -1986,13 +1996,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         Ok(())
     }
 
+    /// `MODE #any -b *!*@<UID>`: lifts the ban on an identity. Like banning them, it takes
+    /// outranking them, so a ban on someone ranked level with or above you isn't yours to lift.
     async fn unban(&mut self, mask: &str) -> anyhow::Result<()> {
         let uid = mask.rsplit('@').next().unwrap_or(mask);
-        if self.ctx.db.unban(uid).await? {
+        // The same checks a ban runs, under the same lock as role changes.
+        let ctx = self.ctx.clone();
+        let _guard = ctx.role_lock.lock().await;
+        let roles = ctx.roles();
+        // My rank as the hub has it now, not as this connection last heard.
+        let Some(mine) = ctx.hub.user(self.session).map(|u| u.hierarchy(&roles)) else { return Ok(()) };
+        if !mine.perms.has(Permissions::BAN_MEMBERS) {
+            self.notice("You need the Ban members permission to lift a ban.");
+            return Ok(());
+        }
+        // Only something that could be a UID is looked up.
+        let banned = match Uid::parse(uid) {
+            Some(_) => ctx.db.member(uid).await?.filter(|m| m.banned),
+            None => None,
+        };
+        let Some(member) = banned else {
+            self.notice(&format!("There's no ban on {mask}. Bans are by identity: *!*@<UID> (see MODE #channel +b)."));
+            return Ok(());
+        };
+        // Banned people keep their roles, and get them back with the ban lifted.
+        if !mine.outranks_member(&Hierarchy::of(&roles, &member.roles)) {
+            let name = &member.nickname;
+            self.notice(&format!("{name} is ranked level with or above you, so you can't lift their ban."));
+            return Ok(());
+        }
+        if ctx.db.unban(uid).await? {
             tracing::info!(by = %self.uid, %uid, "unbanned over IRC");
             self.notice(&format!("Lifted the ban on {uid}."));
-        } else {
-            self.notice(&format!("There's no ban on {mask}. Bans are by identity: *!*@<UID> (see MODE #channel +b)."));
         }
         Ok(())
     }
@@ -2924,6 +2959,167 @@ mod tests {
         let future = phone.ask("MARKREAD #general timestamp=2999-01-01T00:00:00.000Z").await;
         let now = text::parse_server_time(future[0].rsplit('=').next().unwrap()).unwrap();
         assert!(now <= crate::db::now_ms() && now > crate::db::now_ms() - 60_000, "{future:#?}");
+    }
+
+    type RoleId = fireside_proto::RoleId;
+
+    /// The Administrator role the first migration makes. Roles made later rank below it.
+    const ADMIN_ROLE: RoleId = 1;
+
+    /// Adds a Mods role that may ban.
+    async fn mods_role(ctx: &Ctx) -> RoleId {
+        let mods = ctx.db.create_role("Mods", None, Permissions::BAN_MEMBERS, false, false).await.unwrap();
+        ctx.reload_roles().await.unwrap();
+        mods
+    }
+
+    /// Signs `uid` in holding `roles`.
+    async fn connect_with(ctx: &Arc<Ctx>, uid: &str, roles: &[RoleId]) -> Client {
+        ctx.db.upsert_user(uid, &[0; 32], uid, 8).await.unwrap();
+        for role in roles {
+            ctx.db.set_member_role(uid, *role, true).await.unwrap();
+        }
+        Client::connect(ctx, uid, "").await.0
+    }
+
+    /// Someone who was here holding `roles` and is now banned. Returns their UID: a real one, as
+    /// `MODE -b` looks up nothing else.
+    async fn banned(ctx: &Ctx, nickname: &str, roles: &[RoleId]) -> String {
+        let mut key = [0u8; 32];
+        key[..nickname.len()].copy_from_slice(nickname.as_bytes());
+        let uid = Uid::from_public_key(&key).to_string();
+        ctx.db.upsert_user(&uid, &key, nickname, 8).await.unwrap();
+        for role in roles {
+            ctx.db.set_member_role(&uid, *role, true).await.unwrap();
+        }
+        ctx.db.ban(&uid, "spam").await.unwrap();
+        uid
+    }
+
+    async fn is_banned(ctx: &Ctx, uid: &str) -> bool {
+        ctx.db.ban_reason(uid).await.unwrap().is_some()
+    }
+
+    #[tokio::test]
+    async fn the_ban_list_is_only_for_people_who_may_ban() {
+        let s = server().await;
+        let mods = mods_role(&s.ctx).await;
+        let meowth = banned(&s.ctx, "meowth", &[]).await;
+
+        // It names UIDs, so someone who can't ban is refused it, however they ask (and once).
+        let mut ash = connect_with(&s.ctx, "ash", &[]).await;
+        for ask in ["MODE #general b", "MODE #general +b", "MODE #general -b", "MODE #general +bb"] {
+            assert_eq!(
+                ash.ask(ask).await,
+                [":fireside.local 482 ash #general :You need the Ban members permission to see the ban list"],
+                "{ask}"
+            );
+        }
+        // Nor can they lift a ban.
+        assert_eq!(
+            ash.ask(&format!("MODE #general -b *!*@{meowth}")).await,
+            [":fireside.local 482 ash #general :You need the Ban members permission to ban"]
+        );
+        assert!(is_banned(&s.ctx, &meowth).await);
+
+        let mut brock = connect_with(&s.ctx, "brock", &[mods]).await;
+        assert_eq!(
+            brock.ask("MODE #general b").await,
+            [
+                format!(":fireside.local 367 brock #general *!*@{meowth}"),
+                ":fireside.local 368 brock #general :End of channel ban list".to_owned()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn lifting_a_ban_takes_outranking_them() {
+        let s = server().await;
+        let mods = mods_role(&s.ctx).await;
+        let giovanni = banned(&s.ctx, "giovanni", &[ADMIN_ROLE]).await;
+        let jessie = banned(&s.ctx, "jessie", &[mods]).await;
+        let refused = |me: &str, name: &str| {
+            format!(
+                ":fireside.local NOTICE {me} :{name} is ranked level with or above you, so you can't lift their ban."
+            )
+        };
+
+        // A moderator can't bring back a banned administrator, nor someone of their own rank.
+        let mut brock = connect_with(&s.ctx, "brock", &[mods]).await;
+        for (uid, name) in [(&giovanni, "giovanni"), (&jessie, "jessie")] {
+            assert_eq!(brock.ask(&format!("MODE #general -b *!*@{uid}")).await, [refused("brock", name)]);
+            assert!(is_banned(&s.ctx, uid).await, "{name}");
+        }
+
+        // An administrator outranks the moderator, but not another administrator.
+        let mut oak = connect_with(&s.ctx, "oak", &[ADMIN_ROLE]).await;
+        assert_eq!(oak.ask(&format!("MODE #general -b *!*@{giovanni}")).await, [refused("oak", "giovanni")]);
+        assert!(is_banned(&s.ctx, &giovanni).await);
+        assert_eq!(
+            oak.ask(&format!("MODE #general -b *!*@{jessie}")).await,
+            [format!(":fireside.local NOTICE oak :Lifted the ban on {jessie}.")]
+        );
+        assert!(!is_banned(&s.ctx, &jessie).await);
+    }
+
+    #[tokio::test]
+    async fn a_ban_is_lifted_by_uid() {
+        let s = server().await;
+        let mods = mods_role(&s.ctx).await;
+        let meowth = banned(&s.ctx, "meowth", &[]).await;
+        let mut brock = connect_with(&s.ctx, "brock", &[mods]).await;
+        let none = |mask: &str| {
+            format!(
+                ":fireside.local NOTICE brock :There's no ban on {mask}. Bans are by identity: *!*@<UID> (see MODE \
+                 #channel +b)."
+            )
+        };
+
+        // Only their UID names a ban: not a nickname, a pattern, or a UID that isn't banned.
+        let stranger = Uid::from_public_key(&[9; 32]).to_string();
+        for mask in ["meowth", "meowth!*@*", "*!*@*", "*!*@", &format!("*!*@{meowth}=="), &format!("*!*@{stranger}")] {
+            assert_eq!(brock.ask(&format!("MODE #general -b {mask}")).await, [none(mask)]);
+        }
+        assert!(is_banned(&s.ctx, &meowth).await);
+
+        assert_eq!(
+            brock.ask(&format!("MODE #general -b *!*@{meowth}")).await,
+            [format!(":fireside.local NOTICE brock :Lifted the ban on {meowth}.")]
+        );
+        assert!(!is_banned(&s.ctx, &meowth).await);
+        assert_eq!(brock.ask("MODE #general b").await, [":fireside.local 368 brock #general :End of channel ban list"]);
+        // A bare UID does too, and there's nothing left to lift.
+        assert_eq!(brock.ask(&format!("MODE #general -b {meowth}")).await, [none(&meowth)]);
+    }
+
+    #[tokio::test]
+    async fn bans_go_by_the_roles_someone_holds_now() {
+        let s = server().await;
+        let mods = mods_role(&s.ctx).await;
+        let meowth = banned(&s.ctx, "meowth", &[]).await;
+        let _brock = connect_with(&s.ctx, "brock", &[mods]).await;
+
+        // A connection of brock's that still has them down as a moderator...
+        let heard = s.ctx.hub.user_by_uid("brock").unwrap();
+        let (stream, _other_end) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(stream);
+        let mut irc = Irc::new(s.ctx.clone(), ([127, 0, 0, 1], 1).into(), true, LineReader::new(reader), writer);
+        (irc.session, irc.uid) = (heard.session, heard.uid.clone());
+        irc.users.insert(heard.session, heard);
+        irc.nicks = irc.assign_nicks();
+        // ...after the role was taken away.
+        s.ctx.db.set_member_role("brock", mods, false).await.unwrap();
+        s.ctx.hub.update_identity("brock", |u| u.roles.clear());
+        assert!(irc.can(Permissions::BAN_MEMBERS));
+
+        irc.unban(&format!("*!*@{meowth}")).await.unwrap();
+        irc.ban_list("#general").await.unwrap();
+        assert_eq!(
+            irc.out,
+            ":fireside.local NOTICE brock :You need the Ban members permission to lift a ban.\r\n\
+             :fireside.local 482 brock #general :You need the Ban members permission to see the ban list\r\n"
+        );
+        assert!(is_banned(&s.ctx, &meowth).await);
     }
 
     /// Syncs until a line containing `needle` has come, and returns everything that came. A
