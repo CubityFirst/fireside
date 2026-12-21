@@ -112,6 +112,7 @@ const SCENES: &[Scene] = &[
     ("typing-three", typing_three),
     ("multi-device", multi_device),
     ("voice-moved", voice_moved),
+    ("channel-gone", channel_gone),
     ("custom-emoji", custom_emoji_chat),
     ("server-emoji", server_emoji_settings),
     ("gifs", gifs_trending),
@@ -1277,6 +1278,18 @@ fn voice_moved(s: &mut State) {
     ] {
         s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
     }
+}
+
+/// Writing in `#screenshots` when it's deleted: the box moves on to `#rules` empty, and says why.
+fn channel_gone(s: &mut State) {
+    demo(s);
+    s.select_text_channel(2);
+    s.draft = rune::TextEdit::new("@kestrel here's the plan for Friday");
+    s.draft.focused = true;
+    let mut channels = s.servers[0].channels.clone();
+    channels.retain(|c| c.id != 2);
+    let msg = ServerMsg::ChannelsUpdated(channels);
+    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
 }
 
 /// Editing `#general`, with slow mode set to 30 seconds.
