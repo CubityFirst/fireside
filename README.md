@@ -56,7 +56,9 @@ crates/
   list, and messages you send from any device are yours on all of them. Nickname, picture,
   profile, groups and server mute follow the identity, so changing them on one device changes them
   everywhere. Voice is one device at a time: joining a voice channel on one takes the other out of
-  the call, which says so. Kicks and bans remove the person from every device.
+  the call, which says so. Kicks and bans remove the person from every device. A server mute or
+  deafen stays until someone lifts it: reconnecting doesn't clear it, nor does restarting the
+  server.
 - **Status:** Online, Away, Do Not Disturb or Invisible, picked on your own card (press your name
   at the bottom left, or right-click it). Each server remembers it for your identity, so it follows
   you across reconnects and devices; picking one sets it on every server you're connected to.

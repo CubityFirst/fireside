@@ -134,6 +134,10 @@ impl Ctx {
             updater: Default::default(),
         };
         ctx.sync_access();
+        // Server mutes and deafens outlast a restart: the hub puts them on whoever connects.
+        for (uid, mute, deaf) in ctx.db.server_voices().await? {
+            ctx.hub.set_server_voice(&uid, mute, deaf);
+        }
         Ok(ctx)
     }
 
