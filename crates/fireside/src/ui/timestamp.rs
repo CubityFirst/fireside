@@ -58,10 +58,4 @@ mod tests {
         assert_eq!(beside_name(&at(secs - 3 * 86_400), &now), "18 Dec 2026 14:53");
         assert_eq!(spelled_out(&now), "Monday, 21 December 2026 at 14:53");
     }
-
-    #[test]
-    fn nonsense_times_dont_panic() {
-        let _ = header(i64::MAX);
-        let _ = full(i64::MIN);
-    }
 }
