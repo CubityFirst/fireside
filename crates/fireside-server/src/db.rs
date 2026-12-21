@@ -566,7 +566,7 @@ impl Db {
 
     pub async fn ban(&self, uid: &str, reason: &str) -> anyhow::Result<()> {
         sqlx::query("UPDATE users SET ban_reason = ? WHERE uid = ?").bind(reason).bind(uid).execute(&self.pool).await?;
-        Ok(())
+        self.drop_scheduled(uid).await
     }
 
     /// Why the identity is banned, or `None` if it isn't.

@@ -956,6 +956,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::PruneResult { .. }
             | ServerMsg::MembersRemoved { .. }
             | ServerMsg::MessageDeleted { .. }
+            | ServerMsg::ScheduledTexts(_)
             // Browsers only.
             | ServerMsg::Challenge { .. }
             // IRC pages history with CHATHISTORY instead.
@@ -2197,6 +2198,7 @@ mod tests {
             slow_mode: Default::default(),
             video: Default::default(),
             irc: Default::default(),
+            scheduler: Default::default(),
         });
         Server { ctx, path }
     }

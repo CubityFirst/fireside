@@ -16,6 +16,7 @@ mod profile_card;
 mod profile_edit;
 mod reply;
 mod roles;
+mod schedule;
 #[cfg(not(target_arch = "wasm32"))]
 mod screen_share;
 #[cfg(target_arch = "wasm32")]
@@ -58,6 +59,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             crate::typing::wake(s, cx);
             crate::reconnect::wake(s, cx);
             flash_wake(s, cx);
+            schedule::wake(s, cx);
             server::page(s, &p)
         }
         Page::Server | Page::Add => add::page(s, &p),

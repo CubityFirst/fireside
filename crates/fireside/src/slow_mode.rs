@@ -335,6 +335,38 @@ mod tests {
     }
 
     #[test]
+    fn a_schedule_the_server_would_refuse_keeps_the_draft() {
+        use fireside_proto::ScheduledText;
+        use fireside_proto::scheduled::MAX_SCHEDULED;
+        let mut s = online_state();
+        let soon = now_ms() / 1000 + 3600;
+        // A time that has passed (say, while the "who did you mean?" picker was open).
+        s.draft = TextEdit::new("hi");
+        s.submit_draft(Some(soon - 7200));
+        assert_eq!(s.draft.text, "hi");
+        assert!(s.servers[0].notice.take().is_some());
+        // Already at the limit.
+        s.servers[0].scheduled = (0..MAX_SCHEDULED as i64)
+            .map(|id| ScheduledText {
+                id,
+                channel: 7,
+                body: "later".into(),
+                pings: Vec::new(),
+                role_pings: Vec::new(),
+                send_at: soon,
+                failed: None,
+            })
+            .collect();
+        s.submit_draft(Some(soon));
+        assert_eq!(s.draft.text, "hi");
+        assert!(s.servers[0].notice.take().is_some());
+        // With room, it goes.
+        s.servers[0].scheduled.pop();
+        s.submit_draft(Some(soon));
+        assert_eq!(s.draft.text, "");
+    }
+
+    #[test]
     fn refused_texts_come_back_without_overwriting_anything() {
         let mut s = online_state();
         let refuse = |s: &mut State| {

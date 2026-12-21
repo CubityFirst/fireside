@@ -24,6 +24,7 @@ mod keybinds;
 mod profile;
 mod reconnect;
 mod replies;
+mod schedule;
 #[cfg(not(target_arch = "wasm32"))]
 mod screen_share;
 #[cfg(target_arch = "wasm32")]
@@ -142,6 +143,8 @@ const SCENES: &[Scene] = &[
     ("mentions", mentions),
     ("mention-suggest", mention_suggest),
     ("mention-who", mention_who),
+    ("send-later", send_later),
+    ("scheduled", scheduled),
 ];
 
 fn main() {
@@ -678,6 +681,46 @@ fn mention_who(s: &mut State) {
     s.draft.set_caret(s.draft.text.len());
     s.draft.focused = true;
     s.send_draft();
+}
+
+/// The "Send later" menu open over a finished draft, with a custom time typed in.
+fn send_later(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+    s.chat.picker = None;
+    s.draft = rune::TextEdit::new("Raid starts in 15, grab your gear");
+    s.schedule.menu = Some(schedule::SendLater { server: 1, custom: rune::TextEdit::new("fri 7:45pm") });
+}
+
+/// Three messages waiting in `#general`, one of which couldn't be posted, with the list open.
+fn scheduled(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+    s.chat.picker = None;
+    s.draft = rune::TextEdit::new("");
+    let now = state::unix_now();
+    let item = |id, send_at, body: &str, failed| fireside_proto::ScheduledText {
+        id,
+        channel: 1,
+        body: body.into(),
+        pings: Vec::new(),
+        role_pings: Vec::new(),
+        send_at,
+        failed,
+    };
+    let list = vec![
+        item(
+            3,
+            now - 3 * 3600,
+            "Reminder: voice chat is moving to Lounge",
+            Some(fireside_proto::ScheduleFailure::NoPermission),
+        ),
+        item(1, now + 40 * 60, "Raid starts in 15, grab your gear\nBring potions this time", None),
+        item(2, now + 26 * 3600, "Happy birthday Juniper! 🎂", None),
+    ];
+    let msg = ServerMsg::ScheduledTexts(list);
+    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    s.schedule.list_open = true;
 }
 
 /// Typing `@` in the message box.

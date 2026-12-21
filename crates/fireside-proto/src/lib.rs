@@ -66,13 +66,14 @@ pub mod mention;
 pub mod perms;
 pub mod profile;
 pub mod reply;
+pub mod scheduled;
 pub mod slow_mode;
 pub mod video;
 pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers.
 pub const MIN_PROTOCOL_VERSION: u32 = 16;
@@ -137,6 +138,7 @@ pub use perms::{
 };
 pub use profile::{KnownUser, ProfileLink, UserProfile};
 pub use reply::{Original, Reply};
+pub use scheduled::{ScheduleFailure, ScheduledId, ScheduledText};
 pub use slow_mode::{MAX_SLOW_MODE_SECS, TextLimit};
 
 pub type MessageId = i64;
@@ -569,6 +571,22 @@ pub enum ClientMsg {
         channel: ChannelId,
         before: MessageId,
     },
+    /// Post this in `channel` at `send_at` (Unix seconds) instead of now; see [`scheduled`].
+    /// Checked like [`ClientMsg::SendText`] (slow mode aside, which applies when it's posted),
+    /// plus the time and [`scheduled::MAX_SCHEDULED`]. Answered with
+    /// [`ServerMsg::ScheduledTexts`] to every session of your identity, or [`ServerMsg::Error`].
+    ScheduleText {
+        channel: ChannelId,
+        body: String,
+        pings: Vec<String>,
+        role_pings: Vec<RoleId>,
+        send_at: i64,
+    },
+    /// Drop one of your scheduled messages, failed or not. Answered with
+    /// [`ServerMsg::ScheduledTexts`].
+    CancelScheduled {
+        id: ScheduledId,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -923,6 +941,9 @@ pub enum ServerMsg {
         messages: Vec<TextMessage>,
         start: bool,
     },
+    /// Every message your identity has scheduled on this server, soonest first. Sent after the
+    /// welcome and whenever the list changes (one is added, cancelled, posted or fails).
+    ScheduledTexts(Vec<ScheduledText>),
 }
 
 /// What a browser's `Hello` signs instead of TLS keying material: the server's nonce, bound to
