@@ -649,7 +649,17 @@ impl Video {
         // Let go of the old camera before opening the next.
         drop(self.preview.lock().unwrap().take());
         let Some((camera, output)) = camera else { return };
-        let preview = Preview::new(true, move |p| (output.0)(p));
+        let preview = Preview::new(true, {
+            let (sink, camera) = (self.sink.clone(), camera.clone());
+            let mut started = false;
+            move |p| {
+                let spent = (output.0)(p);
+                if !std::mem::replace(&mut started, true) {
+                    sink(Event::CameraPreviewStarted { camera: camera.clone() });
+                }
+                spent
+            }
+        });
         let on_closed = {
             let (sink, camera) = (self.sink.clone(), camera.clone());
             move || {

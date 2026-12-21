@@ -317,6 +317,12 @@ pub enum Event {
     /// Answer to [`Command::ListCameras`].
     #[cfg(not(web))]
     Cameras(Result<Vec<video::CameraDevice>, String>),
+    /// [`Command::PreviewCamera`]'s first picture is in its output. Until then the camera picker
+    /// shows a placeholder instead of the picture, so nothing else would bring it on screen.
+    #[cfg(not(web))]
+    CameraPreviewStarted {
+        camera: video::CameraId,
+    },
     /// [`Command::PreviewCamera`] couldn't open the camera.
     #[cfg(not(web))]
     CameraPreviewFailed {

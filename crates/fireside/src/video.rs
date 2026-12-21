@@ -272,7 +272,9 @@ impl State {
     pub(crate) fn apply_video(&mut self, event: Event) {
         match event {
             Event::ScreenSources(_) | Event::ScreenThumbnail { .. } => self.apply_screen_picker(event),
-            Event::Cameras(_) | Event::CameraPreviewFailed { .. } => self.apply_camera_picker(event),
+            Event::Cameras(_) | Event::CameraPreviewStarted { .. } | Event::CameraPreviewFailed { .. } => {
+                self.apply_camera_picker(event)
+            }
             Event::Sharing(status) => self.apply_sharing(status),
             // Without a reason it's the echo of your own Stop, already reflected here (and maybe
             // already replaced by a new stream). Otherwise it's news.

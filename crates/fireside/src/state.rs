@@ -3009,6 +3009,7 @@ impl State {
             | Event::ScreenThumbnail { .. }
             | Event::Sharing(_)
             | Event::Cameras(_)
+            | Event::CameraPreviewStarted { .. }
             | Event::CameraPreviewFailed { .. }
             | Event::VideoEnded { .. }
             | Event::WatchStats { .. }) => self.apply_video(event),
