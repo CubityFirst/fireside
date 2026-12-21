@@ -39,7 +39,9 @@ cpal = "0.18"
 opus-rs = "0.1.42"
 
 # Networking and async.
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
+# Each crate picks its own features: the browser build of fireside-core can't have `net` or a
+# multi-threaded runtime.
+tokio = { version = "1.54", default-features = false }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 rcgen = "0.14"

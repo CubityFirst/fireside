@@ -201,14 +201,12 @@ fn load_conversations(dir: &Path) -> HashMap<String, Conv> {
 }
 
 fn load_dir(dir: &Path) -> Vec<Conversation> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in crate::fs::entries(dir) {
         if path.extension().is_none_or(|e| e != "toml") {
             continue;
         }
-        let parsed = std::fs::read_to_string(&path)
+        let parsed = crate::fs::read_to_string(&path)
             .map_err(anyhow::Error::from)
             .and_then(|text| Ok(toml::from_str::<ConversationFile>(&text)?))
             .and_then(ConversationFile::into_conversation);
@@ -289,7 +287,7 @@ pub(crate) struct Dms {
 type Out = Vec<DmEvent>;
 
 fn now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    crate::rt::SystemTime::now().duration_since(crate::rt::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 fn short(uid: &str) -> String {
@@ -801,8 +799,8 @@ impl Dms {
 
 /// Retries queued messages every so often, for servers that refused them for a while.
 pub(crate) fn spawn_retry(shared: Arc<Shared>) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(RETRY_EVERY);
+    crate::rt::spawn(async move {
+        let mut tick = crate::rt::Interval::new(RETRY_EVERY);
         tick.tick().await;
         loop {
             tick.tick().await;
@@ -844,7 +842,7 @@ mod tests {
 
     impl Drop for Side {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
+            let _ = crate::fs::remove_dir_all(&self.dir);
         }
     }
 
