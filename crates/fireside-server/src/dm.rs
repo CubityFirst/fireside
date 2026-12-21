@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use fireside_identity::Uid;
 use fireside_proto::dm::{DM_BATCH, MAX_DM_ACKS, MAX_SEALED_DM};
 use fireside_proto::{Dm, DmRejectReason, SealedDm, ServerMsg};
+use sqlx::SqliteExecutor;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::Ctx;
@@ -143,46 +144,66 @@ fn dm_from_row((id, from_uid, from_public_key, format, nonce, ciphertext, stored
     })
 }
 
-impl Db {
-    /// True if `uid` has connected here before and isn't banned.
-    pub async fn dm_recipient_known(&self, uid: &str) -> anyhow::Result<bool> {
-        let row: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM users WHERE uid = ? AND ban_reason IS NULL")
-            .bind(uid)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.is_some())
-    }
+/// When `uid` first connected here (Unix seconds), if they have and aren't banned.
+async fn member_since(db: impl SqliteExecutor<'_>, uid: &str) -> anyhow::Result<Option<i64>> {
+    let row: Option<(i64,)> = sqlx::query_as("SELECT first_seen FROM users WHERE uid = ? AND ban_reason IS NULL")
+        .bind(uid)
+        .fetch_optional(db)
+        .await?;
+    Ok(row.map(|(first_seen,)| first_seen))
+}
 
+/// The undelivered DMs waiting for `recipient`: how many, how many of them `sender` left, and
+/// how many came from people who first connected after `newcomers_since`.
+async fn inbox(
+    db: impl SqliteExecutor<'_>,
+    recipient: &str,
+    sender: &str,
+    newcomers_since: i64,
+) -> anyhow::Result<Inbox> {
+    let (total, from_sender, from_newcomers): (i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(d.sender_uid = ?), 0), COALESCE(SUM(u.first_seen > ?), 0)
+         FROM direct_messages d JOIN users u ON u.uid = d.sender_uid
+         WHERE d.recipient_uid = ?",
+    )
+    .bind(sender)
+    .bind(newcomers_since)
+    .bind(recipient)
+    .fetch_one(db)
+    .await?;
+    Ok(Inbox { total, from_sender, from_newcomers })
+}
+
+/// Stores a DM and returns its id.
+async fn store(
+    db: impl SqliteExecutor<'_>,
+    sender: &str,
+    recipient: &str,
+    sealed: &SealedDm,
+    stored_at: i64,
+) -> anyhow::Result<i64> {
+    let id = sqlx::query(
+        "INSERT INTO direct_messages (recipient_uid, sender_uid, format, nonce, ciphertext, stored_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(recipient)
+    .bind(sender)
+    .bind(sealed.format as i64)
+    .bind(&sealed.nonce[..])
+    .bind(&sealed.ciphertext)
+    .bind(stored_at)
+    .execute(db)
+    .await?
+    .last_insert_rowid();
+    Ok(id)
+}
+
+impl Db {
     /// The ed25519 key `uid` connected with, for their [`fireside_proto::UserInfo`].
     pub async fn user_public_key(&self, uid: &str) -> anyhow::Result<Option<[u8; 32]>> {
         let row: Option<(Vec<u8>,)> =
             sqlx::query_as("SELECT public_key FROM users WHERE uid = ?").bind(uid).fetch_optional(&self.pool).await?;
         Ok(row.and_then(|(key,)| key.try_into().ok()))
-    }
-
-    /// When `uid` first connected here (Unix seconds), unless they're banned.
-    pub async fn dm_sender_since(&self, uid: &str) -> anyhow::Result<Option<i64>> {
-        let row: Option<(i64,)> = sqlx::query_as("SELECT first_seen FROM users WHERE uid = ? AND ban_reason IS NULL")
-            .bind(uid)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.map(|(first_seen,)| first_seen))
-    }
-
-    /// The undelivered DMs waiting for `recipient`: how many, how many of them `sender` left,
-    /// and how many came from people who first connected after `newcomers_since`.
-    pub async fn dm_inbox(&self, recipient: &str, sender: &str, newcomers_since: i64) -> anyhow::Result<Inbox> {
-        let (total, from_sender, from_newcomers): (i64, i64, i64) = sqlx::query_as(
-            "SELECT COUNT(*), COALESCE(SUM(d.sender_uid = ?), 0), COALESCE(SUM(u.first_seen > ?), 0)
-             FROM direct_messages d JOIN users u ON u.uid = d.sender_uid
-             WHERE d.recipient_uid = ?",
-        )
-        .bind(sender)
-        .bind(newcomers_since)
-        .bind(recipient)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(Inbox { total, from_sender, from_newcomers })
     }
 
     /// Stores a DM and returns its id.
@@ -193,20 +214,7 @@ impl Db {
         sealed: &SealedDm,
         stored_at: i64,
     ) -> anyhow::Result<i64> {
-        let id = sqlx::query(
-            "INSERT INTO direct_messages (recipient_uid, sender_uid, format, nonce, ciphertext, stored_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(recipient)
-        .bind(sender)
-        .bind(sealed.format as i64)
-        .bind(&sealed.nonce[..])
-        .bind(&sealed.ciphertext)
-        .bind(stored_at)
-        .execute(&self.pool)
-        .await?
-        .last_insert_rowid();
-        Ok(id)
+        store(&self.pool, sender, recipient, sealed, stored_at).await
     }
 
     /// Everything waiting for `recipient`, oldest first, with each sender's key.
@@ -282,17 +290,38 @@ pub async fn accept(
     if !size_ok || to == sender_uid || Uid::parse(to).is_none() {
         return Ok(Err(DmRejectReason::Invalid));
     }
+    let stored_at = now();
+    // One write transaction from the checks to the insert, so sends arriving together can't all
+    // take the last place in an inbox, and a ban can't land in between.
+    let mut tx = db.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let id = match queue(&mut tx, settings, sender_uid, to, &sealed, stored_at).await? {
+        Ok(id) => id,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    tx.commit().await?;
+    Ok(Ok(Dm { id, from_uid: sender_uid.to_owned(), from_public_key: sender_key, sealed, stored_at }))
+}
+
+/// Stores a DM if both people and the recipient's inbox allow it. Runs inside [`accept`]'s
+/// transaction.
+async fn queue(
+    tx: &mut sqlx::SqliteConnection,
+    settings: Settings,
+    sender: &str,
+    to: &str,
+    sealed: &SealedDm,
+    stored_at: i64,
+) -> anyhow::Result<Result<i64, DmRejectReason>> {
     // A ban is recorded a moment before its sessions close. Nothing is taken from them meanwhile.
-    let Some(member_since) = db.dm_sender_since(sender_uid).await? else {
+    let Some(sender_since) = member_since(&mut *tx, sender).await? else {
         return Ok(Err(DmRejectReason::Invalid));
     };
-    if !db.dm_recipient_known(to).await? {
+    if member_since(&mut *tx, to).await?.is_none() {
         return Ok(Err(DmRejectReason::UnknownRecipient));
     }
-    let stored_at = now();
     let newcomers_since = stored_at - settings.newcomer_secs;
-    let newcomer = member_since > newcomers_since;
-    let inbox = db.dm_inbox(to, sender_uid, newcomers_since).await?;
+    let newcomer = sender_since > newcomers_since;
+    let inbox = inbox(&mut *tx, to, sender, newcomers_since).await?;
     let share = if newcomer { settings.max_per_newcomer.min(settings.max_per_sender) } else { settings.max_per_sender };
     if inbox.from_sender >= i64::from(share) {
         return Ok(Err(DmRejectReason::TooManyFromYou));
@@ -302,8 +331,7 @@ pub async fn accept(
     if newcomers_full || inbox.total >= i64::from(settings.max_queued) {
         return Ok(Err(DmRejectReason::InboxFull));
     }
-    let id = db.store_dm(sender_uid, to, &sealed, stored_at).await?;
-    Ok(Ok(Dm { id, from_uid: sender_uid.to_owned(), from_public_key: sender_key, sealed, stored_at }))
+    Ok(Ok(store(tx, sender, to, sealed, stored_at).await?))
 }
 
 /// Handles [`fireside_proto::ClientMsg::SendDm`]: stores it, answers the sender, and pushes it
@@ -412,7 +440,7 @@ mod tests {
     }
 
     async fn queued(db: &Db, recipient: &str) -> i64 {
-        db.dm_inbox(recipient, "", 0).await.unwrap().total
+        inbox(&db.pool, recipient, "", 0).await.unwrap().total
     }
 
     #[tokio::test]
@@ -617,6 +645,34 @@ mod tests {
         assert_eq!(answers(other.received()), (1, vec![]));
     }
 
+    /// Sends that arrive together are checked one at a time, so they can't all take the last
+    /// place, whether it's a sender's own or the inbox's.
+    #[tokio::test]
+    async fn sends_arriving_together_cannot_exceed_a_limit() {
+        let t = temp_db().await;
+        let bob = user(&t.db, "bob").await;
+        let carol = user(&t.db, "carol").await;
+        let mut senders = Vec::new();
+        for i in 0..12 {
+            senders.push(user(&t.db, &format!("sender{i}")).await);
+        }
+        let guarded = Settings { newcomer_secs: 7 * DAY, max_per_newcomer: 2, max_from_newcomers: 4, ..ON };
+        let limiter = Limiters::default();
+        let stored = async |sends: Vec<(&(String, [u8; 32]), &str)>| {
+            let sends =
+                sends.into_iter().map(|(from, to)| accept(&t.db, guarded, &limiter, (&from.0, from.1), to, sealed(1)));
+            let answers = futures_util::future::join_all(sends).await;
+            answers.into_iter().filter(|answer| matches!(answer, Ok(Ok(_)))).count()
+        };
+
+        // Twelve newcomers at once, for the four places newcomers have between them.
+        assert_eq!(stored(senders.iter().map(|from| (from, bob.0.as_str())).collect()).await, 4);
+        assert_eq!(queued(&t.db, &bob.0).await, 4);
+        // One of them twelve times at once, for the two places they have.
+        assert_eq!(stored(vec![(&senders[0], carol.0.as_str()); 12]).await, 2);
+        assert_eq!(queued(&t.db, &carol.0).await, 2);
+    }
+
     /// The newcomer limits as an owner sets them in `config.toml`, through a real connection.
     #[tokio::test]
     async fn newcomer_limits_come_from_the_config() {
@@ -776,7 +832,7 @@ mod tests {
         assert_eq!(flood(guarded).await, 2);
         assert_eq!(send(guarded, &throwaways[4], 203).await, Err(DmRejectReason::InboxFull));
         assert_eq!(
-            t.db.dm_inbox(&bob.0, &alice.0, now() - 7 * DAY).await.unwrap(),
+            inbox(&t.db.pool, &bob.0, &alice.0, now() - 7 * DAY).await.unwrap(),
             Inbox { total: 4, from_sender: 0, from_newcomers: 4 }
         );
         // Alice, who has been here a month, still has her whole share.

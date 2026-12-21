@@ -260,8 +260,10 @@ fn write_conversation(dir: &Path, c: &Conversation) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn load_conversations(dir: &Path) -> HashMap<String, Conv> {
+/// The conversations in `dir`, and the peers whose journal couldn't be folded into its file.
+fn load_conversations(dir: &Path) -> (HashMap<String, Conv>, HashSet<String>) {
     let mut out = HashMap::new();
+    let mut unsaved = HashSet::new();
     for path in crate::fs::entries(dir) {
         if path.extension().is_none_or(|e| e != "toml") {
             continue;
@@ -278,7 +280,8 @@ fn load_conversations(dir: &Path) -> HashMap<String, Conv> {
             }
         };
         // What happened after the file was last written. Folded in now, so the journal starts
-        // each run empty and whole. If that fails the journal is still there for next time.
+        // each run empty and whole. If that fails the journal is still there for next time, but
+        // it may end in a line cut short, which anything added after it would be lost with.
         if let Some(entries) = journal::read(&path) {
             for entry in entries {
                 match entry {
@@ -289,11 +292,12 @@ fn load_conversations(dir: &Path) -> HashMap<String, Conv> {
             conv.trim();
             if let Err(e) = write_conversation(dir, &conv.data) {
                 tracing::warn!("folding the journal into {}: {e:#}", path.display());
+                unsaved.insert(conv.data.contact.uid.clone());
             }
         }
         out.insert(conv.data.contact.uid.clone(), conv);
     }
-    out
+    (out, unsaved)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -620,11 +624,11 @@ impl Inner {
 
 impl Dms {
     pub fn load(dir: PathBuf, sink: Sink) -> Self {
-        let conversations = load_conversations(&dir);
+        let (conversations, unsaved) = load_conversations(&dir);
         Self {
             dir: Mutex::new(dir),
             inner: Mutex::new(Inner { conversations, ..Default::default() }),
-            unsaved: Mutex::default(),
+            unsaved: Mutex::new(unsaved),
             sink,
         }
     }
@@ -632,11 +636,11 @@ impl Dms {
     /// Swaps in another identity's conversations, after switching identities. Server links go
     /// too, since every connection is being replaced. Call [`Dms::startup`] to show them.
     pub fn switch(&self, dir: PathBuf) {
-        let conversations = load_conversations(&dir);
+        let (conversations, unsaved) = load_conversations(&dir);
         let mut inner = self.inner.lock().unwrap();
         *inner = Inner { conversations, ..Default::default() };
         *self.dir.lock().unwrap() = dir;
-        self.unsaved.lock().unwrap().clear();
+        *self.unsaved.lock().unwrap() = unsaved;
     }
 
     fn emit(&self, out: Out) {
@@ -1685,6 +1689,35 @@ mod tests {
         let bodies: Vec<&str> = c.messages.iter().map(|m| m.body.as_str()).collect();
         assert_eq!(bodies, ["message 0", "message 1"]);
         assert_eq!(c.unread, 2);
+    }
+
+    #[test]
+    fn a_journal_that_could_not_be_folded_in_is_not_added_to() {
+        let alice = Identity::generate("alice").unwrap();
+        let (bob, _rx) = bob_online();
+        let (file, journal) = files(&bob, &alice);
+        for n in 0..3 {
+            let dm = dm_from(&alice, &bob.identity, n, &format!("message {n}"));
+            bob.dms.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+        }
+        // A crash halfway through the last line, then a start where the file can't be written
+        // (here: something else is where its temporary copy goes).
+        let whole = std::fs::read(&journal).unwrap();
+        std::fs::write(&journal, &whole[..whole.len() - 12]).unwrap();
+        let tmp = file.with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let restarted = Dms::load(bob.dir.clone(), Arc::new(|_| {}));
+        std::fs::remove_dir(&tmp).unwrap();
+        assert!(journal.exists(), "the journal couldn't be folded in");
+
+        // The next message isn't written after the cut line, where it would be lost with it.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        restarted.connected(1, 1, &server_info(), &[info(&bob.identity, 2)], tx, &bob.identity);
+        let dm = dm_from(&alice, &bob.identity, 3, "message 3");
+        restarted.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+        assert_eq!(acks(&mut rx), vec![vec![3]]);
+        let bodies: Vec<String> = reloaded(&bob, &alice).messages.into_iter().map(|m| m.body).collect();
+        assert_eq!(bodies, ["message 0", "message 1", "message 3"]);
     }
 
     #[test]
