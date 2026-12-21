@@ -7,8 +7,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fireside_proto::{
     Category, CategoryId, Channel, ChannelId, ChannelKind, EVERYONE_ROLE, Hierarchy, ImageHash, JOIN_KEY_PREFIX,
-    JoinMethod, KnownUser, MassMention, Member, MessageId, Original, Overwrite, Permissions, Presence, Reply, Role,
-    RoleColor, RoleId, TextMessage, UserProfile, VoiceCodec, VoiceSettings,
+    JoinMethod, KnownUser, MAX_PINS, MassMention, Member, MessageId, Original, Overwrite, Permissions, Pin, Presence,
+    Reply, Role, RoleColor, RoleId, TextMessage, UserProfile, VoiceCodec, VoiceSettings,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
@@ -21,8 +21,8 @@ pub const ADMIN_GROUP: &str = fireside_proto::ADMIN_GROUP;
 type ChannelRow = (i64, String, String, i64, String, i64, String, Option<i64>, i64);
 type RoleRow = (i64, String, Option<i64>, i64, i64, i64, i64);
 /// id, author uid, author nickname, body, sent at, pings (space-separated UIDs), mass mention,
-/// role pings (space-separated ids), edited at, then [`ReplyColumns`]. Select it with
-/// `message_columns!`.
+/// role pings (space-separated ids), edited at, [`PinColumns`], then [`ReplyColumns`]. Select it
+/// with `message_columns!`.
 type MessageRow = (
     i64,
     String,
@@ -36,17 +36,23 @@ type MessageRow = (
     Option<i64>,
     Option<String>,
     Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
     Option<String>,
 );
 /// What a message replies to: its id, then the original's author uid, nickname and body if it
 /// still exists (from `LEFT JOIN messages o`, see `message_columns!`).
 pub(crate) type ReplyColumns = (Option<i64>, Option<String>, Option<String>, Option<String>);
+/// When a message was pinned, and the UID and nickname of who pinned it; all `None` if it isn't.
+type PinColumns = (Option<i64>, Option<String>, Option<String>);
 
 /// The columns of a [`MessageRow`], to follow `SELECT` and precede `FROM reply_join!()`.
 macro_rules! message_columns {
     () => {
         "m.id, m.author_uid, m.author_nickname, m.body, m.sent_at, m.pings, m.mass_mention, m.role_pings, \
-         m.edited_at, m.reply_to, o.author_uid, o.author_nickname, o.body"
+         m.edited_at, m.pinned_at, m.pinned_by_uid, m.pinned_by_nickname, m.reply_to, o.author_uid, \
+         o.author_nickname, o.body"
     };
 }
 
@@ -67,9 +73,30 @@ pub(crate) fn reply_from((to, uid, nickname, body): ReplyColumns) -> Option<Repl
     to.map(|to| Reply { to, original })
 }
 
+/// The [`Pin`] for a message's [`PinColumns`].
+fn pin_from((at, by_uid, by_nickname): PinColumns) -> Option<Pin> {
+    Some(Pin { at: at?, by_uid: by_uid?, by_nickname: by_nickname.unwrap_or_default() })
+}
+
 fn message_from_row(channel: ChannelId, row: MessageRow) -> TextMessage {
-    let (id, author_uid, author_nickname, body, sent_at, pings, mass, role_pings, edited_at, to, o_uid, o_nick, o_body) =
-        row;
+    let (
+        id,
+        author_uid,
+        author_nickname,
+        body,
+        sent_at,
+        pings,
+        mass,
+        role_pings,
+        edited_at,
+        pinned_at,
+        pinned_by,
+        pinned_by_nickname,
+        to,
+        o_uid,
+        o_nick,
+        o_body,
+    ) = row;
     TextMessage {
         id,
         channel,
@@ -82,6 +109,7 @@ fn message_from_row(channel: ChannelId, row: MessageRow) -> TextMessage {
         role_pings: role_pings.split_whitespace().filter_map(|id| id.parse().ok()).collect(),
         reply: reply_from((to, o_uid, o_nick, o_body)),
         edited_at,
+        pinned: pin_from((pinned_at, pinned_by, pinned_by_nickname)),
     }
 }
 /// uid, nickname, avatar, first_seen, last_seen, banned, security_level, joined_via, join_key,
@@ -1146,6 +1174,7 @@ impl Db {
             role_pings,
             reply,
             edited_at: None,
+            pinned: None,
         })
     }
 
@@ -1236,6 +1265,74 @@ impl Db {
         }
         tx.commit().await?;
         Ok(changed)
+    }
+
+    /// Pins message `id` in `channel` for `by` (UID and nickname), or unpins it (`None`). Pinning
+    /// keeps an existing pin as it was, and stops at [`MAX_PINS`] in the channel. The message as
+    /// it is afterwards if that changed it; `None` if it didn't, or there's no such message.
+    pub async fn set_pinned(
+        &self,
+        channel: ChannelId,
+        id: MessageId,
+        by: Option<(&str, &str)>,
+    ) -> anyhow::Result<Option<TextMessage>> {
+        // One statement each, so two pins at once can't both take the last place.
+        let done = match by {
+            Some((uid, nickname)) => {
+                sqlx::query(
+                    "UPDATE messages SET pinned_at = ?, pinned_by_uid = ?, pinned_by_nickname = ?
+                     WHERE id = ? AND channel_id = ? AND pinned_at IS NULL
+                       AND (SELECT COUNT(*) FROM messages WHERE channel_id = ? AND pinned_at IS NOT NULL) < ?",
+                )
+                .bind(now())
+                .bind(uid)
+                .bind(nickname)
+                .bind(id)
+                .bind(channel)
+                .bind(channel)
+                .bind(MAX_PINS as i64)
+                .execute(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "UPDATE messages SET pinned_at = NULL, pinned_by_uid = NULL, pinned_by_nickname = NULL
+                     WHERE id = ? AND channel_id = ? AND pinned_at IS NOT NULL",
+                )
+                .bind(id)
+                .bind(channel)
+                .execute(&self.pool)
+                .await?
+            }
+        };
+        if done.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.message(channel, id).await
+    }
+
+    /// How many messages are pinned in `channel`.
+    pub async fn pin_count(&self, channel: ChannelId) -> anyhow::Result<usize> {
+        let (n,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM messages WHERE channel_id = ? AND pinned_at IS NOT NULL")
+                .bind(channel)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(n as usize)
+    }
+
+    /// The messages pinned in `channel`, most recently pinned first.
+    pub async fn pins(&self, channel: ChannelId) -> anyhow::Result<Vec<TextMessage>> {
+        let sql = concat!(
+            "SELECT ",
+            message_columns!(),
+            " FROM ",
+            reply_join!(),
+            " WHERE m.channel_id = ? AND m.pinned_at IS NOT NULL ORDER BY m.pinned_at DESC, m.id DESC LIMIT ?"
+        );
+        let rows: Vec<MessageRow> =
+            sqlx::query_as(sql).bind(channel).bind(MAX_PINS as i64).fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(|row| message_from_row(channel, row)).collect())
     }
 
     /// The most recent messages in a channel, oldest first.
@@ -1846,6 +1943,76 @@ mod tests {
         assert_eq!(history[0].mass, Some(MassMention::Here));
         assert_eq!(history[0].role_pings, [1]);
         assert!(history[1].pings.is_empty() && history[1].mass.is_none() && history[1].role_pings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pins_are_kept_per_channel_up_to_the_limit() {
+        let (db, _guard) = open().await;
+        let channels = db.channels().await.unwrap();
+        let general = channels.iter().find(|c| c.name == "general").unwrap().id;
+        let other = channels.iter().find(|c| c.name != "general").unwrap().id;
+        let first = db.insert_message(general, "alice", "Alice", "rules", Pings::default(), None).await.unwrap();
+        let second = db.insert_message(general, "bob", "Bob", "links", Pings::default(), None).await.unwrap();
+        assert_eq!(first.pinned, None);
+
+        // Not from another channel; pinning twice keeps the first pin.
+        assert!(db.set_pinned(other, first.id, Some(("mod", "Mod"))).await.unwrap().is_none());
+        let pinned = db.set_pinned(general, first.id, Some(("mod", "Mod"))).await.unwrap().unwrap();
+        let pin = pinned.pinned.clone().unwrap();
+        assert_eq!((pin.by_uid.as_str(), pin.by_nickname.as_str()), ("mod", "Mod"));
+        assert!(db.set_pinned(general, first.id, Some(("other", "Other"))).await.unwrap().is_none());
+        db.set_pinned(general, second.id, Some(("mod", "Mod"))).await.unwrap().unwrap();
+        // History says so, and the list has the newest pin first (ids break a same-second tie).
+        assert_eq!(db.history(general).await.unwrap()[0].pinned, Some(pin));
+        let ids: Vec<MessageId> = db.pins(general).await.unwrap().iter().map(|m| m.id).collect();
+        assert_eq!(ids, [second.id, first.id]);
+        assert!(db.pins(other).await.unwrap().is_empty());
+
+        // Unpinning, and deleting a pinned message, take it off the list.
+        assert_eq!(db.set_pinned(general, first.id, None).await.unwrap().unwrap().pinned, None);
+        assert!(db.set_pinned(general, first.id, None).await.unwrap().is_none());
+        db.delete_message(general, second.id).await.unwrap();
+        assert_eq!(db.pin_count(general).await.unwrap(), 0);
+
+        // A full channel takes no more.
+        for i in 0..MAX_PINS {
+            let m =
+                db.insert_message(general, "alice", "Alice", &format!("{i}"), Pings::default(), None).await.unwrap();
+            db.set_pinned(general, m.id, Some(("mod", "Mod"))).await.unwrap().unwrap();
+        }
+        assert!(db.set_pinned(general, first.id, Some(("mod", "Mod"))).await.unwrap().is_none());
+        assert_eq!(db.pin_count(general).await.unwrap(), MAX_PINS);
+        assert_eq!(db.pins(general).await.unwrap().len(), MAX_PINS);
+    }
+
+    /// Roles that could delete messages before pins existed can pin them too.
+    #[tokio::test]
+    async fn moderators_get_pin_messages() {
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).unwrap();
+        let guard = TempDb(std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw))));
+        let options = SqliteConnectOptions::new().filename(&guard.0).create_if_missing(true);
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+        let mut before = sqlx::migrate!("./migrations");
+        before.migrations = before.migrations.iter().filter(|m| m.version < 18).cloned().collect::<Vec<_>>().into();
+        before.run(&pool).await.unwrap();
+        for (name, perms) in [("Mods", Permissions::DELETE_MESSAGES), ("Topics", Permissions::SET_TOPICS)] {
+            sqlx::query(
+                "INSERT INTO roles (name, permissions, position) VALUES (?, ?, (SELECT MAX(position) + 1 FROM roles))",
+            )
+            .bind(name)
+            .bind(perms.0 as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+
+        let db = Db::open(&guard.0).await.unwrap();
+        let roles = db.roles().await.unwrap();
+        let perms = |name: &str| roles.iter().find(|r| r.name == name).unwrap().permissions;
+        assert_eq!(perms("Mods"), Permissions::DELETE_MESSAGES | Permissions::PIN_MESSAGES);
+        assert_eq!(perms("Topics"), Permissions::SET_TOPICS);
     }
 
     #[tokio::test]

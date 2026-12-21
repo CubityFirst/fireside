@@ -585,6 +585,21 @@ fn no_channels(server: &Server, p: &Palette) -> El {
     col().key("chat").grow(1.0).shrink().h_full().fill(p.bg).center().child(card)
 }
 
+/// What gets a mention chip in message `m`: `people` (whoever's online), and the `@everyone` and
+/// roles it really pinged.
+pub(super) fn chips<'a>(server: &'a Server, people: &'a [&'a str], m: &TextMessage) -> markdown::Chips<'a> {
+    markdown::Chips {
+        people,
+        mass: m.mass.is_some(),
+        roles: m
+            .role_pings
+            .iter()
+            .filter_map(|id| server.role(*id))
+            .map(|r| (r.name.as_str(), r.color.map(Color::srgb)))
+            .collect(),
+    }
+}
+
 fn chat(s: &State, server: &Server, p: &Palette) -> El {
     let channel = server.text_channel.and_then(|id| server.channel(id));
     // The channel's topic, or the server's message of the day when it has none.
@@ -609,6 +624,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
     } else {
         header = header.child(spacer());
     }
+    header = header.children(super::pins::button(s, server, p));
     // Shows or hides the member list (only there while online), remembered across restarts.
     if server.status == Status::Online {
         let shown = s.settings.show_members;
@@ -668,16 +684,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 } else {
                     Cow::Owned(fireside_proto::emoji::tag(&m.body, custom))
                 };
-                let chips = markdown::Chips {
-                    people: &nicknames,
-                    mass: m.mass.is_some(),
-                    roles: m
-                        .role_pings
-                        .iter()
-                        .filter_map(|id| server.role(*id))
-                        .map(|r| (r.name.as_str(), r.color.map(Color::srgb)))
-                        .collect(),
-                };
+                let chips = chips(server, &nicknames, m);
                 let (channel, id) = (m.channel, m.id);
                 let edited = m.edited_at.is_some();
                 if s.is_editing(channel, id) {
@@ -725,8 +732,10 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 let can_reply = online && may_send && server.supports(crate::replies::SINCE);
                 let can_edit = server.can_edit(m) && !s.is_editing(channel, id);
                 let can_delete = server.can_delete(m);
-                if s.hovered_message == Some(id) && (can_reply || can_edit || can_delete) {
-                    let actions = message_actions(channel, id, [can_reply, can_edit, can_delete], p);
+                // Pin or unpin, as it is now.
+                let pin = server.can_pin(channel).then_some(m.pinned.is_some());
+                if s.hovered_message == Some(id) && (can_reply || can_edit || can_delete || pin.is_some()) {
+                    let actions = message_actions(channel, id, [can_reply, can_edit, can_delete], pin, p);
                     msg = msg.child(actions.pin(None, Some(-14.0), Some(12.0), None));
                 }
                 if !continues {
@@ -829,7 +838,10 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
     if let Some(popup) = mentions {
         body = body.child(popup.w(440.0).anchored(emoji_picker::COMPOSER_BOX, Side::Top, Align::Start, 8.0));
     }
-    body.children(emoji_picker::picker(s, p)).children(gif_picker::picker(s, p)).children(super::schedule::menu(s, p))
+    body.children(emoji_picker::picker(s, p))
+        .children(gif_picker::picker(s, p))
+        .children(super::schedule::menu(s, p))
+        .children(super::pins::panel(s, server, p))
 }
 
 /// Height of one row in the `@` and "who did you mean" lists.
@@ -1067,9 +1079,15 @@ fn who_list(s: &State, server: &Server, who: &WhoPicker, p: &Palette) -> El {
     popup_card("chat/who", "Who did you mean", heading, rows, p)
 }
 
-/// The hover toolbar on a message, Discord-style: reply, edit (your own), and delete, which
-/// asks first unless Shift is held.
-fn message_actions(channel: ChannelId, id: MessageId, [reply, edit, delete]: [bool; 3], p: &Palette) -> El {
+/// The hover toolbar on a message, Discord-style: reply, pin (`pinned` says whether it is, `None`
+/// if you can't), edit (your own), and delete, which asks first unless Shift is held.
+fn message_actions(
+    channel: ChannelId,
+    id: MessageId,
+    [reply, edit, delete]: [bool; 3],
+    pinned: Option<bool>,
+    p: &Palette,
+) -> El {
     let mut bar = row()
         .key(format!("msg-{id}/actions"))
         .padding(2.0)
@@ -1082,6 +1100,14 @@ fn message_actions(channel: ChannelId, id: MessageId, [reply, edit, delete]: [bo
         bar = bar.child(
             reply::button(format!("msg-{id}/reply-button"), p)
                 .on_press(move |s: &mut State, tx: &mut Tx| s.reply_to(channel, id, tx)),
+        );
+    }
+    if let Some(pinned) = pinned {
+        let (help, color) = if pinned { ("Unpin message", p.accent) } else { ("Pin message", p.muted) };
+        bar = bar.child(
+            icon_button(&format!("msg-{id}/pin"), &icons::PIN, help, color, p)
+                .size(28.0, 28.0)
+                .on_press(move |s: &mut State, _: &mut Tx| s.set_pinned(channel, id, !pinned)),
         );
     }
     if edit {

@@ -367,6 +367,7 @@ mod tests {
             role_pings: Vec::new(),
             reply: None,
             edited_at: None,
+            pinned: None,
         };
         s.servers[0]
             .messages

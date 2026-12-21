@@ -24,6 +24,7 @@ mod files;
 mod icons;
 mod identities;
 mod keybinds;
+mod pins;
 mod profile;
 mod reconnect;
 mod replies;
@@ -158,6 +159,9 @@ const SCENES: &[Scene] = &[
     ("mention-who", mention_who),
     ("send-later", send_later),
     ("scheduled", scheduled),
+    ("pins", pins),
+    ("pins-empty", pins_empty),
+    ("message-pinned", message_pinned),
     ("presence", presence),
     ("presence-picker", presence_picker),
     ("presence-dms", presence_dms),
@@ -414,6 +418,7 @@ fn demo(s: &mut State) {
         role_pings: Vec::new(),
         reply: None,
         edited_at: None,
+        pinned: None,
     };
     let event = ServerEvent::Connected {
         version: fireside_proto::PROTOCOL_VERSION,
@@ -846,6 +851,7 @@ fn mentions(s: &mut State) {
         role_pings: Vec::new(),
         reply: None,
         edited_at: None,
+        pinned: None,
     };
     let uid = |nick: &str| format!("{nick}-uid-0000000000000000000");
     let pinging = |mut m: TextMessage, who: &[&str]| {
@@ -933,6 +939,62 @@ fn scheduled(s: &mut State) {
     s.schedule.list_open = true;
 }
 
+/// `#general`'s pins, the panel open: one in the loaded history, two from further back (one
+/// edited, one by someone offline now, pinned by someone who has since changed their name).
+fn pins(s: &mut State) {
+    members(s);
+    let now = state::unix_now();
+    let pin = |by: &str, ago: i64| {
+        Some(fireside_proto::Pin {
+            by_uid: format!("{by}-uid-0000000000000000000"),
+            by_nickname: by.into(),
+            at: now - ago,
+        })
+    };
+    let list = s.servers[0].messages.get_mut(&1).unwrap();
+    list[3].sent_at = now - 3 * 3600;
+    list[3].pinned = pin("Juniper", 20 * 60);
+    let recent = list[3].clone();
+    let rules = TextMessage {
+        pinned: pin("ember", 9 * 86_400),
+        edited_at: Some(now - 10 * 86_400),
+        ..chat_message(
+            -2,
+            "ember",
+            now - 12 * 86_400,
+            "**Raid night is Friday, 20:00.** Bring potions, and check #announcements for the roster.",
+            None,
+        )
+    };
+    let old = TextMessage {
+        pinned: pin("Rook", 40 * 86_400),
+        ..chat_message(
+            -9,
+            "Heron",
+            now - 41 * 86_400,
+            "Server address for friends: `host0.example:7710`. Invite links have the fingerprint in them.",
+            None,
+        )
+    };
+    s.servers[0].pins.insert(1, vec![recent, rules, old]);
+    s.pins.open = Some((1, 1));
+}
+
+/// A channel without pins, for someone who may pin.
+fn pins_empty(s: &mut State) {
+    members(s);
+    s.servers[0].pins.insert(1, Vec::new());
+    s.pins.open = Some((1, 1));
+}
+
+/// The pointer over a pinned message: its hover bar's pin is lit, to unpin it.
+fn message_pinned(s: &mut State) {
+    members(s);
+    let list = s.servers[0].messages.get_mut(&1).unwrap();
+    list[1].pinned = Some(fireside_proto::Pin { by_uid: "x".into(), by_nickname: "Wren".into(), at: 0 });
+    s.hovered_message = Some(2);
+}
+
 /// Typing `@` in the message box.
 fn mention_suggest(s: &mut State) {
     members(s);
@@ -987,6 +1049,7 @@ fn rook_message(s: &mut State) -> String {
         role_pings: Vec::new(),
         reply: None,
         edited_at: None,
+        pinned: None,
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.insert(0, message);
@@ -1231,6 +1294,7 @@ fn chat_embeds(s: &mut State) {
         role_pings: Vec::new(),
         reply: None,
         edited_at: None,
+        pinned: None,
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.push(message(6, "Juniper", format!("sunset from the campsite last night {photo}")));
@@ -1297,6 +1361,7 @@ fn chat_formatting(s: &mut State) {
         role_pings: Vec::new(),
         reply: None,
         edited_at: None,
+        pinned: None,
     };
     let history = vec![
         message(
@@ -1341,6 +1406,7 @@ fn message_stack(s: &mut State) {
         role_pings: Vec::new(),
         reply: None,
         edited_at: None,
+        pinned: None,
     };
     let history = vec![
         message(1, "Juniper", 0, "anyone up for a round later?"),
@@ -1369,6 +1435,7 @@ fn chat_message(id: i64, nick: &str, sent_at: i64, body: &str, reply: Option<fir
         role_pings: Vec::new(),
         reply,
         edited_at: None,
+        pinned: None,
     }
 }
 
@@ -1660,6 +1727,7 @@ fn custom_emoji_chat(s: &mut State) {
         role_pings: Vec::new(),
         reply: None,
         edited_at: None,
+        pinned: None,
     };
     let history = vec![
         message(1, "ember", "new emoji just dropped :ember_blob: :campfire: :gold_star: and the wide one :wide_logs:"),
@@ -1863,6 +1931,7 @@ fn gifs_sent(s: &mut State) {
         role_pings: Vec::new(),
         reply: None,
         edited_at: None,
+        pinned: None,
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.push(message(6, "Juniper", shown_url));

@@ -18,6 +18,7 @@ pub mod gif_picker;
 mod leave_dialog;
 mod markdown;
 mod members;
+mod pins;
 mod profile_card;
 mod profile_edit;
 mod reply;

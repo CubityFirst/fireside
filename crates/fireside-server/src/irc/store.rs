@@ -196,6 +196,7 @@ impl Db {
                     role_pings: Vec::new(),
                     reply: reply_from((to, o_uid, o_nick, o_body)),
                     edited_at: None,
+                    pinned: None,
                 },
                 ms,
             })
