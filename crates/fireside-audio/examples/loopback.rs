@@ -2,11 +2,11 @@
 //! → datagram → jitter buffer → decode → mix → speakers. Use headphones, or you'll hear feedback.
 //!
 //! ```text
-//! cargo run -p fireside-audio --example loopback -- [seconds] [threshold-dB] [music] [kbps]
+//! cargo run -p fireside-audio --example loopback -- [seconds] [threshold-dB] [kbps]
 //! ```
 //!
-//! Defaults: 10 seconds, -50 dBFS, Opus Voice (or stereo Opus Music) at 64 kbps, the system
-//! default devices
+//! Defaults: 10 seconds, -50 dBFS, 64 kbps (mono Opus Voice; 96 and up is stereo Opus Music), the
+//! system default devices
 //! (`LOOPBACK_INPUT` / `LOOPBACK_OUTPUT` pick others by name). Speak and you should hear yourself about
 //! 60-100 ms late. Prints the devices, the input level, talk bursts and packet counts.
 
@@ -15,15 +15,15 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use fireside_audio::{Audio, AudioEvent, AudioSettings, Source, TransmitMode};
-use fireside_proto::{VoiceCodec, VoiceSettings, voice};
+use fireside_proto::{VoiceSettings, voice};
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let seconds: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(10);
     let threshold: f32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(-50.0);
-    let codec = if args.next().as_deref() == Some("music") { VoiceCodec::OpusMusic } else { VoiceCodec::OpusVoice };
     let kbps: u32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(64);
-    let voice_settings = VoiceSettings { codec, bitrate: kbps * 1000 }.clamped();
+    let voice_settings = VoiceSettings::new(kbps * 1000);
+    let codec = voice_settings.codec;
     println!(
         "{} at {} kbps, {} ch, {} ms packets",
         codec.label(),

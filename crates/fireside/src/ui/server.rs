@@ -362,7 +362,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
             };
             channel_row(format!("channel-{id}"), &icons::SPEAKER, &c.name, here, false, private, false, 0, p)
                 .label(format!("{} voice channel", c.name))
-                .help(format!("{} · {} kbps. {action}", c.voice.codec.label(), c.voice.bitrate / 1000))
+                .help(format!("{} kbps. {action}", c.voice.bitrate / 1000))
                 .on_press(move |s: &mut State| s.toggle_voice(id))
         }
     };

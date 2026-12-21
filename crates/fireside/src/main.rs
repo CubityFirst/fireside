@@ -52,7 +52,7 @@ use fireside_core::store::{self, Bookmark, Settings};
 use fireside_core::{IdentitySummary, ImproveEvent, ServerEvent};
 use fireside_proto::{
     Category, Channel, ChannelKind, EVERYONE_NAME, EVERYONE_ROLE, Permissions, Presence, ProfileLink, Role, RoleId,
-    ServerInfo, ServerMsg, TextMessage, UserInfo, UserProfile, VoiceCodec, VoiceSettings, VoiceState,
+    ServerInfo, ServerMsg, TextMessage, UserInfo, UserProfile, VoiceSettings, VoiceState,
 };
 use rune::{App, AppSpec, ImageCache, Titlebar};
 
@@ -370,7 +370,7 @@ fn demo(s: &mut State) {
         slow_mode_secs: 0,
         overwrites: Vec::new(),
     };
-    let music = VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 128_000 };
+    let music = VoiceSettings::new(128_000);
     let plain = VoiceSettings::default();
     let mut channels = vec![
         channel(6, "rules", ChannelKind::Text, plain, 10, 0),
