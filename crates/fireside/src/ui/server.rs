@@ -683,7 +683,12 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         .fill(p.surface)
         .child(col().grow(1.0).shrink().child(rune::auto_grow(field, 1, 10)))
         .children(gif_picker::button(s, online && may_send, p).map(|b| col().h_full().pt(5.0).child(b)))
-        .child(col().h_full().pt(5.0).child(emoji_picker::button(s, online && may_send, p)));
+        .child(col().h_full().pt(5.0).child(emoji_picker::button(s, online && may_send, p)))
+        .children(
+            server
+                .supports(crate::schedule::SINCE)
+                .then(|| col().h_full().pt(5.0).child(super::schedule::button(s, online && may_send, p))),
+        );
     // Replying: the "Replying to" bar sits on top of the message box, joined to it.
     if let Some(bar) = reply::channel_bar(s, server, p).filter(|_| online && may_send) {
         composer = col().grow(1.0).shrink().child(bar).child(composer.w_full().corners([0.0, 0.0, 10.0, 10.0]));
@@ -710,6 +715,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 .child(messages),
         )
         .child(crate::typing::indicator(server, p))
+        .children(super::schedule::list(s, server, p))
         .child(composer_row);
     if let Some(popup) = emoji_picker::autocomplete(s, p) {
         body = body.child(popup);
@@ -725,7 +731,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
     if let Some(popup) = mentions {
         body = body.child(popup.w(440.0).anchored(emoji_picker::COMPOSER_BOX, Side::Top, Align::Start, 8.0));
     }
-    body.children(emoji_picker::picker(s, p)).children(gif_picker::picker(s, p))
+    body.children(emoji_picker::picker(s, p)).children(gif_picker::picker(s, p)).children(super::schedule::menu(s, p))
 }
 
 /// Height of one row in the `@` and "who did you mean" lists.

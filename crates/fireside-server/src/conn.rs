@@ -13,7 +13,7 @@ use fireside_proto::{
     Hierarchy, ImageHash, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS,
     MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PRUNE_DAYS, MAX_ROLE_NAME_CHARS, MAX_ROLES,
     MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member, PROTOCOL_VERSION, Permissions,
-    RejectReason, Reply, Role, RoleId, ServerMsg, SessionId, TextLimit, UserInfo, UserProfile, VoiceState, clean_color,
+    RejectReason, Reply, Role, RoleId, ServerMsg, SessionId, UserInfo, UserProfile, VoiceState, clean_color,
     clean_name, clean_nickname, clean_topic, emoji, image, mention, profile, read_frame, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -23,7 +23,6 @@ use tokio::time::timeout;
 use crate::Ctx;
 use crate::db::{Pings, Redeemed, Without};
 use crate::link::Link;
-use crate::slow_mode::Verdict;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Messages waiting on an image upload, per connection. Older ones are dropped.
@@ -210,6 +209,7 @@ where
     let _ = tx.send(ServerMsg::ScreenShareLimits(ctx.config().screen_share.limits()));
     let _ = tx.send(ServerMsg::ScreenShares(ctx.video.list()));
     crate::dm::deliver_pending(&ctx, &uid, &tx).await?;
+    let _ = tx.send(ServerMsg::ScheduledTexts(ctx.db.scheduled_for(&uid).await?));
     // The newest connection's nickname and profile are the identity's now, as they are in the
     // database: bring its other sessions up to date. An avatar still waiting for its upload
     // follows once it arrives.
@@ -446,7 +446,7 @@ impl Client {
                         .and_then(|r| r.original.as_ref())
                         .map(|o| o.author_uid.clone())
                         .filter(|uid| *uid != self.uid && pings.contains(uid));
-                    let mut people = self.checked_pings(body, pings).await?;
+                    let mut people = checked_pings(&ctx, body, pings).await?;
                     if let Some(uid) = answered
                         && !people.contains(&uid)
                         && people.len() < MAX_PINGS
@@ -585,6 +585,42 @@ impl Client {
                         tracing::info!(uid = %self.uid, channel, message, "deleted a message by {author}");
                     }
                     ctx.hub.broadcast(&ServerMsg::MessageDeleted { channel, message }, None);
+                }
+            }
+            ClientMsg::ScheduleText { channel, body, pings, role_pings, send_at } => {
+                use fireside_proto::scheduled::{MAX_SCHEDULED, check_time};
+                if !self.require(Permissions::SEND_MESSAGES) {
+                    return Ok(());
+                }
+                let body = body.trim();
+                let send_at = check_time(send_at, crate::db::now());
+                let refusal = if body.is_empty() || body.len() > MAX_TEXT_LEN {
+                    Some("message is empty or too long".to_owned())
+                } else if ctx.db.channel_kind(channel).await? != Some(ChannelKind::Text) {
+                    Some("not a text channel".to_owned())
+                } else if let Err(why) = send_at {
+                    Some(why.to_owned())
+                } else if ctx.db.scheduled_count(&self.uid).await? >= MAX_SCHEDULED as i64 {
+                    Some(format!("you can have at most {MAX_SCHEDULED} scheduled messages here"))
+                } else {
+                    None
+                };
+                let (None, Ok(send_at)) = (refusal.as_ref(), send_at) else {
+                    self.error(refusal.unwrap_or_default());
+                    return Ok(());
+                };
+                // Pings are checked when it's posted, against who's named then.
+                let pings: Vec<String> = pings.into_iter().filter(|p| p.len() <= 64).take(MAX_PINGS).collect();
+                let role_pings: Vec<RoleId> = role_pings.into_iter().take(MAX_PINGS).collect();
+                ctx.db.add_scheduled(&self.uid, channel, body, &pings, &role_pings, send_at).await?;
+                ctx.scheduler.notify_one();
+                crate::scheduled::push_list(&ctx, &self.uid).await?;
+            }
+            ClientMsg::CancelScheduled { id } => {
+                if ctx.db.cancel_scheduled(&self.uid, id).await? {
+                    crate::scheduled::push_list(&ctx, &self.uid).await?;
+                } else {
+                    self.error("that scheduled message was already sent or cancelled");
                 }
             }
             ClientMsg::SendDm { to, sealed } => {
@@ -1059,47 +1095,14 @@ impl Client {
     /// The flood limit and the channel's slow mode, checked in memory. Refuses with
     /// [`ServerMsg::TextTooSoon`] and returns false when it's too soon.
     async fn text_allowed(&self, channel: ChannelId) -> anyhow::Result<bool> {
-        let limits = &self.ctx.slow_mode;
-        let too_soon = |retry_after_ms, reason| {
-            self.send(ServerMsg::TextTooSoon { channel, retry_after_ms, reason });
-            Ok(false)
-        };
-        if let Err(wait) = limits.flood(&self.uid, std::time::Instant::now()) {
-            return too_soon(wait, TextLimit::Flood);
-        }
         let bypass = self.me().is_some_and(|u| u.permissions(&self.ctx.roles()).has(Permissions::BYPASS_SLOW_MODE));
-        let mut verdict = limits.try_send(&self.uid, channel, bypass, now_ms());
-        if verdict == Verdict::Lookup {
-            // First message here since the server started: a restart mustn't reset the wait.
-            let last = self.ctx.db.last_message_at(channel, &self.uid).await?;
-            // The database keeps whole seconds; assume the end of that second.
-            limits.seed(&self.uid, channel, last.map(|secs| secs.saturating_mul(1000).saturating_add(999)));
-            verdict = limits.try_send(&self.uid, channel, bypass, now_ms());
-        }
-        match verdict {
-            Verdict::Wait(ms) => too_soon(ms, TextLimit::SlowMode),
-            Verdict::Send | Verdict::Lookup => Ok(true),
-        }
-    }
-
-    /// Of the identities a message asks to ping, those its body names: by their nickname now if
-    /// they're online, else the one they last used. Each once, at most [`MAX_PINGS`]. This keeps
-    /// anyone from pinging people the text doesn't show.
-    async fn checked_pings(&self, body: &str, asked: Vec<String>) -> anyhow::Result<Vec<String>> {
-        let mut out: Vec<String> = Vec::new();
-        for uid in asked.into_iter().take(MAX_PINGS) {
-            if out.contains(&uid) {
-                continue;
+        match crate::slow_mode::check(&self.ctx, &self.uid, channel, bypass).await? {
+            Some((retry_after_ms, reason)) => {
+                self.send(ServerMsg::TextTooSoon { channel, retry_after_ms, reason });
+                Ok(false)
             }
-            let nickname = match self.ctx.hub.user_by_uid(&uid) {
-                Some(user) => Some(user.nickname),
-                None => self.ctx.db.member(&uid).await?.filter(|m| !m.banned).map(|m| m.nickname),
-            };
-            if nickname.is_some_and(|n| mention::mentions(body, &n)) {
-                out.push(uid);
-            }
+            None => Ok(true),
         }
-        Ok(out)
     }
 
     /// True if I hold `need` under the current roles; otherwise tells the client what's missing.
@@ -1257,12 +1260,6 @@ impl Client {
     }
 }
 
-/// Wall-clock Unix milliseconds. Slow mode uses wall time so it can pick up from the database
-/// after a restart.
-fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
-}
-
 /// Closes a connection after a moment, so a [`ServerMsg::Kicked`] queued just before gets out.
 /// IRC sessions (`None`) close themselves when they see the `Kicked`.
 pub(crate) fn close_soon(link: Option<Link>, why: &'static [u8]) {
@@ -1298,10 +1295,30 @@ async fn reject(send: &mut (impl AsyncWrite + Unpin), link: &Link, reason: Rejec
     Ok(())
 }
 
+/// Of the identities a message asks to ping, those its body names: by their nickname now if
+/// they're online, else the one they last used. Each once, at most [`MAX_PINGS`]. This keeps
+/// anyone from pinging people the text doesn't show.
+pub(crate) async fn checked_pings(ctx: &Ctx, body: &str, asked: Vec<String>) -> anyhow::Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for uid in asked.into_iter().take(MAX_PINGS) {
+        if out.contains(&uid) {
+            continue;
+        }
+        let nickname = match ctx.hub.user_by_uid(&uid) {
+            Some(user) => Some(user.nickname),
+            None => ctx.db.member(&uid).await?.filter(|m| !m.banned).map(|m| m.nickname),
+        };
+        if nickname.is_some_and(|n| mention::mentions(body, &n)) {
+            out.push(uid);
+        }
+    }
+    Ok(out)
+}
+
 /// Of the roles a message asks to ping, those it may: named in the body as `@Role`, not
 /// `@everyone`, and mentionable unless the author has `MENTION_EVERYONE`. Each once, at most
 /// [`MAX_PINGS`].
-fn checked_role_pings(body: &str, asked: Vec<RoleId>, roles: &[Role], everyone: bool) -> Vec<RoleId> {
+pub(crate) fn checked_role_pings(body: &str, asked: Vec<RoleId>, roles: &[Role], everyone: bool) -> Vec<RoleId> {
     let mut out: Vec<RoleId> = Vec::new();
     for id in asked.into_iter().take(MAX_PINGS) {
         let Some(role) = roles.iter().find(|r| r.id == id && !r.is_everyone()) else { continue };
@@ -1350,6 +1367,7 @@ pub(crate) mod tests {
             slow_mode: Default::default(),
             video: Default::default(),
             irc: Default::default(),
+            scheduler: Default::default(),
         });
         Server { ctx, path }
     }
@@ -1358,13 +1376,13 @@ pub(crate) mod tests {
     const ADMIN_ROLE: RoleId = 1;
 
     /// One device of `uid`, signed in as the handshake would leave it, with its outbound queue.
-    struct Device {
+    pub(crate) struct Device {
         client: Client,
         rx: mpsc::UnboundedReceiver<ServerMsg>,
     }
 
     impl Device {
-        async fn connect(ctx: &Arc<Ctx>, uid: &str, admin: bool) -> Self {
+        pub(crate) async fn connect(ctx: &Arc<Ctx>, uid: &str, admin: bool) -> Self {
             let first_seen = ctx.db.upsert_user(uid, &[0; 32], uid, 8).await.unwrap().first_seen;
             if admin {
                 ctx.db.set_member_role(uid, ADMIN_ROLE, true).await.unwrap();
@@ -1392,12 +1410,12 @@ pub(crate) mod tests {
             self.client.session
         }
 
-        async fn send(&mut self, msg: ClientMsg) {
+        pub(crate) async fn send(&mut self, msg: ClientMsg) {
             self.client.handle(msg, &mut VecDeque::new()).await.unwrap();
         }
 
         /// Everything queued for this device so far.
-        fn received(&mut self) -> Vec<ServerMsg> {
+        pub(crate) fn received(&mut self) -> Vec<ServerMsg> {
             std::iter::from_fn(|| self.rx.try_recv().ok()).collect()
         }
     }

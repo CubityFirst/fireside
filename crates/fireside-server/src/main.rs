@@ -16,6 +16,7 @@ mod gifs;
 mod hub;
 mod irc;
 mod link;
+mod scheduled;
 mod slow_mode;
 mod tls;
 mod video;
@@ -99,6 +100,8 @@ pub struct Ctx {
     pub video: video::Video,
     /// IRC connections, so one can reach the others of its identity.
     pub irc: irc::Peers,
+    /// Wakes the scheduled message loop when a message is scheduled.
+    pub scheduler: tokio::sync::Notify,
 }
 
 impl Ctx {
@@ -210,12 +213,14 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
         slow_mode,
         video: Default::default(),
         irc: Default::default(),
+        scheduler: Default::default(),
     });
     irc::start(&ctx, &data).await?;
     tokio::spawn(dm::purge_loop(ctx.clone()));
     if let Some(web) = &web {
         web::site::spawn(web, ctx.clone(), &data, invite.clone())?;
     }
+    tokio::spawn(scheduled::run(ctx.clone()));
     loop {
         tokio::select! {
             incoming = endpoint.accept() => {

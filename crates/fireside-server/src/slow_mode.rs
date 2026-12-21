@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use fireside_proto::slow_mode::MAX_SLOW_MODE_SECS;
-use fireside_proto::{Channel, ChannelId, ChannelKind};
+use fireside_proto::{Channel, ChannelId, ChannelKind, TextLimit};
 
 /// Messages an identity can send in a burst, across all channels.
 const FLOOD_BURST: f64 = 10.0;
@@ -18,6 +18,34 @@ const FLOOD_BURST: f64 = 10.0;
 const FLOOD_REFILL_PER_SEC: f64 = 1.0;
 /// Below this many remembered identities nothing is swept.
 const SWEEP_FLOOR: usize = 1024;
+
+/// The flood limit and the channel's slow mode for `uid` posting in `channel` now, checked in
+/// memory (the database only on a first post since startup). `None` means go ahead, and the
+/// post has been recorded; otherwise how long to wait and which limit it hit. `exempt` is the
+/// Bypass slow mode permission.
+pub async fn check(
+    ctx: &crate::Ctx,
+    uid: &str,
+    channel: ChannelId,
+    exempt: bool,
+) -> anyhow::Result<Option<(u32, TextLimit)>> {
+    let limits = &ctx.slow_mode;
+    if let Err(wait) = limits.flood(uid, Instant::now()) {
+        return Ok(Some((wait, TextLimit::Flood)));
+    }
+    let mut verdict = limits.try_send(uid, channel, exempt, crate::db::now_ms());
+    if verdict == Verdict::Lookup {
+        // First message here since the server started: a restart mustn't reset the wait.
+        let last = ctx.db.last_message_at(channel, uid).await?;
+        // The database keeps whole seconds; assume the end of that second.
+        limits.seed(uid, channel, last.map(|secs| secs.saturating_mul(1000).saturating_add(999)));
+        verdict = limits.try_send(uid, channel, exempt, crate::db::now_ms());
+    }
+    Ok(match verdict {
+        Verdict::Wait(ms) => Some((ms, TextLimit::SlowMode)),
+        Verdict::Send | Verdict::Lookup => None,
+    })
+}
 
 /// What to do with a text message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

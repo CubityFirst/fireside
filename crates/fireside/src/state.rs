@@ -114,6 +114,8 @@ pub struct Server {
     pub here_live: HashSet<MessageId>,
     /// When to try again in the background after losing the connection.
     pub retry: crate::reconnect::Retry,
+    /// Your scheduled messages here, soonest first, as the server last listed them.
+    pub scheduled: Vec<fireside_proto::ScheduledText>,
 }
 
 /// What a prune would cover: members unseen for `days`, and whether those holding roles count.
@@ -155,6 +157,7 @@ impl Server {
             pings: HashMap::new(),
             here_live: HashSet::new(),
             retry: Default::default(),
+            scheduled: Vec::new(),
         }
     }
 
@@ -756,6 +759,8 @@ pub struct State {
     pub who: Option<WhoPicker>,
     /// The messages being answered, and jumps to the messages replies answer.
     pub replies: crate::replies::Replies,
+    /// The "Send later" menu and the list of scheduled messages.
+    pub schedule: crate::schedule::ScheduleUi,
 }
 
 /// One row of the `@` list.
@@ -799,6 +804,8 @@ pub struct WhoPicker {
     pub picked: usize,
     /// The draft it was asked about. Editing the draft closes it.
     pub text: String,
+    /// When the draft was to be scheduled for (Unix seconds), or `None` to send it now.
+    pub send_at: Option<i64>,
 }
 
 /// Seconds of history the call stats graphs show.
@@ -943,6 +950,7 @@ impl State {
             mention_dismissed: None,
             chosen_pings: Vec::new(),
             who: None,
+            schedule: Default::default(),
             tab_cycle: None,
             replies: Default::default(),
         }
@@ -1478,7 +1486,7 @@ impl State {
             None => who.options.clone(),
         };
         self.chosen_pings.extend(chosen.into_iter().map(|target| (who.name.clone(), target)));
-        self.send_draft();
+        self.submit_draft(who.send_at);
     }
 
     /// IRC-style Tab: completes the word before the caret to a nickname (`nick: ` at the start of
@@ -1533,7 +1541,7 @@ impl State {
     }
 
     /// Sends a control message to the selected server.
-    fn send(&self, msg: ClientMsg) {
+    pub(crate) fn send(&self, msg: ClientMsg) {
         if let Some(server) = self.current() {
             self.command(Command::Send { server: server.bookmark.id, msg });
         }
@@ -1567,6 +1575,11 @@ impl State {
     }
 
     pub fn send_draft(&mut self) {
+        self.submit_draft(None);
+    }
+
+    /// Sends the draft now, or with `send_at` (Unix seconds) has the server post it then.
+    pub fn submit_draft(&mut self, send_at: Option<i64>) {
         // `:fire:` → 🔥 as it's sent (the server's own emoji stay `:name:`); the body stays plain
         // text on the wire.
         let custom = crate::ui::custom_emoji::current(self);
@@ -1578,8 +1591,9 @@ impl State {
         }
         let Some(server) = self.current() else { return };
         let (Status::Online, Some(channel)) = (&server.status, server.text_channel) else { return };
-        // Slow mode: Enter does nothing until the countdown ends, and the draft stays.
-        if self.slow_mode_wait(crate::slow_mode::now_ms()).is_some() {
+        // Slow mode: Enter does nothing until the countdown ends, and the draft stays. (Scheduled
+        // messages wait their turn on the server.)
+        if send_at.is_none() && self.slow_mode_wait(crate::slow_mode::now_ms()).is_some() {
             return;
         }
         // The server would refuse it with an error; keep the draft and say why instead.
@@ -1590,6 +1604,26 @@ impl State {
             }
             return;
         }
+        // Likewise for what the server would refuse to schedule.
+        if let Some(at) = send_at {
+            use fireside_proto::scheduled::{MAX_SCHEDULED, check_time};
+            let full = self.current().is_some_and(|s| s.scheduled.len() >= MAX_SCHEDULED);
+            let refusal = if full {
+                Some(format!("You can have at most {MAX_SCHEDULED} scheduled messages here."))
+            } else if self.current_reply().is_some() {
+                Some("Replies can't be scheduled yet. Remove the reply, or send it now.".to_owned())
+            } else {
+                check_time(at, crate::schedule::now().timestamp().as_second())
+                    .err()
+                    .map(|why| format!("Not scheduled: {why}."))
+            };
+            if let Some(refusal) = refusal {
+                if let Some(server) = self.current_mut() {
+                    server.notice = Some(refusal);
+                }
+                return;
+            }
+        }
         let Some(server) = self.current() else { return };
         let people: Vec<compose::Person> =
             server.people().into_iter().map(|u| compose::Person { uid: &u.uid, nickname: &u.nickname }).collect();
@@ -1599,20 +1633,31 @@ impl State {
         let pings = match compose::resolve(&body, &people, &roles, me, &self.chosen_pings) {
             compose::Resolved::Pings(pings) => pings,
             compose::Resolved::Ambiguous { name, options } => {
-                self.who = Some(WhoPicker { name, options, picked: 0, text: self.draft.text.clone() });
+                self.who = Some(WhoPicker { name, options, picked: 0, text: self.draft.text.clone(), send_at });
                 return;
             }
         };
-        self.slow_mode_sent(&body);
-        let (reply_to, answered) = self.take_reply();
-        let mut uids = pings.uids;
-        // Pinging the person you answer, if the reply's "@ ON".
-        if let Some(uid) = answered
-            && !uids.contains(&uid)
-        {
-            uids.push(uid);
+        match send_at {
+            None => {
+                self.slow_mode_sent(&body);
+                let (reply_to, answered) = self.take_reply();
+                let mut uids = pings.uids;
+                // Pinging the person you answer, if the reply's "@ ON".
+                if let Some(uid) = answered
+                    && !uids.contains(&uid)
+                {
+                    uids.push(uid);
+                }
+                self.send(ClientMsg::SendText { channel, body, pings: uids, role_pings: pings.roles, reply_to });
+            }
+            Some(send_at) => self.send(ClientMsg::ScheduleText {
+                channel,
+                body,
+                pings: pings.uids,
+                role_pings: pings.roles,
+                send_at,
+            }),
         }
-        self.send(ClientMsg::SendText { channel, body, pings: uids, role_pings: pings.roles, reply_to });
         // Your message ends the indicator others see, so typing again announces itself at once.
         self.typing_sent = None;
         self.draft.clear();
@@ -2871,6 +2916,7 @@ impl State {
                         }
                     }
                     ServerMsg::Members(list) => s.members = Some(list),
+                    ServerMsg::ScheduledTexts(list) => s.scheduled = list,
                     ServerMsg::MembersRemoved { uids } => {
                         s.remove_members(&uids);
                         removed.extend(uids);
@@ -2957,6 +3003,7 @@ impl State {
                     s.session = None;
                     s.protocol = 0;
                     s.users.clear();
+                    s.scheduled.clear();
                     s.speaking.clear();
                     s.typing.clear();
                     s.members = None;

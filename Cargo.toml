@@ -78,6 +78,8 @@ semver = "1"
 
 # Misc.
 anyhow = "1"
+# Local time zones for scheduled messages (client only).
+jiff = "0.2"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
