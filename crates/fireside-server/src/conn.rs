@@ -384,7 +384,8 @@ impl Client {
         tokio::select! {
             biased;
             ended = self.serve(recv, &images) => ended,
-            failed = answered => failed,
+            // Never first: it has no end while `images` is here to ask it for more.
+            () = answered => Ok(()),
         }
     }
 
@@ -1935,11 +1936,7 @@ async fn image_answer(ctx: &Ctx, hash: ImageHash) -> anyhow::Result<ServerMsg> {
 /// Answers one connection's image fetches, each at its turn in what [`Throttle`] allows and
 /// once the client has read most of what it was sent already. The app asks for every picture it
 /// lacks at once, so they wait here as hashes, where they don't hold up whatever it sends next.
-async fn send_images(
-    ctx: Arc<Ctx>,
-    tx: Sender,
-    mut fetches: mpsc::Receiver<(ImageHash, Instant)>,
-) -> anyhow::Result<()> {
+async fn send_images(ctx: Arc<Ctx>, tx: Sender, mut fetches: mpsc::Receiver<(ImageHash, Instant)>) {
     while let Some((hash, turn)) = fetches.recv().await {
         tokio::select! {
             biased;
@@ -1948,9 +1945,14 @@ async fn send_images(
             () = tokio::time::sleep(turn.saturating_duration_since(Instant::now())) => {}
         }
         tx.caught_up().await;
-        let _ = tx.send(image_answer(&ctx, hash).await?);
+        // One that can't be read goes without: not worth ending the session for, which may be
+        // in the middle of a request.
+        let answer = image_answer(&ctx, hash).await.unwrap_or_else(|e| {
+            tracing::warn!("couldn't read image {}: {e:#}", image::to_hex(&hash));
+            ServerMsg::ImageUnavailable { hash }
+        });
+        let _ = tx.send(answer);
     }
-    Ok(())
 }
 
 /// Closes a connection after a moment, so a [`ServerMsg::Kicked`] queued just before gets out.
@@ -3447,6 +3449,21 @@ pub(crate) mod tests {
         assert_eq!(answer, Some(ServerMsg::ImageUnavailable { hash: [1; 32] }));
         assert!(Instant::now() >= turn);
         sent.abort();
+    }
+
+    #[tokio::test]
+    async fn an_image_that_cant_be_read_goes_without() {
+        let s = server().await;
+        let (tx, mut rx) = outbox::channel();
+        let (images, fetches) = mpsc::channel(4);
+        let sent = tokio::spawn(send_images(s.ctx.clone(), tx, fetches));
+        s.ctx.db.pool.close().await;
+        for hash in [[1; 32], [2; 32]] {
+            images.send((hash, Instant::now())).await.unwrap();
+            let answer = timeout(SOON, rx.recv()).await.expect("answered all the same");
+            assert_eq!(answer, Some(ServerMsg::ImageUnavailable { hash }));
+        }
+        assert!(!sent.is_finished());
     }
 
     #[tokio::test]
