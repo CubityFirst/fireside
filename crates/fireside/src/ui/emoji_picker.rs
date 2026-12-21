@@ -3,7 +3,11 @@
 
 use std::collections::HashSet;
 
-use rune::{Align, El, Key, KeyEvent, ScrollSpec, Side, TextEdit, TextStyle, Tx, col, el, row, text};
+use fireside_core::store::SavedEmoji;
+use rune::{
+    Align, El, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, ScrollSpec, Side, TextEdit, TextStyle, Tx, col, el,
+    row, text,
+};
 
 use super::emoji::{self, Choice, GROUPS};
 use super::{custom_emoji, widgets};
@@ -36,8 +40,74 @@ pub struct ChatUi {
 
 pub struct Picker {
     pub search: TextEdit,
-    /// The tab open: the server's own emoji first if it has any, then [`GROUPS`].
-    pub group: usize,
+    /// The tab chosen. One that isn't shown (nothing saved yet, or a server without emoji of its
+    /// own) stands for the first that is.
+    pub tab: Tab,
+}
+
+impl Picker {
+    /// Opens on favourites and recently used emoji, if there are any.
+    pub fn new() -> Self {
+        Self { search: TextEdit::new(""), tab: Tab::Saved }
+    }
+}
+
+/// The picker's tabs, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    /// Favourites and recently used, when there are some.
+    Saved,
+    /// The server's own emoji, when it has some.
+    Server,
+    /// One of [`GROUPS`], by index.
+    Group(usize),
+}
+
+/// Recently used emoji the picker shows: two rows.
+const RECENT: usize = COLUMNS * 2;
+/// Recently used emoji kept, counting other servers' own, which show only on their server.
+const RECENT_KEPT: usize = RECENT * 3;
+
+/// Whether `a` and `b` are the same emoji: a server's own by id where the server gives ids,
+/// else by name.
+fn same(a: &SavedEmoji, b: &SavedEmoji) -> bool {
+    a.server == b.server && if a.server.is_some() && a.id != 0 { a.id == b.id } else { a.emoji == b.emoji }
+}
+
+/// How `choice` is kept in settings. `None` for a server's own emoji with no server on screen.
+fn saved(s: &State, choice: &Choice) -> Option<SavedEmoji> {
+    Some(match choice {
+        Choice::Unicode(e) => SavedEmoji { emoji: e.as_str().to_owned(), server: None, id: 0 },
+        Choice::Custom(e) => {
+            let server = s.current()?;
+            // An older server's ids are only their place in its list, which a deletion shifts.
+            let id = if server.supports(fireside_proto::emoji::TOKENS_SINCE) { e.id } else { 0 };
+            SavedEmoji { emoji: e.name.clone(), server: Some(server.bookmark.id), id }
+        }
+    })
+}
+
+/// The emoji `saved` stands for here: `None` if it's another server's, or gone.
+fn resolve(s: &State, saved: &SavedEmoji) -> Option<Choice> {
+    match saved.server {
+        None => emojis::get(&saved.emoji).filter(|e| emoji::offered(e)).map(Choice::Unicode),
+        Some(server) => {
+            s.current().filter(|sv| sv.bookmark.id == server)?;
+            let list = custom_emoji::current(s);
+            // By id, so a renamed one stays.
+            let found = if saved.id != 0 {
+                custom_emoji::by_id(list, saved.id)
+            } else {
+                custom_emoji::find(list, &saved.emoji)
+            };
+            found.cloned().map(Choice::Custom)
+        }
+    }
+}
+
+/// Up to `limit` of `list` that can be used here, as picker choices.
+fn usable(s: &State, list: &[SavedEmoji], limit: usize) -> Vec<Choice> {
+    list.iter().filter_map(|e| resolve(s, e)).take(limit).collect()
 }
 
 /// What the autocomplete popup offers for the shortcode being typed.
@@ -74,7 +144,7 @@ impl State {
         if self.chat.picker.is_some() {
             self.close_emoji_picker(tx);
         } else {
-            self.chat.picker = Some(Picker { search: TextEdit::new(""), group: 0 });
+            self.chat.picker = Some(Picker::new());
             tx.focus_when_shown(SEARCH, false);
         }
     }
@@ -97,6 +167,58 @@ impl State {
             Choice::Unicode(e) => self.draft.insert(e.as_str()),
             Choice::Custom(e) => self.draft.insert_pill(e.name.clone(), &choice.text()),
         }
+        self.note_emoji_used(choice);
+    }
+
+    /// Puts `choice` first in the recently used emoji.
+    fn note_emoji_used(&mut self, choice: &Choice) {
+        let Some(used) = saved(self, choice) else { return };
+        let recent = &mut self.settings.recent_emoji;
+        if recent.first().is_some_and(|r| same(r, &used) && r.emoji == used.emoji) {
+            return;
+        }
+        recent.retain(|r| !same(r, &used));
+        recent.insert(0, used);
+        recent.truncate(RECENT_KEPT);
+        self.save_settings();
+    }
+
+    /// Whether `choice` is one of the favourites.
+    fn is_favourite_emoji(&self, choice: &Choice) -> bool {
+        saved(self, choice).is_some_and(|e| self.settings.favourite_emoji.iter().any(|f| same(f, &e)))
+    }
+
+    /// Adds `choice` to the favourites, or takes it out.
+    pub fn toggle_favourite_emoji(&mut self, choice: &Choice) {
+        let Some(e) = saved(self, choice) else { return };
+        let favourites = &mut self.settings.favourite_emoji;
+        if favourites.iter().any(|f| same(f, &e)) {
+            favourites.retain(|f| !same(f, &e));
+        } else {
+            favourites.push(e);
+        }
+        self.save_settings();
+    }
+
+    /// Takes `choice` out of the recently used emoji.
+    fn forget_recent_emoji(&mut self, choice: &Choice) {
+        let Some(e) = saved(self, choice) else { return };
+        self.settings.recent_emoji.retain(|r| !same(r, &e));
+        self.save_settings();
+    }
+
+    /// Right-click on an emoji in the picker (`recent`: in the recently used section).
+    fn emoji_menu(&mut self, choice: Choice, recent: bool, at: PointerPress, tx: &mut Tx) {
+        let label = if self.is_favourite_emoji(&choice) { "Remove from favourites" } else { "Add to favourites" };
+        let mut menu = PopupMenu::new().item(PopupItem::new("favourite", label));
+        if recent {
+            menu = menu.item(PopupItem::new("forget", "Remove from recently used"));
+        }
+        tx.popup_menu(menu, at, move |s: &mut State, pick, _| match pick {
+            Some("favourite") => s.toggle_favourite_emoji(&choice),
+            Some("forget") => s.forget_recent_emoji(&choice),
+            _ => {}
+        });
     }
 
     /// Typing the `:` that closes a known shortcode turns it into its emoji there and then, the
@@ -245,14 +367,63 @@ pub fn button(s: &State, enabled: bool, p: &Palette) -> El {
     if enabled { b.on_press(|s: &mut State, tx: &mut Tx| s.toggle_emoji_picker(tx)) } else { b }
 }
 
+/// Which part of the picker an emoji is in, which its key and right-click menu go by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Plain,
+    Favourites,
+    Recent,
+}
+
+/// One emoji in the picker's grid: a press puts it in the draft, a right-click offers to make it
+/// a favourite (or not).
+fn cell(s: &State, choice: &Choice, section: Section, p: &Palette) -> El {
+    let picked = choice.text();
+    let (label, help) = match choice {
+        Choice::Unicode(e) => {
+            (e.name().to_owned(), e.shortcode().map_or_else(|| e.name().to_owned(), |c| format!(":{c}:")))
+        }
+        Choice::Custom(_) => (picked.clone(), picked.clone()),
+    };
+    // An emoji can be in both saved sections, so theirs get keys of their own.
+    let key = match section {
+        Section::Plain => format!("emoji-picker/{picked}"),
+        Section::Favourites => format!("emoji-picker/favourite/{picked}"),
+        Section::Recent => format!("emoji-picker/recent/{picked}"),
+    };
+    let (chosen, for_menu) = (choice.clone(), choice.clone());
+    el().key(key)
+        .role("button")
+        .label(label)
+        .help(help)
+        .size(38.0, 38.0)
+        .center()
+        .radius(6.0)
+        .hover_fill(p.hover)
+        .child(glyph(s, choice, 24.0, p))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.insert_emoji(&chosen, tx))
+        .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| {
+            s.emoji_menu(for_menu.clone(), section == Section::Recent, at, tx);
+        })
+}
+
 /// The open picker, and a transparent layer behind it that closes it on an outside press.
 pub fn picker(s: &State, p: &Palette) -> Vec<El> {
     let Some(picker) = &s.chat.picker else { return Vec::new() };
     let query = picker.search.text.trim();
     let custom = custom_emoji::current(s);
-    // The server's own emoji get the first tab, when it has some.
-    let own = usize::from(!custom.is_empty());
-    let group = picker.group.min(GROUPS.len() - 1 + own);
+    let favourites = usable(s, &s.settings.favourite_emoji, usize::MAX);
+    let recent = usable(s, &s.settings.recent_emoji, RECENT);
+    // Favourites and recently used first, then the server's own, when there are some of each.
+    let mut shown = Vec::new();
+    if !favourites.is_empty() || !recent.is_empty() {
+        shown.push(Tab::Saved);
+    }
+    if !custom.is_empty() {
+        shown.push(Tab::Server);
+    }
+    shown.extend((0..GROUPS.len()).map(Tab::Group));
+    let tab = if shown.contains(&picker.tab) { picker.tab } else { shown[0] };
 
     let search = widgets::input(&picker.search, SEARCH, "Search emoji", "Find the perfect emoji", p)
         .single_line()
@@ -265,16 +436,23 @@ pub fn picker(s: &State, p: &Palette) -> Vec<El> {
         });
 
     let mut tabs = row().w_full().gap(2.0).px(8.0);
-    let server_tab = custom.first().map(|e| ("This server's emoji", custom_emoji::picture(s, e, 20.0, p)));
-    let unicode_tabs = GROUPS.iter().map(|(_, label, icon)| (*label, text(*icon).font(TextStyle::new(18.0, 400.0))));
-    for (i, (label, icon)) in server_tab.into_iter().chain(unicode_tabs).enumerate() {
-        let selected = query.is_empty() && group == i;
+    // As wide as fit in the panel (380, less 8 each side), up to 36.
+    let n = shown.len() as f32;
+    let tab_w = ((364.0 - 2.0 * (n - 1.0)) / n).floor().min(36.0);
+    let glyph_icon = |icon: &str| text(icon.to_owned()).font(TextStyle::new(18.0, 400.0));
+    for &t in &shown {
+        let (key, label, icon) = match t {
+            Tab::Saved => ("saved".to_owned(), "Favourites and recently used", glyph_icon("🕒")),
+            Tab::Server => ("server".to_owned(), "This server's emoji", custom_emoji::picture(s, &custom[0], 20.0, p)),
+            Tab::Group(g) => (format!("group-{g}"), GROUPS[g].1, glyph_icon(GROUPS[g].2)),
+        };
+        let selected = query.is_empty() && tab == t;
         tabs = tabs.child(
-            el().key(format!("emoji-picker/group-{i}"))
+            el().key(format!("emoji-picker/tab-{key}"))
                 .role("tab")
                 .label(label)
                 .help(label)
-                .size(36.0, 32.0)
+                .size(tab_w, 32.0)
                 .center()
                 .radius(6.0)
                 .fill(if selected { p.selected } else { rune::Color::TRANSPARENT })
@@ -283,57 +461,65 @@ pub fn picker(s: &State, p: &Palette) -> Vec<El> {
                 .child(icon)
                 .on_press(move |s: &mut State| {
                     if let Some(picker) = &mut s.chat.picker {
-                        picker.group = i;
+                        picker.tab = t;
                         picker.search = TextEdit::new("");
                     }
                 }),
         );
     }
 
-    let (title, list): (String, Vec<Choice>) = if query.is_empty() && group < own {
-        let name = s.current().map_or("this server", |sv| sv.bookmark.name.as_str());
-        (name.to_uppercase(), custom.iter().cloned().map(Choice::Custom).collect())
-    } else if query.is_empty() {
-        let (g, label, _) = GROUPS[group - own];
-        (label.to_uppercase(), emoji::in_group(g).map(Choice::Unicode).collect())
-    } else {
+    // Each section: its heading, the emoji in it, and their keys' prefix.
+    let mut sections: Vec<(String, Vec<Choice>, Section)> = Vec::new();
+    let mut hint = None;
+    if !query.is_empty() {
         let found = emoji::search(query, custom, 270);
-        (format!("RESULTS FOR \u{201c}{query}\u{201d}"), found)
-    };
-    let mut grid = col()
-        .w_full()
-        .px(8.0)
-        .pb(8.0)
-        .gap(2.0)
-        .child(text(title).font(theme::SECTION).color(p.faint).px(4.0).pt(4.0).pb(6.0).single_line());
-    if list.is_empty() {
-        grid = grid.child(text("No emoji match that.").font(theme::BODY).color(p.faint).px(4.0).py(12.0));
-    }
-    for chunk in list.chunks(COLUMNS) {
-        let mut line = row().gap(2.0);
-        for choice in chunk {
-            let picked = choice.text();
-            let chosen = choice.clone();
-            let (label, help) = match choice {
-                Choice::Unicode(e) => {
-                    (e.name().to_owned(), e.shortcode().map_or_else(|| e.name().to_owned(), |c| format!(":{c}:")))
+        sections.push((format!("RESULTS FOR \u{201c}{query}\u{201d}"), found, Section::Plain));
+    } else {
+        match tab {
+            Tab::Saved => {
+                if favourites.is_empty() {
+                    hint = Some("Right-click an emoji to add it to your favourites.");
+                } else {
+                    sections.push(("FAVOURITES".into(), favourites, Section::Favourites));
                 }
-                Choice::Custom(_) => (picked.clone(), picked.clone()),
-            };
-            line = line.child(
-                el().key(format!("emoji-picker/{picked}"))
-                    .role("button")
-                    .label(label)
-                    .help(help)
-                    .size(38.0, 38.0)
-                    .center()
-                    .radius(6.0)
-                    .hover_fill(p.hover)
-                    .child(glyph(s, choice, 24.0, p))
-                    .on_press(move |s: &mut State, tx: &mut Tx| s.insert_emoji(&chosen, tx)),
-            );
+                if !recent.is_empty() {
+                    sections.push(("RECENTLY USED".into(), recent, Section::Recent));
+                }
+            }
+            Tab::Server => {
+                let name = s.current().map_or("this server", |sv| sv.bookmark.name.as_str());
+                sections.push((
+                    name.to_uppercase(),
+                    custom.iter().cloned().map(Choice::Custom).collect(),
+                    Section::Plain,
+                ));
+            }
+            Tab::Group(g) => {
+                let (group, label, _) = GROUPS[g];
+                sections.push((
+                    label.to_uppercase(),
+                    emoji::in_group(group).map(Choice::Unicode).collect(),
+                    Section::Plain,
+                ));
+            }
         }
-        grid = grid.child(line);
+    }
+    let mut grid = col().w_full().px(8.0).pb(8.0).gap(2.0);
+    for (title, list, section) in sections {
+        // Keyed, so the rows of one section aren't taken for another's as they come and go.
+        let mut part = col().key(format!("emoji-picker/section/{title}")).w_full().gap(2.0);
+        part = part.child(text(title).font(theme::SECTION).color(p.faint).px(4.0).pt(4.0).pb(6.0).single_line());
+        if list.is_empty() {
+            part = part.child(text("No emoji match that.").font(theme::BODY).color(p.faint).px(4.0).py(12.0));
+        }
+        for chunk in list.chunks(COLUMNS) {
+            part = part.child(row().gap(2.0).children(chunk.iter().map(|choice| cell(s, choice, section, p))));
+        }
+        grid = grid.child(part);
+    }
+    if let Some(hint) = hint {
+        grid =
+            grid.child(text(hint).key("emoji-picker/hint").font(theme::LABEL).color(p.faint).px(4.0).pt(10.0).wrap());
     }
 
     let panel = col()
@@ -417,7 +603,9 @@ mod tests {
         rt.click(BUTTON);
         rt.frame(0.0);
         assert!(rt.state.chat.picker.is_some());
-        assert!(rt.find("emoji-picker").is_some());
+        assert!(rt.find("emoji-picker/recent/🔥").is_some(), "it opens on recently used");
+        rt.click("emoji-picker/tab-group-0");
+        rt.frame(0.0);
         rt.click("emoji-picker/😀");
         rt.frame(0.0);
         assert!(rt.state.chat.picker.is_none(), "picking closes the picker");
@@ -429,6 +617,95 @@ mod tests {
         rt.click("emoji-picker/scrim");
         rt.frame(0.0);
         assert!(rt.state.chat.picker.is_none());
+    }
+
+    fn right_click(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).expect(key);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.0);
+    }
+
+    /// Emoji put in the draft go first in "recently used", and a right-click makes one a
+    /// favourite; the picker opens on both.
+    #[test]
+    fn recent_and_favourite_emoji() {
+        let mut s = crate::offline_state();
+        crate::custom_emoji_chat(&mut s);
+        // A server that gives its emoji ids.
+        s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
+        s.chat.picker = None;
+        s.draft = TextEdit::new("");
+        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click(BUTTON);
+        rt.frame(0.0);
+        assert!(rt.find("emoji-picker/tab-saved").is_none(), "nothing used yet");
+        rt.click("emoji-picker/:campfire:");
+        rt.frame(0.0);
+
+        // Typed shortcodes count too, newest first, and using one again moves it up.
+        rt.click(COMPOSER);
+        rt.frame(0.0);
+        for c in " :fire: :tada: :campfire:".split_inclusive(|_| true) {
+            press(&mut rt, Key::Text(c.into()));
+        }
+        let recent: Vec<_> = rt.state.settings.recent_emoji.iter().map(|e| e.emoji.as_str()).collect();
+        assert_eq!(recent, ["campfire", "🎉", "🔥"]);
+
+        rt.click(BUTTON);
+        rt.frame(0.0);
+        assert!(rt.find("emoji-picker/tab-saved").is_some());
+        assert!(rt.find("emoji-picker/recent/🔥").is_some(), "it opens on recently used");
+        assert!(rt.find("emoji-picker/recent/:campfire:").is_some());
+        assert!(rt.find("emoji-picker/favourite/🔥").is_none());
+
+        right_click(&mut rt, "emoji-picker/recent/🔥");
+        let menu = rt.popup_menu().expect("a menu opens");
+        assert!(menu.find("forget").is_some());
+        rt.resolve_popup(Some("favourite")).unwrap();
+        rt.frame(0.0);
+        assert!(rt.find("emoji-picker/favourite/🔥").is_some(), "now a favourite, and still recent");
+        assert!(rt.find("emoji-picker/recent/🔥").is_some());
+
+        // Favourites can be made from any tab, and taken out again.
+        rt.click("emoji-picker/tab-group-0");
+        rt.frame(0.0);
+        right_click(&mut rt, "emoji-picker/😀");
+        assert!(rt.popup_menu().expect("a menu opens").find("forget").is_none());
+        rt.resolve_popup(Some("favourite")).unwrap();
+        rt.frame(0.0);
+        rt.click("emoji-picker/tab-saved");
+        rt.frame(0.0);
+        assert!(rt.find("emoji-picker/favourite/😀").is_some());
+        right_click(&mut rt, "emoji-picker/favourite/🔥");
+        rt.resolve_popup(Some("favourite")).unwrap();
+        rt.frame(0.0);
+        assert!(rt.find("emoji-picker/favourite/🔥").is_none());
+        let favourites: Vec<_> = rt.state.settings.favourite_emoji.iter().map(|e| e.emoji.as_str()).collect();
+        assert_eq!(favourites, ["😀"]);
+
+        right_click(&mut rt, "emoji-picker/recent/🎉");
+        rt.resolve_popup(Some("forget")).unwrap();
+        rt.frame(0.0);
+        assert!(rt.find("emoji-picker/recent/🎉").is_none());
+
+        // A server's own emoji are kept by id, so a renamed one stays, and show only on its server.
+        let server = rt.state.current_mut().unwrap();
+        let info = server.info.as_mut().unwrap();
+        info.emoji.iter_mut().find(|e| e.name == "campfire").unwrap().name = "bonfire".into();
+        let reopen = |rt: &mut Runtime<State>| {
+            for _ in 0..2 {
+                rt.click(BUTTON);
+                rt.frame(0.0);
+            }
+        };
+        reopen(&mut rt);
+        assert!(rt.find("emoji-picker/recent/:bonfire:").is_some());
+        rt.state.current_mut().unwrap().bookmark.id = 99;
+        reopen(&mut rt);
+        assert!(rt.find("emoji-picker/recent/:bonfire:").is_none());
+        assert!(rt.find("emoji-picker/recent/🔥").is_some());
     }
 
     /// The server's own emoji: on the picker's first tab, offered first while typing, and sent

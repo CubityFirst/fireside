@@ -120,6 +120,7 @@ const SCENES: &[Scene] = &[
     ("voice-moved", voice_moved),
     ("channel-gone", channel_gone),
     ("custom-emoji", custom_emoji_chat),
+    ("emoji-saved", emoji_saved),
     ("server-emoji", server_emoji_settings),
     ("gifs", gifs_trending),
     ("gifs-search", gifs_search),
@@ -1290,7 +1291,7 @@ fn chat_formatting(s: &mut State) {
     // The second spoiler is open, as if pressed.
     s.chat.revealed.insert((1, 5, 1));
     s.draft = rune::TextEdit::new("see you there ");
-    s.chat.picker = Some(ui::emoji_picker::Picker { search: rune::TextEdit::new(""), group: 0 });
+    s.chat.picker = Some(ui::emoji_picker::Picker::new());
 }
 
 /// Back-to-back messages from one author stack under a single avatar and name; a gap of more
@@ -1645,7 +1646,21 @@ fn custom_emoji_chat(s: &mut State) {
     s.draft.insert_pill("campfire", ":campfire:");
     s.draft.insert(" 🔥 ");
     s.draft.insert_pill("wide_logs", ":wide_logs:");
-    s.chat.picker = Some(ui::emoji_picker::Picker { search: rune::TextEdit::new(""), group: 0 });
+    s.chat.picker = Some(ui::emoji_picker::Picker::new());
+}
+
+/// The emoji picker on its first tab: favourites, then recently used, the server's own among them.
+fn emoji_saved(s: &mut State) {
+    custom_emoji_chat(s);
+    s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
+    let unicode = |e: &str| fireside_core::store::SavedEmoji { emoji: e.into(), server: None, id: 0 };
+    let own = |name: &str, id| fireside_core::store::SavedEmoji { emoji: name.into(), server: Some(1), id };
+    s.settings.favourite_emoji = vec![unicode("🔥"), own("campfire", 2), unicode("❤️"), unicode("😂")];
+    s.settings.recent_emoji = ["👍", "🎉", "🔥", "😀", "🙏", "👀", "💯", "✨", "🤔", "😭", "🥳"]
+        .into_iter()
+        .map(unicode)
+        .chain([own("gold_star", 3), own("ember_blob", 1)])
+        .collect();
 }
 
 /// Server settings → Emoji, one being renamed.
