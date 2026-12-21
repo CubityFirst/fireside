@@ -3,8 +3,8 @@
 //! One QUIC connection per server carries everything:
 //!
 //! - **Control stream**: the first bidirectional stream the client opens. Length-prefixed
-//!   [postcard](https://docs.rs/postcard) frames of [`ClientMsg`] and [`ServerMsg`] (see
-//!   [`read_frame`] / [`write_frame`]). Reliable and ordered.
+//!   [CBOR](https://cbor.io) frames of [`ClientMsg`] and [`ServerMsg`] (see [`read_frame`] /
+//!   [`write_frame`]). Reliable and ordered.
 //! - **Voice**: unreliable QUIC datagrams (see [`voice`]). A late voice packet is useless, so
 //!   nothing is retransmitted.
 //! - **Screen sharing**: one QUIC unidirectional stream per encoded video frame (see [`video`]).
@@ -21,6 +21,39 @@
 //! handshake gains a round trip: the client sends [`ClientMsg::Challenge`] first, the server
 //! answers [`ServerMsg::Challenge`] with a random nonce, and the `Hello` signature covers
 //! [`web_auth_material`] instead of the exporter output.
+//!
+//! # Mixed versions
+//!
+//! Clients and servers don't have to match. Each side says its [`PROTOCOL_VERSION`] (the client
+//! in [`ClientMsg::Hello`], the server in [`ServerMsg::Welcome`]) and they talk as long as both
+//! are at least [`MIN_PROTOCOL_VERSION`]. Each just uses the features both have: a client hides
+//! what the server is too old for, and an old client never learns about newer features at all.
+//!
+//! That works because control frames are self-describing (structs are maps keyed by field name,
+//! enum variants go by name), so changes stay readable by older and newer peers if they follow
+//! these rules:
+//!
+//! - **New message**: add a [`ClientMsg`] or [`ServerMsg`] variant. A peer that doesn't know it
+//!   gets [`FrameError::Unknown`] for that one frame and carries on. A server also answers an
+//!   unknown request with [`ServerMsg::Error`], so nobody waits forever; a client should still
+//!   not offer a feature the server's version lacks.
+//! - **New field**: give it `#[serde(default)]` (an `Option` defaults to `None` without it).
+//!   Older peers ignore it; newer peers fill in the default when an older one leaves it out.
+//! - **New variant of an enum carried inside other data** (like [`ChannelKind`] in a channel
+//!   list): an older peer can't read the whole message that holds it. Either give the enum an
+//!   `#[serde(other)]` unit variant before anyone relies on it, or have the sender leave the new
+//!   value out for peers below the version that added it.
+//! - **Never** rename or retype a field or variant that's already out; add a new one instead
+//!   (or keep the wire name with `#[serde(rename = "...")]`).
+//!
+//! Bump [`PROTOCOL_VERSION`] whenever a feature lands, so peers can tell what the other side
+//! has. Raise [`MIN_PROTOCOL_VERSION`] only to drop support for old peers on purpose.
+//!
+//! Before version 16 the control stream was positional [postcard], under ALPN [`LEGACY_ALPN`];
+//! servers still answer those clients with a readable "update" rejection (see
+//! [`legacy_rejection`]).
+//!
+//! [postcard]: https://docs.rs/postcard
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -36,11 +69,19 @@ pub mod slow_mode;
 pub mod video;
 pub mod voice;
 
-/// Bumped on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 13;
-/// QUIC ALPN identifier. Stays put across protocol versions so an old client still gets a
-/// readable [`RejectReason::VersionMismatch`] instead of a TLS failure.
-pub const ALPN: &[u8] = b"fireside/1";
+/// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
+/// crate docs on mixed versions).
+pub const PROTOCOL_VERSION: u32 = 16;
+/// Oldest peer version this build talks to. Servers refuse older clients with
+/// [`RejectReason::VersionMismatch`]; clients leave older servers.
+pub const MIN_PROTOCOL_VERSION: u32 = 16;
+/// QUIC ALPN identifier for the self-describing control stream (version 16 on). Stays put as
+/// features are added; see the crate docs on mixed versions.
+pub const ALPN: &[u8] = b"fireside/2";
+/// ALPN identifier of the positional postcard protocol (versions up to 15). Servers accept it
+/// only to tell those clients to update (see [`legacy_rejection`]); clients offer it only to
+/// recognise an old server and say so.
+pub const LEGACY_ALPN: &[u8] = b"fireside/1";
 /// Default UDP port for servers.
 pub const DEFAULT_PORT: u16 = 7710;
 /// TLS exporter label for binding identity signatures to a connection.
@@ -272,6 +313,7 @@ pub struct UserInfo {
     pub profile: UserProfile,
     /// ed25519 identity key. Clients encrypt direct messages to it, after checking it hashes to
     /// `uid` (never take a server's word for a key).
+    #[serde(with = "serde_bytes")]
     pub public_key: [u8; 32],
 }
 
@@ -400,7 +442,9 @@ pub struct ServerInfo {
 pub enum ClientMsg {
     /// First message on the control stream.
     Hello {
+        /// The client's [`PROTOCOL_VERSION`].
         version: u32,
+        #[serde(with = "serde_bytes")]
         public_key: [u8; 32],
         /// Proof-of-work counter for the security level.
         counter: u64,
@@ -409,6 +453,7 @@ pub enum ClientMsg {
         /// [`ServerMsg::NeedImage`] after the welcome.
         avatar: Option<ImageHash>,
         /// ed25519 signature over the TLS exported keying material. 64 bytes.
+        #[serde(with = "serde_bytes")]
         signature: Vec<u8>,
         /// One-time privilege key (like a TeamSpeak token) that grants a server group.
         privilege_key: Option<String>,
@@ -449,6 +494,7 @@ pub enum ClientMsg {
     /// Image bytes the server asked for with [`ServerMsg::NeedImage`]. Unrequested uploads are
     /// ignored. At most [`MAX_IMAGE_BYTES`], PNG, JPEG, WebP or GIF.
     UploadImage {
+        #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
     /// Ask for an avatar or server icon by hash.
@@ -691,9 +737,11 @@ pub enum RejectReason {
 impl std::fmt::Display for RejectReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::VersionMismatch { server } => {
-                write!(f, "protocol mismatch (server speaks v{server}, client speaks v{PROTOCOL_VERSION})")
-            }
+            Self::VersionMismatch { server } => write!(
+                f,
+                "this client is too old for the server (server speaks v{server}, client speaks \
+                 v{PROTOCOL_VERSION}); update Fireside"
+            ),
             Self::BadSignature => f.write_str("identity signature check failed"),
             Self::SecurityLevelTooLow { required, have } => {
                 write!(f, "security level {have} is below the server's minimum of {required}")
@@ -708,6 +756,8 @@ impl std::fmt::Display for RejectReason {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum ServerMsg {
     Welcome {
+        /// The server's [`PROTOCOL_VERSION`]. Clients offer only what it supports.
+        version: u32,
         session: SessionId,
         server: ServerInfo,
         /// Every role on the server, `@everyone` included. Your own are in your entry in `users`.
@@ -735,6 +785,7 @@ pub enum ServerMsg {
     /// Answer to [`ClientMsg::FetchImage`].
     Image {
         hash: ImageHash,
+        #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
     /// Answer to [`ClientMsg::FetchImage`] for an image the server doesn't have.
@@ -797,11 +848,13 @@ pub enum ServerMsg {
     /// The server stored the DM with this nonce for `to`.
     DmStored {
         to: String,
+        #[serde(with = "serde_bytes")]
         nonce: [u8; 24],
     },
     /// The server didn't take the DM with this nonce.
     DmRejected {
         to: String,
+        #[serde(with = "serde_bytes")]
         nonce: [u8; 24],
         reason: DmRejectReason,
     },
@@ -845,6 +898,7 @@ pub enum ServerMsg {
     },
     /// Answer to [`ClientMsg::Challenge`].
     Challenge {
+        #[serde(with = "serde_bytes")]
         nonce: [u8; 32],
     },
 }
@@ -874,33 +928,48 @@ pub enum FrameError {
     TooLarge(usize),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("malformed frame: {0}")]
-    Decode(#[from] postcard::Error),
+    #[error("couldn't encode a message: {0}")]
+    Encode(String),
+    /// The frame arrived whole but isn't a message this build understands: most likely one from
+    /// a newer peer (see the crate docs on mixed versions). The stream is still in step, so skip
+    /// it and read on.
+    #[error("unknown or malformed message: {0}")]
+    Unknown(String),
 }
 
-/// Writes one frame: a big-endian `u32` length, then the postcard body.
+/// Writes one frame: a big-endian `u32` length, then the CBOR body.
 pub async fn write_frame<W, T>(w: &mut W, msg: &T) -> Result<(), FrameError>
 where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let body = postcard::to_stdvec(msg)?;
-    if body.len() > MAX_FRAME {
-        return Err(FrameError::TooLarge(body.len()));
+    let mut buf = vec![0u8; 4];
+    ciborium::into_writer(msg, &mut buf).map_err(|e| FrameError::Encode(e.to_string()))?;
+    let len = buf.len() - 4;
+    if len > MAX_FRAME {
+        return Err(FrameError::TooLarge(len));
     }
-    let mut buf = Vec::with_capacity(4 + body.len());
-    buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    buf.extend_from_slice(&body);
+    buf[..4].copy_from_slice(&(len as u32).to_be_bytes());
     w.write_all(&buf).await?;
     Ok(())
 }
 
 /// Reads one frame written by [`write_frame`]. A clean end of stream before a frame starts
-/// returns [`FrameError::Closed`].
+/// returns [`FrameError::Closed`]; a frame that isn't a known message returns
+/// [`FrameError::Unknown`] and leaves the stream ready for the next one.
 pub async fn read_frame<R, T>(r: &mut R) -> Result<T, FrameError>
 where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
+{
+    let body = read_raw_frame(r).await?;
+    ciborium::from_reader(body.as_slice()).map_err(|e| FrameError::Unknown(e.to_string()))
+}
+
+/// Reads one frame's body without decoding it.
+pub async fn read_raw_frame<R>(r: &mut R) -> Result<Vec<u8>, FrameError>
+where
+    R: AsyncRead + Unpin,
 {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
@@ -914,7 +983,29 @@ where
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).await?;
-    Ok(postcard::from_bytes(&body)?)
+    Ok(body)
+}
+
+/// The whole frame a server sends a client that connected with [`LEGACY_ALPN`] (version 15 or
+/// older): `ServerMsg::Rejected(RejectReason::VersionMismatch { server: PROTOCOL_VERSION })` as
+/// those clients encode it, so they show "protocol mismatch" rather than a connection error.
+/// Every legacy version had `Rejected` as the second `ServerMsg` variant and `VersionMismatch`
+/// as the first `RejectReason`, which is all postcard's positional encoding cares about.
+pub fn legacy_rejection() -> Vec<u8> {
+    #[derive(Serialize)]
+    enum LegacyServerMsg {
+        _Welcome,
+        Rejected(LegacyReason),
+    }
+    #[derive(Serialize)]
+    enum LegacyReason {
+        VersionMismatch { server: u32 },
+    }
+    let msg = LegacyServerMsg::Rejected(LegacyReason::VersionMismatch { server: PROTOCOL_VERSION });
+    let body = postcard::to_stdvec(&msg).expect("a fixed message always encodes");
+    let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(&body);
+    frame
 }
 
 /// Trims a nickname and checks its length. Returns `None` if it's unusable.
@@ -958,6 +1049,76 @@ mod tests {
         assert_eq!(back, msg);
         let end: Result<ClientMsg, _> = read_frame(&mut &[][..]).await;
         assert!(matches!(end, Err(FrameError::Closed)));
+    }
+
+    /// Writes each message as a frame, back to back.
+    async fn frames<T: Serialize>(msgs: &[T]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for msg in msgs {
+            write_frame(&mut buf, msg).await.unwrap();
+        }
+        buf
+    }
+
+    #[tokio::test]
+    async fn unknown_messages_are_skipped() {
+        // A newer peer's message set: one variant this build has never heard of.
+        #[derive(Serialize)]
+        enum Newer {
+            Hologram { depth: u32 },
+            Typing { channel: ChannelId },
+        }
+        let buf = frames(&[Newer::Hologram { depth: 3 }, Newer::Typing { channel: 7 }]).await;
+        let mut r = buf.as_slice();
+        assert!(matches!(read_frame::<_, ClientMsg>(&mut r).await, Err(FrameError::Unknown(_))));
+        // The stream is still in step: the next frame reads fine.
+        assert_eq!(read_frame::<_, ClientMsg>(&mut r).await.unwrap(), ClientMsg::Typing { channel: 7 });
+    }
+
+    #[tokio::test]
+    async fn fields_come_and_go() {
+        // A newer peer added a field; this build ignores it.
+        #[derive(Serialize)]
+        enum Newer {
+            DeleteMessage { channel: ChannelId, message: MessageId, reason: String },
+        }
+        let buf = frames(&[Newer::DeleteMessage { channel: 1, message: 2, reason: "spam".into() }]).await;
+        let msg: ClientMsg = read_frame(&mut buf.as_slice()).await.unwrap();
+        assert_eq!(msg, ClientMsg::DeleteMessage { channel: 1, message: 2 });
+
+        // An older peer leaves out a field this build added with `#[serde(default)]`.
+        #[derive(Serialize)]
+        struct Old {
+            codec: VoiceCodec,
+        }
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct New {
+            codec: VoiceCodec,
+            #[serde(default)]
+            bitrate: u32,
+            dtx: Option<bool>,
+        }
+        let buf = frames(&[Old { codec: VoiceCodec::OpusMusic }]).await;
+        let new: New = read_frame(&mut buf.as_slice()).await.unwrap();
+        assert_eq!(new, New { codec: VoiceCodec::OpusMusic, bitrate: 0, dtx: None });
+    }
+
+    #[tokio::test]
+    async fn bytes_stay_compact() {
+        let bytes = vec![0xAB; MAX_IMAGE_BYTES];
+        let buf = frames(&[ClientMsg::UploadImage { bytes: bytes.clone() }]).await;
+        assert!(buf.len() < MAX_IMAGE_BYTES + 64, "{} bytes", buf.len());
+        assert_eq!(read_frame::<_, ClientMsg>(&mut buf.as_slice()).await.unwrap(), ClientMsg::UploadImage { bytes });
+    }
+
+    #[test]
+    fn legacy_clients_read_the_rejection() {
+        // postcard: length, variant 1 (`Rejected`), variant 0 (`VersionMismatch`), then the
+        // version as a varint.
+        let mut expected = vec![0, 0, 0, 3, 1, 0];
+        const { assert!(PROTOCOL_VERSION < 128, "update the varint below") };
+        expected.push(PROTOCOL_VERSION as u8);
+        assert_eq!(legacy_rejection(), expected);
     }
 
     fn user(session: SessionId, uid: &str, voice_channel: Option<ChannelId>) -> UserInfo {

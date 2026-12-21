@@ -49,6 +49,9 @@ struct Info {
     /// The app's invite link, with the certificate fingerprint it pins.
     #[serde(default)]
     invite: String,
+    /// The server's protocol version.
+    #[serde(default)]
+    protocol_version: Option<u32>,
 }
 
 #[wasm_bindgen]
@@ -115,6 +118,9 @@ pub(super) async fn serve(
             "the server's certificate doesn't match the one saved for it (it may have been reinstalled, or \
              someone is intercepting the connection)"
         );
+    }
+    if let Some(version) = info.protocol_version.filter(|&v| v < fireside_proto::MIN_PROTOCOL_VERSION) {
+        bail!("{}", super::too_old_server(Some(version)));
     }
 
     let transport = open(&info).await?;

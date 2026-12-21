@@ -338,6 +338,7 @@ fn demo(s: &mut State) {
         role_pings: Vec::new(),
     };
     let event = ServerEvent::Connected {
+        version: fireside_proto::PROTOCOL_VERSION,
         session: 1,
         info: ServerInfo {
             name: "Night Owls".into(),

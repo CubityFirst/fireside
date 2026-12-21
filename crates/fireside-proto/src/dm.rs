@@ -24,8 +24,10 @@ pub struct SealedDm {
     /// Encryption format (`fireside_identity::dm::FORMAT`).
     pub format: u8,
     /// Random XChaCha20 nonce. Also tells the sender which message a server's reply is about.
+    #[serde(with = "serde_bytes")]
     pub nonce: [u8; 24],
     /// Encrypted [`DmEnvelope`] (postcard) followed by the 16-byte Poly1305 tag.
+    #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
 }
 
@@ -37,6 +39,7 @@ pub struct Dm {
     pub from_uid: String,
     /// The sender's identity key, as the server knows it. Clients check it hashes to
     /// `from_uid` before using it; the server can't vouch for anything.
+    #[serde(with = "serde_bytes")]
     pub from_public_key: [u8; 32],
     pub sealed: SealedDm,
     /// When the server stored it, Unix seconds.

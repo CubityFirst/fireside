@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::bail;
 use fireside_proto::{
-    Category, Channel, ClientMsg, FrameError, PROTOCOL_VERSION, Role, ServerInfo, ServerMsg, SessionId, UserInfo,
-    read_frame, write_frame,
+    Category, Channel, ClientMsg, FrameError, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, Role, ServerInfo, ServerMsg,
+    SessionId, UserInfo, read_frame, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
@@ -120,6 +120,8 @@ enum Reply {
 
 /// A successful sign-in.
 struct Welcome {
+    /// The server's protocol version.
+    version: u32,
     session: SessionId,
     info: ServerInfo,
     roles: Vec<Role>,
@@ -136,11 +138,14 @@ async fn read_reply<R: AsyncRead + Unpin>(
     closed: &AtomicBool,
 ) -> anyhow::Result<Reply> {
     match read_frame::<_, ServerMsg>(recv).await? {
-        ServerMsg::Welcome { session, server: info, roles, channels, users, categories } => {
+        ServerMsg::Welcome { version, .. } if version < MIN_PROTOCOL_VERSION => {
+            bail!("{}", too_old_server(Some(version)))
+        }
+        ServerMsg::Welcome { version, session, server: info, roles, channels, users, categories } => {
             if closed.load(Ordering::Relaxed) {
                 return Ok(Reply::Ended("closed".to_owned()));
             }
-            Ok(Reply::Welcomed(Welcome { session, info, roles, channels, users, categories }))
+            Ok(Reply::Welcomed(Welcome { version, session, info, roles, channels, users, categories }))
         }
         ServerMsg::Rejected(reason) => {
             let text = reason.to_string();
@@ -149,6 +154,15 @@ async fn read_reply<R: AsyncRead + Unpin>(
         }
         other => bail!("unexpected first reply from server: {other:?}"),
     }
+}
+
+/// Why this client won't talk to a server older than [`MIN_PROTOCOL_VERSION`].
+fn too_old_server(version: Option<u32>) -> String {
+    let version = version.map_or_else(|| "v15 or older".to_owned(), |v| format!("v{v}"));
+    format!(
+        "this server runs an older Fireside (protocol {version}; this client needs \
+         v{MIN_PROTOCOL_VERSION} or newer). Its admin needs to update it."
+    )
 }
 
 impl Welcome {
@@ -164,11 +178,11 @@ impl Welcome {
         link: usize,
         uid: fireside_identity::Uid,
     ) -> anyhow::Result<(mpsc::UnboundedSender<ClientMsg>, mpsc::UnboundedReceiver<ClientMsg>)> {
-        let Welcome { session, info, roles, channels, users, categories } = self;
+        let Welcome { version, session, info, roles, channels, users, categories } = self;
         let hashes = server_images(&info).chain(users.iter().filter_map(|u| u.avatar));
         let fetches: Vec<ClientMsg> = hashes.filter_map(|h| shared.images.want(h)).collect();
         let welcomed = (info.clone(), users.clone());
-        let event = ServerEvent::Connected { session, info, roles, channels, users, categories };
+        let event = ServerEvent::Connected { version, session, info, roles, channels, users, categories };
         (shared.sink)(Event::Server { server, event });
 
         let (self_mute, self_deaf) = shared.self_voice();
@@ -219,6 +233,8 @@ where
             let reason = loop {
                 match read_frame::<_, ServerMsg>(&mut recv).await {
                     Ok(msg) => deliver(&shared, server, uid, msg, &internal_tx),
+                    // Most likely something from a newer server: leave it be.
+                    Err(FrameError::Unknown(why)) => tracing::debug!("skipped an unknown message: {why}"),
                     Err(FrameError::Closed) => break "the server closed the connection".to_owned(),
                     Err(e) => break format!("connection lost: {e}"),
                 }

@@ -139,6 +139,11 @@ pub(super) async fn serve(
         }
     }
     let Some((endpoint, conn)) = established else { return Err(last_error) };
+    let alpn = conn.handshake_data().and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
+    if alpn.and_then(|d| d.protocol).as_deref() == Some(fireside_proto::LEGACY_ALPN) {
+        conn.close(0u32.into(), b"too old");
+        bail!("{}", super::too_old_server(None));
+    }
     if !pinned && let Some(fp) = seen.lock().unwrap().clone() {
         emit(ServerEvent::FingerprintLearned(fp));
     }

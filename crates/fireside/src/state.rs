@@ -76,6 +76,8 @@ pub struct Server {
     pub pending_key: Option<String>,
     pub status: Status,
     pub info: Option<ServerInfo>,
+    /// The server's protocol version, once connected (0 before). See [`Server::supports`].
+    pub protocol: u32,
     /// This device's session.
     pub session: Option<SessionId>,
     pub channels: Vec<Channel>,
@@ -120,12 +122,20 @@ pub struct PruneOptions {
 }
 
 impl Server {
+    /// Whether the server is new enough for a feature added in protocol version `since`. A
+    /// client hides features the server lacks (see fireside-proto's docs on mixed versions).
+    #[allow(dead_code, reason = "for the first feature added after protocol v16")]
+    pub fn supports(&self, since: u32) -> bool {
+        self.protocol >= since
+    }
+
     pub fn new(bookmark: Bookmark) -> Self {
         Self {
             bookmark,
             pending_key: None,
             status: Status::Offline,
             info: None,
+            protocol: 0,
             session: None,
             channels: Vec::new(),
             categories: Vec::new(),
@@ -2699,12 +2709,13 @@ impl State {
             let s = &mut self.servers[index];
             match event {
                 ServerEvent::Connecting => s.status = Status::Connecting,
-                ServerEvent::Connected { session, info, roles, channels, users, categories } => {
+                ServerEvent::Connected { version, session, info, roles, channels, users, categories } => {
                     if s.bookmark.name != info.name {
                         s.bookmark.name = info.name.clone();
                         save = true;
                     }
                     s.status = Status::Online;
+                    s.protocol = version;
                     s.session = Some(session);
                     s.info = Some(info);
                     s.users = users;
@@ -2883,6 +2894,7 @@ impl State {
                         s.status = if reason == "disconnected" { Status::Offline } else { Status::Failed(reason) };
                     }
                     s.session = None;
+                    s.protocol = 0;
                     s.users.clear();
                     s.speaking.clear();
                     s.typing.clear();
@@ -3125,7 +3137,15 @@ mod tests {
             emoji: Vec::new(),
             direct_messages: false,
         };
-        let event = ServerEvent::Connected { session: 1, info, roles, channels: vec![], users, categories: vec![] };
+        let event = ServerEvent::Connected {
+            version: fireside_proto::PROTOCOL_VERSION,
+            session: 1,
+            info,
+            roles,
+            channels: vec![],
+            users,
+            categories: vec![],
+        };
         s.apply(Event::Server { server: 1, event });
         s
     }

@@ -74,7 +74,8 @@ pub fn client_config(expected: Option<String>) -> anyhow::Result<(quinn::ClientC
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
-    crypto.alpn_protocols = vec![fireside_proto::ALPN.to_vec()];
+    // The legacy protocol is offered only to recognise an old server and say so (see conn.rs).
+    crypto.alpn_protocols = vec![fireside_proto::ALPN.to_vec(), fireside_proto::LEGACY_ALPN.to_vec()];
 
     let mut transport = quinn::TransportConfig::default();
     transport
