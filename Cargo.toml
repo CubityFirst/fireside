@@ -28,10 +28,8 @@ fireside-video = { path = "crates/fireside-video" }
 
 # UI. Rune is pre-release: pin a `dev` revision and bump it deliberately
 # (see "Bumping Rune" in the Rune README).
-# `native-file-dialog` is off by default; without it Open/Save dialogs fail at runtime.
-rune = { git = "https://github.com/anomalyco/rune", rev = "8236dd0da3d4025face24ed8e1ec17d58fe5ab10", features = [
-    "native-file-dialog",
-] }
+# The app turns on `native-file-dialog` for desktops only; browsers have no native dialogs.
+rune = { git = "https://github.com/anomalyco/rune", rev = "8236dd0da3d4025face24ed8e1ec17d58fe5ab10" }
 
 # Audio (client only; the server never decodes voice). opus-rs is a pure-Rust Opus port, so
 # builds need no cmake or system libopus. cpal needs libasound2-dev on Linux.

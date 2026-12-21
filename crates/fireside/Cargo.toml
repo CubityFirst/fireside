@@ -11,8 +11,19 @@ publish.workspace = true
 emojis = "0.9.1"
 fireside-core = { workspace = true }
 fireside-proto = { workspace = true }
-# Generated test pictures for the headless screen-share scenes.
-fireside-video = { workspace = true }
 rune = { workspace = true }
 tracing = { workspace = true }
+# `std::time`'s clocks panic in browsers.
+web-time = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Generated test pictures for the headless screen-share scenes.
+fireside-video = { workspace = true }
+# `native-file-dialog` is off by default; without it Open/Save dialogs fail at runtime.
+rune = { workspace = true, features = ["native-file-dialog"] }
 tracing-subscriber = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Location"] }

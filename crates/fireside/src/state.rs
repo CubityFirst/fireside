@@ -716,6 +716,7 @@ pub struct State {
     /// GIF search: what each server offers, and the open picker.
     pub gifs: crate::ui::gif_picker::GifUi,
     /// Screen sharing: the picker, your share, and the one you watch.
+    #[cfg(not(target_arch = "wasm32"))]
     pub screen: crate::screen_share::ScreenState,
     /// Direct message conversations.
     pub dms: crate::dms::Dms,
@@ -916,6 +917,7 @@ impl State {
             slow_mode: Default::default(),
             emoji_admin: Default::default(),
             gifs: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             screen: Default::default(),
             dms: Default::default(),
             last_server_id: 0,
@@ -1149,8 +1151,7 @@ impl State {
             return;
         }
         // Never reuse a removed server's id: direct messages remember servers by id.
-        let now =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         let highest = self.servers.iter().map(|s| s.bookmark.id).max().unwrap_or(0).max(self.last_server_id);
         let id = (highest + 1).max(now);
         self.last_server_id = id;
@@ -1956,8 +1957,8 @@ impl State {
     }
 
     pub fn pick_avatar(&mut self, tx: &mut Tx) {
-        tx.open_file(image_dialog("Choose a profile picture"), |s: &mut State, result, _| {
-            if let Some(bytes) = s.read_picked_image(result) {
+        self.pick_file(tx, image_dialog("Choose a profile picture"), |s, picked| {
+            if let Some(bytes) = s.check_picked_image(picked) {
                 s.command(Command::SetAvatar(Some(bytes)));
             }
         });
@@ -1967,21 +1968,12 @@ impl State {
         self.command(Command::SetAvatar(None));
     }
 
-    /// Reads and checks a picked image file, reporting problems in the error bar.
-    pub(crate) fn read_picked_image(&mut self, result: rune::FileDialogResult) -> Option<Vec<u8>> {
-        let path = match result {
-            Ok(Some(path)) => path,
-            Ok(None) => return None,
-            Err(e) => {
-                tracing::error!("file dialog failed: {e}");
-                self.error = Some("Couldn't open the file picker. Try again, or restart Fireside.".into());
-                return None;
-            }
-        };
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                self.error = Some(format!("Couldn't read {}: {e}", path.display()));
+    /// Checks a picked image file, reporting problems in the error bar.
+    pub(crate) fn check_picked_image(&mut self, picked: Result<crate::files::Picked, String>) -> Option<Vec<u8>> {
+        let bytes = match picked {
+            Ok(picked) => picked.bytes,
+            Err(why) => {
+                self.error = Some(why);
                 return None;
             }
         };
@@ -2031,7 +2023,7 @@ impl State {
     /// Relaunches into the freshly installed version. Does nothing in headless scenes.
     pub fn restart_for_update(&mut self) {
         if self.core.is_some() && matches!(self.update, Some(UpdateEvent::Installed { .. })) {
-            fireside_core::update::restart();
+            crate::restart();
         }
     }
 
@@ -2039,7 +2031,7 @@ impl State {
     /// every server. Does nothing in headless scenes.
     pub fn reload(&mut self) {
         if self.core.is_some() {
-            fireside_core::update::restart();
+            crate::restart();
         }
     }
 
@@ -2077,8 +2069,8 @@ impl State {
     }
 
     pub fn pick_server_icon(&mut self, tx: &mut Tx) {
-        tx.open_file(image_dialog("Choose a server icon"), |s: &mut State, result, _| {
-            let Some(bytes) = s.read_picked_image(result) else { return };
+        self.pick_file(tx, image_dialog("Choose a server icon"), |s, picked| {
+            let Some(bytes) = s.check_picked_image(picked) else { return };
             let Ok(hash) = fireside_proto::image::validate(&bytes) else { return };
             if let Some(cache) = &s.image_cache {
                 s.images.insert(hash, cache.load(Arc::<[u8]>::from(bytes.as_slice())));
@@ -2675,6 +2667,7 @@ impl State {
             }
             Event::LinkImage { url, result } => self.link_image_ready(url, result),
             Event::Gifs { seq, result, .. } => self.gifs_ready(seq, result),
+            #[cfg(not(target_arch = "wasm32"))]
             event @ (Event::ScreenSources(_)
             | Event::ScreenThumbnail { .. }
             | Event::Sharing(_)
@@ -2970,7 +2963,7 @@ fn role_menu(server: &Server, uid: &str, their_roles: &[RoleId]) -> Option<Popup
 
 /// Seconds since the Unix epoch, as `Member::last_seen` counts.
 pub fn unix_now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 /// Reads a `role-<id>-give` / `role-<id>-take` menu pick.

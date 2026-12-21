@@ -114,12 +114,9 @@ impl State {
     pub fn pick_custom_emoji(&mut self, tx: &mut Tx) {
         let mut options = rune::FileDialogOptions::new().filter("Images", &["png", "jpg", "jpeg", "webp", "gif"]);
         options.title = "Choose an emoji image".into();
-        tx.open_file(options, |s: &mut State, result, _| {
-            let stem = match &result {
-                Ok(Some(path)) => path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                _ => String::new(),
-            };
-            let Some(bytes) = s.read_picked_image(result) else { return };
+        self.pick_file(tx, options, |s, picked| {
+            let stem = picked.as_ref().map(|p| p.stem.clone()).unwrap_or_default();
+            let Some(bytes) = s.check_picked_image(picked) else { return };
             if bytes.len() > limits::MAX_EMOJI_BYTES {
                 s.error = Some("Emoji images can be at most 256 KB.".into());
                 return;

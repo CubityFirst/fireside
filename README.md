@@ -21,7 +21,7 @@ crates/
   fireside-core       client engine: identity + server list on disk, QUIC connections (no UI);
                       also builds for browsers
   fireside-server     the self-hosted server binary (tokio + quinn + SQLite)
-  fireside            the desktop client (Rune UI)
+  fireside            the client app (Rune UI), for desktops and browsers
 ```
 
 - **Transport:** one QUIC connection per server. Control messages (join, channels, text) go over
@@ -261,8 +261,9 @@ cloudflared tunnel route dns <tunnel> chat.example.com
 #     service: http://127.0.0.1:7780
 ```
 
-- **Site:** serves the browser client from `site_dir`. Without one it shows a status page with
-  the server's name, MOTD, who's online and the invite link. `/api/info` returns the same as
+- **Site:** serves the browser app from `site_dir` (see [The app in a browser](#the-app-in-a-browser)
+  to build it). Without one it shows a status page with the server's name, MOTD, who's online
+  and the invite link. `/api/info` returns the same as
   JSON, plus how browsers connect: the WebTransport URL, the domain they sign in for and the
   certificate hashes.
 - **WebTransport:** a tunnel can't carry it, so browsers connect straight to
@@ -278,19 +279,31 @@ cloudflared tunnel route dns <tunnel> chat.example.com
   work the same way.
 - Browsers can't share or watch screens yet.
 
-### The client engine in a browser
+### The app in a browser
 
-`fireside-core` also builds for `wasm32-unknown-unknown`, for the browser client:
+The app also builds for `wasm32-unknown-unknown`, using Rune's web target (WebGPU, or its CPU
+renderer where there's none). Build it into a folder and point the server's `site_dir` there:
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo check -p fireside-core --target wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked   # the version in Cargo.lock
+tools/build-web.sh /srv/fireside-web                         # needs python3 (3.11+)
 ```
 
-There it runs on the page's event loop and keeps its files in the site's `localStorage`. Images
-other servers send are cached in memory only, since `localStorage` holds a few megabytes at most.
-To connect, it takes a server's **site** address (`chat.example.com`, or `localhost:7780` while
-testing), not its UDP address:
+```toml
+[web]
+site_dir = "/srv/fireside-web"
+```
+
+The download is about 10 MB compressed; Cloudflare compresses it on the way. Opening the site
+connects to that server. Others can be added by their **site** address (`chat.example.com`, or
+`localhost:7780` while testing), not their UDP address. The identity, bookmarks, settings and
+direct messages live in the site's `localStorage`, so each site the app is opened from keeps its
+own. Pictures and identity files are picked with the browser's file picker, and identity exports
+download.
+
+Under the app, `fireside-core` runs on the page's event loop. Images other servers send are
+cached in memory only, since `localStorage` holds a few megabytes at most. To connect:
 
 1. It fetches `/api/info` from the site.
 2. It opens WebTransport with the certificate hashes listed there.
@@ -301,11 +314,13 @@ pinned by the app or by an earlier visit is checked against it, so a reinstalled
 server is refused either way. The identity search runs in short slices so the page stays
 responsive, which makes it slower than in the app.
 
-Not in the browser build yet:
+Not in the browser yet:
 
-- voice and screen sharing (their commands do nothing, and screen sharing's commands don't exist)
-- GIF search and images from links (answered with an error)
-- updates
+- voice (joining a voice channel shows you there, but no audio flows)
+- screen sharing (the controls are hidden)
+- GIF search and images from links (they show an error)
+- global keybinds, which only work while the page has focus
+- updates: the browser loads whatever the site serves, so the Updates page is hidden
 
 ## Running the client
 
@@ -435,7 +450,8 @@ notarised yet, so the first launch needs right-click → Open.
 - [ ] Identity export/import screen
 - [x] Server side of browser support: WebTransport, a site to put behind a tunnel
 - [x] Browser build of the client engine (`fireside-core` on wasm32)
-- [ ] The app in a browser (Rune on wasm32) and browser voice
+- [x] The app in a browser (Rune on wasm32)
+- [ ] Voice in the browser
 - [ ] Post-quantum TLS key exchange (switch rustls from ring to aws-lc-rs)
 - [x] End-to-end encrypted direct messages
 - [ ] Forward secrecy for direct messages (a ratchet)

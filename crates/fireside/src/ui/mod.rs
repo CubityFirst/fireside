@@ -15,6 +15,10 @@ mod members;
 mod profile_card;
 mod profile_edit;
 mod roles;
+#[cfg(not(target_arch = "wasm32"))]
+mod screen_share;
+#[cfg(target_arch = "wasm32")]
+#[path = "screen_share_web.rs"]
 mod screen_share;
 mod server;
 mod server_settings;
@@ -25,8 +29,8 @@ mod widgets;
 
 pub use widgets::date;
 
+use crate::VERSION as CURRENT_VERSION;
 use fireside_core::UpdateEvent;
-use fireside_core::update::CURRENT_VERSION;
 use fireside_proto::ChannelId;
 use rune::{Color, Cx, El, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 

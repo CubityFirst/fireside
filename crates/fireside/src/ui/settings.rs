@@ -1,8 +1,8 @@
 //! User settings: profile, identity, voice and updates.
 
+use crate::VERSION as CURRENT_VERSION;
 use fireside_core::UpdateEvent;
 use fireside_core::store::VoiceMode;
-use fireside_core::update::CURRENT_VERSION;
 use rune::{Color, Drag, El, LineCap, Phase, ScrollSpec, Shape, Tx, col, el, icon, row, spacer, text};
 
 use super::widgets::{
@@ -84,6 +84,12 @@ pub(super) fn card(p: &Palette) -> El {
     col().w_full().padding(18.0).gap(16.0).radius(12.0).fill(p.sidebar)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const KEYBINDS_HELP: &str = "These work everywhere, even while Fireside is in the background. Each needs Ctrl, Alt or Super, unless it's an F key, so it doesn't take a key away from typing in other apps.";
+/// A page only hears keys while it has focus.
+#[cfg(target_arch = "wasm32")]
+const KEYBINDS_HELP: &str = "These work while this tab has focus. Each needs Ctrl, Alt or Super, unless it's an F key, so it doesn't take a key away from typing.";
+
 pub fn page(s: &State, tab: UserTab, window_width: f32, p: &Palette) -> El {
     let tabs = [
         (UserTab::Profile, "Profile"),
@@ -94,6 +100,8 @@ pub fn page(s: &State, tab: UserTab, window_width: f32, p: &Palette) -> El {
         (UserTab::Updates, "Updates"),
     ];
     let mut nav = col().w_full().gap(2.0).child(nav_heading("User settings", p));
+    // The browser always runs the site's current version.
+    let tabs = tabs.into_iter().filter(|(t, _)| cfg!(not(target_arch = "wasm32")) || *t != UserTab::Updates);
     for (t, label) in tabs {
         nav = nav.child(nav_item(format!("settings/tab-{label}"), label, t == tab, p).on_press(
             move |s: &mut State, tx: &mut Tx| {
@@ -538,17 +546,7 @@ fn keybinds(s: &State, p: &Palette) -> El {
         }
         c = c.child(keybind_row(s, action, p));
     }
-    col()
-        .w_full()
-        .gap(12.0)
-        .child(
-            text("These work everywhere, even while Fireside is in the background. Each needs Ctrl, Alt or Super, unless it's an F key, so it doesn't take a key away from typing in other apps.")
-                .font(theme::LABEL)
-                .color(p.faint)
-                .w_full()
-                .wrap(),
-        )
-        .child(c)
+    col().w_full().gap(12.0).child(text(KEYBINDS_HELP).font(theme::LABEL).color(p.faint).w_full().wrap()).child(c)
 }
 
 fn keybind_row(s: &State, action: Action, p: &Palette) -> El {

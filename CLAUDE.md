@@ -20,9 +20,14 @@ Instead:
 
 ## The browser build
 
-`fireside-core` also compiles for browsers (`cfg(web)`, set by its `build.rs` for
-`wasm32-unknown-unknown`). After changing it, check both:
-`cargo clippy -p fireside-core --target wasm32-unknown-unknown` as well as the usual workspace
-clippy. Code shared by both builds uses `crate::rt` for tasks and timers and `crate::fs` for files,
-not tokio's runtime or `std::fs` directly, and `rt::Instant`/`rt::SystemTime` instead of
-`std::time`'s (which panic in browsers).
+`fireside-core` and the app also compile for browsers. After changing either, check both:
+`cargo clippy -p fireside --target wasm32-unknown-unknown` as well as the usual workspace clippy.
+`tools/build-web.sh` builds the whole page.
+
+- **fireside-core** uses `cfg(web)`, set by its `build.rs` for `wasm32-unknown-unknown`. Code
+  shared by both builds uses `crate::rt` for tasks and timers and `crate::fs` for files, not
+  tokio's runtime or `std::fs` directly, and `rt::Instant`/`rt::SystemTime` instead of
+  `std::time`'s (which panic in browsers).
+- **The app** uses `cfg(target_arch = "wasm32")`. Clocks come from `web_time`, files the person
+  picks go through `State::pick_file`/`save_file` (browsers give no paths), and screen sharing is
+  swapped for the stubs in `screen_share_web.rs`.
