@@ -1100,7 +1100,7 @@ impl State {
     /// Takes an invite given at startup (`FIRESIDE_INVITE`): saves the server if it's new and
     /// queues its privilege key for the first connect. Call before [`Self::connect_all`].
     pub fn add_startup_invite(&mut self, link: &str) {
-        let invite = match invite::parse(link) {
+        let invite = match parse_invite(link) {
             Ok(invite) => invite,
             Err(e) => {
                 tracing::warn!("ignoring FIRESIDE_INVITE: {e}");
@@ -1133,7 +1133,7 @@ impl State {
 
     /// Handles the "add a server" form.
     pub fn submit_add(&mut self) {
-        let invite = match invite::parse(&self.add_input.text) {
+        let invite = match parse_invite(&self.add_input.text) {
             Ok(invite) => invite,
             Err(e) => {
                 self.add_error = Some(e);
@@ -2976,6 +2976,23 @@ fn parse_role_pick(pick: &str) -> Option<(RoleId, bool)> {
         _ => return None,
     };
     Some((id.parse().ok()?, granted))
+}
+
+/// An invite link or address. In the browser a server is reached through its website, so
+/// anything but a `fireside://` link is a site: its host and port are kept as typed (no default
+/// port is added), and a pasted URL's scheme and path are dropped.
+fn parse_invite(input: &str) -> Result<invite::Invite, String> {
+    #[cfg(target_arch = "wasm32")]
+    if !input.trim().starts_with("fireside://") {
+        let input = input.trim();
+        let rest = input.strip_prefix("https://").or_else(|| input.strip_prefix("http://")).unwrap_or(input);
+        let address = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if address.is_empty() {
+            return Err("enter the server's website address".into());
+        }
+        return Ok(invite::Invite { address: address.to_owned(), fingerprint: None, privilege_key: None });
+    }
+    invite::parse(input)
 }
 
 fn image_dialog(title: &str) -> FileDialogOptions {
