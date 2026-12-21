@@ -207,6 +207,9 @@ pub struct Settings {
     pub recent_emoji: Vec<SavedEmoji>,
     /// Emoji marked as favourites in the picker, in the order they were added.
     pub favourite_emoji: Vec<SavedEmoji>,
+    /// The browser asked what to call you (it has no account name to start from), so it
+    /// doesn't ask again.
+    pub asked_nickname: bool,
 }
 
 /// An emoji kept in [`Settings`]: a standard one, or one of a server's own.
@@ -251,6 +254,7 @@ impl Default for Settings {
             mention_flash: true,
             recent_emoji: Vec::new(),
             favourite_emoji: Vec::new(),
+            asked_nickname: false,
         }
     }
 }
@@ -346,6 +350,9 @@ pub fn save_identity(identity: &Identity, path: &Path) -> anyhow::Result<()> {
     write_atomic(path, &identity.to_file_string())
 }
 
+/// The name a new identity gets when the system has none to lend it, as in a browser.
+pub const DEFAULT_NICKNAME: &str = "Wanderer";
+
 /// Loads the identity, creating one on first run.
 pub fn load_or_create_identity(path: &Path) -> anyhow::Result<Identity> {
     if fs::exists(path) {
@@ -355,7 +362,7 @@ pub fn load_or_create_identity(path: &Path) -> anyhow::Result<Identity> {
         .or_else(|_| std::env::var("USER"))
         .ok()
         .and_then(|n| fireside_proto::clean_nickname(&n))
-        .unwrap_or_else(|| "Wanderer".to_owned());
+        .unwrap_or_else(|| DEFAULT_NICKNAME.to_owned());
     let identity = Identity::generate(nickname)?;
     save_identity(&identity, path)?;
     tracing::info!(uid = %identity.uid(), "created a new identity at {}", path.display());

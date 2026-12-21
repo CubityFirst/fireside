@@ -733,7 +733,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 Err(e) => sink(Event::Error(format!("Couldn't import the identity: {e:#}"))),
             },
             Command::CreateIdentity { nickname } => {
-                let nickname = fireside_proto::clean_nickname(&nickname).unwrap_or_else(|| "Wanderer".to_owned());
+                let nickname = fireside_proto::clean_nickname(&nickname).unwrap_or_else(|| store::DEFAULT_NICKNAME.to_owned());
                 let created = Identity::generate(nickname).map_err(anyhow::Error::from).and_then(|identity| {
                     store::save_saved_identity(&shared.paths, &identity, &Profile::default())?;
                     Ok(identity)

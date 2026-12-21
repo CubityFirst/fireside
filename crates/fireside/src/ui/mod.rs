@@ -33,6 +33,7 @@ mod server_settings;
 mod settings;
 mod settings_privacy;
 mod slow_mode;
+mod welcome;
 mod widgets;
 
 pub use widgets::date;
@@ -56,6 +57,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.caption_color(p.muted);
     // A stream watched full screen takes the whole window.
     let insets = cx.chrome_insets();
+    // A browser's first visit asks for a name before anything else.
+    if let Some(w) = &s.welcome {
+        return col()
+            .w_full()
+            .h_full()
+            .fill(p.bg)
+            .child(titlebar(s, insets.leading, insets.trailing, &p))
+            .child(welcome::page(w, &p).grow(1.0).shrink());
+    }
     if let Some(stage) = call::theater(s, insets.trailing, &p) {
         return stage;
     }
@@ -243,6 +253,10 @@ impl Crumb {
 
 /// Where you are, after "Fireside": server / channel / page, each with where clicking it goes.
 fn breadcrumbs(s: &State) -> Vec<(String, Option<Crumb>)> {
+    // Nowhere yet: the first-visit name prompt covers every page.
+    if s.welcome.is_some() {
+        return Vec::new();
+    }
     // The server and text channel you're looking at.
     let here = |s: &State| -> Vec<(String, Option<Crumb>)> {
         let (Some(index), Some(server)) = (s.selected, s.current()) else { return Vec::new() };

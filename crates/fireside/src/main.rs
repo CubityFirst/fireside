@@ -35,6 +35,7 @@ mod state;
 mod theme;
 mod typing;
 mod ui;
+mod welcome;
 #[cfg(not(target_arch = "wasm32"))]
 mod video;
 #[cfg(target_arch = "wasm32")]
@@ -165,6 +166,8 @@ const SCENES: &[Scene] = &[
     ("channel-readonly", channel_readonly),
     ("no-channels", no_channels),
     ("no-text-channels", no_text_channels),
+    ("welcome", welcome),
+    ("welcome-error", welcome_error),
 ];
 
 fn main() {
@@ -260,7 +263,15 @@ fn main() {
         if let Some(link) = startup_invite {
             state.add_startup_invite(&link);
         }
-        state.connect_all();
+        // A browser's first visit asks for a name first, and connects once it has one.
+        if state.wants_welcome() {
+            state.open_welcome();
+            if let Some(app) = &state.app {
+                app.update(|_: &mut State, tx| tx.focus_when_shown(welcome::INPUT, false));
+            }
+        } else {
+            state.connect_all();
+        }
         if auto_update {
             state.check_for_update();
         }
@@ -653,6 +664,18 @@ fn no_channels(s: &mut State) {
         server: 1,
         event: ServerEvent::Message(fireside_proto::ServerMsg::ChannelsUpdated(Vec::new())),
     });
+}
+
+/// A browser's first visit: what do you want to be known as?
+fn welcome(s: &mut State) {
+    add_page(s);
+    s.open_welcome();
+}
+
+/// The same, after Continue with nothing typed.
+fn welcome_error(s: &mut State) {
+    welcome(s);
+    s.submit_welcome();
 }
 
 /// A member who can only see voice channels.
