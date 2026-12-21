@@ -453,6 +453,14 @@ impl Hub {
         }
     }
 
+    /// Sends a message to everyone in a voice channel.
+    pub fn send_to_voice_channel(&self, channel: ChannelId, msg: &ServerMsg) {
+        let sessions = self.sessions.lock().unwrap();
+        for s in sessions.values().filter(|s| s.info.voice_channel == Some(channel)) {
+            let _ = s.tx.send(msg.clone());
+        }
+    }
+
     /// Sends a message about `session` (say, that it's typing) to every other session that can
     /// see it.
     pub fn broadcast_about(&self, session: SessionId, msg: &ServerMsg) {
@@ -598,6 +606,7 @@ mod tests {
             public_key: [0; 32],
             presence: Default::default(),
             idle: false,
+            entry_sound: None,
         }
     }
 

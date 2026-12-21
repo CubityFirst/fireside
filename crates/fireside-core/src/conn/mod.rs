@@ -115,7 +115,7 @@ fn hello(
 
 /// What the server said to the `Hello`.
 enum Reply {
-    Welcomed(Welcome),
+    Welcomed(Box<Welcome>),
     /// Rejected, or closed meanwhile: why, for display.
     Ended(String),
 }
@@ -148,7 +148,7 @@ async fn read_reply<R: AsyncRead + Unpin>(
                 return Ok(Reply::Ended("closed".to_owned()));
             }
             fireside_proto::perms::upgrade_roles(version, &mut roles);
-            Ok(Reply::Welcomed(Welcome { version, session, info, roles, channels, users, categories }))
+            Ok(Reply::Welcomed(Box::new(Welcome { version, session, info, roles, channels, users, categories })))
         }
         ServerMsg::Rejected(reason) => {
             let text = reason.to_string();
@@ -183,7 +183,9 @@ impl Welcome {
     ) -> anyhow::Result<(mpsc::UnboundedSender<ClientMsg>, mpsc::UnboundedReceiver<ClientMsg>)> {
         let Welcome { version, session, info, roles, channels, users, categories } = self;
         let hashes = server_images(&info).chain(users.iter().filter_map(|u| u.avatar));
-        let fetches: Vec<ClientMsg> = hashes.filter_map(|h| shared.images.want(h)).collect();
+        let mut fetches: Vec<ClientMsg> = hashes.filter_map(|h| shared.images.want(h)).collect();
+        // Soundboard clips up front, so a sound plays as soon as someone plays it.
+        fetches.extend(shared.audio.fetch_sounds(&info.sounds));
         let welcomed = (info.clone(), users.clone());
         let event = ServerEvent::Connected { version, session, info, roles, channels, users, categories };
         (shared.sink)(Event::Server { server, event });
@@ -376,7 +378,7 @@ fn deliver(
     }
 }
 
-/// Deals with image traffic so the UI never sees raw bytes. Returns the message if the UI should
+/// Deals with image and sound traffic so the UI never sees raw bytes. Returns the message if the UI should
 /// get it.
 fn handle_images(shared: &Shared, msg: ServerMsg, out: &mpsc::UnboundedSender<ClientMsg>) -> Option<ServerMsg> {
     let want = |hash: Option<fireside_proto::ImageHash>| {
@@ -402,9 +404,18 @@ fn handle_images(shared: &Shared, msg: ServerMsg, out: &mpsc::UnboundedSender<Cl
             shared.images.unavailable(*hash);
             return None;
         }
+        ServerMsg::SoundClip { hash, bytes } => {
+            shared.audio.sound_received(*hash, bytes.as_deref());
+            return None;
+        }
         ServerMsg::UserJoined(user) | ServerMsg::UserUpdated(user) => want(user.avatar),
         ServerMsg::KnownUser(user) => want(user.avatar),
-        ServerMsg::ServerUpdated(info) => server_images(info).for_each(|h| want(Some(h))),
+        ServerMsg::ServerUpdated(info) => {
+            server_images(info).for_each(|h| want(Some(h)));
+            for fetch in shared.audio.fetch_sounds(&info.sounds) {
+                let _ = out.send(fetch);
+            }
+        }
         // The members list shows offline people's pictures too.
         ServerMsg::Members(members) => members.iter().for_each(|m| want(m.avatar)),
         ServerMsg::MemberUpdated(member) => want(member.avatar),

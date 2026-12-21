@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use fireside_proto::{CustomEmoji, EmojiId};
+use fireside_proto::{CustomEmoji, EmojiId, Sound, SoundId};
 use serde::{Deserialize, Serialize};
 
 /// `config.toml` in the data directory. Written with defaults on first run.
@@ -29,6 +29,12 @@ pub struct Config {
     /// The id the next new emoji gets. Ids aren't reused, so an emoji in an old message never
     /// turns into a different one.
     pub next_emoji_id: EmojiId,
+    /// The soundboard (`[[sounds]]`), in the order clients show it. Admins add sounds from a
+    /// client's server settings.
+    pub sounds: Vec<SoundEntry>,
+    /// The id the next new sound gets. Ids aren't reused, so someone's entry sound never turns
+    /// into a different one.
+    pub next_sound_id: SoundId,
     /// GIF search. Off until `klipy_app_key` is set.
     pub gifs: crate::gifs::GifsConfig,
     /// The IRC gateway. Off unless `enabled = true`.
@@ -61,6 +67,15 @@ pub struct Emoji {
     /// 0 until [`Config::assign_emoji_ids`] gives it one.
     pub id: EmojiId,
     pub image: String,
+}
+
+/// One soundboard sound in `config.toml`: its `id`, `name`, and `clip`, the SHA-256 (hex) of
+/// the clip in the database.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SoundEntry {
+    pub id: SoundId,
+    pub name: String,
+    pub clip: String,
 }
 
 /// What `[emoji]` entries have looked like: a table, or before ids, just `name = "<hash>"`.
@@ -183,6 +198,8 @@ impl Default for Config {
             icon: None,
             emoji: BTreeMap::new(),
             next_emoji_id: 1,
+            sounds: Vec::new(),
+            next_sound_id: 1,
             gifs: Default::default(),
             irc: IrcConfig::default(),
             screen_share: Default::default(),
@@ -230,7 +247,26 @@ impl Config {
             icon: self.icon_hash(),
             emoji: self.custom_emoji(),
             direct_messages: self.direct_messages,
+            sounds: self.sounds(),
         }
+    }
+
+    /// The soundboard as clients see it.
+    pub fn sounds(&self) -> Vec<Sound> {
+        self.sounds
+            .iter()
+            .filter_map(|e| {
+                let clip = fireside_proto::image::from_hex(&e.clip)?;
+                Some(Sound { id: e.id, name: e.name.clone(), clip })
+            })
+            .collect()
+    }
+
+    /// An id no sound has had.
+    pub fn new_sound_id(&mut self) -> SoundId {
+        let id = self.next_sound_id.max(1).max(self.sounds.iter().map(|e| e.id + 1).max().unwrap_or(1));
+        self.next_sound_id = id + 1;
+        id
     }
 
     /// The emoji as clients see them.
@@ -323,6 +359,24 @@ mod tests {
         assert_eq!(config.webtransport_host(), "2001:db8::1");
         config.web.webtransport_address = "203.0.113.7:9000".into();
         assert_eq!(config.webtransport_url(), "https://203.0.113.7:9000/fireside");
+    }
+
+    #[test]
+    fn sounds_are_saved_and_ids_not_reused() {
+        let mut config = Config::default();
+        let clip = fireside_proto::image::to_hex(&[7; 32]);
+        for name in ["air horn", "drum roll"] {
+            let id = config.new_sound_id();
+            config.sounds.push(SoundEntry { id, name: name.into(), clip: clip.clone() });
+        }
+        let mut again: Config = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
+        assert_eq!(again.sounds, config.sounds);
+        assert_eq!(
+            again.server_info().sounds.iter().map(|s| (s.id, s.name.as_str())).collect::<Vec<_>>(),
+            [(1, "air horn"), (2, "drum roll")]
+        );
+        again.sounds.pop();
+        assert_eq!(again.new_sound_id(), 3);
     }
 
     #[test]

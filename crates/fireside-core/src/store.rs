@@ -72,6 +72,11 @@ impl Paths {
         self.dir.join("images")
     }
 
+    /// Soundboard clips, one file per SHA-256.
+    pub fn sounds(&self) -> PathBuf {
+        self.dir.join("sounds")
+    }
+
     /// Direct message history of the identity with this UID, one file per conversation.
     pub fn dms(&self, uid: Uid) -> PathBuf {
         self.dir.join("dms").join(uid_hex(uid))
@@ -276,7 +281,7 @@ impl Settings {
     }
 }
 
-/// Content-addressed image cache on disk.
+/// Content-addressed image cache on disk. Also keeps soundboard clips ([`ImageStore::sounds`]).
 ///
 /// In the browser, images other servers send are only kept in memory: they'd soon fill the site's
 /// few megabytes of `localStorage`, and servers send them again after a reload. Pictures you
@@ -284,6 +289,8 @@ impl Settings {
 #[derive(Debug, Clone)]
 pub struct ImageStore {
     dir: PathBuf,
+    /// Says whether bytes are acceptable, and their hash.
+    check: fn(&[u8]) -> Result<ImageHash, &'static str>,
     #[cfg(web)]
     memory: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<ImageHash, Vec<u8>>>>,
 }
@@ -292,9 +299,15 @@ impl ImageStore {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
+            check: image::validate,
             #[cfg(web)]
             memory: Default::default(),
         }
+    }
+
+    /// A cache of soundboard clips (see [`fireside_proto::sound`]) rather than images.
+    pub fn sounds(dir: PathBuf) -> Self {
+        Self { check: fireside_proto::sound::validate, ..Self::new(dir) }
     }
 
     fn path(&self, hash: &ImageHash) -> PathBuf {
@@ -323,7 +336,7 @@ impl ImageStore {
     pub fn put(&self, bytes: &[u8]) -> anyhow::Result<ImageHash> {
         #[cfg(web)]
         {
-            let hash = image::validate(bytes).map_err(anyhow::Error::msg)?;
+            let hash = (self.check)(bytes).map_err(anyhow::Error::msg)?;
             self.memory.lock().unwrap().insert(hash, bytes.to_vec());
             Ok(hash)
         }
@@ -333,7 +346,7 @@ impl ImageStore {
 
     /// Validates and stores a picture the user picked, which is kept in the browser too.
     pub fn put_local(&self, bytes: &[u8]) -> anyhow::Result<ImageHash> {
-        let hash = image::validate(bytes).map_err(anyhow::Error::msg)?;
+        let hash = (self.check)(bytes).map_err(anyhow::Error::msg)?;
         let path = self.path(&hash);
         if !fs::exists(&path) {
             fs::write_atomic(&path, bytes)?;

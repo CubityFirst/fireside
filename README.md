@@ -390,6 +390,25 @@ max_bitrate_kbps = 2500
 max_per_person = 4
 ```
 
+## Soundboard
+
+Servers can keep up to 50 short sounds. In a voice channel, press the note button in the voice
+panel and click a sound: everyone in the channel hears it, you included. Star one to make it
+your **entry sound** on that server, played instead of the join chime when you join a voice
+channel there (to you and to everyone already in it). Press the star again for the chime.
+
+- **Adding sounds:** people with the Manage emoji and sounds permission upload them in Server
+  settings → Soundboard (MP3, WAV, Ogg Vorbis or FLAC). The app keeps the first 5 seconds,
+  turns them into Opus and sends that, so servers never handle audio files. The server keeps the
+  list under `[[sounds]]` in `config.toml` and the clips in its database.
+- **Playing:** each client fetches every clip once, by hash like avatars, and plays sounds from
+  its own copy, so nothing goes through anyone's microphone. A sound plays at the volume you set
+  for whoever played it, and not at all if you've muted them. Playing needs the Speak
+  permission and works while self-muted, but not while deafened or muted by a moderator; each
+  person can play one sound a second.
+- **Entry sounds** belong to your identity on each server, like your status, so they follow you
+  to your other devices. If a sound is deleted, the people who had it get the chime again.
+
 ## Running the client
 
 ```sh
@@ -479,7 +498,8 @@ emoji picker), `emoji-suggest` (`:shortcode` autocomplete), `custom-emoji` (a se
 in messages and the picker), `server-emoji` (managing them), the GIF picker (`gifs`,
 `gifs-search`, `gifs-empty`, `gifs-error`, `gifs-privacy`, `gifs-sent`) and screen sharing with
 generated pictures (`share-picker`, `watching`, `watching-full`), cameras and the call view
-(`call`, `call-focus`, `camera-picker`), direct messages (`dms`,
+(`call`, `call-focus`, `camera-picker`), the soundboard (`soundboard`, `server-soundboard`),
+direct messages (`dms`,
 `dms-queued`, `dms-empty`) and typing indicators (`typing`, `typing-three`); see `SCENES` in
 `crates/fireside/src/main.rs` for the rest.
 

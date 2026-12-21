@@ -65,6 +65,8 @@ pub enum ServerTab {
     Channels,
     /// The server's own emoji.
     Emoji,
+    /// The server's soundboard sounds.
+    Soundboard,
     Roles,
     /// Everyone who has connected, online or not, and their roles.
     Members,
@@ -272,6 +274,9 @@ impl Server {
                     || self.can(Permissions::DELETE_CHANNELS)
             }
             ServerTab::Emoji => self.can(Permissions::MANAGE_EMOJI),
+            ServerTab::Soundboard => {
+                self.supports(fireside_proto::sound::SOUNDBOARD_SINCE) && self.can(Permissions::MANAGE_EMOJI)
+            }
             ServerTab::Roles => self.can(Permissions::MANAGE_ROLES),
             ServerTab::Members => self.can(Permissions::ASSIGN_ROLES),
             ServerTab::Local => true,
@@ -795,6 +800,7 @@ pub struct State {
     pub slow_mode: crate::slow_mode::Cooldowns,
     /// Server settings → Emoji.
     pub emoji_admin: crate::ui::custom_emoji::EmojiAdmin,
+    pub soundboard: crate::ui::soundboard::Soundboard,
     /// GIF search: what each server offers, and the open picker.
     pub gifs: crate::ui::gif_picker::GifUi,
     /// Screen sharing: the picker, your share, and the one you watch.
@@ -1026,6 +1032,7 @@ impl State {
             chat: Default::default(),
             slow_mode: Default::default(),
             emoji_admin: Default::default(),
+            soundboard: Default::default(),
             gifs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             video: Default::default(),
@@ -3550,6 +3557,7 @@ mod tests {
             public_key: [0; 32],
             presence: Default::default(),
             idle: false,
+            entry_sound: None,
         }
     }
 
@@ -3570,6 +3578,7 @@ mod tests {
             icon: None,
             emoji: Vec::new(),
             direct_messages: false,
+            sounds: Vec::new(),
         };
         let event = ServerEvent::Connected {
             version: fireside_proto::PROTOCOL_VERSION,

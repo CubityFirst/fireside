@@ -238,6 +238,19 @@ impl Audio {
         });
     }
 
+    /// Plays a soundboard sound (48 kHz interleaved stereo) at the local volume of whoever played
+    /// it (`None` for yourself), opening the speakers for it. False if they're muted here.
+    pub fn play_sound(&self, stereo: &[f32], from: Option<Source>) -> bool {
+        let mut audible = false;
+        self.update(|i| {
+            audible = i.mixer.play_sound(stereo, from);
+            if audible {
+                i.cue_ticks = i.cue_ticks.max((stereo.len() / 2).div_ceil(FRAME_SAMPLES) + CUE_TAIL_TICKS);
+            }
+        });
+        audible
+    }
+
     /// Answers with [`AudioEvent::Devices`]: empty, as the browser picks the devices.
     pub fn list_devices(&self) {
         let events = self.inner.borrow().events.clone();

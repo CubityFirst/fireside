@@ -172,6 +172,7 @@ mod tests {
             public_key: [0; 32],
             presence: Default::default(),
             idle: false,
+            entry_sound: None,
         }
     }
 

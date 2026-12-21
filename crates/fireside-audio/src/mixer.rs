@@ -53,7 +53,7 @@ pub struct Mixer {
     users: HashMap<String, LocalUser>,
     /// Speaker volume applied on top of everyone's own, 0.0 to 2.0.
     volume: f32,
-    /// Join/leave chimes still to play.
+    /// Chimes and soundboard sounds still to play, interleaved stereo.
     cue: VecDeque<f32>,
 }
 
@@ -83,14 +83,36 @@ impl Mixer {
         self.volume = volume.clamp(0.0, 2.0);
     }
 
-    /// Mixes a chime into the output, on top of any still playing.
+    /// Mixes a chime (mono) into the output, on top of anything still playing.
     pub fn play_cue(&mut self, samples: &[f32]) {
-        for (i, s) in samples.iter().enumerate() {
+        let stereo: Vec<f32> = samples.iter().flat_map(|&s| [s, s]).collect();
+        self.mix_in(&stereo, 1.0);
+    }
+
+    /// Mixes a soundboard sound (interleaved stereo) into the output, at the local volume of
+    /// whoever played it (`from`), or as it is for your own. False if they're muted here, so
+    /// it isn't heard.
+    pub fn play_sound(&mut self, stereo: &[f32], from: Option<Source>) -> bool {
+        let gain = from.map_or(1.0, |source| self.gain(source));
+        if gain > 0.0 {
+            self.mix_in(stereo, gain);
+        }
+        gain > 0.0
+    }
+
+    fn mix_in(&mut self, stereo: &[f32], gain: f32) {
+        for (i, s) in stereo.iter().enumerate() {
             match self.cue.get_mut(i) {
-                Some(queued) => *queued += s,
-                None => self.cue.push_back(*s),
+                Some(queued) => *queued += s * gain,
+                None => self.cue.push_back(s * gain),
             }
         }
+    }
+
+    /// A sender's local volume, 0 if muted here.
+    fn gain(&self, source: Source) -> f32 {
+        let user = self.uids.get(&source).and_then(|uid| self.users.get(uid)).copied().unwrap_or_default();
+        if user.muted { 0.0 } else { user.volume.clamp(0.0, 2.0) }
     }
 
     /// Drops chimes that haven't played (the speakers closed).
@@ -162,9 +184,9 @@ impl Mixer {
             }
             stream.pcm.drain(..n);
         }
-        for frame in out.as_chunks_mut::<OUT_CHANNELS>().0 {
+        for o in out.iter_mut() {
             match self.cue.pop_front() {
-                Some(c) => frame.iter_mut().for_each(|o| *o += c * master),
+                Some(c) => *o += c * master,
                 None => break,
             }
         }
@@ -397,5 +419,31 @@ mod tests {
         mixer.render(&mut out);
         assert!(level_db(&out) > -40.0);
         assert_eq!(side(&out, 0), side(&out, 1));
+    }
+
+    #[test]
+    fn sounds_play_at_the_senders_volume() {
+        let sound: Vec<f32> = sine(440.0, 0.3, 0).iter().flat_map(|&s| [s, -s]).collect();
+        let mut mixer = Mixer::new();
+        mixer.set_uid(A, "a".into());
+        let tick = |mixer: &mut Mixer| {
+            let mut out = vec![0.0; TICK_LEN];
+            mixer.render(&mut out);
+            out
+        };
+
+        // Your own plays as it is, in stereo.
+        assert!(mixer.play_sound(&sound, None));
+        let out = tick(&mut mixer);
+        assert_eq!(out, sound);
+
+        mixer.set_user("a".into(), LocalUser { muted: false, volume: 0.5 });
+        assert!(mixer.play_sound(&sound, Some(A)));
+        let half: Vec<f32> = sound.iter().map(|s| s * 0.5).collect();
+        assert_eq!(tick(&mut mixer), half);
+
+        mixer.set_user("a".into(), LocalUser { muted: true, volume: 1.0 });
+        assert!(!mixer.play_sound(&sound, Some(A)));
+        assert!(tick(&mut mixer).iter().all(|&s| s == 0.0));
     }
 }

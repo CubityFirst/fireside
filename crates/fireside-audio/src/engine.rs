@@ -249,6 +249,18 @@ impl Audio {
         let _ = self.ctl.send(Ctl::Cue(length));
     }
 
+    /// Plays a soundboard sound (48 kHz interleaved stereo, see [`crate::sound::decode`]) at the
+    /// local volume of whoever played it (`None` for yourself), opening the speakers for it like
+    /// [`Self::play_cue`]. False if they're muted here, so nothing plays.
+    pub fn play_sound(&self, stereo: &[f32], from: Option<Source>) -> bool {
+        let length = Duration::from_secs_f32(stereo.len() as f32 / (2 * SAMPLE_RATE) as f32);
+        let audible = self.state.mixer.lock().unwrap().play_sound(stereo, from);
+        if audible {
+            let _ = self.ctl.send(Ctl::Cue(length));
+        }
+        audible
+    }
+
     /// Answers with [`AudioEvent::Devices`] (enumerating can be slow, so it's asynchronous).
     pub fn list_devices(&self) {
         let _ = self.ctl.send(Ctl::ListDevices);

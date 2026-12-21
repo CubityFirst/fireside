@@ -253,7 +253,7 @@ async fn session(
         .await
         .map_err(|_| anyhow!("the server didn't answer"))??;
     let welcome = match reply {
-        Reply::Welcomed(welcome) => welcome,
+        Reply::Welcomed(welcome) => *welcome,
         Reply::Ended(reason) => return Ok(reason),
     };
     let link = NEXT_LINK.fetch_add(1, Ordering::Relaxed);
@@ -266,6 +266,7 @@ async fn session(
         &welcome.roles,
         &welcome.channels,
         &welcome.users,
+        &welcome.info.sounds,
         shared.self_voice(),
     );
     // Unregisters from voice routing however this function exits, aborts included.
