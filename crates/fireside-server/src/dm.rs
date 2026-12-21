@@ -608,6 +608,43 @@ mod tests {
         assert!(refusals(other.received()).is_empty());
     }
 
+    /// The newcomer limits as an owner sets them in `config.toml`, through a real connection.
+    #[tokio::test]
+    async fn newcomer_limits_come_from_the_config() {
+        use crate::conn::tests::{Device, server};
+        use fireside_proto::ClientMsg;
+
+        let s = server().await;
+        let config: crate::config::Config = toml::from_str(
+            "dm_max_queued = 10\ndm_max_per_sender = 3
+             dm_newcomer_days = 7\ndm_max_per_newcomer = 2\ndm_max_from_newcomers = 4",
+        )
+        .unwrap();
+        s.ctx.update_config(|c| *c = config).unwrap();
+        let uid = |name: &str| fireside_identity::Identity::generate(name).unwrap().uid().to_string();
+        let (alice, bob) = (uid("alice"), uid("bob"));
+        for member in [&alice, &bob] {
+            s.ctx.db.upsert_user(member, &[0; 32], "member", 8).await.unwrap();
+            joined_days_ago(&s.ctx.db, member, 30).await;
+        }
+        let stored = |msgs: Vec<ServerMsg>| msgs.iter().filter(|m| matches!(m, ServerMsg::DmStored { .. })).count();
+
+        let mut taken = 0;
+        for i in 0..5 {
+            let mut throwaway = Device::connect(&s.ctx, &uid(&format!("throwaway{i}")), false).await;
+            for n in 0..3 {
+                throwaway.send(ClientMsg::SendDm { to: bob.clone(), sealed: sealed(i * 3 + n) }).await;
+            }
+            taken += stored(throwaway.received());
+        }
+        assert_eq!(taken, 4);
+        let mut device = Device::connect(&s.ctx, &alice, false).await;
+        for n in 0..4 {
+            device.send(ClientMsg::SendDm { to: bob.clone(), sealed: sealed(100 + n) }).await;
+        }
+        assert_eq!(stored(device.received()), 3);
+    }
+
     #[tokio::test]
     async fn an_acknowledgement_is_capped() {
         use crate::conn::tests::{Device, server};
