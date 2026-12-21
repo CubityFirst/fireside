@@ -16,7 +16,8 @@ You add servers by invite link, and each server decides who gets in.
 crates/
   fireside-identity   TeamSpeak-style identities: ed25519 keypair, UID, proof-of-work security level
   fireside-proto      wire protocol: control messages, framing, voice datagram layout
-  fireside-audio      capture, playback, Opus, voice activity, jitter buffer, mixing (no UI)
+  fireside-audio      capture, playback, Opus, voice activity, jitter buffer, mixing (no UI);
+                      Web Audio in browsers
   fireside-video      screen capture, scaling, H.264 encode/decode for screen sharing (no UI)
   fireside-core       client engine: identity + server list on disk, QUIC connections (no UI);
                       also builds for browsers
@@ -317,12 +318,20 @@ pinned by the app or by an earlier visit is checked against it, so a reinstalled
 server is refused either way. The identity search runs in short slices so the page stays
 responsive, which makes it slower than in the app.
 
+Voice works as in the app, with the same Opus frames, so browsers and apps share channels.
+`fireside-audio` uses Web Audio there instead of `cpal`: an AudioWorklet hands the page the
+microphone 20 ms at a time and plays what the mixer renders, and voice travels as WebTransport
+datagrams. The browser picks the microphone and speaker (with its own echo cancellation, noise
+suppression and gain control), so the device lists are empty, and the first join asks for the
+microphone. Headphones are best: the browser's echo cancellation may not catch the call's own
+audio. Call stats show voice's counters only, as browsers don't give the connection's (ping,
+packets lost, MTU).
+
 Not in the browser yet:
 
-- voice (joining a voice channel shows you there, but no audio flows)
 - screen sharing (the controls are hidden)
 - GIF search and images from links (they show an error)
-- global keybinds, which only work while the page has focus
+- global keybinds: push to talk and the rest only work while the tab has focus
 - updates: the browser loads whatever the site serves, so the Updates page is hidden
 
 ## Running the client
@@ -455,7 +464,7 @@ notarised yet, so the first launch needs right-click → Open.
 - [x] Server side of browser support: WebTransport, a site to put behind a tunnel
 - [x] Browser build of the client engine (`fireside-core` on wasm32)
 - [x] The app in a browser (Rune on wasm32)
-- [ ] Voice in the browser
+- [x] Voice in the browser
 - [ ] Post-quantum TLS key exchange (switch rustls from ring to aws-lc-rs)
 - [x] End-to-end encrypted direct messages
 - [ ] Forward secrecy for direct messages (a ratchet)

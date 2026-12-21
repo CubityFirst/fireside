@@ -7,7 +7,7 @@ use rune::{Color, El, LineCap, ScrollSpec, Shape, Tx, col, el, row, spacer, text
 
 use super::widgets::{Kind, button, icon_button};
 use crate::icons;
-use crate::state::{STATS_HISTORY, State, StatsSample};
+use crate::state::{STATS_HISTORY, State, StatsSample, TRANSPORT_STATS};
 use crate::theme::{self, Palette};
 
 const PAD: f32 = 32.0;
@@ -88,7 +88,9 @@ pub fn page(s: &State, window_width: f32, p: &Palette) -> El {
 // Sections
 
 fn tiles(history: &std::collections::VecDeque<StatsSample>, now: StatsSample, content_w: f32, p: &Palette) -> El {
-    let w = (content_w - 3.0 * GAP) / 4.0;
+    // Without the connection's numbers (in the browser) there's no ping tile.
+    let count = if TRANSPORT_STATS { 4.0 } else { 3.0 };
+    let w = (content_w - (count - 1.0) * GAP) / count;
     let series = |f: fn(&StatsSample) -> f32| history.iter().map(f).collect::<Vec<f32>>();
     let tile = |label: &str, value: String, values: Vec<f32>, color: Color| {
         col()
@@ -102,10 +104,11 @@ fn tiles(history: &std::collections::VecDeque<StatsSample>, now: StatsSample, co
             .child(el().size(w - 24.0, TILE_GRAPH_H).shape(sparkline(&values, w - 24.0, TILE_GRAPH_H, None, color)))
     };
     let loss = now.out_loss.max(now.in_loss);
-    row()
-        .w_full()
-        .gap(GAP)
-        .child(tile("Ping", format!("{:.0} ms", now.rtt_ms), series(|x| x.rtt_ms), p.live))
+    let mut tiles = row().w_full().gap(GAP);
+    if TRANSPORT_STATS {
+        tiles = tiles.child(tile("Ping", format!("{:.0} ms", now.rtt_ms), series(|x| x.rtt_ms), p.live));
+    }
+    tiles
         .child(tile("Out", bitrate(now.out_bps), series(|x| x.out_bps), p.accent))
         .child(tile("In", bitrate(now.in_bps), series(|x| x.in_bps), p.warn))
         .child(tile(
@@ -127,23 +130,26 @@ fn connection(s: &State, st: &VoiceStats, p: &Palette) -> El {
     let fingerprint = server
         .and_then(|sv| sv.bookmark.fingerprint.as_deref())
         .map_or("Not pinned".to_owned(), |f| format!("Pinned {}…", &f[..f.len().min(16)]));
-    let mut rows = vec![
-        ("Server", server.map_or("?".into(), |sv| sv.bookmark.address.clone())),
-        ("Remote address", st.remote.to_string()),
-    ];
+    let mut rows = vec![("Server", server.map_or("?".into(), |sv| sv.bookmark.address.clone()))];
+    // The browser doesn't say.
+    if let Some(remote) = st.remote {
+        rows.push(("Remote address", remote.to_string()));
+    }
     // Not every platform can tell which local address a connection uses.
     if let Some(ip) = st.local_ip {
         rows.push(("Local IP", ip.to_string()));
     }
     rows.extend([
-        ("Protocol", "QUIC over UDP".into()),
+        ("Protocol", if cfg!(target_arch = "wasm32") { "WebTransport over HTTP/3" } else { "QUIC over UDP" }.into()),
         ("Encryption", "TLS 1.3".into()),
         ("Certificate", fingerprint),
         ("Audio codec", codec),
         ("Channel bitrate", bitrate(st.codec.bitrate as f32)),
         ("Microphone", if st.transmit { "Can transmit".into() } else { "Muted".into() }),
-        ("Path MTU", format!("{} bytes", st.mtu)),
     ]);
+    if TRANSPORT_STATS {
+        rows.push(("Path MTU", format!("{} bytes", st.mtu)));
+    }
     card("Connection", p).child(pairs(rows, p))
 }
 
@@ -154,8 +160,9 @@ fn network(
     content_w: f32,
     p: &Palette,
 ) -> El {
-    // Inside the card's padding, three graphs side by side.
-    let w = (content_w - 2.0 * 20.0 - 2.0 * GAP) / 3.0;
+    // Inside the card's padding, three graphs side by side (two without ping, in the browser).
+    let count = if TRANSPORT_STATS { 3.0 } else { 2.0 };
+    let w = (content_w - 2.0 * 20.0 - (count - 1.0) * GAP) / count;
     let series = |f: fn(&StatsSample) -> f32| history.iter().map(f).collect::<Vec<f32>>();
     let throughput_max = history.iter().map(|x| x.out_bps.max(x.in_bps)).fold(1.0, f32::max);
     let throughput = sparkline(&series(|x| x.out_bps), w, GRAPH_H, Some(throughput_max), p.accent).stroke(
@@ -185,15 +192,16 @@ fn network(
             .child(el().size(8.0, 8.0).radius(2.0).fill(color))
             .child(text(label.to_owned()).font(theme::LABEL).color(p.muted))
     };
-    let graphs = row()
-        .w_full()
-        .gap(GAP)
-        .child(graph(
+    let mut graphs = row().w_full().gap(GAP);
+    if TRANSPORT_STATS {
+        graphs = graphs.child(graph(
             "Ping",
             format!("{:.0} ms", now.rtt_ms),
             sparkline(&series(|x| x.rtt_ms), w, GRAPH_H, None, p.live),
             None,
-        ))
+        ));
+    }
+    let graphs = graphs
         .child(graph(
             "Throughput",
             String::new(),
@@ -211,37 +219,47 @@ fn network(
             None,
         ));
     let window = format!("Graphs show the last {STATS_HISTORY} seconds.");
-    card("Network", p).child(graphs).child(text(window).font(theme::LABEL).color(p.faint)).child(pairs(
-        vec![
+    let mut rows = Vec::new();
+    if TRANSPORT_STATS {
+        rows.extend([
             ("Ping", format!("{:.0} ms", now.rtt_ms)),
             ("Lowest ping", format!("{:.0} ms", st.min_rtt.as_secs_f32() * 1000.0)),
             ("Bitrate out", bitrate(now.out_bps)),
             ("Bitrate in", bitrate(now.in_bps)),
-            ("Voice packets out /s", format!("{:.1}", now.out_pps)),
-            ("Voice packets in /s", format!("{:.1}", now.in_pps)),
-            ("Voice packets sent", st.voice_sent.packets.to_string()),
-            ("Voice packets received", st.voice_received.packets.to_string()),
-            ("Voice data sent", bytes(st.voice_sent.bytes)),
-            ("Voice data received", bytes(st.voice_received.bytes)),
+        ]);
+    } else {
+        // In the browser the bitrates count voice alone (see `CallStats::push`).
+        rows.extend([("Voice bitrate out", bitrate(now.out_bps)), ("Voice bitrate in", bitrate(now.in_bps))]);
+    }
+    rows.extend([
+        ("Voice packets out /s", format!("{:.1}", now.out_pps)),
+        ("Voice packets in /s", format!("{:.1}", now.in_pps)),
+        ("Voice packets sent", st.voice_sent.packets.to_string()),
+        ("Voice packets received", st.voice_received.packets.to_string()),
+        ("Voice data sent", bytes(st.voice_sent.bytes)),
+        ("Voice data received", bytes(st.voice_received.bytes)),
+    ]);
+    if TRANSPORT_STATS {
+        rows.extend([
             ("Total data sent", bytes(st.udp_sent.bytes)),
             ("Total data received", bytes(st.udp_received.bytes)),
             ("Outbound loss", percent(now.out_loss)),
-            ("Inbound loss", percent(now.in_loss)),
-        ],
-        p,
-    ))
+        ]);
+    }
+    rows.push(("Inbound loss", percent(now.in_loss)));
+    card("Network", p).child(graphs).child(text(window).font(theme::LABEL).color(p.faint)).child(pairs(rows, p))
 }
 
 fn failures(st: &VoiceStats, p: &Palette) -> El {
-    card("Failures", p).child(pairs(
-        vec![
-            ("Voice frames missing", st.voice_lost.to_string()),
-            ("Send errors", st.send_errors.to_string()),
+    let mut rows =
+        vec![("Voice frames missing", st.voice_lost.to_string()), ("Send errors", st.send_errors.to_string())];
+    if TRANSPORT_STATS {
+        rows.extend([
             ("QUIC packets lost", format!("{} of {}", st.quic_lost, st.quic_sent)),
             ("Congestion window", bytes(st.congestion_window)),
-        ],
-        p,
-    ))
+        ]);
+    }
+    card("Failures", p).child(pairs(rows, p))
 }
 
 // ---------------------------------------------------------------------------------------------

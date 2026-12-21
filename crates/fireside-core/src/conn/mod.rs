@@ -7,16 +7,18 @@
 #[cfg(not(web))]
 mod quic;
 #[cfg(web)]
-mod web;
+pub(crate) mod web;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::bail;
 use fireside_proto::{
     Category, Channel, ClientMsg, FrameError, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, Role, ServerInfo, ServerMsg,
-    SessionId, UserInfo, read_frame, write_frame,
+    SessionId, UserInfo, read_frame, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
@@ -245,6 +247,65 @@ where
     pump(send, rx, &mut internal_rx, ended).await
 }
 
+/// Someone counts as speaking until this long after their last voice packet.
+const SPEAKING_HOLD: Duration = Duration::from_millis(300);
+
+/// Removes a connection from voice routing when dropped.
+struct VoiceGuard {
+    shared: Arc<Shared>,
+    server: ServerId,
+    conn: usize,
+}
+
+impl Drop for VoiceGuard {
+    fn drop(&mut self) {
+        self.shared.audio.disconnected(self.server, self.conn, self.shared.self_voice());
+    }
+}
+
+/// Reads relayed voice datagrams with `next` until it gives `None`, hands them to the audio
+/// engine and reports who's talking.
+async fn receive_voice<P, F>(mut next: impl FnMut() -> F, shared: Arc<Shared>, server: ServerId)
+where
+    P: AsRef<[u8]>,
+    F: Future<Output = Option<P>>,
+{
+    let mut last_heard: HashMap<SessionId, rt::Instant> = HashMap::new();
+    let sink = &shared.sink;
+    let emit = |session, speaking| sink(Event::Server { server, event: ServerEvent::Speaking { session, speaking } });
+    let mut sweep = rt::Interval::new(Duration::from_millis(100));
+    // Kept across the sweeps: a browser's pending read can't be dropped without losing its packet.
+    let mut packet = Box::pin(next());
+    loop {
+        tokio::select! {
+            received = &mut packet => {
+                let Some(received) = received else { break };
+                packet = Box::pin(next());
+                let Some((session, seq, opus)) = voice::decode_relayed(received.as_ref()) else { continue };
+                shared.audio.received(server, session, seq, opus);
+                if opus.is_empty() {
+                    // End of a talk burst.
+                    if last_heard.remove(&session).is_some() {
+                        emit(session, false);
+                    }
+                } else if last_heard.insert(session, rt::Instant::now()).is_none() {
+                    emit(session, true);
+                }
+            }
+            () = sweep.tick() => {
+                let now = rt::Instant::now();
+                last_heard.retain(|&session, heard| {
+                    let fresh = now.duration_since(*heard) < SPEAKING_HOLD;
+                    if !fresh {
+                        emit(session, false);
+                    }
+                    fresh
+                });
+            }
+        }
+    }
+}
+
 struct AbortOnDrop(rt::Task);
 
 impl Drop for AbortOnDrop {
@@ -282,11 +343,9 @@ fn deliver(
     msg: ServerMsg,
     internal_tx: &mpsc::UnboundedSender<ClientMsg>,
 ) {
+    shared.audio.message(server, &msg, shared.self_voice());
     #[cfg(not(web))]
-    {
-        shared.audio.message(server, &msg, shared.self_voice());
-        shared.video.message(server, &msg);
-    }
+    shared.video.message(server, &msg);
     let msg = handle_images(shared, msg, internal_tx).and_then(|msg| {
         let identity = shared.identity.read().unwrap();
         // Closing after a switch: this connection's DMs are the old identity's.

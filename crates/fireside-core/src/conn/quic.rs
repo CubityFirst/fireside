@@ -1,24 +1,18 @@
 //! The native transport: QUIC, with the server's certificate pinned by fingerprint and the
 //! identity's signature bound to the TLS session.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
-use fireside_proto::{
-    AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, ClientMsg, DEFAULT_PORT, SessionId, TLS_SERVER_NAME, voice, write_frame,
-};
+use fireside_proto::{AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, ClientMsg, DEFAULT_PORT, TLS_SERVER_NAME, write_frame};
 use hickory_resolver::proto::rr::{RData, rdata::SRV};
 use tokio::sync::mpsc;
 
 use super::{End, Params, Reply};
-use crate::{Event, ServerEvent, ServerId, Shared};
-
-/// Someone counts as speaking until this long after their last voice packet.
-const SPEAKING_HOLD: Duration = Duration::from_millis(300);
+use crate::{Event, ServerEvent, Shared};
 
 /// Per-address QUIC handshake budget.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -161,14 +155,24 @@ pub(super) async fn serve(
     let my_session = welcome.session;
     shared.audio.connected(server, conn.clone(), my_session, &welcome.channels, &welcome.users, shared.self_voice());
     // Unregisters from voice routing however this function exits, aborts included.
-    let _voice = VoiceGuard { shared: shared.clone(), server, conn: conn.stable_id() };
+    let _voice = super::VoiceGuard { shared: shared.clone(), server, conn: conn.stable_id() };
     let (internal_tx, internal_rx) = welcome.start(&mut send, shared, server, conn.stable_id(), uid).await?;
     let _dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: conn.stable_id() };
     // Screen sharing: registered for this connection's life, frames on their own task.
     let _video = shared.video.connected(server, conn.clone(), my_session, internal_tx.clone());
     let video_rx = tokio::spawn(crate::video::receive(conn.clone(), shared.video.clone(), server));
     // Voice packets: played by the audio engine, and they drive the speaking indicators.
-    let voice_rx = tokio::spawn(receive_voice(conn.clone(), shared.clone(), server));
+    let voice_rx = tokio::spawn(super::receive_voice(
+        {
+            let conn = conn.clone();
+            move || {
+                let conn = conn.clone();
+                async move { conn.read_datagram().await.ok() }
+            }
+        },
+        shared.clone(),
+        server,
+    ));
 
     let end = super::run(&mut send, recv, shared, server, uid, &mut rx, (internal_tx, internal_rx)).await;
     voice_rx.abort();
@@ -182,52 +186,4 @@ pub(super) async fn serve(
     };
     endpoint.wait_idle().await;
     Ok(reason)
-}
-
-/// Removes a connection from voice routing when dropped.
-struct VoiceGuard {
-    shared: Arc<Shared>,
-    server: ServerId,
-    conn: usize,
-}
-
-impl Drop for VoiceGuard {
-    fn drop(&mut self) {
-        self.shared.audio.disconnected(self.server, self.conn, self.shared.self_voice());
-    }
-}
-
-/// Reads relayed voice, hands it to the audio engine and reports who's talking.
-async fn receive_voice(conn: quinn::Connection, shared: Arc<Shared>, server: ServerId) {
-    let mut last_heard: HashMap<SessionId, Instant> = HashMap::new();
-    let sink = &shared.sink;
-    let emit = |session, speaking| sink(Event::Server { server, event: ServerEvent::Speaking { session, speaking } });
-    let mut sweep = tokio::time::interval(Duration::from_millis(100));
-    loop {
-        tokio::select! {
-            packet = conn.read_datagram() => {
-                let Ok(packet) = packet else { break };
-                let Some((session, seq, opus)) = voice::decode_relayed(&packet) else { continue };
-                shared.audio.received(server, session, seq, opus);
-                if opus.is_empty() {
-                    // End of a talk burst.
-                    if last_heard.remove(&session).is_some() {
-                        emit(session, false);
-                    }
-                } else if last_heard.insert(session, Instant::now()).is_none() {
-                    emit(session, true);
-                }
-            }
-            _ = sweep.tick() => {
-                let now = Instant::now();
-                last_heard.retain(|&session, heard| {
-                    let fresh = now.duration_since(*heard) < SPEAKING_HOLD;
-                    if !fresh {
-                        emit(session, false);
-                    }
-                    fresh
-                });
-            }
-        }
-    }
 }

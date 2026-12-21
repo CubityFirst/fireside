@@ -16,9 +16,11 @@ use fireside_proto::{
     TextMessage, UserInfo, VoiceSettings,
 };
 use rune::{
-    AppHandle, Color, FileDialogOptions, GlobalShortcutEvent, ImageCache, Key, KeyEvent, PointerPress, PopupItem,
-    PopupMenu, Shortcut, ShortcutId, ShortcutPhase, Taskbar, TextEdit, Tx, WindowHandle,
+    AppHandle, Color, FileDialogOptions, ImageCache, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, Shortcut,
+    ShortcutId, Taskbar, TextEdit, Tx, WindowHandle,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use rune::{GlobalShortcutEvent, ShortcutPhase};
 
 use crate::channel_admin::{ChannelDialog, Dragged, DropSlot};
 use crate::compose::{self, TabCycle, Target};
@@ -691,6 +693,14 @@ pub struct State {
     /// Registers global shortcuts. `None` in headless scenes.
     pub app: Option<AppHandle<State>>,
     shortcuts: Vec<ShortcutId>,
+    /// In the browser, which can't register global shortcuts: the keybinds the page listens for
+    /// itself while it has focus.
+    #[cfg(target_arch = "wasm32")]
+    page_keys: Vec<(Action, Shortcut)>,
+    /// In the browser, the keybinds whose key is down (a hold to release, or a toggle not to
+    /// repeat while the key auto-repeats).
+    #[cfg(target_arch = "wasm32")]
+    page_down: Vec<Action>,
     /// Why a keybind isn't working, shown under it.
     pub keybind_errors: HashMap<Action, String>,
     /// Waiting for a key press to become this keybind.
@@ -850,10 +860,19 @@ impl CallStats {
             let percent = |part: u64, whole: u64| if whole == 0 { 0.0 } else { 100.0 * part as f32 / whole as f32 };
             let lost_in = now.voice_lost.saturating_sub(before.voice_lost);
             let got_in = now.voice_received.packets.saturating_sub(before.voice_received.packets);
+            // The browser doesn't give the connection's own byte counts, so there it's voice's.
+            let (sent, received) = if TRANSPORT_STATS {
+                ((now.udp_sent.bytes, before.udp_sent.bytes), (now.udp_received.bytes, before.udp_received.bytes))
+            } else {
+                (
+                    (now.voice_sent.bytes, before.voice_sent.bytes),
+                    (now.voice_received.bytes, before.voice_received.bytes),
+                )
+            };
             self.history.push_back(StatsSample {
                 rtt_ms: now.rtt.as_secs_f32() * 1000.0,
-                out_bps: 8.0 * rate(now.udp_sent.bytes, before.udp_sent.bytes),
-                in_bps: 8.0 * rate(now.udp_received.bytes, before.udp_received.bytes),
+                out_bps: 8.0 * rate(sent.0, sent.1),
+                in_bps: 8.0 * rate(received.0, received.1),
                 out_pps: rate(now.voice_sent.packets, before.voice_sent.packets),
                 in_pps: rate(now.voice_received.packets, before.voice_received.packets),
                 out_loss: percent(
@@ -882,6 +901,10 @@ impl CallStats {
 
 /// Seconds between stats snapshots.
 pub const STATS_SECS: f32 = 1.0;
+
+/// Whether voice stats include the connection's own numbers (ping, packets lost, MTU). A
+/// browser's WebTransport doesn't give them.
+pub const TRANSPORT_STATS: bool = cfg!(not(target_arch = "wasm32"));
 
 /// Shown on a server when joining voice on another device took this one out.
 pub const VOICE_MOVED_NOTICE: &str = "You joined voice on another device, so this one left the call.";
@@ -920,6 +943,10 @@ impl State {
             mic_test: None,
             app: None,
             shortcuts: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            page_keys: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            page_down: Vec::new(),
             keybind_errors: HashMap::new(),
             recording: None,
             held_mute: false,
@@ -1746,39 +1773,51 @@ impl State {
         if let Some(sv) = server {
             out += &format!("Server: {} ({})\n", sv.bookmark.name, sv.bookmark.address);
         }
+        if let Some(remote) = st.remote {
+            out += &format!("Remote address: {remote}\n");
+        }
+        if let Some(ip) = st.local_ip {
+            out += &format!("Local IP: {ip}\n");
+        }
+        if TRANSPORT_STATS {
+            out += &format!("Ping: {:.0} ms (lowest {:.0} ms)\n", now.rtt_ms, st.min_rtt.as_secs_f32() * 1000.0);
+        } else {
+            out += "Protocol: WebTransport over HTTP/3\n";
+        }
+        out += &format!("Codec: {:?} at {} kbps\n", st.codec.codec, st.codec.bitrate / 1000);
+        if TRANSPORT_STATS {
+            out += &format!(
+                "Out: {:.0} bps, {:.1} voice packets/s, {:.1}% lost\nIn: {:.0} bps, {:.1} voice packets/s, {:.1}% lost\n",
+                now.out_bps, now.out_pps, now.out_loss, now.in_bps, now.in_pps, now.in_loss,
+            );
+        } else {
+            out += &format!(
+                "Out: {:.0} bps of voice, {:.1} voice packets/s\nIn: {:.0} bps of voice, {:.1} voice packets/s, {:.1}% lost\n",
+                now.out_bps, now.out_pps, now.in_bps, now.in_pps, now.in_loss,
+            );
+        }
         out += &format!(
-            "Remote address: {}\nLocal IP: {}\nPing: {:.0} ms (lowest {:.0} ms)\nCodec: {:?} at {} kbps\n",
-            st.remote,
-            st.local_ip.map_or("unknown".into(), |ip| ip.to_string()),
-            now.rtt_ms,
-            st.min_rtt.as_secs_f32() * 1000.0,
-            st.codec.codec,
-            st.codec.bitrate / 1000,
-        );
-        out += &format!(
-            "Out: {:.0} bps, {:.1} voice packets/s, {:.1}% lost\nIn: {:.0} bps, {:.1} voice packets/s, {:.1}% lost\n",
-            now.out_bps, now.out_pps, now.out_loss, now.in_bps, now.in_pps, now.in_loss,
-        );
-        out += &format!(
-            "Voice sent: {} packets, {} bytes\nVoice received: {} packets, {} bytes, {} missing\n",
+            "Voice sent: {} packets, {} bytes\nVoice received: {} packets, {} bytes, {} missing\nSend errors: {}\n",
             st.voice_sent.packets,
             st.voice_sent.bytes,
             st.voice_received.packets,
             st.voice_received.bytes,
             st.voice_lost,
-        );
-        out += &format!(
-            "UDP sent: {} datagrams, {} bytes\nUDP received: {} datagrams, {} bytes\nQUIC packets: {} sent, {} lost\nSend errors: {}\nMTU: {}, congestion window: {} bytes\n",
-            st.udp_sent.packets,
-            st.udp_sent.bytes,
-            st.udp_received.packets,
-            st.udp_received.bytes,
-            st.quic_sent,
-            st.quic_lost,
             st.send_errors,
-            st.mtu,
-            st.congestion_window,
         );
+        if TRANSPORT_STATS {
+            out += &format!(
+                "UDP sent: {} datagrams, {} bytes\nUDP received: {} datagrams, {} bytes\nQUIC packets: {} sent, {} lost\nMTU: {}, congestion window: {} bytes\n",
+                st.udp_sent.packets,
+                st.udp_sent.bytes,
+                st.udp_received.packets,
+                st.udp_received.bytes,
+                st.quic_sent,
+                st.quic_lost,
+                st.mtu,
+                st.congestion_window,
+            );
+        }
         out
     }
 
@@ -1887,13 +1926,20 @@ impl State {
     // -----------------------------------------------------------------------------------------
     // Keybinds
 
-    /// Registers every bound keybind as a global shortcut, replacing what was registered.
+    /// Registers every bound keybind as a global shortcut, replacing what was registered. In
+    /// the browser, which has no global shortcuts, the page listens for them itself while it
+    /// has focus (see [`State::page_key_down`]).
     /// Push to talk only listens in push-to-talk mode, and nothing listens while a new key is
     /// being recorded (it would swallow the key).
     pub fn sync_keybinds(&mut self) {
         let Some(app) = self.app.clone() else { return };
         for id in self.shortcuts.drain(..) {
             let _ = app.unregister_shortcut(id);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.page_keys.clear();
+            self.release_page_keys();
         }
         self.keybind_errors.clear();
         if self.settings.voice_mode != VoiceMode::PushToTalk || self.recording.is_some() {
@@ -1907,8 +1953,11 @@ impl State {
             if action == Action::PushToTalk && self.settings.voice_mode != VoiceMode::PushToTalk {
                 continue;
             }
-            let registered = key.parse::<Shortcut>().and_then(|shortcut| {
-                shortcut.require_modifier()?;
+            let shortcut = key.parse::<Shortcut>().and_then(|shortcut| shortcut.require_modifier().map(|()| shortcut));
+            #[cfg(target_arch = "wasm32")]
+            let registered = shortcut.map(|shortcut| self.page_keys.push((action, shortcut)));
+            #[cfg(not(target_arch = "wasm32"))]
+            let registered = shortcut.and_then(|shortcut| {
                 if action.is_hold() {
                     app.register_hold_shortcut_named(
                         shortcut,
@@ -1926,12 +1975,64 @@ impl State {
                         move |s: &mut State, _: &mut Tx| s.keybind_pressed(action),
                     )
                 }
+                .map(|id| self.shortcuts.push(id))
             });
-            match registered {
-                Ok(id) => self.shortcuts.push(id),
-                Err(e) => {
-                    self.keybind_errors.insert(action, keybinds::error_message(&key, &e));
-                }
+            if let Err(e) = registered {
+                self.keybind_errors.insert(action, keybinds::error_message(&key, &e));
+            }
+        }
+    }
+
+    /// In the browser, a key going down anywhere on the page: runs the keybind it's bound to
+    /// and takes the key. Returns `false` (the key goes on as usual) when it isn't bound, or
+    /// while a new keybind is being recorded.
+    #[cfg(target_arch = "wasm32")]
+    pub fn page_key_down(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.recording.is_some() {
+            return false;
+        }
+        let Some(code) = tx.physical_key() else { return false };
+        let Ok(chord) = Shortcut::from_physical_key(code, event.mods) else { return false };
+        let Some(&(action, _)) = self.page_keys.iter().find(|(_, bound)| *bound == chord) else { return false };
+        // Held down, the key repeats: act on the first press only.
+        if !self.page_down.contains(&action) {
+            self.page_down.push(action);
+            if action.is_hold() {
+                self.keybind_held(action, true);
+            } else {
+                self.keybind_pressed(action);
+            }
+        }
+        true
+    }
+
+    /// In the browser, a key coming up: releases the keybinds held with it. Its modifiers may
+    /// already be up, so this goes by the key alone.
+    #[cfg(target_arch = "wasm32")]
+    pub fn page_key_up(&mut self, tx: &mut Tx) -> bool {
+        let Some(code) = tx.physical_key() else { return false };
+        let released: Vec<Action> = self
+            .page_keys
+            .iter()
+            .filter(|(action, bound)| bound.physical_key() == code && self.page_down.contains(action))
+            .map(|(action, _)| *action)
+            .collect();
+        for &action in &released {
+            self.page_down.retain(|a| *a != action);
+            if action.is_hold() {
+                self.keybind_held(action, false);
+            }
+        }
+        !released.is_empty()
+    }
+
+    /// In the browser, lets go of every keybind held down: the page lost focus, so it won't
+    /// hear the keys come up.
+    #[cfg(target_arch = "wasm32")]
+    pub fn release_page_keys(&mut self) {
+        for action in std::mem::take(&mut self.page_down) {
+            if action.is_hold() {
+                self.keybind_held(action, false);
             }
         }
     }

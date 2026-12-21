@@ -1,30 +1,88 @@
 //! Connects the audio engine to the server connections: which connection the microphone goes
 //! to, whether transmitting and playback are allowed, which codec settings apply, and who each
 //! voice sender is.
-
 //!
-//! The browser build has no audio engine yet: only the settings and stats types are there.
+//! Natively voice rides QUIC datagrams; in the browser, WebTransport's. Only [`Link`] differs.
 
-use std::collections::BTreeMap;
-#[cfg(not(web))]
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
-#[cfg(not(web))]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(not(web))]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[cfg(not(web))]
 use fireside_audio::{Audio, AudioEvent, AudioSettings, Cue, Source, TransmitMode};
-use fireside_proto::VoiceSettings;
-#[cfg(not(web))]
-use fireside_proto::{Channel, ChannelId, ServerMsg, SessionId, UserInfo, VoiceState};
+use fireside_proto::{Channel, ChannelId, ServerMsg, SessionId, UserInfo, VoiceSettings, VoiceState};
 
-use crate::ServerId;
 use crate::store::{self, LocalUser, VoiceMode};
+use crate::{Event, ServerId, Sink};
+
+/// The transport's share of [`VoiceStats`].
+#[derive(Default)]
+struct LinkStats {
+    remote: Option<SocketAddr>,
+    local_ip: Option<IpAddr>,
+    rtt: Duration,
+    min_rtt: Duration,
+    udp_sent: Traffic,
+    udp_received: Traffic,
+    quic_sent: u64,
+    quic_lost: u64,
+    congestion_window: u64,
+    mtu: u16,
+}
+
+/// Where voice datagrams go: a QUIC connection natively.
 #[cfg(not(web))]
-use crate::{Event, Sink};
+pub(crate) type Link = quinn::Connection;
+
+#[cfg(not(web))]
+fn link_id(link: &Link) -> usize {
+    link.stable_id()
+}
+
+/// Fire and forget: a full send buffer just drops the frame.
+#[cfg(not(web))]
+fn send(link: &Link, datagram: Vec<u8>) -> bool {
+    link.send_datagram(datagram.into()).is_ok()
+}
+
+#[cfg(not(web))]
+fn link_stats(link: &Link) -> LinkStats {
+    let quic = link.stats();
+    LinkStats {
+        remote: Some(link.remote_address()),
+        local_ip: link.local_ip(),
+        rtt: quic.path.rtt,
+        min_rtt: quic.path.min_rtt,
+        udp_sent: Traffic { packets: quic.udp_tx.datagrams, bytes: quic.udp_tx.bytes },
+        udp_received: Traffic { packets: quic.udp_rx.datagrams, bytes: quic.udp_rx.bytes },
+        quic_sent: quic.path.sent_packets,
+        quic_lost: quic.path.lost_packets,
+        congestion_window: quic.path.cwnd,
+        mtu: quic.path.current_mtu,
+    }
+}
+
+/// In the browser: the WebTransport session's datagram stream.
+#[cfg(web)]
+pub(crate) use crate::conn::web::VoiceLink as Link;
+
+#[cfg(web)]
+fn link_id(link: &Link) -> usize {
+    link.id
+}
+
+#[cfg(web)]
+fn send(link: &Link, datagram: Vec<u8>) -> bool {
+    link.send(&datagram)
+}
+
+/// A browser doesn't give its connection's numbers synchronously, so only voice's own counters
+/// show.
+#[cfg(web)]
+fn link_stats(_link: &Link) -> LinkStats {
+    LinkStats::default()
+}
 
 /// Initial audio settings, usually from [`store::Settings`] (see [`AudioConfig::from_settings`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -71,7 +129,6 @@ impl AudioConfig {
     }
 }
 
-#[cfg(not(web))]
 pub(crate) fn transmit_mode(mode: VoiceMode) -> TransmitMode {
     match mode {
         VoiceMode::VoiceActivity => TransmitMode::VoiceActivity,
@@ -79,7 +136,6 @@ pub(crate) fn transmit_mode(mode: VoiceMode) -> TransmitMode {
     }
 }
 
-#[cfg(not(web))]
 pub(crate) fn local_user(user: LocalUser) -> fireside_audio::LocalUser {
     fireside_audio::LocalUser { muted: user.muted, volume: user.volume.clamp(0.0, 2.0) }
 }
@@ -96,7 +152,8 @@ pub struct Traffic {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoiceStats {
     pub server: ServerId,
-    pub remote: SocketAddr,
+    /// The server's address. `None` in the browser, which doesn't say.
+    pub remote: Option<SocketAddr>,
     pub local_ip: Option<IpAddr>,
     /// Smoothed round-trip time, and the lowest seen.
     pub rtt: Duration,
@@ -122,7 +179,6 @@ pub struct VoiceStats {
     pub mtu: u16,
 }
 
-#[cfg(not(web))]
 /// Outgoing voice counters, updated from the capture thread.
 #[derive(Default)]
 struct SentCounters {
@@ -131,7 +187,6 @@ struct SentCounters {
     errors: AtomicU64,
 }
 
-#[cfg(not(web))]
 impl SentCounters {
     fn reset(&self) {
         for counter in [&self.packets, &self.bytes, &self.errors] {
@@ -140,10 +195,9 @@ impl SentCounters {
     }
 }
 
-#[cfg(not(web))]
 /// Voice-relevant state of one live connection.
 struct ConnVoice {
-    conn: quinn::Connection,
+    conn: Link,
     session: SessionId,
     channel: Option<ChannelId>,
     /// When the user last joined a voice channel here; the newest one gets the microphone.
@@ -158,29 +212,26 @@ struct ConnVoice {
     others: HashMap<SessionId, Option<ChannelId>>,
 }
 
-#[cfg(not(web))]
 /// The audio engine plus everything needed to decide where voice goes.
 pub(crate) struct Voice {
     pub audio: Audio,
     conns: Mutex<Conns>,
     /// Connection the microphone currently sends to. Read by the capture thread per packet.
-    target: Arc<Mutex<Option<quinn::Connection>>>,
+    target: Arc<Mutex<Option<Link>>>,
     sent: Arc<SentCounters>,
     /// `(self_mute, self_deaf)` as of the last [`Self::route`].
     self_voice: Mutex<(bool, bool)>,
 }
 
-#[cfg(not(web))]
 #[derive(Default)]
 struct Conns {
     by_server: HashMap<ServerId, ConnVoice>,
     joins: u64,
 }
 
-#[cfg(not(web))]
 impl Voice {
     pub fn start(config: &AudioConfig, sink: Sink) -> Self {
-        let target: Arc<Mutex<Option<quinn::Connection>>> = Arc::default();
+        let target: Arc<Mutex<Option<Link>>> = Arc::default();
         let sent: Arc<SentCounters> = Arc::default();
         let settings = AudioSettings {
             mode: transmit_mode(config.mode),
@@ -205,8 +256,7 @@ impl Voice {
                 move |datagram: Vec<u8>| {
                     if let Some(conn) = target.lock().unwrap().as_ref() {
                         let len = datagram.len() as u64;
-                        // Fire and forget: a full send buffer just drops the frame.
-                        if conn.send_datagram(datagram.into()).is_ok() {
+                        if send(conn, datagram) {
                             sent.packets.fetch_add(1, Ordering::Relaxed);
                             sent.bytes.fetch_add(len, Ordering::Relaxed);
                         } else {
@@ -226,7 +276,7 @@ impl Voice {
     pub fn connected(
         &self,
         server: ServerId,
-        conn: quinn::Connection,
+        conn: Link,
         session: SessionId,
         channels: &[Channel],
         users: &[UserInfo],
@@ -325,12 +375,12 @@ impl Voice {
         }
     }
 
-    /// A connection ended. `conn` is its [`quinn::Connection::stable_id`], so an old connection
-    /// winding down after a reconnect doesn't unregister its replacement.
+    /// A connection ended. `conn` is its link's id (QUIC's `stable_id` natively), so an old
+    /// connection winding down after a reconnect doesn't unregister its replacement.
     pub fn disconnected(&self, server: ServerId, conn: usize, self_voice: (bool, bool)) {
         {
             let mut conns = self.conns.lock().unwrap();
-            if conns.by_server.get(&server).is_none_or(|c| c.conn.stable_id() != conn) {
+            if conns.by_server.get(&server).is_none_or(|c| link_id(&c.conn) != conn) {
                 return;
             }
             if conns.by_server.remove(&server).is_some_and(|c| c.channel.is_some()) {
@@ -364,15 +414,15 @@ impl Voice {
     pub fn stats(&self) -> Option<VoiceStats> {
         let conns = self.conns.lock().unwrap();
         let (&server, c) = conns.by_server.iter().filter(|(_, c)| c.channel.is_some()).max_by_key(|(_, c)| c.joined)?;
-        let quic = c.conn.stats();
+        let link = link_stats(&c.conn);
         let state = c.state;
         let (self_mute, self_deaf) = *self.self_voice.lock().unwrap();
         Some(VoiceStats {
             server,
-            remote: c.conn.remote_address(),
-            local_ip: c.conn.local_ip(),
-            rtt: quic.path.rtt,
-            min_rtt: quic.path.min_rtt,
+            remote: link.remote,
+            local_ip: link.local_ip,
+            rtt: link.rtt,
+            min_rtt: link.min_rtt,
             codec: c.channel.and_then(|id| c.channels.get(&id)).copied().unwrap_or_default().clamped(),
             transmit: !(self_mute || self_deaf || state.server_mute || state.server_deaf),
             voice_sent: Traffic {
@@ -382,12 +432,12 @@ impl Voice {
             voice_received: c.received,
             voice_lost: c.lost,
             send_errors: self.sent.errors.load(Ordering::Relaxed),
-            udp_sent: Traffic { packets: quic.udp_tx.datagrams, bytes: quic.udp_tx.bytes },
-            udp_received: Traffic { packets: quic.udp_rx.datagrams, bytes: quic.udp_rx.bytes },
-            quic_sent: quic.path.sent_packets,
-            quic_lost: quic.path.lost_packets,
-            congestion_window: quic.path.cwnd,
-            mtu: quic.path.current_mtu,
+            udp_sent: link.udp_sent,
+            udp_received: link.udp_received,
+            quic_sent: link.quic_sent,
+            quic_lost: link.quic_lost,
+            congestion_window: link.congestion_window,
+            mtu: link.mtu,
         })
     }
 
@@ -408,7 +458,7 @@ impl Voice {
         *self.self_voice.lock().unwrap() = (self_mute, self_deaf);
         let mut current = self.target.lock().unwrap();
         let new = target.map(|c| c.conn.clone());
-        if current.as_ref().map(quinn::Connection::stable_id) != new.as_ref().map(quinn::Connection::stable_id) {
+        if current.as_ref().map(link_id) != new.as_ref().map(link_id) {
             self.sent.reset();
         }
         *current = new;
@@ -419,14 +469,12 @@ impl Voice {
     }
 }
 
-#[cfg(not(web))]
 /// A jump in a sender's sequence numbers bigger than this is a restart, not loss.
 const MAX_GAP: u16 = 100;
 
 /// How often [`crate::Event::VoiceStats`] reports while watched.
 pub(crate) const STATS_EVERY: Duration = Duration::from_secs(1);
 
-#[cfg(not(web))]
 fn channel_settings(channels: &[Channel]) -> HashMap<ChannelId, VoiceSettings> {
     channels.iter().map(|c| (c.id, c.voice)).collect()
 }

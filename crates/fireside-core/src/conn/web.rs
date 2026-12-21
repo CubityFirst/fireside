@@ -75,6 +75,9 @@ extern "C" {
     #[wasm_bindgen(method)]
     fn close(this: &WebTransport);
 
+    #[wasm_bindgen(method, getter)]
+    fn datagrams(this: &WebTransport) -> Datagrams;
+
     type BidirectionalStream;
 
     #[wasm_bindgen(method, getter)]
@@ -82,6 +85,45 @@ extern "C" {
 
     #[wasm_bindgen(method, getter)]
     fn writable(this: &BidirectionalStream) -> web_sys::WritableStream;
+
+    /// <https://developer.mozilla.org/docs/Web/API/WebTransportDatagramDuplexStream>
+    type Datagrams;
+
+    #[wasm_bindgen(method, getter, js_name = readable)]
+    fn datagrams_readable(this: &Datagrams) -> web_sys::ReadableStream;
+
+    #[wasm_bindgen(method, getter, js_name = writable)]
+    fn datagrams_writable(this: &Datagrams) -> web_sys::WritableStream;
+}
+
+/// Where the microphone's datagrams go in the browser: the session's datagram stream.
+#[derive(Clone)]
+pub(crate) struct VoiceLink {
+    pub id: usize,
+    writer: WritableStreamDefaultWriter,
+}
+
+thread_local! {
+    /// Swallows a write's rejection once the session has closed; the reader notices the close.
+    static IGNORE: Closure<dyn FnMut(JsValue)> = Closure::new(|_| {});
+}
+
+/// Datagrams that may wait past the writer's own (tiny) queue before frames are dropped: a
+/// busy page sends a few at once, but a stuck connection shouldn't build up delay.
+const VOICE_BACKLOG: f64 = 8.0;
+
+impl VoiceLink {
+    /// Fire and forget: a full send queue just drops the frame.
+    pub fn send(&self, datagram: &[u8]) -> bool {
+        if self.writer.desired_size().ok().flatten().is_none_or(|room| room <= -VOICE_BACKLOG) {
+            return false;
+        }
+        let written = self.writer.write_with_chunk(&Uint8Array::from(datagram));
+        IGNORE.with(|ignore| {
+            let _ = written.catch(ignore);
+        });
+        true
+    }
 }
 
 /// Ids for [`crate::dm`]'s connection bookkeeping, which natively uses QUIC's connection ids.
@@ -215,8 +257,27 @@ async fn session(
         Reply::Ended(reason) => return Ok(reason),
     };
     let link = NEXT_LINK.fetch_add(1, Ordering::Relaxed);
+    let datagrams = transport.0.datagrams();
+    let voice = VoiceLink { id: link, writer: datagrams.datagrams_writable().get_writer().map_err(js_error)? };
+    shared.audio.connected(server, voice, welcome.session, &welcome.channels, &welcome.users, shared.self_voice());
+    // Unregisters from voice routing however this function exits, aborts included.
+    let _voice = super::VoiceGuard { shared: shared.clone(), server, conn: link };
     let internal = welcome.start(&mut send, shared, server, link, uid).await?;
     let _dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: link };
+    // Voice packets: played by the audio engine, and they drive the speaking indicators.
+    let reader: ReadableStreamDefaultReader = datagrams.datagrams_readable().get_reader().unchecked_into();
+    let next = move || {
+        let read = JsFuture::from(reader.read());
+        async move {
+            let result = read.await.ok()?;
+            if Reflect::get(&result, &"done".into()).ok().and_then(|d| d.as_bool()).unwrap_or(false) {
+                return None;
+            }
+            let value = Reflect::get(&result, &"value".into()).ok()?;
+            Some(value.dyn_into::<Uint8Array>().ok()?.to_vec())
+        }
+    };
+    let _voice_rx = super::AbortOnDrop(rt::spawn(super::receive_voice(next, shared.clone(), server)));
     match super::run(&mut send, recv, shared, server, uid, rx, internal).await? {
         End::Closed => Ok("disconnected".to_owned()),
         End::Lost(reason) => Ok(reason),

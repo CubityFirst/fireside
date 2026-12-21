@@ -191,6 +191,17 @@ fn main() {
     })
     .emoji_family("Twemoji")
     .titlebar(Titlebar::new(ui::TITLEBAR_HEIGHT));
+    // A browser has no global shortcuts, so the page hears its keybinds itself while it has
+    // focus, and lets go of held ones when it loses focus.
+    #[cfg(target_arch = "wasm32")]
+    let app = app
+        .on_key_capture(|s: &mut State, event, tx| s.page_key_down(event, tx))
+        .on_key_up_capture(|s: &mut State, _, tx| s.page_key_up(tx))
+        .on_focus(|s: &mut State, focused, _| {
+            if !focused {
+                s.release_page_keys();
+            }
+        });
     // Core events land on the UI thread through the app handle.
     let handle = app.handle();
     let shortcuts = app.handle();
@@ -927,7 +938,7 @@ fn call_stats(s: &mut State) {
     s.open_call_stats();
     let mut stats = VoiceStats {
         server: 1,
-        remote: "203.0.113.40:7710".parse().unwrap(),
+        remote: Some("203.0.113.40:7710".parse().unwrap()),
         local_ip: Some("192.168.1.24".parse().unwrap()),
         rtt: std::time::Duration::from_millis(18),
         min_rtt: std::time::Duration::from_millis(11),

@@ -31,3 +31,8 @@ Instead:
 - **The app** uses `cfg(target_arch = "wasm32")`. Clocks come from `web_time`, files the person
   picks go through `State::pick_file`/`save_file` (browsers give no paths), and screen sharing is
   swapped for the stubs in `screen_share_web.rs`.
+- **fireside-audio** swaps `cpal` for Web Audio in `web.rs`, with the same `Audio` API: the
+  worklet's 20 ms messages drive capture, mixing and playback on the page's thread. Shared types
+  live in `settings.rs`. Check it with `cargo clippy -p fireside-audio --target wasm32-unknown-unknown`.
+- **Keybinds** can't be global in a browser, so the page hears them itself while it has focus
+  (`State::page_key_down`/`page_key_up`).
