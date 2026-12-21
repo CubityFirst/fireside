@@ -761,6 +761,8 @@ pub struct State {
     pub replies: crate::replies::Replies,
     /// The "Send later" menu and the list of scheduled messages.
     pub schedule: crate::schedule::ScheduleUi,
+    /// The message being edited in place.
+    pub edit: crate::editing::Editing,
 }
 
 /// One row of the `@` list.
@@ -944,6 +946,7 @@ impl State {
             last_server_id: 0,
             typing_sent: None,
             hovered_message: None,
+            edit: Default::default(),
             window: None,
             window_focused: true,
             mention_pick: None,
@@ -1268,6 +1271,7 @@ impl State {
     pub fn select_text_channel(&mut self, channel: ChannelId) {
         let Some(server) = self.current_mut() else { return };
         server.text_channel = Some(channel);
+        self.stop_editing();
         self.request_history();
         self.restore_refused();
         self.mark_read();
@@ -2522,7 +2526,8 @@ impl State {
         self.send(ClientMsg::DeleteMessage { channel, message });
     }
 
-    /// Right-click on a chat message: copy it, and delete it if it's yours or you may.
+    /// Right-click on a chat message: copy it, edit it if it's yours, and delete it if it's yours
+    /// or you may.
     pub fn message_menu(&mut self, channel: ChannelId, message: MessageId, at: PointerPress, tx: &mut Tx) {
         let Some(server) = self.current() else { return };
         let Some(m) = server.messages.get(&channel).and_then(|l| l.iter().find(|m| m.id == message)) else { return };
@@ -2536,13 +2541,21 @@ impl State {
             menu = menu.item(PopupItem::new("reply", "Reply")).separator();
         }
         menu = menu.item(PopupItem::new("copy", "Copy text")).item(PopupItem::new("copy-uid", "Copy author UID"));
+        let can_edit = server.can_edit(m) && !self.is_editing(channel, message);
+        if can_edit || server.can_delete(m) {
+            menu = menu.separator();
+        }
+        if can_edit {
+            menu = menu.item(PopupItem::new("edit", "Edit message"));
+        }
         if server.can_delete(m) {
-            menu = menu.separator().item(PopupItem::new("delete", "Delete message").destructive(true));
+            menu = menu.item(PopupItem::new("delete", "Delete message").destructive(true));
         }
         tx.popup_menu(menu, at, move |s: &mut State, pick, tx| match pick {
             Some("reply") => s.reply_to(channel, message, tx),
             Some("copy") => tx.copy(body.clone()),
             Some("copy-uid") => tx.copy(uid.clone()),
+            Some("edit") => s.start_editing(channel, message, tx),
             // Rune doesn't promise modifier state for a native menu pick; when it has Shift, use it.
             Some("delete") => s.request_delete_message(channel, message, tx.mods().shift),
             _ => {}
@@ -2786,6 +2799,10 @@ impl State {
             }
             _ => {}
         }
+        // An edit can change what a spoiler hides, so hide it again.
+        if let ServerEvent::Message(ServerMsg::MessageEdited(m)) = &event {
+            self.chat.revealed.retain(|&(server, message, _)| (server, message) != (id, m.id));
+        }
         let mut save = false;
         let mut fetch = false;
         let mut roles_changed = false;
@@ -2913,6 +2930,15 @@ impl State {
                     ServerMsg::MessageDeleted { channel, message } => {
                         if let Some(list) = s.messages.get_mut(&channel) {
                             list.retain(|m| m.id != message);
+                        }
+                    }
+                    ServerMsg::MessageEdited(message) => {
+                        let edited = s
+                            .messages
+                            .get_mut(&message.channel)
+                            .and_then(|l| l.iter_mut().find(|m| m.id == message.id));
+                        if let Some(m) = edited {
+                            *m = message;
                         }
                     }
                     ServerMsg::Members(list) => s.members = Some(list),
@@ -3282,7 +3308,7 @@ mod tests {
     }
 
     #[test]
-    fn roles_updated_strips_deleted_roles_and_deletes_remove_messages() {
+    fn roles_updated_strips_deleted_roles_and_edits_and_deletes_apply() {
         let roles = vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE), role(5, 1, Permissions::ADMINISTRATOR)];
         let mut s = online(roles, vec![user(1, &[5])]);
         assert_eq!(s.current().unwrap().default_settings_tab(), ServerTab::Overview);
@@ -3297,18 +3323,34 @@ mod tests {
             mass: None,
             role_pings: Vec::new(),
             reply: None,
+            edited_at: None,
         };
         s.servers[0].messages.insert(9, vec![msg(1), msg(2)]);
         let server_msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
         s.apply(server_msg(ServerMsg::MessageDeleted { channel: 9, message: 1 }));
         assert_eq!(s.servers[0].messages[&9].iter().map(|m| m.id).collect::<Vec<_>>(), vec![2]);
 
+        // An edit replaces the message where it is.
+        let edited = TextMessage { body: "hi there".into(), edited_at: Some(5), ..msg(2) };
+        s.apply(server_msg(ServerMsg::MessageEdited(edited.clone())));
+        assert_eq!(s.servers[0].messages[&9], [edited]);
+        // Only your own messages are editable, and only while you may send messages.
+        let server = s.current().unwrap();
+        assert!(server.can_edit(&msg(2)));
+        assert!(!server.can_edit(&TextMessage { author_uid: "uid2".into(), ..msg(2) }));
+        // A server from before editing can't.
+        s.servers[0].protocol = crate::editing::SINCE - 1;
+        assert!(!s.servers[0].can_edit(&msg(2)));
+        s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
+
         s.apply(server_msg(ServerMsg::RolesUpdated(vec![role(EVERYONE_ROLE, 0, Permissions::NONE)])));
         let server = s.current().unwrap();
         assert!(server.me().unwrap().roles.is_empty());
         assert!(!server.can(Permissions::SEND_MESSAGES));
-        // Your own messages stay deletable without DELETE_MESSAGES.
+        // Your own messages stay deletable without DELETE_MESSAGES, but not editable without
+        // SEND_MESSAGES.
         assert!(server.can_delete(&msg(2)));
+        assert!(!server.can_edit(&msg(2)));
     }
 
     #[test]

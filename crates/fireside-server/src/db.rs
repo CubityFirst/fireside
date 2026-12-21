@@ -21,7 +21,8 @@ pub const ADMIN_GROUP: &str = fireside_proto::ADMIN_GROUP;
 type ChannelRow = (i64, String, String, i64, String, i64, String, Option<i64>, i64);
 type RoleRow = (i64, String, Option<i64>, i64, i64, i64, i64);
 /// id, author uid, author nickname, body, sent at, pings (space-separated UIDs), mass mention,
-/// role pings (space-separated ids), then [`ReplyColumns`]. Select it with `message_columns!`.
+/// role pings (space-separated ids), edited at, then [`ReplyColumns`]. Select it with
+/// `message_columns!`.
 type MessageRow = (
     i64,
     String,
@@ -31,6 +32,7 @@ type MessageRow = (
     String,
     Option<String>,
     String,
+    Option<i64>,
     Option<i64>,
     Option<String>,
     Option<String>,
@@ -44,7 +46,7 @@ pub(crate) type ReplyColumns = (Option<i64>, Option<String>, Option<String>, Opt
 macro_rules! message_columns {
     () => {
         "m.id, m.author_uid, m.author_nickname, m.body, m.sent_at, m.pings, m.mass_mention, m.role_pings, \
-         m.reply_to, o.author_uid, o.author_nickname, o.body"
+         m.edited_at, m.reply_to, o.author_uid, o.author_nickname, o.body"
     };
 }
 
@@ -66,7 +68,8 @@ pub(crate) fn reply_from((to, uid, nickname, body): ReplyColumns) -> Option<Repl
 }
 
 fn message_from_row(channel: ChannelId, row: MessageRow) -> TextMessage {
-    let (id, author_uid, author_nickname, body, sent_at, pings, mass, role_pings, to, o_uid, o_nick, o_body) = row;
+    let (id, author_uid, author_nickname, body, sent_at, pings, mass, role_pings, edited_at, to, o_uid, o_nick, o_body) =
+        row;
     TextMessage {
         id,
         channel,
@@ -78,6 +81,7 @@ fn message_from_row(channel: ChannelId, row: MessageRow) -> TextMessage {
         mass: mass.as_deref().and_then(MassMention::from_word),
         role_pings: role_pings.split_whitespace().filter_map(|id| id.parse().ok()).collect(),
         reply: reply_from((to, o_uid, o_nick, o_body)),
+        edited_at,
     }
 }
 /// uid, nickname, avatar, first_seen, last_seen, banned, security_level, joined_via, join_key,
@@ -1013,6 +1017,7 @@ impl Db {
             mass,
             role_pings,
             reply,
+            edited_at: None,
         })
     }
 
@@ -1025,6 +1030,46 @@ impl Db {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(row.map(|(uid, nickname, body)| Original::of(&uid, &nickname, &body)))
+    }
+
+    /// Replaces the body (and pings) of message `id` if it's in `channel` and `uid` wrote it, and
+    /// marks it edited now. The message as it is afterwards, or `None` if there's no such message
+    /// of theirs.
+    pub async fn edit_message(
+        &self,
+        channel: ChannelId,
+        id: MessageId,
+        uid: &str,
+        body: &str,
+        pings: Pings,
+    ) -> anyhow::Result<Option<TextMessage>> {
+        let Pings { people, mass, roles } = pings;
+        let edited = sqlx::query(
+            "UPDATE messages SET body = ?, pings = ?, mass_mention = ?, role_pings = ?, edited_at = ?
+             WHERE id = ? AND channel_id = ? AND author_uid = ?",
+        )
+        .bind(body)
+        .bind(people.join(" "))
+        .bind(mass.map(MassMention::word))
+        .bind(roles.iter().map(i64::to_string).collect::<Vec<_>>().join(" "))
+        .bind(now())
+        .bind(id)
+        .bind(channel)
+        .bind(uid)
+        .execute(&self.pool)
+        .await?;
+        if edited.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.message(channel, id).await
+    }
+
+    /// Message `id`, if it's in `channel`.
+    pub async fn message(&self, channel: ChannelId, id: MessageId) -> anyhow::Result<Option<TextMessage>> {
+        let sql =
+            concat!("SELECT ", message_columns!(), " FROM ", reply_join!(), " WHERE m.id = ? AND m.channel_id = ?");
+        let row: Option<MessageRow> = sqlx::query_as(sql).bind(id).bind(channel).fetch_optional(&self.pool).await?;
+        Ok(row.map(|row| message_from_row(channel, row)))
     }
 
     /// Who wrote message `id`, if it exists and is in `channel`.
@@ -1629,6 +1674,32 @@ mod tests {
         assert_eq!(history[0].mass, Some(MassMention::Here));
         assert_eq!(history[0].role_pings, [1]);
         assert!(history[1].pings.is_empty() && history[1].mass.is_none() && history[1].role_pings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_the_author_edits_a_message_and_history_shows_it() {
+        let (db, _guard) = open().await;
+        let channels = db.channels().await.unwrap();
+        let general = channels.iter().find(|c| c.name == "general").unwrap().id;
+        let other = channels.iter().find(|c| c.name != "general").unwrap().id;
+        let sent = db.insert_message(general, "alice", "Alice", "helo @Bob", Pings::default(), None).await.unwrap();
+        assert_eq!(sent.edited_at, None);
+        let pings = Pings { people: vec!["bob-uid".into()], mass: None, roles: vec![] };
+        assert!(db.edit_message(general, sent.id, "bob", "mine now", Pings::default()).await.unwrap().is_none());
+        assert!(db.edit_message(other, sent.id, "alice", "elsewhere", Pings::default()).await.unwrap().is_none());
+        let edited = db.edit_message(general, sent.id, "alice", "hello @Bob", pings).await.unwrap().unwrap();
+        assert_eq!((edited.id, edited.body.as_str(), edited.sent_at), (sent.id, "hello @Bob", sent.sent_at));
+        assert_eq!(edited.pings, ["bob-uid"]);
+        assert!(edited.edited_at.is_some());
+        assert_eq!(db.history(general).await.unwrap(), [edited]);
+
+        // A reply stays a reply, its preview read fresh.
+        let original = db.original(general, sent.id).await.unwrap();
+        let reply = Reply { to: sent.id, original };
+        let answer =
+            db.insert_message(general, "bob", "Bob", "hi", Pings::default(), Some(reply.clone())).await.unwrap();
+        let answer = db.edit_message(general, answer.id, "bob", "hi again", Pings::default()).await.unwrap().unwrap();
+        assert_eq!(answer.reply, Some(reply));
     }
 
     #[tokio::test]

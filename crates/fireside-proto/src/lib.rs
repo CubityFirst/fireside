@@ -73,7 +73,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers.
 pub const MIN_PROTOCOL_VERSION: u32 = 16;
@@ -428,6 +428,8 @@ pub struct TextMessage {
     pub role_pings: Vec<RoleId>,
     /// The message this one answers, with a preview of it (see [`reply`]).
     pub reply: Option<Reply>,
+    /// When the author last edited it (Unix seconds), if they have.
+    pub edited_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -586,6 +588,17 @@ pub enum ClientMsg {
     /// [`ServerMsg::ScheduledTexts`].
     CancelScheduled {
         id: ScheduledId,
+    },
+    /// Replace the text of one of your own messages (nobody can edit anyone else's). Needs
+    /// `SEND_MESSAGES`, and counts towards the flood limit but not slow mode. Pings are checked
+    /// as for [`ClientMsg::SendText`], but nobody is notified again. Answered with a broadcast
+    /// [`ServerMsg::MessageEdited`]; an unchanged body is ignored.
+    EditMessage {
+        channel: ChannelId,
+        message: MessageId,
+        body: String,
+        pings: Vec<String>,
+        role_pings: Vec<RoleId>,
     },
 }
 
@@ -944,6 +957,9 @@ pub enum ServerMsg {
     /// Every message your identity has scheduled on this server, soonest first. Sent after the
     /// welcome and whenever the list changes (one is added, cancelled, posted or fails).
     ScheduledTexts(Vec<ScheduledText>),
+    /// A message was edited: the whole message as it is now, with [`TextMessage::edited_at`]
+    /// set. Replace the copy you have; it isn't new, so nobody is notified.
+    MessageEdited(TextMessage),
 }
 
 /// What a browser's `Hello` signs instead of TLS keying material: the server's nonce, bound to

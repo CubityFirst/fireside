@@ -596,17 +596,29 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                         .map(|r| (r.name.as_str(), r.color.map(Color::srgb)))
                         .collect(),
                 };
-                let body = match emoji::emoji_only_count(&m.body, is_custom) {
-                    Some(1..=3) => markdown::jumbo(s, server.bookmark.id, &m.body),
-                    _ => markdown::message(s, (server.bookmark.id, m.id), &m.body, &chips, p),
-                };
-                if !super::embeds::image_only(s, &m.body) {
-                    content = content.child(body);
-                }
-                if let Some(embeds) = super::embeds::under_message(s, m.id, &m.body, p) {
-                    content = content.child(embeds);
-                }
                 let (channel, id) = (m.channel, m.id);
+                let edited = m.edited_at.is_some();
+                if s.is_editing(channel, id) {
+                    content = content.child(edit_box(s, p));
+                } else {
+                    let body = match emoji::emoji_only_count(&m.body, is_custom) {
+                        Some(1..=3) if edited => {
+                            col().child(markdown::jumbo(s, server.bookmark.id, &m.body)).child(markdown::edited_mark(p))
+                        }
+                        Some(1..=3) => markdown::jumbo(s, server.bookmark.id, &m.body),
+                        _ => markdown::message(s, (server.bookmark.id, m.id), &m.body, &chips, edited, p),
+                    };
+                    let image_only = super::embeds::image_only(s, &m.body);
+                    if !image_only {
+                        content = content.child(body);
+                    }
+                    if let Some(embeds) = super::embeds::under_message(s, m.id, &m.body, p) {
+                        content = content.child(embeds);
+                    }
+                    if image_only && edited {
+                        content = content.child(markdown::edited_mark(p));
+                    }
+                }
                 let pings_me = server.mentions_me(m);
                 let key = crate::replies::row_key(m.id);
                 let mut msg =
@@ -629,9 +641,10 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                     msg = msg.fill(p.flash);
                 }
                 let can_reply = online && may_send && server.supports(crate::replies::SINCE);
+                let can_edit = server.can_edit(m) && !s.is_editing(channel, id);
                 let can_delete = server.can_delete(m);
-                if s.hovered_message == Some(id) && (can_reply || can_delete) {
-                    let actions = message_actions(channel, id, can_reply, can_delete, p);
+                if s.hovered_message == Some(id) && (can_reply || can_edit || can_delete) {
+                    let actions = message_actions(channel, id, [can_reply, can_edit, can_delete], p);
                     msg = msg.child(actions.pin(None, Some(-14.0), Some(12.0), None));
                 }
                 if !continues {
@@ -670,7 +683,10 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         .pill_inline_image(super::custom_emoji::pill_images(s))
         .on_input_key(|s: &mut State, event, tx| {
             s.typed(event);
-            s.composer_key(event, tx) || s.mention_key(event, tx) || s.reply_key(event)
+            s.composer_key(event, tx)
+                || s.mention_key(event, tx)
+                || s.reply_key(event)
+                || s.edit_last_message(event, tx)
         })
         .on_submit(|s: &mut State, _| s.send_draft());
     // Shift+Return adds lines (for code blocks and quotes); the field grows up to 10 of them.
@@ -969,9 +985,9 @@ fn who_list(s: &State, server: &Server, who: &WhoPicker, p: &Palette) -> El {
     popup_card("chat/who", "Who did you mean", heading, rows, p)
 }
 
-/// The hover toolbar on a message, Discord-style: reply, and delete, which asks first unless
-/// Shift is held.
-fn message_actions(channel: ChannelId, id: MessageId, can_reply: bool, can_delete: bool, p: &Palette) -> El {
+/// The hover toolbar on a message, Discord-style: reply, edit (your own), and delete, which
+/// asks first unless Shift is held.
+fn message_actions(channel: ChannelId, id: MessageId, [reply, edit, delete]: [bool; 3], p: &Palette) -> El {
     let mut bar = row()
         .key(format!("msg-{id}/actions"))
         .padding(2.0)
@@ -980,13 +996,20 @@ fn message_actions(channel: ChannelId, id: MessageId, can_reply: bool, can_delet
         .fill(p.surface)
         .border(1.0, p.separator)
         .shadow(2.0, 8.0, Color::BLACK.alpha(0.3));
-    if can_reply {
+    if reply {
         bar = bar.child(
             reply::button(format!("msg-{id}/reply-button"), p)
                 .on_press(move |s: &mut State, tx: &mut Tx| s.reply_to(channel, id, tx)),
         );
     }
-    if can_delete {
+    if edit {
+        bar = bar.child(
+            icon_button(&format!("msg-{id}/edit"), &icons::EDIT, "Edit message", p.muted, p)
+                .size(28.0, 28.0)
+                .on_press(move |s: &mut State, tx: &mut Tx| s.start_editing(channel, id, tx)),
+        );
+    }
+    if delete {
         bar = bar.child(
             icon_button(
                 &format!("msg-{id}/delete"),
@@ -1000,6 +1023,37 @@ fn message_actions(channel: ChannelId, id: MessageId, can_reply: bool, can_delet
         );
     }
     bar
+}
+
+/// A message being edited, in place of its text: a field like the message box, and how to
+/// leave it. Enter saves and Shift+Enter adds a line, as in the message box.
+fn edit_box(s: &State, p: &Palette) -> El {
+    let field = text_input(&s.edit.field, theme::BODY)
+        .key(crate::editing::FIELD)
+        .label("Edit message")
+        .color(p.text)
+        .w_full()
+        .padding(10.0)
+        .on_edit(|s: &mut State| &mut s.edit.field)
+        .on_input_key(|s: &mut State, event, tx| s.edit_key(event, tx))
+        .on_submit(|s: &mut State, tx: &mut Tx| s.save_edit(tx));
+    let link = |key: &str, label: &str| {
+        text(label.to_owned()).key(key.to_owned()).font(theme::LABEL).color(p.link).role("button")
+    };
+    let hint = row()
+        .gap(4.0)
+        .pt(2.0)
+        .child(text("Escape to").font(theme::LABEL).color(p.faint))
+        .child(link("chat/edit-cancel", "cancel").on_press(|s: &mut State, tx: &mut Tx| s.cancel_edit(tx)))
+        .child(text("· Enter to").font(theme::LABEL).color(p.faint))
+        .child(link("chat/edit-save", "save").on_press(|s: &mut State, tx: &mut Tx| s.save_edit(tx)));
+    col()
+        .key("chat/edit-box")
+        .w_full()
+        .pt(2.0)
+        .gap(4.0)
+        .child(el().w_full().radius(8.0).fill(p.surface).child(rune::auto_grow(field, 1, 10)))
+        .child(hint)
 }
 
 // ---------------------------------------------------------------------------------------------

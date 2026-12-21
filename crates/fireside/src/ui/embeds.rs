@@ -170,7 +170,7 @@ pub enum Scan {
         id: i64,
         body: String,
     },
-    /// Messages were replaced or removed: go over all of them.
+    /// Messages were replaced, edited or removed: go over all of them.
     All,
 }
 
@@ -180,8 +180,12 @@ pub fn scan_for(event: &ServerEvent) -> Scan {
         ServerEvent::Message(ServerMsg::Text(m)) => {
             Scan::Message { channel: m.channel, id: m.id, body: m.body.clone() }
         }
+        // An edit can add links and drop others.
         ServerEvent::Message(
-            ServerMsg::History { .. } | ServerMsg::HistoryBefore { .. } | ServerMsg::ChannelsUpdated(_),
+            ServerMsg::History { .. }
+            | ServerMsg::HistoryBefore { .. }
+            | ServerMsg::ChannelsUpdated(_)
+            | ServerMsg::MessageEdited(_),
         )
         | ServerEvent::Connected { .. } => Scan::All,
         _ => Scan::Nothing,
@@ -362,6 +366,7 @@ mod tests {
             mass: None,
             role_pings: Vec::new(),
             reply: None,
+            edited_at: None,
         };
         s.servers[0]
             .messages

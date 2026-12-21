@@ -17,6 +17,7 @@
 mod channel_admin;
 mod compose;
 mod dms;
+mod editing;
 mod files;
 mod icons;
 mod identities;
@@ -140,6 +141,7 @@ const SCENES: &[Scene] = &[
     ("members-prune", members_prune),
     ("message-delete", message_delete),
     ("message-hover", message_hover),
+    ("message-edit", message_edit),
     ("mentions", mentions),
     ("mention-suggest", mention_suggest),
     ("mention-who", mention_who),
@@ -364,6 +366,7 @@ fn demo(s: &mut State) {
         mass: None,
         role_pings: Vec::new(),
         reply: None,
+        edited_at: None,
     };
     let event = ServerEvent::Connected {
         version: fireside_proto::PROTOCOL_VERSION,
@@ -621,6 +624,19 @@ fn message_hover(s: &mut State) {
     s.hovered_message = Some(4);
 }
 
+/// Editing your own message in place, under messages already edited (one text, one big emoji).
+fn message_edit(s: &mut State) {
+    message_stack(s);
+    let list = s.servers[0].messages.get_mut(&1).unwrap();
+    for id in [3, 4] {
+        list[id - 1].edited_at = Some(200);
+    }
+    let mut field = rune::TextEdit::new("I'll write up the levels in #rules tonight");
+    field.focused = true;
+    s.edit = editing::Editing { target: Some((1, 1, 7)), field };
+    s.hovered_message = Some(6);
+}
+
 /// Someone pinged you: highlighted messages, mention chips, and unread badges on another
 /// channel and server.
 fn mentions(s: &mut State) {
@@ -636,6 +652,7 @@ fn mentions(s: &mut State) {
         mass: None,
         role_pings: Vec::new(),
         reply: None,
+        edited_at: None,
     };
     let uid = |nick: &str| format!("{nick}-uid-0000000000000000000");
     let pinging = |mut m: TextMessage, who: &[&str]| {
@@ -776,6 +793,7 @@ fn rook_message(s: &mut State) -> String {
         mass: None,
         role_pings: Vec::new(),
         reply: None,
+        edited_at: None,
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.insert(0, message);
@@ -1007,6 +1025,7 @@ fn chat_embeds(s: &mut State) {
         mass: None,
         role_pings: Vec::new(),
         reply: None,
+        edited_at: None,
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.push(message(6, "Juniper", format!("sunset from the campsite last night {photo}")));
@@ -1072,6 +1091,7 @@ fn chat_formatting(s: &mut State) {
         mass: None,
         role_pings: Vec::new(),
         reply: None,
+        edited_at: None,
     };
     let history = vec![
         message(
@@ -1115,6 +1135,7 @@ fn message_stack(s: &mut State) {
         mass: None,
         role_pings: Vec::new(),
         reply: None,
+        edited_at: None,
     };
     let history = vec![
         message(1, "Juniper", 0, "anyone up for a round later?"),
@@ -1142,6 +1163,7 @@ fn chat_message(id: i64, nick: &str, sent_at: i64, body: &str, reply: Option<fir
         mass: None,
         role_pings: Vec::new(),
         reply,
+        edited_at: None,
     }
 }
 
@@ -1430,6 +1452,7 @@ fn custom_emoji_chat(s: &mut State) {
         mass: None,
         role_pings: Vec::new(),
         reply: None,
+        edited_at: None,
     };
     let history = vec![
         message(1, "ember", "new emoji just dropped :ember_blob: :campfire: :gold_star: and the wide one :wide_logs:"),
@@ -1618,6 +1641,7 @@ fn gifs_sent(s: &mut State) {
         mass: None,
         role_pings: Vec::new(),
         reply: None,
+        edited_at: None,
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.push(message(6, "Juniper", shown_url));

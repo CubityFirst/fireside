@@ -231,6 +231,18 @@ pub fn split(text: &str, max: usize) -> Vec<&str> {
     out
 }
 
+/// How long ago something was, roughly, for people to read: `just now`, `5 minutes ago`,
+/// `1 day ago`.
+pub fn ago(secs: i64) -> String {
+    let (n, unit) = match secs.max(0) {
+        s if s < 60 => return "just now".to_owned(),
+        s if s < 3600 => (s / 60, "minute"),
+        s if s < 86_400 => (s / 3600, "hour"),
+        s => (s / 86_400, "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
 /// Unix seconds as an IRCv3 `server-time` timestamp (`2026-12-20T16:48:16.000Z`).
 pub fn server_time(secs: i64) -> String {
     server_time_ms(secs.saturating_mul(1000))
@@ -284,6 +296,16 @@ pub fn parse_server_time(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ages_read_naturally() {
+        assert_eq!(ago(-5), "just now");
+        assert_eq!(ago(59), "just now");
+        assert_eq!(ago(60), "1 minute ago");
+        assert_eq!(ago(5 * 60 + 30), "5 minutes ago");
+        assert_eq!(ago(3 * 3600), "3 hours ago");
+        assert_eq!(ago(86_400), "1 day ago");
+    }
 
     #[test]
     fn markdown_becomes_irc_formatting() {
