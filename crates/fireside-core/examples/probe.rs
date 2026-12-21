@@ -32,13 +32,20 @@
 //! - `PROBE_WATCH=1` watches every stream others send in the voice channel and prints what each
 //!   receives every second. `PROBE_SNAPSHOT=out.ppm` saves the last picture it decoded.
 //! - `PROBE_SECS=30` keeps a sharing or watching probe connected that long (default 15).
+//! - `PROBE_UPDATE=check` asks the server whether a newer release of it is out, and
+//!   `PROBE_UPDATE=install` has it install one and restart (see `fireside-server`'s `update`).
+//!   Both need the administrator role, so pass a privilege key. The probe then does only that:
+//!   it stays out of voice, posts nothing and disconnects once the server answers. Only point
+//!   `install` at a test server you run yourself.
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use fireside_core::video::{Resolution, VideoOutput, VideoTarget};
 use fireside_core::{Command, Event, ServerEvent, invite, store};
-use fireside_proto::{AdminAction, ChannelKind, ClientMsg, ProfileLink, ServerMsg, UserProfile, VoiceSettings};
+use fireside_proto::{
+    AdminAction, ChannelKind, ClientMsg, ProfileLink, ServerMsg, ServerUpdateState, UserProfile, VoiceSettings,
+};
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -134,6 +141,7 @@ fn main() -> anyhow::Result<()> {
     let live_bio = std::env::var("PROBE_LIVE_BIO").ok();
     let fetch_uids = std::env::var("PROBE_FETCH_UID").unwrap_or_default();
     let admin = std::env::var_os("PROBE_ADMIN").is_some();
+    let update = std::env::var("PROBE_UPDATE").ok();
     core.send(Command::Connect {
         server: 1,
         address: invite.address,
@@ -141,8 +149,12 @@ fn main() -> anyhow::Result<()> {
         privilege_key: invite.privilege_key,
     });
 
+    // An update downloads the server, and the browser client if the server hosts one.
+    let update_secs = if update.is_some() { 300 } else { 0 };
     let deadline = std::time::Instant::now()
-        + Duration::from_secs(10 + stats_secs.unwrap_or(0) + wait_secs.unwrap_or(0) + video_secs.unwrap_or(0));
+        + Duration::from_secs(
+            10 + stats_secs.unwrap_or(0) + wait_secs.unwrap_or(0) + video_secs.unwrap_or(0) + update_secs,
+        );
     while let Ok(event) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
         match &event {
             Event::ImageReady { hash, bytes } => {
@@ -238,6 +250,11 @@ fn main() -> anyhow::Result<()> {
                     core.send(Command::Send { server: 1, msg });
                 }
                 my_session = Some(session);
+                if let Some(mode) = &update {
+                    let action = AdminAction::ServerUpdate { install: mode == "install" };
+                    core.send(Command::Send { server: 1, msg: ClientMsg::Admin(action) });
+                    continue;
+                }
                 if let Some(v) = channels.iter().find(|c| c.kind == ChannelKind::Voice) {
                     core.send(Command::Send { server: 1, msg: ClientMsg::JoinVoice { channel: v.id } });
                     if stats_secs.is_some() {
@@ -277,7 +294,13 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             ServerEvent::Message(ServerMsg::History { .. })
-                if stats_secs.is_none() && wait_secs.is_none() && video_secs.is_none() =>
+                if stats_secs.is_none() && wait_secs.is_none() && video_secs.is_none() && update.is_none() =>
+            {
+                core.send(Command::Disconnect { server: 1 });
+            }
+            // Installing is the only state with more to come.
+            ServerEvent::Message(ServerMsg::ServerUpdate(state))
+                if update.is_some() && !matches!(state, ServerUpdateState::Installing { .. }) =>
             {
                 core.send(Command::Disconnect { server: 1 });
             }

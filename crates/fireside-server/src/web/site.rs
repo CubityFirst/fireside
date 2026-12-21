@@ -33,14 +33,15 @@ struct Site {
 }
 
 /// Binds the site's port and serves it in the background. Fails if the port can't be bound.
-pub fn spawn(certs: &WebCerts, ctx: Arc<Ctx>, data: &Path, invite: String) -> anyhow::Result<()> {
+pub fn spawn(certs: &WebCerts, ctx: Arc<Ctx>, invite: String) -> anyhow::Result<()> {
     let web = ctx.config().web.clone();
     let listener = std::net::TcpListener::bind(web.http_bind)
         .with_context(|| format!("binding tcp/{} for the web site", web.http_bind))?;
     listener.set_nonblocking(true)?;
     let listener = TcpListener::from_std(listener)?;
 
-    let dir = web.site_dir.map(|d| data.join(d));
+    // The same folder a server update puts a new build in (see `crate::update`).
+    let dir = ctx.site_dir();
     let what = match &dir {
         Some(dir) => format!("the browser client from {}", dir.display()),
         None => "a status page (set web.site_dir to serve the browser client)".to_owned(),

@@ -142,7 +142,7 @@ fn server_update(server: &Server, p: &Palette) -> El {
     }
     card(p).key("server/update").child(field(
         "Server version",
-        Some("Installs the newest Fireside server release from GitHub. Restarting disconnects everyone for a moment."),
+        Some("Installs the newest Fireside server release from GitHub, and its browser client if this server hosts one. Restarting disconnects everyone for a moment."),
         body,
         p,
     ))
