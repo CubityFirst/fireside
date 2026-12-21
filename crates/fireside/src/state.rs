@@ -114,6 +114,9 @@ pub struct Server {
     /// Mentions of you since you last looked at each channel (see [`mention`]). Only counts
     /// messages that arrive while connected.
     pub pings: HashMap<ChannelId, u32>,
+    /// Channels with messages from someone else since you last looked. Like `pings`, only
+    /// counts messages that arrive while connected.
+    pub unread: HashSet<ChannelId>,
     /// `@here` messages that arrived while you were connected. Only those ping you: `@here`
     /// means whoever is online when it's sent, so it doesn't flag history for latecomers.
     pub here_live: HashSet<MessageId>,
@@ -176,6 +179,7 @@ impl Server {
             prune_count: None,
             members_notice: None,
             pings: HashMap::new(),
+            unread: HashSet::new(),
             here_live: HashSet::new(),
             retry: Default::default(),
             scheduled: Vec::new(),
@@ -1395,15 +1399,15 @@ impl State {
     // -----------------------------------------------------------------------------------------
     // Mentions
 
-    /// Clears unread mentions in the channel on screen, if it's really in view.
+    /// Clears unread messages and mentions in the channel on screen, if it's really in view.
     pub(crate) fn mark_read(&mut self) {
         if self.page != Page::Server || !self.window_focused || self.call_visible() {
             return;
         }
         let Some(server) = self.current_mut() else { return };
-        if let Some(channel) = server.text_channel
-            && server.pings.remove(&channel).is_some()
-        {
+        let Some(channel) = server.text_channel else { return };
+        server.unread.remove(&channel);
+        if server.pings.remove(&channel).is_some() {
             self.sync_taskbar();
         }
     }
@@ -3160,6 +3164,7 @@ impl State {
                         let before = s.pings.len();
                         s.pings.retain(|id, _| channels.iter().any(|c| c.id == *id));
                         pings_dropped = s.pings.len() != before;
+                        s.unread.retain(|id| channels.iter().any(|c| c.id == *id));
                         s.fix_text_channel();
                         fetch = true;
                     }
@@ -3169,6 +3174,9 @@ impl State {
                             s.here_live.insert(message.id);
                         }
                         // Counted even for channels whose history isn't loaded yet.
+                        if watching != Some(message.channel) && s.me().is_some_and(|me| me.uid != message.author_uid) {
+                            s.unread.insert(message.channel);
+                        }
                         if watching != Some(message.channel) && s.mentions_me(&message) {
                             *s.pings.entry(message.channel).or_default() += 1;
                             pinged = true;
@@ -3928,6 +3936,62 @@ mod tests {
         assert_eq!(s.draft.text, "");
         assert!(s.chosen_pings.is_empty());
         assert!(s.servers[0].notice.as_deref().unwrap().contains("#general"));
+    }
+
+    #[test]
+    fn channels_with_new_messages_from_others_are_unread_until_you_look() {
+        let mut s =
+            online(vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE)], vec![user(1, &[]), user(2, &[])]);
+        let text = |id: ChannelId| Channel {
+            id,
+            name: format!("c{id}"),
+            kind: ChannelKind::Text,
+            position: id as i32,
+            voice: VoiceSettings::default(),
+            topic: String::new(),
+            category: None,
+            slow_mode_secs: 0,
+            overwrites: Vec::new(),
+        };
+        let server_msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
+        let said = |id, channel, author: &str| {
+            server_msg(ServerMsg::Text(TextMessage {
+                id,
+                channel,
+                author_uid: author.into(),
+                author_nickname: author.into(),
+                body: "hi".into(),
+                sent_at: 0,
+                pings: Vec::new(),
+                mass: None,
+                role_pings: Vec::new(),
+                reply: None,
+                edited_at: None,
+                pinned: None,
+            }))
+        };
+        s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![text(1), text(2)])));
+        s.select_text_channel(1);
+
+        // Someone else writes in the channel you're not looking at; yours never counts.
+        s.apply(said(1, 2, "uid2"));
+        s.apply(said(2, 1, "uid2"));
+        assert_eq!(s.servers[0].unread, HashSet::from([2]));
+        s.select_text_channel(2);
+        s.apply(said(3, 1, "uid1"));
+        assert!(s.servers[0].unread.is_empty());
+
+        // With the window in the background even the open channel collects them, until you're back.
+        s.window_focus(false);
+        s.apply(said(4, 2, "uid2"));
+        assert_eq!(s.servers[0].unread, HashSet::from([2]));
+        s.window_focus(true);
+        assert!(s.servers[0].unread.is_empty());
+
+        // A channel that goes away takes its unread mark with it.
+        s.apply(said(5, 1, "uid2"));
+        s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![text(2)])));
+        assert!(s.servers[0].unread.is_empty());
     }
 
     #[test]

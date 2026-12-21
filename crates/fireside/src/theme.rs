@@ -84,6 +84,8 @@ pub fn palette() -> Palette {
 }
 
 pub const BODY: TextStyle = type_::BODY;
+/// Body text that stands out, like an unread channel's name.
+pub const BODY_STRONG: TextStyle = TextStyle::new(13.0, 600.0);
 pub const LABEL: TextStyle = type_::LABEL;
 pub const SECTION: TextStyle = type_::SECTION;
 pub const TITLE: TextStyle = TextStyle::new(15.0, 650.0);

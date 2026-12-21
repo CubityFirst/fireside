@@ -147,7 +147,8 @@ fn sidebar(s: &State, server: &Server, p: &Palette) -> El {
         .child(user_panel(s, p))
 }
 
-/// `pings`: unread mentions of you there, shown as a badge. `private`: hidden from `@everyone`.
+/// `unread`: new messages since you last looked, shown in bold white. `pings`: unread mentions
+/// of you there, shown as a badge. `private`: hidden from `@everyone`.
 #[allow(clippy::too_many_arguments)]
 fn channel_row(
     key: String,
@@ -156,9 +157,11 @@ fn channel_row(
     active: bool,
     selected: bool,
     private: bool,
+    unread: bool,
     pings: u32,
     p: &Palette,
 ) -> El {
+    let unread = unread || pings > 0;
     let mut r = row()
         .key(key)
         .role("button")
@@ -173,8 +176,8 @@ fn channel_row(
         .child(icon(glyph, 18.0).color(if active { p.live } else { p.faint }))
         .child(
             text(name.to_owned())
-                .font(theme::BODY)
-                .color(if selected || active || pings > 0 { p.text } else { p.muted })
+                .font(if unread { theme::BODY_STRONG } else { theme::BODY })
+                .color(if selected || active || unread { p.text } else { p.muted })
                 .single_line()
                 .grow(1.0)
                 .shrink(),
@@ -331,6 +334,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
         ChannelKind::Text => {
             let pings = server.pings.get(&id).copied().unwrap_or(0);
             let label = match pings {
+                0 if server.unread.contains(&id) => format!("{} text channel, unread", c.name),
                 0 => format!("{} text channel", c.name),
                 1 => format!("{} text channel, 1 unread mention", c.name),
                 n => format!("{} text channel, {n} unread mentions", c.name),
@@ -342,6 +346,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
                 false,
                 server.text_channel == Some(id),
                 private,
+                server.unread.contains(&id),
                 pings,
                 p,
             )
@@ -355,7 +360,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
                 (false, true) => "Press to join",
                 (false, false) => "You don't have permission to join",
             };
-            channel_row(format!("channel-{id}"), &icons::SPEAKER, &c.name, here, false, private, 0, p)
+            channel_row(format!("channel-{id}"), &icons::SPEAKER, &c.name, here, false, private, false, 0, p)
                 .label(format!("{} voice channel", c.name))
                 .help(format!("{} · {} kbps. {action}", c.voice.codec.label(), c.voice.bitrate / 1000))
                 .on_press(move |s: &mut State| s.toggle_voice(id))

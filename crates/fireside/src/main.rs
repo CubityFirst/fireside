@@ -155,6 +155,7 @@ const SCENES: &[Scene] = &[
     ("message-hover", message_hover),
     ("message-edit", message_edit),
     ("mentions", mentions),
+    ("unread", unread),
     ("mention-suggest", mention_suggest),
     ("mention-who", mention_who),
     ("send-later", send_later),
@@ -881,6 +882,14 @@ fn mentions(s: &mut State) {
     server.here_live.insert(9);
     server.pings.insert(2, 3);
     s.servers[2].pings.insert(1, 1);
+}
+
+/// New messages in #announcements and #screenshots since you looked, one of them pinging you.
+fn unread(s: &mut State) {
+    demo(s);
+    let server = &mut s.servers[0];
+    server.unread.extend([7, 2]);
+    server.pings.insert(2, 1);
 }
 
 /// Two people online are called kestrel and the draft pings "kestrel": sending asks which.
