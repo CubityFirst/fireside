@@ -4,15 +4,17 @@ use std::f32::consts::FRAC_PI_2;
 
 use fireside_proto::perms::hoisted_role;
 use fireside_proto::{
-    Category, CategoryId, Channel, ChannelId, ChannelKind, MassMention, MessageId, Permissions, RoleId, TextMessage,
-    UserInfo,
+    Category, CategoryId, Channel, ChannelId, ChannelKind, MassMention, MessageId, Permissions, Presence, RoleId,
+    TextMessage, UserInfo,
 };
 use rune::{
     Align, Color, DragPayload, El, PayloadHover, PointerPress, ScrollSpec, Side, Tx, col, el, icon, row, spacer, text,
     text_input,
 };
 
-use super::widgets::{self, Kind, button, icon_button, ping_badge, section, separator, user_picture, voice_badges};
+use super::widgets::{
+    self, Kind, button, icon_button, ping_badge, section, separator, user_picture, user_picture_presence, voice_badges,
+};
 use super::{emoji, emoji_picker, gif_picker, markdown, reply};
 use crate::channel_admin::{CategoryDrag, ChannelDrag, DialogKind, Dragged, DropSlot};
 use crate::compose::{self, Target};
@@ -370,7 +372,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
                 .center_y()
                 .radius(6.0)
                 .hover_fill(p.hover)
-                .child(user_picture(s, u, 22.0, speaking(s, server, u), p))
+                .child(user_picture_presence(s, u, 22.0, speaking(s, server, u), p.sidebar, p))
                 .child(
                     text(u.nickname.clone())
                         .font(theme::LABEL)
@@ -445,6 +447,15 @@ pub(super) fn user_panel(s: &State, p: &Palette) -> El {
     let enforced = s.voice_server().and_then(|sv| sv.me()).map(|u| u.voice).unwrap_or_default();
     let mic_color = if enforced.server_mute || muted { p.danger } else { p.muted };
     let deaf_color = if enforced.server_deaf || deaf { p.danger } else { p.muted };
+    // Your status as the server on screen has it; nothing while you're connected nowhere.
+    let me_info = s.my_info();
+    let presence = me_info.map(|u| (u.shown_presence(), widgets::presence_words(u)));
+    let picture = widgets::picture(s, s.me.avatar, &s.me.nickname, &s.me.uid, 32.0, s.local_speaking, p);
+    // Your status while you're connected (your card has the level), otherwise your level.
+    let subtitle = match presence {
+        Some((_, words)) => words.to_owned(),
+        None => format!("Level {}", s.me.security_level),
+    };
     let me = row()
         .w_full()
         .gap(8.0)
@@ -453,7 +464,8 @@ pub(super) fn user_panel(s: &State, p: &Palette) -> El {
             row()
                 .key("me/profile")
                 .role("button")
-                .label("Your profile")
+                .label("Your profile and status")
+                .help("Your profile and status. Right-click to change your status.")
                 .grow(1.0)
                 .shrink()
                 .gap(8.0)
@@ -462,23 +474,19 @@ pub(super) fn user_panel(s: &State, p: &Palette) -> El {
                 .radius(8.0)
                 .center_y()
                 .hover_fill(p.hover)
-                .child(widgets::picture(s, s.me.avatar, &s.me.nickname, &s.me.uid, 32.0, s.local_speaking, p))
+                .child(widgets::with_presence(picture, 32.0, presence, p.chrome, p))
                 .child(
                     col()
                         .grow(1.0)
                         .shrink()
                         .child(text(s.me.nickname.clone()).font(theme::LABEL).color(p.text).single_line())
-                        .child(
-                            text(format!("Level {}", s.me.security_level))
-                                .font(theme::SECTION)
-                                .color(p.faint)
-                                .single_line(),
-                        ),
+                        .child(text(subtitle).font(theme::SECTION).color(p.faint).single_line().truncate_fade()),
                 )
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     tx.instant();
                     s.open_my_card("me/profile".into())
-                }),
+                })
+                .on_secondary_press(|s: &mut State, at, tx: &mut Tx| s.presence_menu(at, tx)),
         )
         .child(
             icon_button(
@@ -1071,8 +1079,9 @@ fn members(s: &State, server: &Server, p: &Palette) -> El {
         .map(|r| (Some(r.id), r.name.clone(), Vec::new()))
         .collect();
     sections.push((None, "Online".to_owned(), Vec::new()));
-    // One row per person, however many devices they use.
-    for u in server.people() {
+    // One row per person, however many devices they use. Someone invisible only reaches us while
+    // in voice; the voice channel shows them, and here they look offline like anyone else.
+    for u in server.people().into_iter().filter(|u| server.is_me(u) || u.shown_presence() != Presence::Invisible) {
         let under = hoisted_role(&server.roles, &u.roles).map(|r| r.id);
         if let Some(section) = sections.iter_mut().find(|(id, ..)| *id == under) {
             section.2.push(u);
@@ -1112,7 +1121,7 @@ fn member_row(s: &State, server: &Server, u: &UserInfo, p: &Palette) -> El {
         .hover_fill(p.hover)
         .help(format!("UID {}", u.uid))
         // No speaking ring here: the voice tree in the sidebar already shows who's talking.
-        .child(user_picture(s, u, 32.0, false, p))
+        .child(user_picture_presence(s, u, 32.0, false, p.sidebar, p))
         .child(name);
     if let Some(badges) = voice_badges(u.voice, p) {
         r = r.child(badges);

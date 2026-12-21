@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use fireside_proto::{
-    AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, Hierarchy, MAX_NICKNAME_CHARS, Permissions, Reply, Role,
-    ServerInfo, ServerMsg, SessionId, TextLimit, TextMessage, UserInfo, VoiceState, mention,
+    AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, Hierarchy, IDLE_AFTER_SECS, MAX_NICKNAME_CHARS,
+    Permissions, Presence, Reply, Role, ServerInfo, ServerMsg, SessionId, TextLimit, TextMessage, UserInfo, VoiceState,
+    mention,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
@@ -46,6 +47,7 @@ const START: Pos = (i64::MIN, i64::MIN);
 const END: Pos = (i64::MAX, i64::MAX);
 const CAPS: &[&str] = &[
     "account-tag",
+    "away-notify",
     "batch",
     "cap-notify",
     "draft/chathistory",
@@ -65,6 +67,31 @@ const IDENT: &str = "fs";
 /// Longest nickname, and longest channel name with its `#`, advertised in ISUPPORT.
 const NICKLEN: usize = 64;
 const CHANNELLEN: usize = 64;
+/// No typing in a conversation for this long and the connection counts as idle, like an app
+/// with no input (see [`ClientMsg::SetIdle`]).
+const IDLE_AFTER: Duration = Duration::from_secs(IDLE_AFTER_SECS);
+
+/// What IRC shows of a person besides their nickname: admin, their Fireside nickname, and their
+/// away message.
+type PersonState = (bool, String, Option<&'static str>);
+
+/// The away message IRC shows for someone: Fireside's Away and Do Not Disturb are IRC away, and
+/// so is someone whose devices have all gone idle.
+fn away_reason(user: &UserInfo) -> Option<&'static str> {
+    match user.shown_presence() {
+        Presence::Away if user.presence == Presence::Online => Some("Idle"),
+        Presence::Away => Some("Away"),
+        Presence::DoNotDisturb => Some("Do Not Disturb"),
+        Presence::Online | Presence::Invisible => None,
+    }
+}
+
+/// An IRC away message that asks for Do Not Disturb rather than plain Away. It's also what
+/// [`away_reason`] sends, so a client echoing it back keeps the status.
+fn asks_for_dnd(reason: &str) -> bool {
+    let reason = reason.trim().trim_end_matches(['.', '!']);
+    reason.eq_ignore_ascii_case("dnd") || reason.eq_ignore_ascii_case("do not disturb")
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Flow {
@@ -149,6 +176,11 @@ struct Irc<S> {
     refilled: Instant,
     last_heard: Instant,
     pinged: bool,
+    /// When the person last did something themselves (spoke, joined, read), rather than their
+    /// client doing it for them.
+    last_active: Instant,
+    /// Whether the hub has been told this connection is idle.
+    idle: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
@@ -196,6 +228,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             refilled: Instant::now(),
             last_heard: Instant::now(),
             pinged: false,
+            last_active: Instant::now(),
+            idle: false,
         }
     }
 
@@ -219,8 +253,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     fn leave(&mut self) -> bool {
         self.client = None;
         self.ctx.irc.remove(self.session);
+        // The hub tells whoever could see us.
         if self.session != 0 && self.ctx.hub.remove(self.session).is_some() {
-            self.ctx.hub.broadcast(&ServerMsg::UserLeft { session: self.session }, None);
             tracing::info!(peer = %self.peer, uid = %self.uid, session = self.session, "IRC user disconnected");
             return true;
         }
@@ -302,9 +336,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         self.users.values().find(|u| u.uid == uid)
     }
 
-    /// What IRC shows of a person besides their nickname: admin, and their Fireside nickname.
-    fn person_state(&self, uid: &str) -> Option<(bool, String)> {
-        self.person(uid).map(|u| (self.is_op(u), u.nickname.clone()))
+    /// What IRC shows of a person besides their nickname: admin, their Fireside nickname, and
+    /// their away message.
+    fn person_state(&self, uid: &str) -> Option<PersonState> {
+        self.person(uid).map(|u| (self.is_op(u), u.nickname.clone(), away_reason(u)))
+    }
+
+    /// Whether to leave someone out altogether: anyone else who's invisible, even in a voice
+    /// channel, since IRC has no voice to show them in. The hub already leaves out the rest of
+    /// their sessions.
+    fn hidden(&self, user: &UserInfo) -> bool {
+        user.uid != self.uid && user.presence == Presence::Invisible
     }
 
     fn nick_of(&self, uid: &str) -> String {
@@ -570,6 +612,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         let role_guard = ctx.role_lock.lock().await;
         let roles = ctx.db.member_roles(&uid).await?;
         let first_seen = ctx.db.member(&uid).await?.map_or_else(crate::db::now, |m| m.first_seen);
+        let presence = ctx.db.presence(&uid).await?;
         let session = ctx.hub.next_session_id();
         let me = UserInfo {
             session,
@@ -583,6 +626,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             security_level: level,
             profile: known.profile,
             public_key: ctx.db.user_public_key(&uid).await?.unwrap_or_default(),
+            presence,
+            idle: false,
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let max_clients = ctx.config().max_clients;
@@ -596,9 +641,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         // A ban that landed after the check above swept the sessions before this one registered.
         let banned = ctx.db.ban_reason(&uid).await;
         if !matches!(banned, Ok(None)) {
-            if ctx.hub.remove(session).is_some() {
-                ctx.hub.broadcast(&ServerMsg::UserLeft { session }, None);
-            }
+            ctx.hub.remove(session);
             if let Some(reason) = banned? {
                 self.reply("465", &[], &format!("You are banned from this server: {reason}"));
                 self.fatal("Banned");
@@ -610,7 +653,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         self.notes = Some(ctx.irc.add(session, &uid));
         // Our view starts from the registration snapshot. Anything that changed since is already
         // queued and is applied on top, so nothing is lost or applied twice.
-        self.users = users.into_iter().map(|u| (u.session, u)).collect();
+        self.users = users.into_iter().filter(|u| !self.hidden(u)).map(|u| (u.session, u)).collect();
         self.roles = ctx.roles();
         self.nicks = self.assign_nicks();
         let channels = ctx.db.channels().await?;
@@ -666,7 +709,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     self.note(note);
                     Flow::Continue
                 }
-                _ = tick.tick() => self.keepalive(),
+                _ = tick.tick() => {
+                    self.idle_check().await?;
+                    self.keepalive()
+                }
             };
             if flow == Flow::Quit {
                 return Ok(());
@@ -801,6 +847,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         let Some(msg) = line::parse(raw) else { return Ok(Flow::Continue) };
         let cost = if matches!(msg.command.as_str(), "PRIVMSG" | "NOTICE" | "EDIT") { MESSAGE_COST } else { 1.0 };
         self.throttle(cost).await;
+        // What the person does themselves. Clients send NOTICE, AWAY and the rest on their own.
+        if matches!(
+            msg.command.as_str(),
+            "PRIVMSG" | "JOIN" | "PART" | "TOPIC" | "NICK" | "SETNAME" | "KICK" | "MARKREAD" | "EDIT"
+        ) {
+            self.active().await?;
+        }
         match msg.command.as_str() {
             "PING" => self.pong(&msg),
             "PONG" | "TAGMSG" => {}
@@ -825,14 +878,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             "SETNAME" => self.setname(&msg).await?,
             "CHATHISTORY" => self.chathistory(&msg).await,
             "MARKREAD" => self.markread(&msg).await,
-            "AWAY" => {
-                // Fireside has no away status, so it isn't shared.
-                if msg.param(0).is_some_and(|m| !m.is_empty()) {
-                    self.reply("306", &[], "You have been marked as being away");
-                } else {
-                    self.reply("305", &[], "You are no longer marked as being away");
-                }
-            }
+            "AWAY" => self.away(&msg).await?,
             "MOTD" => self.motd(),
             "LUSERS" => self.lusers(),
             "ISON" => {
@@ -849,7 +895,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     .iter()
                     .take(5)
                     .filter_map(|n| self.uid_by_nick(n))
-                    .map(|uid| format!("{}=+{IDENT}@{uid}", self.nicks[&uid]))
+                    .map(|uid| {
+                        let away = if self.person(&uid).and_then(away_reason).is_some() { '-' } else { '+' };
+                        format!("{}={away}{IDENT}@{uid}", self.nicks[&uid])
+                    })
                     .collect();
                 self.reply("302", &[], &found.join(" "));
             }
@@ -867,38 +916,76 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         Ok(Flow::Continue)
     }
 
+    /// `AWAY :message` sets Fireside's Away (or Do Not Disturb, for a message asking for it), and
+    /// `AWAY` alone sets Online, on every device. Fireside keeps no away message of its own.
+    /// Two exceptions, because IRC clients often mark themselves away on their own: a plain
+    /// away message leaves Do Not Disturb as it is, and nothing here lifts Invisible, which IRC
+    /// can't show (that's changed in the app).
+    async fn away(&mut self, msg: &Message) -> anyhow::Result<()> {
+        let reason = msg.param(0).map(str::trim).filter(|m| !m.is_empty());
+        if reason.is_none() {
+            // Back: not idle either.
+            self.active().await?;
+        }
+        // Decided against the stored status, not this connection's view of it, which may not
+        // have heard of a change made on another device yet.
+        let choose = |current| match reason {
+            _ if current == Presence::Invisible => current,
+            Some(r) if asks_for_dnd(r) => Presence::DoNotDisturb,
+            Some(_) if current == Presence::DoNotDisturb => current,
+            Some(_) => Presence::Away,
+            None => Presence::Online,
+        };
+        let current = match &self.client {
+            Some(client) => client.set_presence_with(choose).await?,
+            None => Presence::Online,
+        };
+        if reason.is_some() {
+            self.reply("306", &[], "You have been marked as being away");
+        } else {
+            self.reply("305", &[], "You are no longer marked as being away");
+        }
+        if current == Presence::Invisible {
+            self.notice("You're invisible in Fireside, so nobody sees you as away or here. Change it in the app.");
+        }
+        Ok(())
+    }
+
+    /// The person did something: this connection isn't idle.
+    async fn active(&mut self) -> anyhow::Result<()> {
+        self.last_active = Instant::now();
+        if self.idle {
+            self.idle = false;
+            self.fireside(ClientMsg::SetIdle { idle: false }).await?;
+        }
+        Ok(())
+    }
+
+    /// Marks the connection idle once the person has done nothing for [`IDLE_AFTER`].
+    async fn idle_check(&mut self) -> anyhow::Result<()> {
+        if !self.idle && self.last_active.elapsed() >= IDLE_AFTER {
+            self.idle = true;
+            self.fireside(ClientMsg::SetIdle { idle: true }).await?;
+        }
+        Ok(())
+    }
+
     // ---- Fireside events ----
 
     async fn event(&mut self, msg: ServerMsg) -> anyhow::Result<Flow> {
         match msg {
             // Someone's other devices come and go without a JOIN or QUIT: IRC sees the person.
-            ServerMsg::UserJoined(user) => {
+            // Someone going invisible looks like them leaving.
+            ServerMsg::UserJoined(user) | ServerMsg::UserUpdated(user) if self.hidden(&user) => {
+                self.user_left(user.session)
+            }
+            ServerMsg::UserJoined(user) | ServerMsg::UserUpdated(user) => {
                 let (uid, before) = (user.uid.clone(), self.person_state(&user.uid));
                 self.users.insert(user.session, user);
                 self.refresh_nicks();
                 self.person_changed(&uid, before);
             }
-            ServerMsg::UserLeft { session } => {
-                if let Some(user) = self.users.remove(&session) {
-                    let gone = self.person(&user.uid).is_none();
-                    if gone {
-                        let nick = self.nicks.remove(&user.uid).unwrap_or_else(|| names::sanitize_nick(&user.nickname));
-                        if !self.joined().is_empty() {
-                            let line = Line::new(&Self::hostmask(&nick, &user.uid), "QUIT").text("Left the server");
-                            self.push(line);
-                        }
-                    }
-                    let before = (!gone).then(|| (self.is_op(&user), user.nickname.clone()));
-                    self.refresh_nicks();
-                    self.person_changed(&user.uid, before);
-                }
-            }
-            ServerMsg::UserUpdated(user) => {
-                let (uid, before) = (user.uid.clone(), self.person_state(&user.uid));
-                self.users.insert(user.session, user);
-                self.refresh_nicks();
-                self.person_changed(&uid, before);
-            }
+            ServerMsg::UserLeft { session } => self.user_left(session),
             ServerMsg::Text(message) => self.live_text(&message).await?,
             ServerMsg::MessageEdited(message) => self.edited(&message),
             ServerMsg::RolesUpdated(roles) => {
@@ -1034,11 +1121,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         names::assign_nicks(people.iter().map(|u| (u.session, u.uid.as_str(), u.nickname.as_str())))
     }
 
+    /// A session went away (or out of sight). QUIT once the last of that person's sessions has.
+    fn user_left(&mut self, session: SessionId) {
+        let Some(user) = self.users.remove(&session) else { return };
+        let gone = self.person(&user.uid).is_none();
+        if gone {
+            let nick = self.nicks.remove(&user.uid).unwrap_or_else(|| names::sanitize_nick(&user.nickname));
+            if !self.joined().is_empty() {
+                let line = Line::new(&Self::hostmask(&nick, &user.uid), "QUIT").text("Left the server");
+                self.push(line);
+            }
+        }
+        let before = (!gone).then(|| (self.is_op(&user), user.nickname.clone(), away_reason(&user)));
+        self.refresh_nicks();
+        self.person_changed(&user.uid, before);
+    }
+
     /// Announces a change to someone already here: MODE when they became or stopped being an
-    /// admin, SETNAME when their Fireside nickname changed. `before` is what
-    /// [`Self::person_state`] said before the change.
-    fn person_changed(&mut self, uid: &str, before: Option<(bool, String)>) {
-        let (Some((was_admin, old_name)), Some((admin, name))) = (before, self.person_state(uid)) else { return };
+    /// admin, SETNAME when their Fireside nickname changed, AWAY (`away-notify`) when they went
+    /// away or came back. `before` is what [`Self::person_state`] said before the change.
+    fn person_changed(&mut self, uid: &str, before: Option<PersonState>) {
+        let (Some((was_admin, old_name, was_away)), Some((admin, name, away))) = (before, self.person_state(uid))
+        else {
+            return;
+        };
         if was_admin != admin {
             self.op_changed(uid, admin);
         }
@@ -1046,6 +1152,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             let line = Line::new(&self.mask_of(uid), "SETNAME").text(&name);
             self.push(line);
         }
+        if was_away != away {
+            self.away_notify(uid, away);
+        }
+    }
+
+    /// `away-notify`: someone else sharing a channel with us went away (`Some`) or came back.
+    fn away_notify(&mut self, uid: &str, away: Option<&str>) {
+        if uid == self.uid || !self.has("away-notify") || self.joined().is_empty() {
+            return;
+        }
+        let line = Line::new(&self.mask_of(uid), "AWAY");
+        let line = match away {
+            Some(reason) => line.text(reason),
+            None => line.done(),
+        };
+        self.push(line);
     }
 
     /// Recomputes everyone's IRC nickname and announces what changed: NICK for renames, JOIN for
@@ -1074,6 +1196,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                             let line = Line::new(&self.server, "MODE").arg(chan).arg("+o").arg(&nick).done();
                             self.push(line);
                         }
+                    }
+                    // Arriving already away: say so after the JOIN, as away-notify asks.
+                    if let Some(reason) = self.person(&uid).and_then(away_reason) {
+                        self.away_notify(&uid, Some(reason));
                     }
                 }
                 None => {}
@@ -1628,8 +1754,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         for uid in uids {
             let Some(user) = self.person(&uid) else { continue };
             let (nick, realname) = (self.nicks[&uid].clone(), user.nickname.clone());
-            let flags = if self.is_op(user) { "H@" } else { "H" };
-            self.reply("352", &[&chan, IDENT, &uid, &server, &nick, flags], &format!("0 {realname}"));
+            let here = if away_reason(user).is_some() { "G" } else { "H" };
+            let flags = if self.is_op(user) { format!("{here}@") } else { here.to_owned() };
+            self.reply("352", &[&chan, IDENT, &uid, &server, &nick, &flags], &format!("0 {realname}"));
         }
         self.reply("315", &[&mask], "End of /WHO list");
     }
@@ -1668,6 +1795,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             self.reply("319", &[&nick], &chunk);
         }
         self.reply("312", &[&nick, &server], "Fireside");
+        if let Some(reason) = away_reason(&user) {
+            self.reply("301", &[&nick], reason);
+        }
         if self.is_op(&user) {
             self.reply("313", &[&nick], "is a server admin");
         }
@@ -2785,6 +2915,114 @@ mod tests {
         let now = text::parse_server_time(future[0].rsplit('=').next().unwrap()).unwrap();
         assert!(now <= crate::db::now_ms() && now > crate::db::now_ms() - 60_000, "{future:#?}");
     }
+
+    /// Syncs until a line containing `needle` has come, and returns everything that came. A
+    /// queued event and the answer to a ping can arrive in either order.
+    async fn until(client: &mut Client, needle: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        for _ in 0..5 {
+            lines.extend(client.sync().await);
+            if lines.iter().any(|l| l.contains(needle)) {
+                return lines;
+            }
+        }
+        panic!("no {needle:?} in {lines:#?}");
+    }
+
+    #[tokio::test]
+    async fn away_is_the_fireside_status() {
+        let s = server().await;
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", "away-notify").await;
+        let (mut misty, _) = Client::connect(&s.ctx, "misty", "away-notify").await;
+        let presence = |uid: &str| s.ctx.hub.user_by_uid(uid).unwrap().presence;
+
+        // AWAY with a message is Away, on every device and for next time.
+        assert!(misty.ask("AWAY :lunch").await.iter().any(|l| l.contains(" 306 ")));
+        assert_eq!(presence("misty"), Presence::Away);
+        assert_eq!(s.ctx.db.presence("misty").await.unwrap(), Presence::Away);
+        assert!(until(&mut ash, " AWAY ").await.contains(&":misty!fs@misty AWAY :Away".to_owned()));
+        let who = ash.ask("WHO misty").await;
+        assert!(who.iter().any(|l| l.contains(" 352 ") && l.contains(" misty G :0 misty")), "{who:#?}");
+        let whois = ash.ask("WHOIS misty").await;
+        assert!(whois.iter().any(|l| l.ends_with(" 301 ash misty :Away")), "{whois:#?}");
+        assert!(ash.ask("USERHOST misty").await.iter().any(|l| l.ends_with(":misty=-fs@misty")));
+
+        // Do Not Disturb, by name, and it survives a client's own away message.
+        misty.ask("AWAY :Do Not Disturb").await;
+        assert_eq!(presence("misty"), Presence::DoNotDisturb);
+        assert!(until(&mut ash, " AWAY ").await.contains(&":misty!fs@misty AWAY :Do Not Disturb".to_owned()));
+        misty.ask("AWAY :Auto away").await;
+        assert_eq!(presence("misty"), Presence::DoNotDisturb);
+
+        // AWAY alone is back to Online.
+        assert!(misty.ask("AWAY").await.iter().any(|l| l.contains(" 305 ")));
+        assert_eq!(presence("misty"), Presence::Online);
+        assert!(until(&mut ash, " AWAY").await.contains(&":misty!fs@misty AWAY".to_owned()));
+        let who = ash.ask("WHO misty").await;
+        assert!(who.iter().any(|l| l.contains(" misty H :0 misty")), "{who:#?}");
+
+        // Going invisible elsewhere, before this connection hears of it, sticks.
+        s.ctx.db.set_presence("misty", Presence::Invisible).await.unwrap();
+        misty.ask("AWAY :Auto away").await;
+        assert_eq!(s.ctx.db.presence("misty").await.unwrap(), Presence::Invisible);
+        s.ctx.db.set_presence("misty", Presence::Online).await.unwrap();
+
+        // A status set in the app shows too, and so do all of someone's devices going idle.
+        s.ctx.hub.update_identity("misty", |u| u.presence = Presence::DoNotDisturb);
+        assert!(until(&mut ash, " AWAY ").await.contains(&":misty!fs@misty AWAY :Do Not Disturb".to_owned()));
+        s.ctx.hub.update_identity("misty", |u| u.presence = Presence::Online);
+        let session = s.ctx.hub.user_by_uid("misty").unwrap().session;
+        s.ctx.hub.set_idle(session, true);
+        assert!(until(&mut ash, " AWAY :Idle").await.contains(&":misty!fs@misty AWAY :Idle".to_owned()));
+
+        // Someone arriving away is announced away right after they join.
+        s.ctx.db.upsert_user("brock", &[0; 32], "brock", 8).await.unwrap();
+        s.ctx.db.set_presence("brock", Presence::Away).await.unwrap();
+        let (_brock, _) = Client::connect(&s.ctx, "brock", "").await;
+        let lines = until(&mut ash, "brock!fs@brock AWAY").await;
+        let join = lines.iter().position(|l| l.starts_with(":brock!fs@brock JOIN")).expect("joined");
+        let away = lines.iter().position(|l| l == ":brock!fs@brock AWAY :Away").expect("away");
+        assert!(join < away, "{lines:#?}");
+    }
+
+    #[tokio::test]
+    async fn invisible_people_are_left_out() {
+        let s = server().await;
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", "").await;
+        let (mut misty, _) = Client::connect(&s.ctx, "misty", "").await;
+        until(&mut ash, "misty!fs@misty JOIN").await;
+
+        // Going invisible in the app reads as leaving.
+        s.ctx.db.set_presence("misty", Presence::Invisible).await.unwrap();
+        s.ctx.hub.update_identity("misty", |u| u.presence = Presence::Invisible);
+        assert!(until(&mut ash, " QUIT ").await.contains(&":misty!fs@misty QUIT :Left the server".to_owned()));
+        let names = ash.ask("NAMES #general").await;
+        assert!(!names.iter().any(|l| l.contains("misty")), "{names:#?}");
+        let who = ash.ask("WHO *").await;
+        assert!(!who.iter().any(|l| l.contains("misty")), "{who:#?}");
+        assert!(ash.ask("WHOIS misty").await.iter().any(|l| l.contains(" 401 ")));
+        assert_eq!(ash.ask("ISON misty").await, [":fireside.local 303 ash :"]);
+        // Even in a voice channel: IRC has no voice to show them in.
+        let session = s.ctx.hub.user_by_uid("misty").unwrap().session;
+        s.ctx.hub.update(session, |u| u.voice_channel = Some(99));
+        assert!(!ash.sync().await.iter().any(|l| l.contains("misty")));
+        s.ctx.hub.update(session, |u| u.voice_channel = None);
+
+        // Nor does someone connecting now see them.
+        let (_brock, welcome) = Client::connect(&s.ctx, "brock", "").await;
+        assert!(!welcome.iter().any(|l| l.contains("misty")), "{welcome:#?}");
+
+        // They still see themselves, and IRC's AWAY doesn't make them visible.
+        assert!(misty.ask("WHOIS misty").await.iter().any(|l| l.contains(" 311 ")));
+        let away = misty.ask("AWAY :brb").await;
+        assert!(away.iter().any(|l| l.contains(" 306 ")) && away.iter().any(|l| l.contains("invisible")));
+        assert_eq!(s.ctx.hub.user_by_uid("misty").unwrap().presence, Presence::Invisible);
+
+        // Coming back reads as joining.
+        s.ctx.hub.update_identity("misty", |u| u.presence = Presence::Online);
+        until(&mut ash, "misty!fs@misty JOIN #general").await;
+        assert!(ash.ask("NAMES #general").await.iter().any(|l| l.contains("misty")));
+    }
 }
 
 /// Mentions sent from IRC.
@@ -2805,6 +3043,8 @@ mod ping_tests {
             security_level: 8,
             profile: fireside_proto::UserProfile::default(),
             public_key: [0; 32],
+            presence: Default::default(),
+            idle: false,
         }
     }
 

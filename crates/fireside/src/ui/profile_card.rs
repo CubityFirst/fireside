@@ -1,6 +1,6 @@
 //! The profile card: a popover anchored to whoever was clicked, like Discord's.
 
-use fireside_proto::{ImageHash, Permissions, Role, RoleId, SessionId, UserInfo, UserProfile, VoiceState};
+use fireside_proto::{ImageHash, Permissions, Presence, Role, RoleId, SessionId, UserInfo, UserProfile, VoiceState};
 use rune::{Align, Color, Drag, El, Icon, Phase, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 
 use super::widgets::{self, Kind, button, toggle};
@@ -39,6 +39,8 @@ pub struct CardData<'a> {
     pub speaking: bool,
     /// A line under the UID, e.g. "Offline · last seen 3 days ago".
     pub status: Option<String>,
+    /// Their status dot, and what it says. `None` for someone offline.
+    pub presence: Option<(Presence, &'static str)>,
 }
 
 impl<'a> CardData<'a> {
@@ -55,6 +57,7 @@ impl<'a> CardData<'a> {
             voice: u.voice_channel.and_then(|id| server.channel(id)).map(|c| (c.name.clone(), u.voice)),
             speaking,
             status: None,
+            presence: Some((u.shown_presence(), widgets::presence_words(u))),
         }
     }
 
@@ -69,6 +72,7 @@ impl<'a> CardData<'a> {
             voice: None,
             speaking: s.local_speaking,
             status: None,
+            presence: s.my_info().map(|u| (u.shown_presence(), widgets::presence_words(u))),
         }
     }
 
@@ -86,6 +90,7 @@ impl<'a> CardData<'a> {
             voice: None,
             speaking: false,
             status: None,
+            presence: None,
         };
         match lookup {
             Some(Lookup::Found(k)) => Self {
@@ -133,7 +138,7 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
     let is_me = offline.is_none() && user.is_none_or(|u| server.is_me(u));
     let mut body = card_body(s, &data, card.copied, p);
     let actions = match user {
-        _ if is_me => Some(col().w_full().px(16.0).py(12.0).child(
+        _ if is_me => Some(col().w_full().px(16.0).py(12.0).gap(12.0).child(presence_picker(s, p)).child(
             button("profile-card/edit", "Edit profile", Kind::Secondary, p).w_full().on_press(
                 |s: &mut State, tx: &mut Tx| {
                     tx.instant();
@@ -168,6 +173,57 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
     )
 }
 
+/// Your status, picked on your own card. Each server you're connected to gets it.
+fn presence_picker(s: &State, p: &Palette) -> El {
+    let mut list = col().key("profile-card/presence").role("radiogroup").label("Status").w_full().gap(2.0);
+    list = list.child(heading("Status", p).pb(4.0));
+    let Some(current) = s.my_info().map(|u| u.presence) else {
+        return list.child(
+            text("Connect to an up-to-date server to set your status.")
+                .font(theme::LABEL)
+                .color(p.faint)
+                .w_full()
+                .wrap(),
+        );
+    };
+    for presence in Presence::ALL {
+        let picked = presence == current;
+        let hint = match presence {
+            Presence::Online => None,
+            Presence::Away => Some("Also shown after 10 idle minutes"),
+            Presence::DoNotDisturb => Some("No mention sounds or flashing"),
+            Presence::Invisible => Some("Look offline, and still see everything"),
+        };
+        let mut words = col().grow(1.0).shrink().child(
+            text(presence.label()).font(theme::LABEL).color(if picked { p.text } else { p.muted }).single_line(),
+        );
+        if let Some(hint) = hint {
+            words = words.child(text(hint).font(theme::SECTION).color(p.faint).single_line().truncate_fade());
+        }
+        let bezel = if picked { p.selected } else { p.sidebar };
+        let mut item = row()
+            .key(format!("profile-card/presence-{}", presence.key()))
+            .role("radio")
+            .label(presence.label())
+            .w_full()
+            .min_h(34.0)
+            .px(8.0)
+            .py(4.0)
+            .gap(10.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if picked { p.selected } else { Color::TRANSPARENT })
+            .hover_fill(if picked { p.selected } else { p.hover })
+            .child(el().size(16.0, 16.0).center().child(widgets::presence_dot(presence, 10.0, bezel, p)))
+            .child(words);
+        if picked {
+            item = item.child(icon(&icons::CHECK, 16.0).color(p.text));
+        }
+        list = list.child(item.on_press(move |s: &mut State| s.set_presence(presence)));
+    }
+    list
+}
+
 fn banner_color(data: &CardData, p: &Palette) -> Color {
     match data.profile.banner {
         Some([r, g, b]) => Color::srgb_u8(r, g, b),
@@ -195,13 +251,12 @@ fn badge(label: &str, color: Color, p: &Palette) -> El {
 /// Banner, picture, name, UID, bio, links and voice: everything but the actions. Shared with
 /// the preview in Settings → Profile.
 pub fn card_body(s: &State, data: &CardData, copied: bool, p: &Palette) -> El {
-    let ring = el().size(88.0, 88.0).radius(44.0).fill(p.sidebar).center().child(widgets::picture(
-        s,
-        data.avatar,
-        data.nickname,
-        data.uid,
+    let picture = widgets::picture(s, data.avatar, data.nickname, data.uid, 80.0, data.speaking, p);
+    let ring = el().size(88.0, 88.0).radius(44.0).fill(p.sidebar).center().child(widgets::with_presence(
+        picture,
         80.0,
-        data.speaking,
+        data.presence,
+        p.sidebar,
         p,
     ));
     let top = el()

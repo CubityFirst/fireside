@@ -170,6 +170,8 @@ mod tests {
             security_level: 0,
             profile: Default::default(),
             public_key: [0; 32],
+            presence: Default::default(),
+            idle: false,
         }
     }
 

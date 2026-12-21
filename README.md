@@ -57,6 +57,13 @@ crates/
   profile, groups and server mute follow the identity, so changing them on one device changes them
   everywhere. Voice is one device at a time: joining a voice channel on one takes the other out of
   the call, which says so. Kicks and bans remove the person from every device.
+- **Status:** Online, Away, Do Not Disturb or Invisible, picked on your own card (press your name
+  at the bottom left, or right-click it). Each server remembers it for your identity, so it follows
+  you across reconnects and devices; picking one sets it on every server you're connected to.
+  When every device you're connected from has had no keyboard or mouse input for 10 minutes
+  (detected on Windows), Online shows as away ("Idle"). Do Not Disturb silences mention sounds
+  and window flashes; unread counts still show. Invisible makes you look offline to everyone
+  else, with one exception: while you're in a voice channel, people see you there.
 
 ## Direct messages
 
@@ -200,6 +207,11 @@ Over IRC:
 - you can be on IRC and in the Fireside app (on any number of devices) at the same time; each
   person has one nickname and joins once however many devices they're on, and what you send from
   the app shows in IRC as from you
+- Fireside's status is IRC away: Away, Do Not Disturb and idle (all your devices untouched for 10
+  minutes) show as away (`G` in WHO, 301 in WHOIS, and `away-notify`), with the message `Away`,
+  `Do Not Disturb` or `Idle`. `/away <message>` sets Away (`/away dnd` or `/away Do Not Disturb`
+  sets Do Not Disturb, which an ordinary away message leaves alone), and `/away` alone sets
+  Online. Invisible people aren't in NAMES, WHO or WHOIS at all, and IRC can't make you visible
 - modern clients get IRCv3 history and read state:
   - `draft/chathistory` (`CHATHISTORY LATEST/BEFORE/AFTER/AROUND/BETWEEN/TARGETS`, up to 100
     messages a request, by `timestamp=` or `msgid=`), so a phone client such as Goguma catches up
@@ -210,7 +222,7 @@ Over IRC:
   - `draft/message-edit` (`EDIT`, from the IRCv3 work-in-progress spec): edit your own messages,
     and see others' edits in place. A message that's more than one line on IRC can only be
     edited from the app. Clients without it get a `NOTICE` in the channel with the new text.
-  - also: `account-tag`, `batch`, `cap-notify`, `echo-message`, `extended-join`,
+  - also: `account-tag`, `away-notify`, `batch`, `cap-notify`, `echo-message`, `extended-join`,
     `message-tags`, `multi-prefix`, `sasl`, `server-time`, `setname`, `userhost-in-names`
 - not available: voice, image uploads, direct messages (they're end-to-end encrypted and only
   kept until delivered, so a nickname's chat history is always empty)

@@ -14,6 +14,7 @@ mod conn;
 pub mod dm;
 pub mod fs;
 pub mod gifs;
+mod idle;
 mod images;
 pub mod invite;
 pub mod link_images;
@@ -53,6 +54,8 @@ pub type ServerId = u64;
 
 /// How often to look for a new release when automatic checks are on.
 const UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often to check whether the user has gone idle (or come back).
+const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 /// How often a running identity search reports progress.
 const IMPROVE_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 /// Starts the disconnect reason when a server's certificate isn't the one pinned for it.
@@ -413,6 +416,9 @@ pub(crate) struct Shared {
     pub profile: Mutex<Profile>,
     /// `(self_mute, self_deaf)`.
     pub voice: RwLock<(bool, bool)>,
+    /// No keyboard or mouse input for [`fireside_proto::IDLE_AFTER_SECS`]. Every server is told
+    /// (with `ClientMsg::SetIdle`) when it changes, and right after connecting while it's set.
+    pub idle: std::sync::atomic::AtomicBool,
     pub images: Images,
     pub paths: Paths,
     pub sink: Sink,
@@ -590,6 +596,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
     let shared = Arc::new(Shared {
         identity: RwLock::new(config.identity),
         voice: RwLock::new((config.self_mute, config.self_deaf)),
+        idle: Default::default(),
         images: Images::new(store::ImageStore::new(config.paths.images()), sink.clone()),
         profile: Mutex::new(profile),
         audio: voice::Voice::start(&config.audio, sink.clone()),
@@ -617,6 +624,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
     let mut ticker = rt::Interval::starting_at(Instant::now() + UPDATE_INTERVAL, UPDATE_INTERVAL);
     let mut watching_stats = false;
     let mut stats_ticker = rt::Interval::new(voice::STATS_EVERY);
+    let mut idle_ticker = rt::Interval::new(IDLE_CHECK_INTERVAL);
     let mut link_images = link_images::LinkImages::new(sink.clone());
     let gif_search = gifs::Gifs::new(sink.clone());
 
@@ -634,6 +642,16 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
             }
             _ = stats_ticker.tick(), if watching_stats => {
                 sink(Event::VoiceStats(shared.audio.stats()));
+                continue;
+            }
+            // Only where idleness can be read: elsewhere every tick would be wasted.
+            _ = idle_ticker.tick(), if cfg!(windows) => {
+                if let Some(idle) = idle::system_idle().map(idle::is_idle)
+                    && shared.idle.swap(idle, Ordering::Relaxed) != idle
+                {
+                    tracing::debug!(idle, "input idleness changed");
+                    broadcast(&connections, ClientMsg::SetIdle { idle });
+                }
                 continue;
             }
         };
