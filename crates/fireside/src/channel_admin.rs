@@ -149,7 +149,13 @@ impl State {
         if c.kind == ChannelKind::Voice {
             let here = server.my_voice_channel() == Some(channel);
             let allowed = here || server.can(Permissions::CONNECT_VOICE);
-            menu = menu.item(PopupItem::new("voice", if here { "Leave voice" } else { "Join voice" }).enabled(allowed));
+            menu = if here {
+                #[cfg(not(target_arch = "wasm32"))]
+                let menu = menu.item(PopupItem::new("call", "Open call"));
+                menu.item(PopupItem::new("leave", "Leave voice"))
+            } else {
+                menu.item(PopupItem::new("voice", "Join voice").enabled(allowed))
+            };
             any = true;
         }
         if edit || create {
@@ -177,6 +183,9 @@ impl State {
         let category = c.category;
         tx.popup_menu(menu, at, move |s: &mut State, pick, _| match pick {
             Some("voice") => s.toggle_voice(channel),
+            #[cfg(not(target_arch = "wasm32"))]
+            Some("call") => s.open_call(),
+            Some("leave") => s.leave_voice(),
             Some("edit") => s.open_channel_dialog(DialogKind::EditChannel(channel)),
             Some("new") => s.open_channel_dialog(DialogKind::NewChannel(category)),
             Some("delete") => s.open_channel_dialog(DialogKind::DeleteChannel(channel)),

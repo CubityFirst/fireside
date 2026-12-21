@@ -14,6 +14,8 @@
 // No console window behind the app in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(not(target_arch = "wasm32"))]
+mod camera;
 mod channel_admin;
 mod compose;
 mod dms;
@@ -28,14 +30,16 @@ mod replies;
 mod schedule;
 #[cfg(not(target_arch = "wasm32"))]
 mod screen_share;
-#[cfg(target_arch = "wasm32")]
-#[path = "screen_share_web.rs"]
-mod screen_share;
 mod slow_mode;
 mod state;
 mod theme;
 mod typing;
 mod ui;
+#[cfg(not(target_arch = "wasm32"))]
+mod video;
+#[cfg(target_arch = "wasm32")]
+#[path = "video_web.rs"]
+mod video;
 
 use std::collections::HashMap;
 
@@ -126,6 +130,9 @@ const SCENES: &[Scene] = &[
     ("share-picker", share_picker),
     ("watching", watching),
     ("watching-full", watching_full),
+    ("call", call_grid),
+    ("call-focus", call_focus),
+    ("camera-picker", camera_picker),
     ("dms", dms),
     ("dms-queued", dms_queued),
     ("dms-empty", dms_empty),
@@ -189,8 +196,11 @@ fn main() {
         min_size: Some((940.0, 560.0)),
         setup: Some(|s: &mut State, waker| s.image_cache = Some(ImageCache::new(waker))),
         on_key: Some(|s: &mut State, event, tx| s.key(event, tx)),
-        // Not `||`: both run every time.
-        poll: Some(|s: &mut State, _, tx| s.gif_poll() | s.reconnect_due(tx)),
+        // Not `||`: both run every time. What's on screen decides which streams to receive first.
+        poll: Some(|s: &mut State, _, tx| {
+            s.sync_feeds();
+            s.gif_poll() | s.reconnect_due(tx)
+        }),
         ..AppSpec::new(title, (1240.0, 780.0), || unreachable!("state comes from App::init"), ui::view)
     })
     .emoji_family("Twemoji")
@@ -1694,10 +1704,13 @@ fn auto_check_enabled() -> bool {
     false
 }
 
-// Screen sharing scenes: generated pictures, never a real screen. The browser build has no
-// screen sharing, so there they show the demo.
+// Video scenes: generated pictures, never a real screen or camera. The browser build has no
+// video, so there they show the demo.
 #[cfg(target_arch = "wasm32")]
-use {demo as share_picker, demo as watching, demo as watching_full};
+use {
+    demo as share_picker, demo as watching, demo as watching_full, demo as call_grid, demo as call_focus,
+    demo as camera_picker,
+};
 
 /// The generated test picture at `w` x `h`, `t_ms` into its animation, scaled into a
 /// `max_w` x `max_h` box, as RGBA.
@@ -1714,9 +1727,7 @@ fn test_picture(w: u32, h: u32, t_ms: u64, max_w: u32, max_h: u32) -> (u32, u32,
 
 #[cfg(not(target_arch = "wasm32"))]
 fn screen_share_limits(s: &mut State) {
-    use fireside_proto::video::VideoLimits;
-    let limits = VideoLimits { max_width: 1920, max_height: 1080, max_fps: 60, max_bitrate: 8_000_000 };
-    let event = ServerEvent::Message(ServerMsg::ScreenShareLimits(limits));
+    let event = ServerEvent::Message(ServerMsg::VideoLimits(fireside_proto::video::Limits::default()));
     s.apply(fireside_core::Event::Server { server: 1, event });
 }
 
@@ -1752,36 +1763,47 @@ fn share_picker(s: &mut State) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// A live stream for the scenes.
+fn stream(
+    session: u32,
+    stream: u8,
+    source: fireside_proto::video::ShareSource,
+    viewers: Vec<u32>,
+) -> fireside_proto::video::VideoStream {
+    let (width, height) = if source.is_camera() { (1280, 720) } else { (1920, 1080) };
+    fireside_proto::video::VideoStream { session, stream, channel: 3, source, width, height, fps: 30, viewers }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn set_streams(s: &mut State, streams: Vec<fireside_proto::video::VideoStream>) {
+    let event = ServerEvent::Message(ServerMsg::VideoStreams(streams));
+    s.apply(fireside_core::Event::Server { server: 1, event });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Fills every received stream with a generated picture, each a little different.
+fn fill_feeds(s: &mut State) {
+    for (i, ((_, _, stream), feed)) in s.video.feeds.iter().enumerate() {
+        let (w, h) = if *stream == 0 { (1920, 1080) } else { (1280, 720) };
+        let (w, h, rgba) = test_picture(w, h, 1_300 + i as u64 * 1_900, w, h);
+        feed.pixels.set(w, h, rgba);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn watching(s: &mut State) {
     use fireside_core::video::{ShareStats, SharingStatus, WatchStats};
-    use fireside_proto::video::{ScreenShare, ShareSource};
+    use fireside_proto::video::ShareSource;
     demo(s);
     screen_share_limits(s);
     // Juniper shares a screen and you watch it; you share a window that kestrel watches.
-    let shares = vec![
-        ScreenShare {
-            session: 2,
-            channel: 3,
-            source: ShareSource::Screen,
-            width: 1920,
-            height: 1080,
-            fps: 30,
-            viewers: vec![1],
-        },
-        ScreenShare {
-            session: 1,
-            channel: 3,
-            source: ShareSource::Window,
-            width: 1720,
-            height: 1080,
-            fps: 30,
-            viewers: vec![3],
-        },
-    ];
-    let event = ServerEvent::Message(ServerMsg::ScreenShares(shares));
-    s.apply(fireside_core::Event::Server { server: 1, event });
-    s.screen.sharing =
-        Some(screen_share::MyShare { server: 1, name: "fireside — Visual Studio Code".into(), status: None });
+    set_streams(s, vec![stream(2, 0, ShareSource::Screen, vec![1]), stream(1, 0, ShareSource::Window, vec![3])]);
+    s.video.sharing = Some(screen_share::MyShare {
+        server: 1,
+        stream: 0,
+        name: "fireside — Visual Studio Code".into(),
+        status: None,
+    });
     let stats = ShareStats {
         width: 1720,
         height: 1080,
@@ -1795,11 +1817,12 @@ fn watching(s: &mut State) {
         skipped: 0,
         encode_ms: 9.0,
     };
-    s.apply(fireside_core::Event::Sharing(SharingStatus { server: 1, stats, accepted: None, viewers: 1 }));
-    s.watch_share(2);
+    s.apply(fireside_core::Event::Sharing(SharingStatus { server: 1, stream: 0, stats, accepted: None, viewers: 1 }));
+    s.focus_stream(2, 0);
+    s.sync_feeds();
     let (w, h, rgba) = test_picture(1920, 1080, 4_200, 1920, 1080);
-    if let Some(watch) = &s.screen.watching {
-        watch.pixels.set(w, h, rgba);
+    if let Some(feed) = s.video.feeds.get(&(1, 2, 0)) {
+        feed.pixels.set(w, h, rgba);
     }
     let stats = WatchStats {
         width: 1920,
@@ -1810,13 +1833,81 @@ fn watching(s: &mut State) {
         frames: 1_204,
         keyframe_requests: 1,
     };
-    s.apply(fireside_core::Event::WatchStats { server: 1, session: 2, stats });
+    s.apply(fireside_core::Event::WatchStats { server: 1, session: 2, stream: 0, stats });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn watching_full(s: &mut State) {
     watching(s);
-    s.screen.theater = true;
+    s.video.theater = true;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Lounge with cameras: yours, Juniper's (who also shares a screen), kestrel's two, and Moss
+/// with none. Generated pictures, never a real camera.
+fn call_grid(s: &mut State) {
+    use fireside_core::video::{CameraId, ShareStats, SharingStatus};
+    use fireside_proto::video::ShareSource;
+    demo(s);
+    screen_share_limits(s);
+    if let Some(moss) = s.servers[0].users.iter_mut().find(|u| u.session == 4) {
+        moss.voice_channel = Some(3);
+    }
+    s.servers[0].speaking.insert(2);
+    s.local_speaking = false;
+    set_streams(
+        s,
+        vec![
+            stream(1, 1, ShareSource::Camera, vec![2, 3]),
+            stream(2, 0, ShareSource::Screen, vec![]),
+            stream(2, 1, ShareSource::Camera, vec![1, 3]),
+            stream(3, 1, ShareSource::Camera, vec![1, 2]),
+            stream(3, 2, ShareSource::Camera, vec![1, 2]),
+        ],
+    );
+    let self_view = rune::Pixels::new();
+    let (w, h, rgba) = test_picture(1280, 720, 600, 640, 360);
+    self_view.set(w, h, rgba);
+    s.video.cameras.push(camera::MyCamera {
+        server: 1,
+        stream: 1,
+        device: CameraId("camera-c920".into()),
+        name: "HD Pro Webcam C920".into(),
+        self_view,
+        status: None,
+    });
+    let stats = ShareStats { width: 1280, height: 720, fps: 30.0, bitrate: 1_610_000, ..Default::default() };
+    s.apply(fireside_core::Event::Sharing(SharingStatus { server: 1, stream: 1, stats, accepted: None, viewers: 2 }));
+    s.video.call_open = Some(1);
+    s.sync_feeds();
+    fill_feeds(s);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// kestrel's overhead camera large, everyone else in the strip below.
+fn call_focus(s: &mut State) {
+    call_grid(s);
+    s.focus_stream(3, 2);
+    s.sync_feeds();
+    fill_feeds(s);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The camera dialog with two cameras, one of them on.
+fn camera_picker(s: &mut State) {
+    use fireside_core::video::{CameraDevice, CameraId};
+    call_grid(s);
+    s.open_camera_picker();
+    let devices = vec![
+        CameraDevice { id: CameraId("camera-c920".into()), name: "HD Pro Webcam C920".into() },
+        CameraDevice { id: CameraId("camera-camlink".into()), name: "Cam Link 4K".into() },
+    ];
+    s.apply(fireside_core::Event::Cameras(Ok(devices)));
+    s.pick_camera(CameraId("camera-camlink".into()));
+    if let Some(picker) = &s.video.camera_picker {
+        let (w, h, rgba) = test_picture(1920, 1080, 2_600, 640, 360);
+        picker.preview.set(w, h, rgba);
+    }
 }
 
 /// Demo conversations: Juniper (online on Night Owls), kestrel and Moss with unread messages,

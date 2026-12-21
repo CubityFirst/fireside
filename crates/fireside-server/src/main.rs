@@ -112,6 +112,12 @@ impl Ctx {
         self.config.read().unwrap()
     }
 
+    /// Screen share and camera limits from the config.
+    pub fn video_limits(&self) -> fireside_proto::video::Limits {
+        let config = self.config();
+        video::limits(&config.screen_share, &config.camera)
+    }
+
     /// Changes the live config, saves it to disk, and returns what clients should now see.
     pub fn update_config(&self, change: impl FnOnce(&mut Config)) -> anyhow::Result<fireside_proto::ServerInfo> {
         let mut config = self.config.write().unwrap();

@@ -93,7 +93,7 @@ pub fn thumbnail(source: &CaptureSource, max_w: u32, max_h: u32) -> Option<Thumb
 pub fn start(source: SourceId, max_fps: u32) -> Result<Capture, String> {
     let slot = Arc::new(FrameSlot::default());
     let stop = platform::start(source, max_fps, slot.clone())?;
-    Ok(Capture { slot, stop: Some(stop) })
+    Ok(Capture::new(slot, stop))
 }
 
 /// A running capture. Dropping it stops capturing.
@@ -103,6 +103,11 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// A capture filling `slot`, ended by calling `stop`.
+    pub(crate) fn new(slot: Arc<FrameSlot>, stop: Box<dyn FnOnce() + Send>) -> Self {
+        Self { slot, stop: Some(stop) }
+    }
+
     pub fn slot(&self) -> &Arc<FrameSlot> {
         &self.slot
     }

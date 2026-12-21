@@ -1,30 +1,40 @@
-//! Screen sharing in the client engine: runs the [`Sharer`] and uploads its frames, and receives,
-//! orders and plays the shares you watch.
+//! Video in the client engine (screen shares and cameras): runs a [`Sharer`] per stream you send
+//! and uploads its frames, and receives, orders and plays the streams you watch.
 //!
+//! - **Streams:** you send at most one screen share and a few cameras, all in your voice channel
+//!   on one server. Each is a [`StreamId`] the UI picks ([`video::SCREEN_STREAM`] for the screen);
+//!   everything about a stream is addressed as `(session, stream)`.
 //! - **Upload:** one QUIC unidirectional stream per frame. The sharer only encodes a frame when
 //!   the upload isn't backed up (see [`Uploader`]), so a slow uplink lowers the frame rate rather
 //!   than adding delay.
-//! - **Receive:** frames of one share can complete out of order (each is its own stream), so
-//!   [`Reorder`] puts them back in sequence. A gap that doesn't fill in time, or a frame the
-//!   decoder chokes on, means waiting for a keyframe and asking the sharer for one. A keyframe
+//! - **Receive:** frames of one stream can complete out of order (each is its own QUIC stream),
+//!   so [`Reorder`] puts them back in sequence. A gap that doesn't fill in time, or a frame the
+//!   decoder chokes on, means waiting for a keyframe and asking the sender for one. A keyframe
 //!   past a gap is jumped to straight away: the server skips to keyframes when a viewer falls
 //!   behind.
+//! - **Self-view:** your own cameras are shown from captured frames (see [`Preview`]), never
+//!   decoded from what you send.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use fireside_proto::video::{self, Frame, ScreenShare, ShareRequest, ShareSource, VideoLimits};
+use fireside_proto::video::{self, Frame, Limits, ShareRequest, ShareSource, StreamId, VideoStream};
 use fireside_proto::{ClientMsg, ServerMsg, SessionId};
-use fireside_video::{EncodedFrame, FrameSink, PictureSink, Player, ShareConfig, Sharer, SharerEvent};
+use fireside_video::{
+    CameraPreview, EncodedFrame, FrameSink, PictureSink, Player, Preview, ShareConfig, Sharer, SharerEvent,
+};
 use tokio::sync::mpsc;
 
-pub use fireside_video::{CaptureSource, FRAME_RATES, Picture, Resolution, ShareStats, SourceId, Thumbnail};
+pub use fireside_video::{
+    CAMERA_FRAME_RATES, CameraDevice, CameraId, CaptureSource, FRAME_RATES, Picture, Resolution, ShareStats, SourceId,
+    Thumbnail,
+};
 
 use crate::{Event, ServerId, Sink};
 
-/// A gap in a share's frames that hasn't filled after this is a loss: wait for a keyframe.
+/// A gap in a stream's frames that hasn't filled after this is a loss: wait for a keyframe.
 const GAP_TIMEOUT: Duration = Duration::from_millis(250);
 /// Frames held back waiting for a gap to fill before giving up on it.
 const MAX_PENDING: usize = 90;
@@ -38,19 +48,38 @@ const UPLOAD_STALE: Duration = Duration::from_millis(1500);
 const UPLOAD_BACKLOG: Duration = Duration::from_millis(200);
 /// How often stats events go out.
 const STATS_EVERY: Duration = Duration::from_secs(1);
+/// The camera picker's preview fits this box: small, so it opens fast.
+const PREVIEW_SIZE: (u32, u32) = (640, 360);
 
-/// What to share.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShareTarget {
-    Source(SourceId),
-    /// A generated test picture of this size (tests, the probe and demos).
+/// What to send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoTarget {
+    /// A monitor or window, with its size as listed (to plan the encoded size).
+    Screen {
+        source: SourceId,
+        size: (u32, u32),
+    },
+    Camera(CameraId),
+    /// A generated test picture of this size (tests, the probe and demos), sent as a camera or
+    /// as a screen.
     TestPattern {
         width: u32,
         height: u32,
+        camera: bool,
     },
 }
 
-/// Where decoded pictures of a watched share go, called on the decoder thread. Return a spent
+impl VideoTarget {
+    fn kind(&self) -> ShareSource {
+        match self {
+            Self::Screen { source: SourceId::Window(_), .. } => ShareSource::Window,
+            Self::Screen { .. } | Self::TestPattern { camera: false, .. } => ShareSource::Screen,
+            Self::Camera(_) | Self::TestPattern { camera: true, .. } => ShareSource::Camera,
+        }
+    }
+}
+
+/// Where decoded pictures of a watched stream go, called on the decoder thread. Return a spent
 /// buffer to have it reused.
 #[derive(Clone)]
 pub struct VideoOutput(pub Arc<dyn Fn(Picture) -> Option<Vec<u8>> + Send + Sync>);
@@ -61,17 +90,18 @@ impl std::fmt::Debug for VideoOutput {
     }
 }
 
-/// Your share, once a second while it runs.
+/// One of your streams, once a second while it runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharingStatus {
     pub server: ServerId,
+    pub stream: StreamId,
     pub stats: ShareStats,
     /// What the server accepted, once it has.
     pub accepted: Option<ShareRequest>,
     pub viewers: usize,
 }
 
-/// A share you watch, once a second.
+/// A stream you watch, once a second.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct WatchStats {
     pub width: u32,
@@ -89,7 +119,7 @@ pub struct WatchStats {
 // ---------------------------------------------------------------------------------------------
 // Ordering
 
-/// Puts one share's frames back in sequence and decides when a keyframe is needed.
+/// Puts one stream's frames back in sequence and decides when a keyframe is needed.
 #[derive(Debug)]
 pub(crate) struct Reorder {
     /// Sequence number expected next. `None` until the first keyframe.
@@ -310,7 +340,7 @@ impl Uploader {
 // ---------------------------------------------------------------------------------------------
 // State
 
-/// One share you're watching.
+/// One stream you're watching.
 struct Watch {
     reorder: Reorder,
     player: Player,
@@ -331,37 +361,43 @@ struct WatchCounters {
     decoder_failed: AtomicBool,
 }
 
+/// A stream, as `(sender, stream id)`.
+type Key = (SessionId, StreamId);
+
 struct ServerVideo {
     conn: quinn::Connection,
     /// Our session on this server.
     session: SessionId,
     /// Control messages on this connection.
     control: mpsc::UnboundedSender<ClientMsg>,
-    limits: Option<VideoLimits>,
-    shares: Vec<ScreenShare>,
-    watching: HashMap<SessionId, Watch>,
+    limits: Option<Limits>,
+    streams: Vec<VideoStream>,
+    watching: HashMap<Key, Watch>,
 }
 
-struct ActiveShare {
+/// One stream you send.
+struct ActiveStream {
     server: ServerId,
     sharer: Sharer,
     request: ShareRequest,
     accepted: Option<ShareRequest>,
 }
 
+/// The camera picker's preview of a camera that isn't on.
+struct ActivePreview {
+    camera: CameraId,
+    _preview: CameraPreview,
+}
+
 /// The video side of the engine.
 pub(crate) struct Video {
     servers: Mutex<HashMap<ServerId, ServerVideo>>,
-    share: Mutex<Option<ActiveShare>>,
+    streams: Mutex<HashMap<StreamId, ActiveStream>>,
+    preview: Mutex<Option<ActivePreview>>,
     sink: Sink,
     /// Starting, stopping, watching and unwatching block (capture setup, joining threads), so
     /// they run on one worker, in the order they were asked for.
     jobs: std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>,
-}
-
-/// Limits to plan with before a server has said anything.
-fn default_limits() -> VideoLimits {
-    VideoLimits { max_width: 1920, max_height: 1080, max_fps: 60, max_bitrate: 8_000_000 }
 }
 
 impl Video {
@@ -377,13 +413,19 @@ impl Video {
                 }
             })
             .expect("spawn video thread");
-        let video = Arc::new(Self { servers: Mutex::default(), share: Mutex::default(), sink, jobs });
+        let video = Arc::new(Self {
+            servers: Mutex::default(),
+            streams: Mutex::default(),
+            preview: Mutex::default(),
+            sink,
+            jobs,
+        });
         // One ticker for gap timeouts and stats; it ends with the engine.
         let weak = Arc::downgrade(&video);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(50));
             let mut last_stats = Instant::now();
-            let mut snapshots: HashMap<(ServerId, SessionId), (u64, u64)> = HashMap::new();
+            let mut snapshots: HashMap<(ServerId, Key), (u64, u64)> = HashMap::new();
             loop {
                 tick.tick().await;
                 let Some(video) = weak.upgrade() else { break };
@@ -412,7 +454,7 @@ impl Video {
         control: mpsc::UnboundedSender<ClientMsg>,
     ) -> VideoGuard {
         let id = conn.stable_id();
-        let entry = ServerVideo { conn, session, control, limits: None, shares: Vec::new(), watching: HashMap::new() };
+        let entry = ServerVideo { conn, session, control, limits: None, streams: Vec::new(), watching: HashMap::new() };
         self.servers.lock().unwrap().insert(server, entry);
         VideoGuard { video: self.clone(), server, conn: id }
     }
@@ -425,73 +467,96 @@ impl Video {
             }
             servers.remove(&server);
         }
-        self.end_share_on(server, Some("disconnected from the server".into()));
+        let ids: Vec<StreamId> =
+            self.streams.lock().unwrap().iter().filter(|(_, st)| st.server == server).map(|(&id, _)| id).collect();
+        for stream in ids {
+            self.end_stream_on(server, stream, Some("disconnected from the server".into()));
+        }
     }
 
-    /// Watches control messages for anything about screen sharing.
+    /// Watches control messages for anything about video.
     pub fn message(&self, server: ServerId, msg: &ServerMsg) {
         match msg {
-            ServerMsg::ScreenShareLimits(limits) => {
+            ServerMsg::VideoLimits(limits) => {
                 if let Some(s) = self.servers.lock().unwrap().get_mut(&server) {
                     s.limits = Some(*limits);
                 }
             }
-            ServerMsg::ScreenShares(shares) => {
+            ServerMsg::VideoStreams(list) => {
                 let mut servers = self.servers.lock().unwrap();
                 let Some(s) = servers.get_mut(&server) else { return };
-                s.shares = shares.clone();
-                // Shares that ended take their players with them.
-                s.watching.retain(|session, _| shares.iter().any(|sh| sh.session == *session));
+                s.streams = list.clone();
+                // Streams that ended take their players with them.
+                s.watching.retain(|key, _| list.iter().any(|st| (st.session, st.stream) == *key));
             }
-            ServerMsg::ScreenShareAccepted { request, limits } => {
-                if let Some(s) = self.servers.lock().unwrap().get_mut(&server) {
-                    s.limits = Some(*limits);
-                }
-                let mut share = self.share.lock().unwrap();
-                if let Some(share) = share.as_mut().filter(|sh| sh.server == server) {
-                    share.accepted = Some(*request);
-                    let mut config = share.sharer.config();
+            ServerMsg::VideoAccepted { stream, request, limits } => {
+                let mut streams = self.streams.lock().unwrap();
+                if let Some(active) = streams.get_mut(stream).filter(|st| st.server == server) {
+                    active.accepted = Some(*request);
+                    let mut config = active.sharer.config();
                     config.limits = *limits;
                     config.fps = request.fps;
-                    share.sharer.set_config(config);
+                    active.sharer.set_config(config);
                 }
             }
-            ServerMsg::KeyframeRequested => {
-                if let Some(share) = self.share.lock().unwrap().as_ref().filter(|sh| sh.server == server) {
-                    share.sharer.request_keyframe();
+            ServerMsg::KeyframeRequested { stream } => {
+                if let Some(active) = self.streams.lock().unwrap().get(stream).filter(|st| st.server == server) {
+                    active.sharer.request_keyframe();
                 }
             }
-            ServerMsg::ScreenShareStopped { reason } => self.end_share_on(server, Some(reason.clone())),
+            ServerMsg::VideoStopped { stream, reason } => self.end_stream_on(server, *stream, Some(reason.clone())),
             _ => {}
         }
     }
 
     // -----------------------------------------------------------------------------------------
-    // Sharing
+    // Sending
 
-    /// Starts sharing on `server` (stopping any other share first).
-    pub fn start_share(
+    /// Starts sending `target` as `stream` on `server`, replacing whatever that stream showed.
+    /// Streams on other servers end: you can only be in voice on one.
+    pub fn start(
         self: &Arc<Self>,
         server: ServerId,
-        target: ShareTarget,
+        stream: StreamId,
+        target: VideoTarget,
         fps: u32,
         resolution: Resolution,
-        source_size: (u32, u32),
+        preview: Option<VideoOutput>,
     ) -> Result<(), String> {
-        // Replacing a share on the same server: the UI already shows the new one.
-        self.end_own_share(Some(server));
+        let elsewhere: Vec<(ServerId, StreamId)> = self
+            .streams
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, st)| st.server != server)
+            .map(|(&id, st)| (st.server, id))
+            .collect();
+        for (other, id) in elsewhere {
+            self.end_stream_on(other, id, Some("you started video on another server".into()));
+        }
+        // Replacing a stream: the UI already shows the new one.
+        self.end_own(stream, Some(server));
+        // The picker's preview holds the camera; let go of it first.
+        if let VideoTarget::Camera(camera) = &target {
+            let mut preview = self.preview.lock().unwrap();
+            if preview.as_ref().is_some_and(|p| p.camera == *camera) {
+                *preview = None;
+            }
+        }
+        let kind = target.kind();
         let (conn, control, limits) = {
             let servers = self.servers.lock().unwrap();
             let s = servers.get(&server).ok_or("not connected to that server")?;
-            (s.conn.clone(), s.control.clone(), s.limits.unwrap_or_else(default_limits))
+            (s.conn.clone(), s.control.clone(), s.limits.unwrap_or_default().for_source(kind))
         };
         let config = ShareConfig { fps: fps.clamp(1, limits.max_fps.max(1)), resolution, limits };
-        let (width, height) = fireside_video::output_size(source_size.0, source_size.1, resolution, &limits);
-        let source = match target {
-            ShareTarget::Source(SourceId::Window(_)) => ShareSource::Window,
-            _ => ShareSource::Screen,
+        let planned = match &target {
+            VideoTarget::Screen { size, .. } => *size,
+            VideoTarget::Camera(_) => fireside_video::camera_size(resolution, &limits),
+            VideoTarget::TestPattern { width, height, .. } => (*width, *height),
         };
-        let request = ShareRequest { source, width, height, fps: config.fps };
+        let (width, height) = fireside_video::output_size(planned.0, planned.1, resolution, &limits);
+        let request = ShareRequest { source: kind, width, height, fps: config.fps };
         let conn_id = conn.stable_id();
         let uploader = Uploader::start(conn, &tokio::runtime::Handle::current());
         let on_event = {
@@ -501,92 +566,121 @@ impl Video {
                 match event {
                     SharerEvent::Resized { width, height } => {
                         let request = {
-                            let mut share = video.share.lock().unwrap();
-                            let Some(share) = share.as_mut().filter(|sh| sh.server == server) else { return };
-                            share.request.width = width;
-                            share.request.height = height;
-                            share.request
+                            let mut streams = video.streams.lock().unwrap();
+                            let Some(active) = streams.get_mut(&stream).filter(|st| st.server == server) else {
+                                return;
+                            };
+                            if (active.request.width, active.request.height) == (width, height) {
+                                return;
+                            }
+                            active.request.width = width;
+                            active.request.height = height;
+                            active.request
                         };
-                        let _ = control.send(ClientMsg::StartScreenShare(request));
+                        let _ = control.send(ClientMsg::StartVideo { stream, request });
                     }
                     // Not from this thread: stopping joins the share thread we're on.
                     SharerEvent::Ended(reason) => {
-                        std::thread::spawn(move || video.end_share_on(server, Some(reason)));
+                        std::thread::spawn(move || video.end_stream_on(server, stream, Some(reason)));
                     }
                 }
             }
         };
-        let sharer = match target {
-            ShareTarget::Source(id) => Sharer::capture(id, config, uploader, on_event)?,
-            ShareTarget::TestPattern { width, height } => {
-                Sharer::test_pattern(width, height, config, uploader, on_event)
+        let sharer = match &target {
+            VideoTarget::Screen { source, .. } => Sharer::capture(stream, *source, config, uploader, on_event)?,
+            VideoTarget::Camera(camera) => Sharer::camera(stream, camera, config, uploader, on_event)?,
+            VideoTarget::TestPattern { width, height, .. } => {
+                Sharer::test_pattern(stream, *width, *height, config, uploader, on_event)
             }
         };
+        if let Some(output) = preview {
+            sharer.set_preview(Some(Preview::new(kind.is_camera(), move |p| (output.0)(p))));
+        }
         // Registered before asking, so the server's answer always finds it.
-        *self.share.lock().unwrap() = Some(ActiveShare { server, sharer, request, accepted: None });
-        let _ = control.send(ClientMsg::StartScreenShare(request));
+        self.streams.lock().unwrap().insert(stream, ActiveStream { server, sharer, request, accepted: None });
+        let _ = control.send(ClientMsg::StartVideo { stream, request });
         // Disconnected (or reconnected) while the capture started: nothing would end it otherwise.
         let live = self.servers.lock().unwrap().get(&server).is_some_and(|s| s.conn.stable_id() == conn_id);
         if !live {
-            self.end_share_on(server, Some("disconnected from the server".into()));
+            self.end_stream_on(server, stream, Some("disconnected from the server".into()));
         }
         Ok(())
     }
 
-    /// Stops your share, if any, and tells its server.
-    pub fn stop_share(&self) {
-        self.end_own_share(None);
+    /// Stops one of your streams, if it's running, and tells its server.
+    pub fn stop(&self, stream: StreamId) {
+        self.end_own(stream, None);
     }
 
-    /// Stops your share and tells its server; reports it ended unless it was on `replacing`.
-    fn end_own_share(&self, replacing: Option<ServerId>) {
-        let Some(share) = self.share.lock().unwrap().take() else { return };
-        if let Some(s) = self.servers.lock().unwrap().get(&share.server) {
-            let _ = s.control.send(ClientMsg::StopScreenShare);
+    /// Stops a stream and tells its server; reports it ended unless it's being replaced on
+    /// `replacing`.
+    fn end_own(&self, stream: StreamId, replacing: Option<ServerId>) {
+        let Some(active) = self.streams.lock().unwrap().remove(&stream) else { return };
+        if let Some(s) = self.servers.lock().unwrap().get(&active.server) {
+            let _ = s.control.send(ClientMsg::StopVideo { stream });
         }
-        let server = share.server;
-        drop(share);
+        let server = active.server;
+        drop(active);
         if replacing != Some(server) {
-            (self.sink)(Event::ShareEnded { server, reason: None });
+            (self.sink)(Event::VideoEnded { server, stream, reason: None });
         }
     }
 
-    /// Ends the share on `server` without asking it (it already knows, or is gone).
-    fn end_share_on(&self, server: ServerId, reason: Option<String>) {
-        let share = {
-            let mut share = self.share.lock().unwrap();
-            if share.as_ref().is_none_or(|sh| sh.server != server) {
+    /// Ends a stream on `server` without asking it (it already knows, or is gone).
+    fn end_stream_on(&self, server: ServerId, stream: StreamId, reason: Option<String>) {
+        let active = {
+            let mut streams = self.streams.lock().unwrap();
+            if streams.get(&stream).is_none_or(|st| st.server != server) {
                 return;
             }
-            share.take()
+            streams.remove(&stream)
         };
-        if let Some(share) = share {
+        if let Some(active) = active {
             if let Some(s) = self.servers.lock().unwrap().get(&server) {
-                let _ = s.control.send(ClientMsg::StopScreenShare);
+                let _ = s.control.send(ClientMsg::StopVideo { stream });
             }
-            drop(share);
+            drop(active);
         }
-        (self.sink)(Event::ShareEnded { server, reason });
+        (self.sink)(Event::VideoEnded { server, stream, reason });
+    }
+
+    /// Shows a camera that isn't on (the camera picker), or turns the preview off with `None`.
+    pub fn preview(&self, camera: Option<(CameraId, VideoOutput)>) {
+        // Let go of the old camera before opening the next.
+        drop(self.preview.lock().unwrap().take());
+        let Some((camera, output)) = camera else { return };
+        let preview = Preview::new(true, move |p| (output.0)(p));
+        let on_closed = {
+            let (sink, camera) = (self.sink.clone(), camera.clone());
+            move || {
+                let reason = "the camera stopped (unplugged, or taken by another app)".to_owned();
+                sink(Event::CameraPreviewFailed { camera, reason })
+            }
+        };
+        match CameraPreview::start(&camera, PREVIEW_SIZE.0, PREVIEW_SIZE.1, 30, preview, on_closed) {
+            Ok(running) => *self.preview.lock().unwrap() = Some(ActivePreview { camera, _preview: running }),
+            Err(reason) => (self.sink)(Event::CameraPreviewFailed { camera, reason }),
+        }
     }
 
     // -----------------------------------------------------------------------------------------
     // Watching
 
-    pub fn watch(&self, server: ServerId, session: SessionId, output: VideoOutput) {
+    pub fn watch(&self, server: ServerId, key: Key, output: VideoOutput) {
         let mut servers = self.servers.lock().unwrap();
         let Some(s) = servers.get_mut(&server) else { return };
         let counters = Arc::new(WatchCounters::default());
         let player = Player::new(Output { output, counters: counters.clone() });
-        s.watching.insert(session, Watch { reorder: Reorder::new(), player, counters });
-        let _ = s.control.send(ClientMsg::WatchScreenShare { session });
+        s.watching.insert(key, Watch { reorder: Reorder::new(), player, counters });
+        let _ = s.control.send(ClientMsg::WatchVideo { session: key.0, stream: key.1 });
     }
 
-    pub fn unwatch(&self, server: ServerId, session: SessionId) {
+    pub fn unwatch(&self, server: ServerId, key: Key) {
         let watch = {
             let mut servers = self.servers.lock().unwrap();
             let Some(s) = servers.get_mut(&server) else { return };
-            let _ = s.control.send(ClientMsg::UnwatchScreenShare { session });
-            s.watching.remove(&session)
+            let _ = s.control.send(ClientMsg::UnwatchVideo { session: key.0, stream: key.1 });
+            s.watching.remove(&key)
         };
         // Joins the decoder thread; outside the lock.
         drop(watch);
@@ -595,9 +689,10 @@ impl Video {
     /// A relayed frame arrived.
     fn frame(&self, server: ServerId, sender: SessionId, frame: Frame) {
         let now = Instant::now();
+        let key = (sender, frame.header.stream);
         let mut servers = self.servers.lock().unwrap();
         let Some(s) = servers.get_mut(&server) else { return };
-        let Some(w) = s.watching.get_mut(&sender) else { return };
+        let Some(w) = s.watching.get_mut(&key) else { return };
         w.counters.frames.fetch_add(1, Ordering::Relaxed);
         w.counters.bytes.fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
         let ready = w.reorder.push(frame, now);
@@ -606,14 +701,14 @@ impl Video {
         }
         if ready.request_keyframe {
             w.counters.keyframe_requests.fetch_add(1, Ordering::Relaxed);
-            let _ = s.control.send(ClientMsg::RequestKeyframe { session: sender });
+            let _ = s.control.send(ClientMsg::RequestKeyframe { session: key.0, stream: key.1 });
         }
     }
 
     fn tick(&self, now: Instant) {
         let mut servers = self.servers.lock().unwrap();
         for s in servers.values_mut() {
-            for (&session, w) in s.watching.iter_mut() {
+            for (&(session, stream), w) in s.watching.iter_mut() {
                 let failed = w.counters.decoder_failed.swap(false, Ordering::Relaxed);
                 let request = if failed {
                     w.reorder.decoder_failed(now)
@@ -626,22 +721,22 @@ impl Video {
                 };
                 if request {
                     w.counters.keyframe_requests.fetch_add(1, Ordering::Relaxed);
-                    let _ = s.control.send(ClientMsg::RequestKeyframe { session });
+                    let _ = s.control.send(ClientMsg::RequestKeyframe { session, stream });
                 }
             }
         }
     }
 
-    fn report(&self, secs: f32, snapshots: &mut HashMap<(ServerId, SessionId), (u64, u64)>) {
+    fn report(&self, secs: f32, snapshots: &mut HashMap<(ServerId, Key), (u64, u64)>) {
         let mut events = Vec::new();
         {
             let servers = self.servers.lock().unwrap();
             let mut seen = Vec::new();
             for (&server, s) in servers.iter() {
-                for (&session, w) in &s.watching {
+                for (&key, w) in &s.watching {
                     let c = &w.counters;
                     let (bytes, shown) = (c.bytes.load(Ordering::Relaxed), c.shown.load(Ordering::Relaxed));
-                    let (b0, s0) = snapshots.insert((server, session), (bytes, shown)).unwrap_or((0, 0));
+                    let (b0, s0) = snapshots.insert((server, key), (bytes, shown)).unwrap_or((0, 0));
                     let latency = c.latency_us.load(Ordering::Relaxed);
                     let stats = WatchStats {
                         width: c.width.load(Ordering::Relaxed) as u32,
@@ -652,20 +747,21 @@ impl Video {
                         frames: c.frames.load(Ordering::Relaxed),
                         keyframe_requests: c.keyframe_requests.load(Ordering::Relaxed),
                     };
-                    seen.push((server, session));
-                    events.push(Event::WatchStats { server, session, stats });
+                    seen.push((server, key));
+                    events.push(Event::WatchStats { server, session: key.0, stream: key.1, stats });
                 }
             }
             snapshots.retain(|k, _| seen.contains(k));
-            if let Some(share) = self.share.lock().unwrap().as_ref() {
+            for (&stream, active) in self.streams.lock().unwrap().iter() {
                 let viewers = servers
-                    .get(&share.server)
-                    .and_then(|s| s.shares.iter().find(|sh| sh.session == s.session))
-                    .map_or(0, |sh| sh.viewers.len());
+                    .get(&active.server)
+                    .and_then(|s| s.streams.iter().find(|st| st.session == s.session && st.stream == stream))
+                    .map_or(0, |st| st.viewers.len());
                 events.push(Event::Sharing(SharingStatus {
-                    server: share.server,
-                    stats: share.sharer.stats(),
-                    accepted: share.accepted,
+                    server: active.server,
+                    stream,
+                    stats: active.sharer.stats(),
+                    accepted: active.accepted,
                     viewers,
                 }));
             }
@@ -687,12 +783,12 @@ impl Drop for VideoGuard {
     fn drop(&mut self) {
         let video = self.video.clone();
         let (server, conn) = (self.server, self.conn);
-        // Dropping players and the sharer joins their threads: not on the async runtime.
+        // Dropping players and sharers joins their threads: not on the async runtime.
         std::thread::spawn(move || video.disconnected(server, conn));
     }
 }
 
-/// Feeds a watched share's pictures to the UI and counts them.
+/// Feeds a watched stream's pictures to the UI and counts them.
 struct Output {
     output: VideoOutput,
     counters: Arc<WatchCounters>,
@@ -739,7 +835,10 @@ mod tests {
     use super::*;
 
     fn frame(seq: u32, keyframe: bool) -> Frame {
-        Frame { header: FrameHeader { keyframe, seq, captured_us: 0, width: 64, height: 64 }, payload: vec![seq as u8] }
+        Frame {
+            header: FrameHeader { keyframe, stream: 0, seq, captured_us: 0, width: 64, height: 64 },
+            payload: vec![seq as u8],
+        }
     }
 
     fn seqs(ready: &Ready) -> Vec<u32> {

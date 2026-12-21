@@ -22,14 +22,14 @@ use crate::icons;
 use crate::state::{Pick, Server, ServerTab, State, Status, UserTab, WhoPicker};
 use crate::theme::{self, Palette};
 
-pub fn page(s: &State, p: &Palette) -> El {
+pub fn page(s: &State, window: (f32, f32), p: &Palette) -> El {
     let Some(server) = s.current() else { return el() };
-    // A stream you're watching here takes the chat's place, and the member list's room.
-    let stage = super::screen_share::stage_for(s, server, p);
-    let watching = stage.is_some();
-    let main = stage.unwrap_or_else(|| chat(s, server, p));
+    // The call view takes the chat's place, and the member list's room.
+    let call = super::call::view(s, server, window, p);
+    let in_call = call.is_some();
+    let main = call.unwrap_or_else(|| chat(s, server, p));
     let mut page = row().w_full().h_full().child(sidebar(s, server, p)).child(main);
-    if server.status == Status::Online && !watching {
+    if server.status == Status::Online && !in_call {
         page = page.child(members(s, server, p));
     }
     page
@@ -338,7 +338,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
         ChannelKind::Voice => {
             let here = server.my_voice_channel() == Some(id);
             let action = match (here, server.can(Permissions::CONNECT_VOICE)) {
-                (true, _) => "Press to leave",
+                (true, _) => "Press to open the call",
                 (false, true) => "Press to join",
                 (false, false) => "You don't have permission to join",
             };
@@ -381,6 +381,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
                         .grow(1.0)
                         .shrink(),
                 );
+            r = super::call::voice_user(s, server, u.session, r, p);
             r = super::screen_share::voice_user(s, server, u.session, r, p);
             if let Some(badges) = voice_badges(u.voice, p) {
                 r = r.child(badges);
@@ -426,7 +427,6 @@ pub(super) fn user_panel(s: &State, p: &Palette) -> El {
                                 .truncate_fade(),
                         ),
                     )
-                    .children(super::screen_share::share_button(s, p))
                     .child(icon_button("me/call-stats", &icons::INFO, "Call stats", p.muted, p).on_press(
                         |s: &mut State, tx: &mut Tx| {
                             tx.instant();
@@ -438,7 +438,9 @@ pub(super) fn user_panel(s: &State, p: &Palette) -> El {
                             .on_press(|s: &mut State| s.leave_voice()),
                     ),
             )
+            .children(super::call::video_buttons(s, p))
             .children(super::screen_share::sharing_row(s, p))
+            .children(super::call::cameras_row(s, p))
             .child(separator(p));
     }
     let muted = s.settings.self_mute || s.settings.self_deaf;

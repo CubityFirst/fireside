@@ -1,4 +1,5 @@
-//! The sharing pipeline: capture, pace to the frame rate, scale, convert, encode, hand off.
+//! The sending pipeline (screen shares and cameras): capture, pace to the frame rate, scale,
+//! convert, encode, hand off.
 //!
 //! Runs on its own thread. Latency stays low because nothing queues: capture keeps only the newest
 //! frame, the pipeline takes one per frame interval, and when the network says it's backed up
@@ -10,20 +11,24 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use fireside_proto::video::{FrameHeader, VideoLimits};
+use fireside_proto::video::{FrameHeader, StreamId, VideoLimits};
 
+use crate::camera::{self, CameraId};
 use crate::capture::{self, Capture, CapturedFrame, Next, SourceId};
 use crate::codec::{self, Encoder};
 use crate::convert;
+use crate::preview::Preview;
 use crate::synthetic::TestPattern;
 use crate::{Resolution, output_size};
 
 /// Keyframes are forced at most this often, however many viewers ask.
 const MIN_KEYFRAME_INTERVAL: Duration = Duration::from_millis(300);
-/// How long to wait for a changed frame before checking for stop and keyframe requests.
-/// Sequence number of the next frame any share sends.
-static NEXT_SEQ: AtomicU32 = AtomicU32::new(0);
+/// Sequence number of the next frame sent on each stream id. One counter per id for the whole
+/// process, so a later share on the same id is always ahead of an earlier one and viewers never
+/// take its frames for stale ones, while streams running side by side each count without gaps.
+static NEXT_SEQ: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 
+/// How long to wait for a changed frame before checking for stop and keyframe requests.
 const IDLE_WAIT: Duration = Duration::from_millis(100);
 
 /// Size and frame rate choices for a share.
@@ -80,9 +85,9 @@ pub struct ShareStats {
 /// What happened to a running share.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SharerEvent {
-    /// The encoded size changed (a window was resized).
+    /// The encoded size is now this: the first frame's, or a new one (a window was resized).
     Resized { width: u32, height: u32 },
-    /// The share can't go on: the window closed, or encoding failed.
+    /// The share can't go on: the window closed, the camera was unplugged, or encoding failed.
     Ended(String),
 }
 
@@ -91,6 +96,8 @@ struct Control {
     keyframe: AtomicBool,
     config: Mutex<ShareConfig>,
     stats: Mutex<ShareStats>,
+    /// Self-view: a small copy of each captured frame.
+    preview: Mutex<Option<Preview>>,
 }
 
 /// A running share. Dropping it stops capturing and encoding.
@@ -100,14 +107,22 @@ pub struct Sharer {
 }
 
 enum Source {
-    Capture(Capture),
-    Pattern { pattern: TestPattern, started: Instant, buffer: Vec<u8> },
+    /// A screen, window or camera. `gone` says why it ended if it closes by itself.
+    Capture {
+        capture: Capture,
+        gone: &'static str,
+    },
+    Pattern {
+        pattern: TestPattern,
+        started: Instant,
+        buffer: Vec<u8>,
+    },
 }
 
 impl Source {
     fn next(&mut self, fps: u32) -> Next {
         match self {
-            Source::Capture(capture) => capture.slot().wait(IDLE_WAIT),
+            Source::Capture { capture, .. } => capture.slot().wait(IDLE_WAIT),
             Source::Pattern { pattern, started, buffer } => {
                 let (width, height) = pattern.size();
                 let mut bgra = std::mem::take(buffer);
@@ -126,26 +141,43 @@ impl Source {
 
     fn recycle(&mut self, bgra: Vec<u8>) {
         match self {
-            Source::Capture(capture) => capture.slot().recycle(bgra),
+            Source::Capture { capture, .. } => capture.slot().recycle(bgra),
             Source::Pattern { buffer, .. } => *buffer = bgra,
         }
     }
 }
 
 impl Sharer {
-    /// Starts sharing a monitor or window.
+    /// Starts sharing a monitor or window as `stream`.
     pub fn capture(
+        stream: StreamId,
         source: SourceId,
         config: ShareConfig,
         sink: impl FrameSink,
         on_event: impl FnMut(SharerEvent) + Send + 'static,
     ) -> Result<Self, String> {
         let capture = capture::start(source, config.fps)?;
-        Ok(Self::spawn(Source::Capture(capture), config, sink, on_event))
+        let source = Source::Capture { capture, gone: "the shared window or screen went away" };
+        Ok(Self::spawn(stream, source, config, sink, on_event))
+    }
+
+    /// Turns on a camera and sends it as `stream`.
+    pub fn camera(
+        stream: StreamId,
+        camera: &CameraId,
+        config: ShareConfig,
+        sink: impl FrameSink,
+        on_event: impl FnMut(SharerEvent) + Send + 'static,
+    ) -> Result<Self, String> {
+        let (width, height) = camera_size(config.resolution, &config.limits);
+        let capture = camera::start(camera, width, height, config.fps)?;
+        let source = Source::Capture { capture, gone: "the camera stopped (unplugged, or taken by another app)" };
+        Ok(Self::spawn(stream, source, config, sink, on_event))
     }
 
     /// Shares a generated test picture of `width` x `height` (for tests and the probe).
     pub fn test_pattern(
+        stream: StreamId,
         width: u32,
         height: u32,
         config: ShareConfig,
@@ -154,10 +186,11 @@ impl Sharer {
     ) -> Self {
         let source =
             Source::Pattern { pattern: TestPattern::new(width, height), started: Instant::now(), buffer: Vec::new() };
-        Self::spawn(source, config, sink, on_event)
+        Self::spawn(stream, source, config, sink, on_event)
     }
 
     fn spawn(
+        stream: StreamId,
         source: Source,
         config: ShareConfig,
         sink: impl FrameSink,
@@ -168,15 +201,21 @@ impl Sharer {
             keyframe: AtomicBool::new(false),
             config: Mutex::new(config),
             stats: Mutex::default(),
+            preview: Mutex::default(),
         });
         let thread = std::thread::Builder::new()
             .name("fireside-share".into())
             .spawn({
                 let control = control.clone();
-                move || run(source, &control, sink, on_event)
+                move || run(stream, source, &control, sink, on_event)
             })
             .expect("spawn share thread");
         Self { control, thread: Some(thread) }
+    }
+
+    /// Shows a small copy of every captured frame (your own camera), or stops with `None`.
+    pub fn set_preview(&self, preview: Option<Preview>) {
+        *self.control.preview.lock().unwrap() = preview;
     }
 
     /// A viewer needs a keyframe. Sent with the next frame (at most every 300 ms).
@@ -215,7 +254,20 @@ struct Window {
     encode: Duration,
 }
 
-fn run(mut source: Source, control: &Control, mut sink: impl FrameSink, mut on_event: impl FnMut(SharerEvent)) {
+/// The size to ask a camera for: the preset's box within the server's limits. (The camera may
+/// send something else; the sharer reports the real size with [`SharerEvent::Resized`].)
+pub fn camera_size(resolution: Resolution, limits: &VideoLimits) -> (u32, u32) {
+    let (w, h) = resolution.bounds().unwrap_or((limits.max_width, limits.max_height));
+    (w.min(limits.max_width), h.min(limits.max_height))
+}
+
+fn run(
+    stream: StreamId,
+    mut source: Source,
+    control: &Control,
+    mut sink: impl FrameSink,
+    mut on_event: impl FnMut(SharerEvent),
+) {
     let started = Instant::now();
     let mut encoder: Option<(Encoder, ShareConfig)> = None;
     let mut scaled = Vec::new();
@@ -245,6 +297,9 @@ fn run(mut source: Source, control: &Control, mut sink: impl FrameSink, mut on_e
 
         let frame = match source.next(config.fps) {
             Next::Frame(frame) => {
+                if let Some(preview) = control.preview.lock().unwrap().as_mut() {
+                    preview.show(&frame);
+                }
                 if let Some(old) = held.take() {
                     // Never sent: the network stayed backed up until something newer came.
                     source.recycle(old.bgra);
@@ -255,7 +310,11 @@ fn run(mut source: Source, control: &Control, mut sink: impl FrameSink, mut on_e
             }
             Next::Idle => held.take(),
             Next::Closed => {
-                on_event(SharerEvent::Ended("the shared window or screen went away".into()));
+                let gone = match &source {
+                    Source::Capture { gone, .. } => gone,
+                    Source::Pattern { .. } => "the test pattern ended",
+                };
+                on_event(SharerEvent::Ended((*gone).into()));
                 return;
             }
         };
@@ -304,7 +363,8 @@ fn run(mut source: Source, control: &Control, mut sink: impl FrameSink, mut on_e
             let bitrate = codec::bitrate_for(ow, oh, config.fps, config.limits.max_bitrate);
             match Encoder::new(ow, oh, config.fps, bitrate) {
                 Ok(enc) => {
-                    let resized = encoder.as_ref().is_some_and(|(e, _)| e.size() != (ow, oh));
+                    // Also the first time: a camera's real size is only known from its frames.
+                    let resized = encoder.as_ref().is_none_or(|(e, _)| e.size() != (ow, oh));
                     encoder = Some((enc, config));
                     stats.target_bitrate = bitrate;
                     if resized {
@@ -333,9 +393,8 @@ fn run(mut source: Source, control: &Control, mut sink: impl FrameSink, mut on_e
                 stats.frames += 1;
                 let header = FrameHeader {
                     keyframe: out.keyframe,
-                    // One counter for every share in this process, so a later share is always
-                    // ahead of an earlier one and viewers never take its frames for stale ones.
-                    seq: NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
+                    stream,
+                    seq: NEXT_SEQ[usize::from(stream)].fetch_add(1, Ordering::Relaxed),
                     captured_us,
                     width: ow.min(u16::MAX as u32) as u16,
                     height: oh.min(u16::MAX as u32) as u16,
@@ -401,9 +460,10 @@ mod tests {
     fn shares_a_test_pattern_with_keyframes_on_request() {
         let (tx, rx) = mpsc::channel();
         let ready = Arc::new(AtomicBool::new(true));
-        let sharer = Sharer::test_pattern(1600, 900, config(), Collect { tx, ready: ready.clone() }, |_| {});
+        let sharer = Sharer::test_pattern(7, 1600, 900, config(), Collect { tx, ready: ready.clone() }, |_| {});
         let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(first.header.keyframe);
+        assert_eq!(first.header.stream, 7);
         // Scaled to fit 720p, keeping the aspect ratio.
         assert_eq!((first.header.width, first.header.height), (1280, 720));
         // Wait out the keyframe interval, then ask for one.
@@ -427,5 +487,41 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(sharer.stats().skipped > 0);
         drop(sharer);
+    }
+
+    #[test]
+    fn streams_side_by_side_each_count_without_gaps() {
+        let mut streams = Vec::new();
+        for id in [20u8, 21] {
+            let (tx, rx) = mpsc::channel();
+            let ready = Arc::new(AtomicBool::new(true));
+            let sharer = Sharer::test_pattern(id, 320, 180, config(), Collect { tx, ready }, |_| {});
+            streams.push((sharer, rx));
+        }
+        for (_, rx) in &streams {
+            let seqs: Vec<u32> = (0..10).map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap().header.seq).collect();
+            assert!(seqs.windows(2).all(|w| w[1] == w[0].wrapping_add(1)), "{seqs:?}");
+        }
+    }
+
+    #[test]
+    fn camera_sizes_follow_the_preset_and_limits() {
+        let limits = VideoLimits { max_width: 1280, max_height: 720, max_fps: 30, max_bitrate: 2_500_000 };
+        assert_eq!(camera_size(Resolution::P480, &limits), (854, 480));
+        assert_eq!(camera_size(Resolution::P720, &limits), (1280, 720));
+        assert_eq!(camera_size(Resolution::P1080, &limits), (1280, 720));
+    }
+
+    #[test]
+    fn previews_show_captured_frames() {
+        let (tx, _rx) = mpsc::channel();
+        let ready = Arc::new(AtomicBool::new(true));
+        let sharer = Sharer::test_pattern(22, 640, 360, config(), Collect { tx, ready }, |_| {});
+        let (ptx, prx) = mpsc::channel();
+        sharer.set_preview(Some(Preview::new(false, move |p| {
+            let _ = ptx.send((p.width, p.height));
+            None
+        })));
+        assert_eq!(prx.recv_timeout(Duration::from_secs(5)).unwrap(), (640, 360));
     }
 }

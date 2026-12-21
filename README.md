@@ -18,7 +18,7 @@ crates/
   fireside-proto      wire protocol: control messages, framing, voice datagram layout
   fireside-audio      capture, playback, Opus, voice activity, jitter buffer, mixing (no UI);
                       Web Audio in browsers
-  fireside-video      screen capture, scaling, H.264 encode/decode for screen sharing (no UI)
+  fireside-video      screen and camera capture, scaling, H.264 encode/decode (no UI)
   fireside-core       client engine: identity + server list on disk, QUIC connections (no UI);
                       also builds for browsers
   fireside-server     the self-hosted server binary (tokio + quinn + SQLite)
@@ -29,9 +29,9 @@ crates/
   a reliable stream. Voice goes over unreliable datagrams, since a late audio packet is useless.
 - **Voice routing:** the server forwards Opus packets to everyone else in the channel without
   decoding them (an SFU, like Mumble). Server CPU stays tiny.
-- **Screen sharing:** each encoded video frame goes on its own QUIC stream, and the server relays
-  it to the people in the channel who chose to watch, again without decoding. See
-  [Screen sharing](#screen-sharing).
+- **Video (screen sharing and cameras):** each encoded video frame goes on its own QUIC stream,
+  and the server relays it to the people in the channel who chose to watch, again without
+  decoding. See [Screen sharing](#screen-sharing) and [Cameras](#cameras).
 - **Storage:** each server keeps a single SQLite file. There's no database to set up.
 - **UI:** [Rune](https://github.com/anomalyco/rune), a GPU-rendered Rust UI framework. Rune is
   pre-release, so it's pinned to a `dev` revision in the root `Cargo.toml`.
@@ -293,7 +293,7 @@ cloudflared tunnel route dns <tunnel> chat.example.com
 - **Auth:** browsers can't read TLS keying material, so they ask for a nonce first and sign it,
   bound to `domain` (see `fireside_proto::web_auth_material`). Identities and security levels
   work the same way.
-- Browsers can't share or watch screens yet.
+- Browsers can't share or watch screens or cameras yet.
 
 ### The app in a browser
 
@@ -341,10 +341,43 @@ packets lost, MTU).
 
 Not in the browser yet:
 
-- screen sharing (the controls are hidden)
+- screen sharing and cameras (the controls are hidden)
 - GIF search and images from links (they show an error)
 - global keybinds: push to talk and the rest only work while the tab has focus
 - updates: the browser loads whatever the site serves, so the Updates page is hidden
+
+## Cameras
+
+In a voice channel, press the camera button in the voice panel. The camera dialog lists your
+cameras with a live preview of the one you pick; choose a quality (480p, 720p or 1080p) and frame
+rate (15 or 30 fps) and **Turn on**. Turn on more than one (a face camera and an overhead one,
+say) and each is its own stream. Cameras and a screen share can run at the same time.
+
+Everyone in the channel then sees the **call view**: a tile for each camera, each screen share,
+and each person with no camera on. Click your voice channel (or the camera icon next to someone
+in it) to open it, and the chat button to go back. Click a tile to show it large, with the others
+in a strip underneath; it can go full screen or into its own window, like a screen share. Your
+own cameras show mirrored, straight from the camera.
+
+- **Capture:** Media Foundation on Windows. It picks the camera format closest to the quality
+  asked for, and decodes MJPEG for cameras that only send that at higher resolutions. macOS and
+  Linux can watch cameras but not send them yet.
+- **Bandwidth:** cameras in the call view are received only while it's on screen. Screen shares
+  are received only once someone clicks them.
+- **Streams:** each person can send one screen share and a few cameras at once, each with its own
+  stream id, frame numbering and keyframe requests, so a loss on one doesn't stall the others.
+
+Limits go in the server's `config.toml`. Each camera counts on its own, and `max_per_person = 0`
+turns cameras off:
+
+```toml
+[camera]
+max_width = 1280
+max_height = 720
+max_fps = 30
+max_bitrate_kbps = 2500
+max_per_person = 4
+```
 
 ## Running the client
 
@@ -414,9 +447,11 @@ cargo run -p fireside-core --example dm_e2e -- "fireside://localhost:7710?fp=…
 cargo run -p fireside-core --example typing -- "fireside://localhost:7710?fp=…" ./typing-test
 ```
 
-For screen sharing, `PROBE_SHARE=pattern` shares a generated test picture and `PROBE_WATCH=1`
-watches the first share in the channel; both print their numbers every second. See the top of
+For video, `PROBE_SHARE=pattern` shares a generated test picture, `PROBE_CAMERAS=2` sends two
+generated cameras alongside it, and `PROBE_WATCH=1` watches every stream in the channel; they
+print their numbers every second. See the top of
 [`probe.rs`](crates/fireside-core/examples/probe.rs) for the rest.
+`cargo run -p fireside-video --example cameras` lists the cameras Media Foundation sees.
 
 ### Headless UI checks
 
@@ -432,7 +467,8 @@ Scenes include `demo`, `add`, `failed`, `update`, `chat` (formatted messages, ju
 emoji picker), `emoji-suggest` (`:shortcode` autocomplete), `custom-emoji` (a server's own emoji
 in messages and the picker), `server-emoji` (managing them), the GIF picker (`gifs`,
 `gifs-search`, `gifs-empty`, `gifs-error`, `gifs-privacy`, `gifs-sent`) and screen sharing with
-generated pictures (`share-picker`, `watching`, `watching-full`) and direct messages (`dms`,
+generated pictures (`share-picker`, `watching`, `watching-full`), cameras and the call view
+(`call`, `call-focus`, `camera-picker`), direct messages (`dms`,
 `dms-queued`, `dms-empty`) and typing indicators (`typing`, `typing-three`); see `SCENES` in
 `crates/fireside/src/main.rs` for the rest.
 
@@ -474,7 +510,8 @@ notarised yet, so the first launch needs right-click → Open.
 - [x] Speaking indicators, per-user volume
 - [x] Channel categories and topics, edited from the sidebar (right-click, drag to reorder)
 - [x] Screen sharing on Windows (H.264 over QUIC streams)
-- [ ] Screen capture on macOS and Linux, and hardware video encoding
+- [x] Cameras on Windows, several per person, in a call view
+- [ ] Screen and camera capture on macOS and Linux, and hardware video encoding
 - [x] Roles and permissions, `@mentions` of people, roles, `@everyone` and `@here`
 - [x] Editing your own messages (pencil on hover, right-click, or Up in an empty message box)
 - [ ] Per-channel permission overrides

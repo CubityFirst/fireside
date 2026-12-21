@@ -1,6 +1,6 @@
 [package]
 name = "fireside-video"
-description = "Fireside screen sharing: capture, scaling, H.264 encode and decode. No UI or networking."
+description = "Fireside video (screen sharing and cameras): capture, scaling, H.264 encode and decode. No UI or networking."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,14 +17,17 @@ fast_image_resize = "6"
 yuvutils-rs = "0.8"
 tracing = { workspace = true }
 
-# Windows.Graphics.Capture for frames; GDI and DWM for picker thumbnails and window filtering.
+# Windows.Graphics.Capture for frames; GDI and DWM for picker thumbnails and window filtering;
+# Media Foundation for cameras.
 [target.'cfg(windows)'.dependencies]
 windows-capture = "2"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
     "Win32_Storage_Xps",
+    "Win32_System_Com",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }

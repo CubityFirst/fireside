@@ -36,6 +36,8 @@ use std::time::Duration;
 use anyhow::Context;
 
 use fireside_identity::SearchProgress;
+#[cfg(not(web))]
+use fireside_proto::video::StreamId;
 use fireside_proto::{
     Category, Channel, ClientMsg, ImageHash, RejectReason, Role, ServerInfo, ServerMsg, SessionId, UserInfo,
     UserProfile,
@@ -209,31 +211,44 @@ pub enum Command {
     /// Answered with [`Event::ScreenSources`], then an [`Event::ScreenThumbnail`] per source.
     #[cfg(not(web))]
     ListScreenSources,
-    /// Shares a screen or window in your voice channel on `server` (ending any other share).
-    /// `source_size` is the source's size as listed, to plan the encoded size.
+    /// Answered with [`Event::Cameras`].
     #[cfg(not(web))]
-    StartScreenShare {
+    ListCameras,
+    /// Sends a screen, window or camera in your voice channel on `server` as `stream`, replacing
+    /// whatever that stream showed (and ending your streams on other servers). With `preview`,
+    /// small copies of captured frames go there too (mirrored, for cameras): your self-view.
+    #[cfg(not(web))]
+    StartVideo {
         server: ServerId,
-        target: video::ShareTarget,
+        stream: StreamId,
+        target: video::VideoTarget,
         fps: u32,
         resolution: video::Resolution,
-        source_size: (u32, u32),
+        preview: Option<video::VideoOutput>,
     },
     #[cfg(not(web))]
-    StopScreenShare,
-    /// Starts receiving `session`'s share on `server`; decoded pictures go to `output` on the
-    /// decoder thread. [`Event::WatchStats`] reports on it every second.
+    StopVideo {
+        stream: StreamId,
+    },
+    /// Starts receiving one of `session`'s streams on `server`; decoded pictures go to `output`
+    /// on the decoder thread. [`Event::WatchStats`] reports on it every second.
     #[cfg(not(web))]
-    WatchScreenShare {
+    WatchVideo {
         server: ServerId,
         session: SessionId,
+        stream: StreamId,
         output: video::VideoOutput,
     },
     #[cfg(not(web))]
-    UnwatchScreenShare {
+    UnwatchVideo {
         server: ServerId,
         session: SessionId,
+        stream: StreamId,
     },
+    /// Shows a camera that isn't on, mirrored, for the camera picker; `None` turns it off again.
+    /// Fails with [`Event::CameraPreviewFailed`].
+    #[cfg(not(web))]
+    PreviewCamera(Option<(video::CameraId, video::VideoOutput)>),
     /// Direct messages.
     Dm(dm::DmCommand),
 }
@@ -299,20 +314,31 @@ pub enum Event {
         id: video::SourceId,
         thumbnail: video::Thumbnail,
     },
-    /// Your screen share, every second while it runs.
+    /// Answer to [`Command::ListCameras`].
+    #[cfg(not(web))]
+    Cameras(Result<Vec<video::CameraDevice>, String>),
+    /// [`Command::PreviewCamera`] couldn't open the camera.
+    #[cfg(not(web))]
+    CameraPreviewFailed {
+        camera: video::CameraId,
+        reason: String,
+    },
+    /// One of your streams, every second while it runs.
     #[cfg(not(web))]
     Sharing(video::SharingStatus),
-    /// Your screen share ended. `reason` is set when you didn't stop it yourself.
+    /// One of your streams ended. `reason` is set when you didn't stop it yourself.
     #[cfg(not(web))]
-    ShareEnded {
+    VideoEnded {
         server: ServerId,
+        stream: StreamId,
         reason: Option<String>,
     },
-    /// A share you're watching, every second.
+    /// A stream you're watching, every second.
     #[cfg(not(web))]
     WatchStats {
         server: ServerId,
         session: SessionId,
+        stream: StreamId,
         stats: video::WatchStats,
     },
     /// Direct messages.
@@ -424,7 +450,7 @@ pub(crate) struct Shared {
     pub sink: Sink,
     /// The audio engine and voice routing.
     pub audio: voice::Voice,
-    /// Screen sharing: your share and the ones you watch.
+    /// Video: the streams you send and the ones you watch.
     #[cfg(not(web))]
     pub video: Arc<video::Video>,
     /// Direct message history and delivery.
@@ -844,32 +870,46 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 let sink = sink.clone();
                 tokio::task::spawn_blocking(move || list_screen_sources(&sink));
             }
+            #[cfg(not(web))]
+            Command::ListCameras => {
+                let sink = sink.clone();
+                tokio::task::spawn_blocking(move || sink(Event::Cameras(fireside_video::camera::list())));
+            }
             // In order on the video worker, so a quick Stop can't overtake its Start (or an
             // Unwatch a later Watch).
             #[cfg(not(web))]
-            Command::StartScreenShare { server, target, fps, resolution, source_size } => {
+            Command::StartVideo { server, stream, target, fps, resolution, preview } => {
                 let (video, sink) = (shared.video.clone(), sink.clone());
                 shared.video.in_order(move || {
-                    if let Err(e) = video.start_share(server, target, fps, resolution, source_size) {
-                        sink(Event::Error(format!("couldn't share your screen: {e}")));
-                        sink(Event::ShareEnded { server, reason: Some(e) });
+                    let what = match target {
+                        video::VideoTarget::Camera(_) => "turn on your camera",
+                        _ => "share your screen",
+                    };
+                    if let Err(e) = video.start(server, stream, target, fps, resolution, preview) {
+                        sink(Event::Error(format!("couldn't {what}: {e}")));
+                        sink(Event::VideoEnded { server, stream, reason: Some(e) });
                     }
                 });
             }
             #[cfg(not(web))]
-            Command::StopScreenShare => {
+            Command::StopVideo { stream } => {
                 let video = shared.video.clone();
-                shared.video.in_order(move || video.stop_share());
+                shared.video.in_order(move || video.stop(stream));
             }
             #[cfg(not(web))]
-            Command::WatchScreenShare { server, session, output } => {
+            Command::WatchVideo { server, session, stream, output } => {
                 let video = shared.video.clone();
-                shared.video.in_order(move || video.watch(server, session, output));
+                shared.video.in_order(move || video.watch(server, (session, stream), output));
             }
             #[cfg(not(web))]
-            Command::UnwatchScreenShare { server, session } => {
+            Command::UnwatchVideo { server, session, stream } => {
                 let video = shared.video.clone();
-                shared.video.in_order(move || video.unwatch(server, session));
+                shared.video.in_order(move || video.unwatch(server, (session, stream)));
+            }
+            #[cfg(not(web))]
+            Command::PreviewCamera(camera) => {
+                let video = shared.video.clone();
+                shared.video.in_order(move || video.preview(camera));
             }
             #[cfg(not(web))]
             Command::InstallUpdate => {
