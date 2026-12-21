@@ -76,7 +76,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -84,6 +84,9 @@ pub const MIN_PROTOCOL_VERSION: u32 = 22;
 /// First version with statuses: [`Presence`], [`ClientMsg::SetPresence`] and
 /// [`ClientMsg::SetIdle`]. Older servers get neither message.
 pub const PRESENCE_VERSION: u32 = 20;
+/// First version where anyone may send [`ClientMsg::FetchMembers`], so the member list can show
+/// who's offline. Older servers answer only those with `ASSIGN_ROLES`.
+pub const MEMBER_LIST_VERSION: u32 = 27;
 /// QUIC ALPN identifier for the self-describing control stream (version 16 on). Stays put as
 /// features are added; see the crate docs on mixed versions.
 pub const ALPN: &[u8] = b"fireside/2";
@@ -484,7 +487,7 @@ pub struct Member {
     pub banned: bool,
     /// Identity security level (proof-of-work strength) as of their latest connection.
     pub security_level: u8,
-    /// How they first joined.
+    /// How they first joined. [`JoinMethod::Unknown`] unless you have `ASSIGN_ROLES`.
     pub joined_via: JoinMethod,
 }
 
@@ -602,8 +605,9 @@ pub enum ClientMsg {
         /// that's how a reply pings the person it answers.
         reply_to: Option<MessageId>,
     },
-    /// Ask for everyone who has connected before, online or not, to manage their roles. Needs
-    /// `ASSIGN_ROLES`. Answered with [`ServerMsg::Members`].
+    /// Ask for everyone who has connected before, online or not: for the member list's offline
+    /// section, and to manage their roles. Answered with [`ServerMsg::Members`]. Open to everyone
+    /// from [`MEMBER_LIST_VERSION`]; older servers need `ASSIGN_ROLES`.
     FetchMembers,
     /// Ask for the most recent messages in a text channel. Answered with [`ServerMsg::History`].
     FetchHistory {

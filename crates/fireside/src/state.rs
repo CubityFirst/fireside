@@ -12,8 +12,8 @@ use fireside_proto::mention;
 use fireside_proto::perms::{self, Hierarchy};
 use fireside_proto::{
     AdminAction, Category, CategoryId, Channel, ChannelId, ChannelKind, ClientMsg, EVERYONE_ROLE, ImageHash,
-    JoinMethod, MassMention, Member, MessageId, PRESENCE_VERSION, Permissions, Presence, Role, RoleColor, RoleId,
-    ServerInfo, ServerMsg, ServerUpdateState, SessionId, TextMessage, UserInfo, VoiceSettings,
+    JoinMethod, MEMBER_LIST_VERSION, MassMention, Member, MessageId, PRESENCE_VERSION, Permissions, Presence, Role,
+    RoleColor, RoleId, ServerInfo, ServerMsg, ServerUpdateState, SessionId, TextMessage, UserInfo, VoiceSettings,
 };
 use rune::{
     AppHandle, Color, FileDialogOptions, ImageCache, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, Shortcut,
@@ -88,6 +88,8 @@ pub struct Server {
     pub categories: Vec<Category>,
     /// Categories folded shut in the sidebar, on this device only.
     pub collapsed: HashSet<CategoryId>,
+    /// The member list's Offline section is folded shut, until the app closes.
+    pub offline_collapsed: bool,
     /// Every session, one per device: someone connected from their phone and their PC is here
     /// twice. Lists of people use [`Server::people`].
     pub users: Vec<UserInfo>,
@@ -104,7 +106,9 @@ pub struct Server {
     pub notice: Option<String>,
     /// Who's typing in which channel.
     pub typing: crate::typing::Typers,
-    /// Everyone who has connected, online or not, once fetched for the Members tab.
+    /// Everyone who has connected, online or not: fetched on connecting to servers that allow it
+    /// (see [`fireside_proto::MEMBER_LIST_VERSION`]) for the member list's offline section, and
+    /// for the Members tab. Kept current from joins, leaves and member updates.
     pub members: Option<Vec<Member>>,
     /// Option sets of dry-run prunes sent and not yet answered, oldest first. Answers come back
     /// in order, so each `PruneResult` belongs to the front one.
@@ -168,6 +172,7 @@ impl Server {
             channels: Vec::new(),
             categories: Vec::new(),
             collapsed: HashSet::new(),
+            offline_collapsed: false,
             users: Vec::new(),
             roles: Vec::new(),
             messages: HashMap::new(),
@@ -407,6 +412,14 @@ impl Server {
     /// even while in voice (you always do to yourself).
     pub fn online(&self, uid: &str) -> bool {
         self.presence(uid).is_some()
+    }
+
+    /// Members who show as offline (invisible ones included), by name. Empty until the list
+    /// arrives.
+    pub fn offline_members(&self) -> Vec<&Member> {
+        let mut offline: Vec<&Member> = self.members.iter().flatten().filter(|m| !self.online(&m.uid)).collect();
+        offline.sort_by_cached_key(|m| (m.nickname.to_lowercase(), m.uid.clone()));
+        offline
     }
 
     /// The status to show for whoever is signed in as `uid`, or `None` if they show as offline.
@@ -3063,6 +3076,8 @@ impl State {
         }
         let mut save = false;
         let mut fetch = false;
+        // Ask for everyone, online or not, for the member list's offline section.
+        let mut fetch_members = false;
         let mut roles_changed = false;
         // Members gone from the list (pruned or banned), to drop from the selection too.
         let mut removed: Vec<String> = Vec::new();
@@ -3105,6 +3120,7 @@ impl State {
                     s.notice = None;
                     s.server_update = None;
                     fetch = true;
+                    fetch_members = s.supports(MEMBER_LIST_VERSION);
                 }
                 ServerEvent::FingerprintLearned(fp) => {
                     s.bookmark.fingerprint = Some(fp);
@@ -3319,6 +3335,9 @@ impl State {
         }
         if save {
             self.save_bookmarks();
+        }
+        if fetch_members {
+            self.command(Command::Send { server: id, msg: ClientMsg::FetchMembers });
         }
         if fetch && self.selected == Some(index) {
             self.request_history();
@@ -3819,6 +3838,58 @@ mod tests {
         assert_eq!(roles_of(&s, "away"), Some(vec![]));
         s.apply(server_msg(ServerMsg::MemberUpdated(member("away", &[], true))));
         assert_eq!(roles_of(&s, "away"), None, "banned members drop out");
+    }
+
+    #[test]
+    fn offline_section_follows_who_comes_and_goes() {
+        let mut s =
+            online(vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE)], vec![user(1, &[]), user(2, &[])]);
+        let member = |uid: &str, nickname: &str| Member {
+            uid: uid.into(),
+            nickname: nickname.into(),
+            avatar: None,
+            roles: Vec::new(),
+            first_seen: 1,
+            last_seen: 5,
+            banned: false,
+            security_level: 8,
+            joined_via: JoinMethod::Unknown,
+        };
+        let server_msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
+        let offline = |s: &State| -> Vec<String> {
+            s.servers[0].offline_members().into_iter().map(|m| m.nickname.clone()).collect()
+        };
+        assert!(offline(&s).is_empty(), "nothing until the list arrives");
+        s.apply(server_msg(ServerMsg::Members(vec![
+            member("uid1", "u1"),
+            member("uid2", "u2"),
+            member("z", "zed"),
+            member("a", "Ash"),
+        ])));
+        assert_eq!(offline(&s), ["Ash", "zed"], "by name, without who's online");
+
+        // Leaving moves them down; someone new appears online, then offline once they leave.
+        s.apply(server_msg(ServerMsg::UserLeft { session: 2 }));
+        assert_eq!(offline(&s), ["Ash", "u2", "zed"]);
+        s.apply(server_msg(ServerMsg::UserJoined(user(3, &[]))));
+        assert_eq!(offline(&s), ["Ash", "u2", "zed"]);
+        s.apply(server_msg(ServerMsg::UserLeft { session: 3 }));
+        assert_eq!(offline(&s), ["Ash", "u2", "u3", "zed"]);
+
+        // Someone invisible looks offline; you never do to yourself.
+        let mut ghost = user(4, &[]);
+        ghost.uid = "a".into();
+        ghost.nickname = "Ash".into();
+        ghost.presence = Presence::Invisible;
+        s.apply(server_msg(ServerMsg::UserJoined(ghost)));
+        assert_eq!(offline(&s), ["Ash", "u2", "u3", "zed"]);
+        let mut me = user(1, &[]);
+        me.presence = Presence::Invisible;
+        s.apply(server_msg(ServerMsg::UserUpdated(me)));
+        assert!(!offline(&s).contains(&"u1".to_owned()));
+
+        s.apply(server_msg(ServerMsg::MembersRemoved { uids: vec!["z".into()] }));
+        assert_eq!(offline(&s), ["Ash", "u2", "u3"]);
     }
 
     #[test]
