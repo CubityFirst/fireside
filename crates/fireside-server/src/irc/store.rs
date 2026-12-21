@@ -5,7 +5,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fireside_proto::{ChannelId, KnownUser, TextMessage};
 use sha2::{Digest, Sha256};
 
-use crate::db::{Db, now};
+use crate::db::{Db, now, reply_from, reply_join};
 
 /// What an IRC login needs to know about an identity.
 pub struct Profile {
@@ -150,16 +150,25 @@ impl Db {
         limit: usize,
         newest: bool,
     ) -> anyhow::Result<Vec<Stored>> {
-        let sql = if newest {
-            "SELECT id, author_uid, author_nickname, body, sent_at, sent_ms FROM messages
-             WHERE channel_id = ? AND (sent_ms, id) > (?, ?) AND (sent_ms, id) < (?, ?)
-             ORDER BY sent_ms DESC, id DESC LIMIT ?"
-        } else {
-            "SELECT id, author_uid, author_nickname, body, sent_at, sent_ms FROM messages
-             WHERE channel_id = ? AND (sent_ms, id) > (?, ?) AND (sent_ms, id) < (?, ?)
-             ORDER BY sent_ms ASC, id ASC LIMIT ?"
-        };
-        let mut rows: Vec<(i64, String, String, String, i64, i64)> = sqlx::query_as(sql)
+        macro_rules! between {
+            ($order:literal) => {
+                concat!(
+                    "SELECT m.id, m.author_uid, m.author_nickname, m.body, m.sent_at, m.sent_ms,
+                            m.reply_to, o.author_uid, o.author_nickname, o.body
+                     FROM ",
+                    reply_join!(),
+                    " WHERE m.channel_id = ? AND (m.sent_ms, m.id) > (?, ?) AND (m.sent_ms, m.id) < (?, ?)
+                     ORDER BY m.sent_ms ",
+                    $order,
+                    ", m.id ",
+                    $order,
+                    " LIMIT ?"
+                )
+            };
+        }
+        let sql = if newest { between!("DESC") } else { between!("ASC") };
+        type Row = (i64, String, String, String, i64, i64, Option<i64>, Option<String>, Option<String>, Option<String>);
+        let mut rows: Vec<Row> = sqlx::query_as(sql)
             .bind(channel)
             .bind(after.0)
             .bind(after.1)
@@ -173,7 +182,7 @@ impl Db {
         }
         Ok(rows
             .into_iter()
-            .map(|(id, author_uid, author_nickname, body, sent_at, ms)| Stored {
+            .map(|(id, author_uid, author_nickname, body, sent_at, ms, to, o_uid, o_nick, o_body)| Stored {
                 // IRC shows the text; who it pinged only matters to the app.
                 message: TextMessage {
                     id,
@@ -185,6 +194,7 @@ impl Db {
                     pings: Vec::new(),
                     mass: None,
                     role_pings: Vec::new(),
+                    reply: reply_from((to, o_uid, o_nick, o_body)),
                 },
                 ms,
             })
@@ -267,13 +277,16 @@ mod tests {
         let other = db.create_channel("other", ChannelKind::Text, None).await.unwrap();
         let mut last = 0;
         for i in 0..20 {
-            let m = db.insert_message(general, "a", "a", &format!("m{i}"), crate::db::Pings::default()).await.unwrap();
+            let m = db
+                .insert_message(general, "a", "a", &format!("m{i}"), crate::db::Pings::default(), None)
+                .await
+                .unwrap();
             let ms = db.message_ms(general, m.id).await.unwrap().unwrap();
             assert!(ms > last, "{ms} after {last}");
             assert_eq!(m.sent_at, ms / 1000);
             last = ms;
         }
-        let m = db.insert_message(other, "a", "a", "x", crate::db::Pings::default()).await.unwrap();
+        let m = db.insert_message(other, "a", "a", "x", crate::db::Pings::default(), None).await.unwrap();
         // Not in that channel.
         assert_eq!(db.message_ms(general, m.id).await.unwrap(), None);
         let all = db.history_between(general, (i64::MIN, i64::MIN), (i64::MAX, i64::MAX), 100, false).await.unwrap();

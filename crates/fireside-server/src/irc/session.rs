@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use fireside_proto::{
-    AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, Hierarchy, MAX_NICKNAME_CHARS, Permissions, Role,
+    AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, Hierarchy, MAX_NICKNAME_CHARS, Permissions, Reply, Role,
     ServerInfo, ServerMsg, SessionId, TextLimit, TextMessage, UserInfo, VoiceState, mention,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -957,7 +957,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::MembersRemoved { .. }
             | ServerMsg::MessageDeleted { .. }
             // Browsers only.
-            | ServerMsg::Challenge { .. } => {}
+            | ServerMsg::Challenge { .. }
+            // IRC pages history with CHATHISTORY instead.
+            | ServerMsg::HistoryBefore { .. } => {}
         }
         Ok(Flow::Continue)
     }
@@ -1211,6 +1213,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
 
     /// A Fireside message as PRIVMSG lines, sent at `ms`, in `batch` if given. Every line gets a
     /// msgid: the message id, then `<id>-<n>` for the second and later lines of a long one.
+    ///
+    /// A reply's first line carries `+draft/reply` naming the original. Clients without
+    /// `message-tags` can't see that, so they get a `> nick: what they said` line first instead.
     fn text(&mut self, message: &TextMessage, ms: i64, batch: Option<&str>) {
         let Some(chan) = self.chan_names.get(&message.channel).cloned() else { return };
         let nick = self.author_nick(&message.author_uid, &message.author_nickname);
@@ -1220,16 +1225,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         let longest = Self::hostmask(&"x".repeat(NICKLEN), &message.author_uid).len().max(source.len());
         let budget = line::MAX_OUTPUT.saturating_sub(longest + CHANNELLEN.max(chan.len()) + 14);
         let time = text::server_time_ms(ms);
+        let tags = self.has("message-tags");
+        let mut pieces = Vec::new();
+        if let Some(reply) = message.reply.as_ref().filter(|_| !tags) {
+            pieces.extend(text::to_irc(&self.quote(reply)));
+        }
+        pieces.extend(text::to_irc(&message.body));
         let mut n = 0;
-        for piece in text::to_irc(&message.body) {
+        for piece in pieces {
             for chunk in text::split(&piece, budget) {
                 let mut line = Line::new(&source, "PRIVMSG");
                 if self.has("server-time") {
                     line = line.tag("time", &time);
                 }
-                if self.has("message-tags") {
+                if tags {
                     let msgid = if n == 0 { message.id.to_string() } else { format!("{}-{n}", message.id) };
                     line = line.tag("msgid", &msgid);
+                    if n == 0
+                        && let Some(reply) = &message.reply
+                    {
+                        line = line.tag("+draft/reply", &reply.to.to_string());
+                    }
                 }
                 if self.has("account-tag") {
                     line = line.tag("account", &message.author_uid);
@@ -1242,6 +1258,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                 n += 1;
             }
         }
+    }
+
+    /// What a reply answers, as a quote line for clients that can't see `+draft/reply`.
+    fn quote(&self, reply: &Reply) -> String {
+        let Some(original) = &reply.original else { return "> (original message deleted)".to_owned() };
+        let nick = self.author_nick(&original.author_uid, &original.author_nickname);
+        let images = match original.images {
+            0 => String::new(),
+            1 => "[image]".to_owned(),
+            n => format!("[{n} images]"),
+        };
+        let said = [original.snippet.as_str(), images.as_str()].join(" ");
+        format!("> {nick}: {}", said.trim())
     }
 
     async fn channels_updated(&mut self, channels: Vec<Channel>) -> anyhow::Result<()> {
@@ -1326,7 +1355,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     }
                     Some(id) => {
                         let (body, pings, role_pings) = self.pings(&body);
-                        self.fireside(ClientMsg::SendText { channel: id, body, pings, role_pings }).await?
+                        // `+draft/reply=<msgid>`: a later line of a long message stands for it.
+                        let reply_to = msg
+                            .tags
+                            .iter()
+                            .find(|(k, _)| k == "+draft/reply")
+                            .and_then(|(_, v)| v.split('-').next()?.parse().ok());
+                        self.fireside(ClientMsg::SendText { channel: id, body, pings, role_pings, reply_to }).await?
                     }
                 }
             } else if self.uid_by_nick(target).is_some() {
@@ -2258,7 +2293,7 @@ mod tests {
         for i in 0..n {
             ids.push(
                 ctx.db
-                    .insert_message(channel, "misty", "misty", &format!("m{i}"), crate::db::Pings::default())
+                    .insert_message(channel, "misty", "misty", &format!("m{i}"), crate::db::Pings::default(), None)
                     .await
                     .unwrap()
                     .id,
@@ -2446,6 +2481,33 @@ mod tests {
         assert_eq!(tag(&live[0], "msgid"), tag(&stored, "msgid"));
         assert_eq!(tag(&live[0], "time"), tag(&stored, "time"));
         assert!(tag(&live[0], "msgid").is_some_and(|id| id.parse::<i64>().is_ok()));
+    }
+
+    #[tokio::test]
+    async fn replies_travel_as_draft_reply_or_as_a_quote() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        let ids = post(&s.ctx, general, 1).await;
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", CAPS).await;
+        let (mut plain, _) = Client::connect(&s.ctx, "plain", "").await;
+        // A later line's msgid stands for its message.
+        ash.ask(&format!("@+draft/reply={}-1 PRIVMSG #general :same", ids[0])).await;
+        assert_eq!(bodies(&plain.sync().await), ["> misty: m0", "same"]);
+        let history = ash.ask("CHATHISTORY LATEST #general * 1").await;
+        let stored = history.iter().filter_map(|l| line::parse(l)).find(|m| m.command == "PRIVMSG").unwrap();
+        assert_eq!(stored.params[1], "same");
+        assert_eq!(tag(&stored, "+draft/reply"), Some(ids[0].to_string().as_str()));
+        let reply = s.ctx.db.history(general).await.unwrap().pop().unwrap().reply.unwrap();
+        assert_eq!(reply.to, ids[0]);
+
+        // A reply to something that isn't in the channel is sent as a plain message.
+        ash.ask("@+draft/reply=999999 PRIVMSG #general :lost").await;
+        assert_eq!(s.ctx.db.history(general).await.unwrap().pop().unwrap().reply, None);
+
+        // Once the original is gone the quote says so.
+        s.ctx.db.delete_message(general, ids[0]).await.unwrap();
+        let (_, welcome) = Client::connect(&s.ctx, "late", "server-time").await;
+        assert_eq!(bodies(&welcome), ["> (original message deleted)", "same", "lost"]);
     }
 
     #[tokio::test]

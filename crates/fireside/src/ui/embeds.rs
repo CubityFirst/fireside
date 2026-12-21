@@ -180,7 +180,9 @@ pub fn scan_for(event: &ServerEvent) -> Scan {
         ServerEvent::Message(ServerMsg::Text(m)) => {
             Scan::Message { channel: m.channel, id: m.id, body: m.body.clone() }
         }
-        ServerEvent::Message(ServerMsg::History { .. } | ServerMsg::ChannelsUpdated(_))
+        ServerEvent::Message(
+            ServerMsg::History { .. } | ServerMsg::HistoryBefore { .. } | ServerMsg::ChannelsUpdated(_),
+        )
         | ServerEvent::Connected { .. } => Scan::All,
         _ => Scan::Nothing,
     }
@@ -359,6 +361,7 @@ mod tests {
             pings: Vec::new(),
             mass: None,
             role_pings: Vec::new(),
+            reply: None,
         };
         s.servers[0]
             .messages

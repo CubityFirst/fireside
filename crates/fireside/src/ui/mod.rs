@@ -14,6 +14,7 @@ mod markdown;
 mod members;
 mod profile_card;
 mod profile_edit;
+mod reply;
 mod roles;
 #[cfg(not(target_arch = "wasm32"))]
 mod screen_share;
@@ -56,13 +57,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             slow_mode::wake(s, cx);
             crate::typing::wake(s, cx);
             crate::reconnect::wake(s, cx);
+            flash_wake(s, cx);
             server::page(s, &p)
         }
         Page::Server | Page::Add => add::page(s, &p),
         Page::UserSettings(tab) => settings::page(s, tab, cx.window_size().0, &p),
         Page::ServerSettings(tab) => server_settings::page(s, tab, &p),
         Page::CallStats => call_stats::page(s, cx.window_size().0, &p),
-        Page::Dms => dms::page(s, &p),
+        Page::Dms => {
+            flash_wake(s, cx);
+            dms::page(s, &p)
+        }
     };
     let mut body = col().grow(1.0).shrink().h_full();
     if let Some(err) = &s.error {
@@ -88,6 +93,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(picker);
     }
     root.on_window_focus(|s: &mut State, focused, _: &mut Tx| s.window_focus(focused))
+}
+
+/// Rebuilds the view when the highlight on a message you jumped to runs out.
+fn flash_wake(s: &State, cx: &mut Cx<State>) {
+    if let Some((_, until)) = s.replies.flash
+        && until > crate::slow_mode::now_ms()
+    {
+        cx.wake_at_unix(until);
+    }
 }
 
 fn status_color(status: &Status, p: &Palette) -> Color {

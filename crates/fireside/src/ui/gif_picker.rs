@@ -309,10 +309,16 @@ impl State {
             return;
         }
         self.slow_mode_sent(&gif.full.url);
-        self.command(Command::Send {
-            server,
-            msg: ClientMsg::SendText { channel, body: gif.full.url.clone(), pings: Vec::new(), role_pings: Vec::new() },
-        });
+        // A GIF sent while replying is the reply.
+        let (reply_to, answered) = self.take_reply();
+        let msg = ClientMsg::SendText {
+            channel,
+            body: gif.full.url.clone(),
+            pings: answered.into_iter().collect(),
+            role_pings: Vec::new(),
+            reply_to,
+        };
+        self.command(Command::Send { server, msg });
         // Like a typed message, it ends the indicator others see.
         self.typing_sent = None;
         if let Some(search) = self.gifs.offers.get(&server).cloned() {

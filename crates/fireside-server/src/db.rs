@@ -7,8 +7,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fireside_proto::{
     Category, CategoryId, Channel, ChannelId, ChannelKind, EVERYONE_ROLE, Hierarchy, ImageHash, JOIN_KEY_PREFIX,
-    JoinMethod, KnownUser, MassMention, Member, MessageId, Permissions, Role, RoleColor, RoleId, TextMessage,
-    UserProfile, VoiceCodec, VoiceSettings,
+    JoinMethod, KnownUser, MassMention, Member, MessageId, Original, Permissions, Reply, Role, RoleColor, RoleId,
+    TextMessage, UserProfile, VoiceCodec, VoiceSettings,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
@@ -21,8 +21,65 @@ pub const ADMIN_GROUP: &str = fireside_proto::ADMIN_GROUP;
 type ChannelRow = (i64, String, String, i64, String, i64, String, Option<i64>, i64);
 type RoleRow = (i64, String, Option<i64>, i64, i64, i64, i64);
 /// id, author uid, author nickname, body, sent at, pings (space-separated UIDs), mass mention,
-/// role pings (space-separated ids).
-type MessageRow = (i64, String, String, String, i64, String, Option<String>, String);
+/// role pings (space-separated ids), then [`ReplyColumns`]. Select it with `message_columns!`.
+type MessageRow = (
+    i64,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    Option<String>,
+    String,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+/// What a message replies to: its id, then the original's author uid, nickname and body if it
+/// still exists (from `LEFT JOIN messages o`, see `message_columns!`).
+pub(crate) type ReplyColumns = (Option<i64>, Option<String>, Option<String>, Option<String>);
+
+/// The columns of a [`MessageRow`], to follow `SELECT` and precede `FROM reply_join!()`.
+macro_rules! message_columns {
+    () => {
+        "m.id, m.author_uid, m.author_nickname, m.body, m.sent_at, m.pings, m.mass_mention, m.role_pings, \
+         m.reply_to, o.author_uid, o.author_nickname, o.body"
+    };
+}
+
+/// Joins each message `m` to the one it replies to, `o`, while that one exists in its channel.
+macro_rules! reply_join {
+    () => {
+        "messages m LEFT JOIN messages o ON o.id = m.reply_to AND o.channel_id = m.channel_id"
+    };
+}
+pub(crate) use reply_join;
+
+/// The [`Reply`] for a message's [`ReplyColumns`].
+pub(crate) fn reply_from((to, uid, nickname, body): ReplyColumns) -> Option<Reply> {
+    let original = match (uid, nickname, body) {
+        (Some(uid), Some(nickname), Some(body)) => Some(Original::of(&uid, &nickname, &body)),
+        _ => None,
+    };
+    to.map(|to| Reply { to, original })
+}
+
+fn message_from_row(channel: ChannelId, row: MessageRow) -> TextMessage {
+    let (id, author_uid, author_nickname, body, sent_at, pings, mass, role_pings, to, o_uid, o_nick, o_body) = row;
+    TextMessage {
+        id,
+        channel,
+        author_uid,
+        author_nickname,
+        body,
+        sent_at,
+        pings: pings.split_whitespace().map(str::to_owned).collect(),
+        mass: mass.as_deref().and_then(MassMention::from_word),
+        role_pings: role_pings.split_whitespace().filter_map(|id| id.parse().ok()).collect(),
+        reply: reply_from((to, o_uid, o_nick, o_body)),
+    }
+}
 /// uid, nickname, avatar, first_seen, last_seen, banned, security_level, joined_via, join_key,
 /// join_group. Select it with [`MEMBER_COLUMNS`].
 type MemberRow = (String, String, Option<Vec<u8>>, i64, i64, bool, i64, Option<String>, Option<String>, Option<String>);
@@ -912,6 +969,7 @@ impl Db {
         Ok(admins == 0 && keys == 0)
     }
 
+    /// Stores a message. `reply` is what it answers, as [`Db::original`] found it.
     pub async fn insert_message(
         &self,
         channel: ChannelId,
@@ -919,14 +977,16 @@ impl Db {
         nickname: &str,
         body: &str,
         pings: Pings,
+        reply: Option<Reply>,
     ) -> anyhow::Result<TextMessage> {
         let Pings { people: pings, mass, roles: role_pings } = pings;
         // `sent_ms` is unique and increasing per channel (see migration 0008); `sent_at` is its
         // second.
         let (id, sent_at): (i64, i64) = sqlx::query_as(
             "INSERT INTO messages
-                 (channel_id, author_uid, author_nickname, body, sent_at, sent_ms, pings, mass_mention, role_pings)
-             SELECT ?1, ?2, ?3, ?4, t / 1000, t, ?6, ?7, ?8 FROM (
+                 (channel_id, author_uid, author_nickname, body, sent_at, sent_ms, pings, mass_mention, role_pings,
+                  reply_to)
+             SELECT ?1, ?2, ?3, ?4, t / 1000, t, ?6, ?7, ?8, ?9 FROM (
                  SELECT MAX(?5, COALESCE((SELECT MAX(sent_ms) FROM messages WHERE channel_id = ?1), 0) + 1) AS t
              )
              RETURNING id, sent_at",
@@ -939,6 +999,7 @@ impl Db {
         .bind(pings.join(" "))
         .bind(mass.map(MassMention::word))
         .bind(role_pings.iter().map(i64::to_string).collect::<Vec<_>>().join(" "))
+        .bind(reply.as_ref().map(|r| r.to))
         .fetch_one(&self.pool)
         .await?;
         Ok(TextMessage {
@@ -951,7 +1012,19 @@ impl Db {
             pings,
             mass,
             role_pings,
+            reply,
         })
+    }
+
+    /// A preview of message `id` for a reply to it, if it exists and is in `channel`.
+    pub async fn original(&self, channel: ChannelId, id: MessageId) -> anyhow::Result<Option<Original>> {
+        let row: Option<(String, String, String)> =
+            sqlx::query_as("SELECT author_uid, author_nickname, body FROM messages WHERE id = ? AND channel_id = ?")
+                .bind(id)
+                .bind(channel)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(uid, nickname, body)| Original::of(&uid, &nickname, &body)))
     }
 
     /// Who wrote message `id`, if it exists and is in `channel`.
@@ -976,29 +1049,22 @@ impl Db {
 
     /// The most recent messages in a channel, oldest first.
     pub async fn history(&self, channel: ChannelId) -> anyhow::Result<Vec<TextMessage>> {
-        let mut rows: Vec<MessageRow> = sqlx::query_as(
-            "SELECT id, author_uid, author_nickname, body, sent_at, pings, mass_mention, role_pings FROM messages
-             WHERE channel_id = ? ORDER BY id DESC LIMIT ?",
-        )
-        .bind(channel)
-        .bind(HISTORY_LIMIT)
-        .fetch_all(&self.pool)
-        .await?;
+        self.history_page(channel, MessageId::MAX).await
+    }
+
+    /// Up to [`HISTORY_LIMIT`] messages just before `before` in a channel, oldest first.
+    pub async fn history_page(&self, channel: ChannelId, before: MessageId) -> anyhow::Result<Vec<TextMessage>> {
+        let sql = concat!(
+            "SELECT ",
+            message_columns!(),
+            " FROM ",
+            reply_join!(),
+            " WHERE m.channel_id = ? AND m.id < ? ORDER BY m.id DESC LIMIT ?"
+        );
+        let mut rows: Vec<MessageRow> =
+            sqlx::query_as(sql).bind(channel).bind(before).bind(HISTORY_LIMIT).fetch_all(&self.pool).await?;
         rows.reverse();
-        Ok(rows
-            .into_iter()
-            .map(|(id, author_uid, author_nickname, body, sent_at, pings, mass, role_pings)| TextMessage {
-                id,
-                channel,
-                author_uid,
-                author_nickname,
-                body,
-                sent_at,
-                pings: pings.split_whitespace().map(str::to_owned).collect(),
-                mass: mass.as_deref().and_then(MassMention::from_word),
-                role_pings: role_pings.split_whitespace().filter_map(|id| id.parse().ok()).collect(),
-            })
-            .collect())
+        Ok(rows.into_iter().map(|row| message_from_row(channel, row)).collect())
     }
 }
 
@@ -1421,7 +1487,7 @@ mod tests {
         db.redeem_privilege_key(&key, "stale").await.unwrap().unwrap();
         assert_eq!(db.member_roles("stale").await.unwrap(), vec![helpers]);
         let general = db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap().id;
-        db.insert_message(general, "stale", "Stale", "bye", Pings::default()).await.unwrap();
+        db.insert_message(general, "stale", "Stale", "bye", Pings::default(), None).await.unwrap();
         for uid in ["stale", "back", "banned"] {
             set_last_seen(&db, uid, 100).await;
         }
@@ -1486,13 +1552,58 @@ mod tests {
         let channels = db.channels().await.unwrap();
         let general = channels.iter().find(|c| c.name == "general").unwrap().id;
         let other = db.create_channel("other", ChannelKind::Text, None).await.unwrap();
-        let msg = db.insert_message(general, "alice", "Alice", "hi", Pings::default()).await.unwrap();
+        let msg = db.insert_message(general, "alice", "Alice", "hi", Pings::default(), None).await.unwrap();
         assert_eq!(db.message_author(general, msg.id).await.unwrap().as_deref(), Some("alice"));
         assert_eq!(db.message_author(other, msg.id).await.unwrap(), None);
         assert!(!db.delete_message(other, msg.id).await.unwrap());
         assert!(db.delete_message(general, msg.id).await.unwrap());
         assert!(!db.delete_message(general, msg.id).await.unwrap());
         assert!(db.history(general).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn replies_preview_their_original_until_it_goes() {
+        let (db, _guard) = open().await;
+        let general = db.channels().await.unwrap().iter().find(|c| c.name == "general").unwrap().id;
+        let other = db.create_channel("other", ChannelKind::Text, None).await.unwrap();
+        let gif = "https://static.example/a.gif";
+        let first = db.insert_message(general, "alice", "Alice", "anyone\nup?", Pings::default(), None).await.unwrap();
+        let pic = db.insert_message(general, "bob", "Bob", gif, Pings::default(), None).await.unwrap();
+        // Only messages in the same channel can be answered.
+        assert_eq!(db.original(other, first.id).await.unwrap(), None);
+        let original = db.original(general, first.id).await.unwrap().unwrap();
+        assert_eq!((original.author_nickname.as_str(), original.snippet.as_str()), ("Alice", "anyone up?"));
+        let reply = Reply { to: first.id, original: Some(original) };
+        let sent = db.insert_message(general, "bob", "Bob", "me", Pings::default(), Some(reply.clone())).await.unwrap();
+        assert_eq!(sent.reply, Some(reply.clone()));
+        let to_pic = Reply { to: pic.id, original: db.original(general, pic.id).await.unwrap() };
+        db.insert_message(general, "carol", "Carol", "nice", Pings::default(), Some(to_pic)).await.unwrap();
+
+        let history = db.history(general).await.unwrap();
+        assert_eq!(history[2].reply, Some(reply));
+        assert!(history[3].reply.as_ref().unwrap().original.as_ref().unwrap().attachment_only());
+        assert_eq!(history[0].reply, None);
+
+        // Deleting the original leaves the reference without a preview.
+        db.delete_message(general, first.id).await.unwrap();
+        let history = db.history(general).await.unwrap();
+        assert_eq!(history[1].reply, Some(Reply { to: first.id, original: None }));
+    }
+
+    #[tokio::test]
+    async fn history_pages_backwards() {
+        let (db, _guard) = open().await;
+        let general = db.channels().await.unwrap().iter().find(|c| c.name == "general").unwrap().id;
+        let mut ids = Vec::new();
+        for i in 0..HISTORY_LIMIT + 5 {
+            ids.push(db.insert_message(general, "a", "a", &format!("m{i}"), Pings::default(), None).await.unwrap().id);
+        }
+        let latest = db.history(general).await.unwrap();
+        assert_eq!(latest.len() as i64, HISTORY_LIMIT);
+        assert_eq!(latest.last().unwrap().id, *ids.last().unwrap());
+        let older = db.history_page(general, latest[0].id).await.unwrap();
+        assert_eq!(older.iter().map(|m| m.id).collect::<Vec<_>>(), ids[..5]);
+        assert!(db.history_page(general, ids[0]).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1507,10 +1618,11 @@ mod tests {
                 "Alice",
                 "@here @Bob @Carol @Admin",
                 Pings { people: pings.clone(), mass: Some(MassMention::Here), roles: vec![1] },
+                None,
             )
             .await
             .unwrap();
-        db.insert_message(general, "alice", "Alice", "plain", Pings::default()).await.unwrap();
+        db.insert_message(general, "alice", "Alice", "plain", Pings::default(), None).await.unwrap();
         let history = db.history(general).await.unwrap();
         assert_eq!(history[0], sent);
         assert_eq!(history[0].pings, pings);
@@ -1548,8 +1660,8 @@ mod tests {
         let (db, _guard) = open().await;
         let general = db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap().id;
         assert_eq!(db.last_message_at(general, "alice").await.unwrap(), None);
-        let sent = db.insert_message(general, "alice", "alice", "hi", Pings::default()).await.unwrap();
-        db.insert_message(general, "bob", "bob", "hey", Pings::default()).await.unwrap();
+        let sent = db.insert_message(general, "alice", "alice", "hi", Pings::default(), None).await.unwrap();
+        db.insert_message(general, "bob", "bob", "hey", Pings::default(), None).await.unwrap();
         assert_eq!(db.last_message_at(general, "alice").await.unwrap(), Some(sent.sent_at));
         assert_eq!(db.last_message_at(general + 1, "alice").await.unwrap(), None);
     }
@@ -1599,7 +1711,7 @@ mod tests {
         assert!(busy.windows(2).all(|w| w[0] < w[1]), "unique and increasing");
         assert_eq!((busy[999], busy[1000], busy[1001]), (200_999, 201_000, 201_001));
         // New messages come after, whatever the clock says.
-        let next = db.insert_message(1, "x", "x", "", crate::db::Pings::default()).await.unwrap();
+        let next = db.insert_message(1, "x", "x", "", crate::db::Pings::default(), None).await.unwrap();
         assert!(next.sent_at >= 101);
     }
 

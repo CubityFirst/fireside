@@ -13,7 +13,7 @@ use fireside_proto::{
     Hierarchy, ImageHash, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS,
     MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PRUNE_DAYS, MAX_ROLE_NAME_CHARS, MAX_ROLES,
     MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member, PROTOCOL_VERSION, Permissions,
-    RejectReason, Role, RoleId, ServerMsg, SessionId, TextLimit, UserInfo, UserProfile, VoiceState, clean_color,
+    RejectReason, Reply, Role, RoleId, ServerMsg, SessionId, TextLimit, UserInfo, UserProfile, VoiceState, clean_color,
     clean_name, clean_nickname, clean_topic, emoji, image, mention, profile, read_frame, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -421,7 +421,7 @@ impl Client {
                 }
             }
             ClientMsg::LeaveVoice => self.update_me(|u| u.voice_channel = None),
-            ClientMsg::SendText { channel, body, pings, role_pings } => {
+            ClientMsg::SendText { channel, body, pings, role_pings, reply_to } => {
                 if !self.require(Permissions::SEND_MESSAGES) {
                     return Ok(());
                 }
@@ -435,13 +435,31 @@ impl Client {
                 } else if let Some(me) = self.me() {
                     let roles = ctx.roles();
                     let everyone = me.permissions(&roles).has(Permissions::MENTION_EVERYONE);
+                    // A reply to a message that's gone (or was never here) is sent as a plain one.
+                    let reply = match reply_to {
+                        Some(to) => ctx.db.original(channel, to).await?.map(|o| Reply { to, original: Some(o) }),
+                        None => None,
+                    };
+                    // A reply may ping the person it answers without naming them.
+                    let answered = reply
+                        .as_ref()
+                        .and_then(|r| r.original.as_ref())
+                        .map(|o| o.author_uid.clone())
+                        .filter(|uid| *uid != self.uid && pings.contains(uid));
+                    let mut people = self.checked_pings(body, pings).await?;
+                    if let Some(uid) = answered
+                        && !people.contains(&uid)
+                        && people.len() < MAX_PINGS
+                    {
+                        people.push(uid);
+                    }
                     let pings = Pings {
-                        people: self.checked_pings(body, pings).await?,
+                        people,
                         // Without the permission `@everyone` stays plain text, as on Discord.
                         mass: mention::mass(body).filter(|_| everyone),
                         roles: checked_role_pings(body, role_pings, &roles, everyone),
                     };
-                    let message = ctx.db.insert_message(channel, &self.uid, &me.nickname, body, pings).await?;
+                    let message = ctx.db.insert_message(channel, &self.uid, &me.nickname, body, pings, reply).await?;
                     // Only the IRC gateway drains these; keep the app's from piling up.
                     if self.sent_texts.len() >= MAX_SENT_TEXTS {
                         self.sent_texts.remove(0);
@@ -453,6 +471,11 @@ impl Client {
             ClientMsg::FetchHistory { channel } => {
                 let messages = ctx.db.history(channel).await?;
                 self.send(ServerMsg::History { channel, messages });
+            }
+            ClientMsg::FetchHistoryBefore { channel, before } => {
+                let messages = ctx.db.history_page(channel, before).await?;
+                let start = (messages.len() as i64) < crate::db::HISTORY_LIMIT;
+                self.send(ServerMsg::HistoryBefore { channel, before, messages, start });
             }
             ClientMsg::SetProfile { ref nickname, avatar, ref profile } => {
                 let Some(nickname) = clean_nickname(nickname) else {

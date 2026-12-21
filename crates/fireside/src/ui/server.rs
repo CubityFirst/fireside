@@ -13,7 +13,7 @@ use rune::{
 };
 
 use super::widgets::{self, Kind, button, icon_button, ping_badge, section, separator, user_picture, voice_badges};
-use super::{emoji, emoji_picker, gif_picker, markdown};
+use super::{emoji, emoji_picker, gif_picker, markdown, reply};
 use crate::channel_admin::{CategoryDrag, ChannelDrag, DialogKind, Dragged, DropSlot};
 use crate::compose::{self, Target};
 use crate::icons;
@@ -46,8 +46,11 @@ fn on_user_menu(session: u32) -> impl Fn(&mut State, PointerPress, &mut Tx) + 's
 const GROUP_WINDOW_SECS: i64 = 7 * 60;
 
 /// Whether `m` stacks under `before`, the message just above it: same author, sent soon after.
+/// A reply never does: it starts a group of its own, under the line to what it answers.
 fn continues_group(before: &TextMessage, m: &TextMessage) -> bool {
-    before.author_uid == m.author_uid && (0..GROUP_WINDOW_SECS).contains(&(m.sent_at - before.sent_at))
+    m.reply.is_none()
+        && before.author_uid == m.author_uid
+        && (0..GROUP_WINDOW_SECS).contains(&(m.sent_at - before.sent_at))
 }
 
 /// Opens a message author's card beside `anchor`: their live one while `session` is connected,
@@ -548,6 +551,9 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
     let mut messages = col().w_full().gap(12.0).px(8.0).pt(12.0);
     // Everyone a mention could name: whoever's online, you included.
     let nicknames: Vec<&str> = server.users.iter().map(|u| u.nickname.as_str()).collect();
+    let online = server.status == Status::Online && channel.is_some();
+    let may_send = server.can(Permissions::SEND_MESSAGES);
+    let now = crate::slow_mode::now_ms();
     match channel.and_then(|c| server.messages.get(&c.id)) {
         Some(list) if !list.is_empty() => {
             // Runs of messages from one author stack under a single avatar and name: each run
@@ -602,23 +608,31 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 }
                 let (channel, id) = (m.channel, m.id);
                 let pings_me = server.mentions_me(m);
-                let mut msg = row()
-                    .key(format!("msg-{}", m.id))
-                    .w_full()
-                    .gap(12.0)
-                    .px(8.0)
-                    .py(2.0)
-                    .radius(6.0)
-                    .hover_fill(if pings_me { p.mention_row_hover } else { p.hover })
-                    .child(pic)
-                    .child(content)
+                let key = crate::replies::row_key(m.id);
+                let mut msg =
+                    col().key(key.clone()).w_full().gap(2.0).px(8.0).py(2.0).radius(6.0).hover_fill(if pings_me {
+                        p.mention_row_hover
+                    } else {
+                        p.hover
+                    });
+                if let Some(answers) = &m.reply {
+                    msg = msg.child(reply::channel_preview(s, server, m, answers, p));
+                }
+                msg = msg
+                    .child(row().w_full().gap(12.0).child(pic).child(content))
                     .on_hover_change(move |s: &mut State, inside, _: &mut Tx| s.hover_message(id, inside))
                     .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| s.message_menu(channel, id, at, tx));
                 if pings_me {
                     msg = msg.fill(p.mention_row).border_sides([0.0, 0.0, 0.0, 2.0], p.accent);
                 }
-                if s.hovered_message == Some(id) && server.can_delete(m) {
-                    msg = msg.child(message_actions(channel, id, p).pin(None, Some(-14.0), Some(12.0), None));
+                if s.replies.flashing(&key, now) {
+                    msg = msg.fill(p.flash);
+                }
+                let can_reply = online && may_send && server.supports(crate::replies::SINCE);
+                let can_delete = server.can_delete(m);
+                if s.hovered_message == Some(id) && (can_reply || can_delete) {
+                    let actions = message_actions(channel, id, can_reply, can_delete, p);
+                    msg = msg.child(actions.pin(None, Some(-14.0), Some(12.0), None));
                 }
                 if !continues {
                     if let Some(done) = group.take() {
@@ -639,8 +653,6 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         None => {}
     }
 
-    let online = server.status == Status::Online && channel.is_some();
-    let may_send = server.can(Permissions::SEND_MESSAGES);
     let placeholder = match channel {
         None => "Not connected".to_owned(),
         Some(_) if online && !may_send => "You don't have permission to send messages here".to_owned(),
@@ -658,11 +670,11 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         .pill_inline_image(super::custom_emoji::pill_images(s))
         .on_input_key(|s: &mut State, event, tx| {
             s.typed(event);
-            s.composer_key(event, tx) || s.mention_key(event, tx)
+            s.composer_key(event, tx) || s.mention_key(event, tx) || s.reply_key(event)
         })
         .on_submit(|s: &mut State, _| s.send_draft());
     // Shift+Return adds lines (for code blocks and quotes); the field grows up to 10 of them.
-    let composer = row()
+    let mut composer = row()
         .grow(1.0)
         .shrink()
         .min_h(44.0)
@@ -672,11 +684,16 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         .child(col().grow(1.0).shrink().child(rune::auto_grow(field, 1, 10)))
         .children(gif_picker::button(s, online && may_send, p).map(|b| col().h_full().pt(5.0).child(b)))
         .child(col().h_full().pt(5.0).child(emoji_picker::button(s, online && may_send, p)));
+    // Replying: the "Replying to" bar sits on top of the message box, joined to it.
+    if let Some(bar) = reply::channel_bar(s, server, p).filter(|_| online && may_send) {
+        composer = col().grow(1.0).shrink().child(bar).child(composer.w_full().corners([0.0, 0.0, 10.0, 10.0]));
+    }
 
     let mut body = col().key("chat").grow(1.0).shrink().h_full().fill(p.bg).child(header).child(separator(p));
     if let Some(notice) = &server.notice {
         body = body.child(text(notice.clone()).font(theme::LABEL).color(p.warn).px(16.0).py(6.0));
     }
+    let composer = composer.key(emoji_picker::COMPOSER_BOX);
     let mut composer_row = row().key("chat/compose").w_full().px(16.0).pb(16.0).gap(8.0).child(composer);
     if let Some(badge) = super::slow_mode::composer_badge(s, server, p) {
         composer_row = composer_row.child(badge);
@@ -706,7 +723,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         s.suggestions().map(|list| suggestion_list(s, server, &list, p))
     };
     if let Some(popup) = mentions {
-        body = body.child(popup.w(440.0).anchored(emoji_picker::COMPOSER, Side::Top, Align::Start, 8.0));
+        body = body.child(popup.w(440.0).anchored(emoji_picker::COMPOSER_BOX, Side::Top, Align::Start, 8.0));
     }
     body.children(emoji_picker::picker(s, p)).children(gif_picker::picker(s, p))
 }
@@ -946,16 +963,25 @@ fn who_list(s: &State, server: &Server, who: &WhoPicker, p: &Palette) -> El {
     popup_card("chat/who", "Who did you mean", heading, rows, p)
 }
 
-/// The hover toolbar on a message, Discord-style: delete asks first; Shift+click deletes now.
-fn message_actions(channel: ChannelId, id: MessageId, p: &Palette) -> El {
-    row()
+/// The hover toolbar on a message, Discord-style: reply, and delete, which asks first unless
+/// Shift is held.
+fn message_actions(channel: ChannelId, id: MessageId, can_reply: bool, can_delete: bool, p: &Palette) -> El {
+    let mut bar = row()
         .key(format!("msg-{id}/actions"))
         .padding(2.0)
+        .gap(2.0)
         .radius(8.0)
         .fill(p.surface)
         .border(1.0, p.separator)
-        .shadow(2.0, 8.0, Color::BLACK.alpha(0.3))
-        .child(
+        .shadow(2.0, 8.0, Color::BLACK.alpha(0.3));
+    if can_reply {
+        bar = bar.child(
+            reply::button(format!("msg-{id}/reply-button"), p)
+                .on_press(move |s: &mut State, tx: &mut Tx| s.reply_to(channel, id, tx)),
+        );
+    }
+    if can_delete {
+        bar = bar.child(
             icon_button(
                 &format!("msg-{id}/delete"),
                 &icons::TRASH,
@@ -965,7 +991,9 @@ fn message_actions(channel: ChannelId, id: MessageId, p: &Palette) -> El {
             )
             .size(28.0, 28.0)
             .on_press(move |s: &mut State, tx: &mut Tx| s.request_delete_message(channel, id, tx.mods().shift)),
-        )
+        );
+    }
+    bar
 }
 
 // ---------------------------------------------------------------------------------------------

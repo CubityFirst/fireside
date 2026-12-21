@@ -41,6 +41,12 @@ pub struct Palette {
     /// Unread mention count badges.
     pub ping: Color,
     pub on_ping: Color,
+    /// The line from a reply's avatar to the message it answers.
+    pub reply_line: Color,
+    /// The "Replying to" bar over the message box.
+    pub reply_bar: Color,
+    /// Behind a message you just jumped to, for a moment.
+    pub flash: Color,
 }
 
 pub fn palette() -> Palette {
@@ -71,6 +77,9 @@ pub fn palette() -> Palette {
         mention_row_hover: oklcha(0.70, 0.15, 45.0, 0.12),
         ping: oklch(0.62, 0.21, 25.0),
         on_ping: grey(0.98),
+        reply_line: grey(0.40),
+        reply_bar: grey(0.185),
+        flash: oklcha(0.70, 0.15, 45.0, 0.16),
     }
 }
 
@@ -78,6 +87,8 @@ pub const BODY: TextStyle = type_::BODY;
 pub const LABEL: TextStyle = type_::LABEL;
 pub const SECTION: TextStyle = type_::SECTION;
 pub const TITLE: TextStyle = TextStyle::new(15.0, 650.0);
+/// A name inside a line of [`LABEL`] text.
+pub const LABEL_STRONG: TextStyle = TextStyle::new(12.0, 650.0);
 pub const HEADING: TextStyle = TextStyle::new(18.0, 700.0);
 pub const HERO: TextStyle = TextStyle::new(22.0, 700.0);
 pub const MONO: TextStyle = type_::MONO_CAPTION;

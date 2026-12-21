@@ -7,6 +7,7 @@
 use fireside_core::dm::{Conversation, DmMessage};
 use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, spacer, text, text_input};
 
+use super::reply;
 use super::server::user_panel;
 use super::widgets::{self, separator};
 use crate::icons;
@@ -185,12 +186,13 @@ fn chat(s: &State, p: &Palette) -> El {
         );
     }
 
-    let mut messages = col().w_full().gap(16.0).px(16.0).py(16.0).child(conversation_start(s, c, p));
+    let mut messages = col().w_full().gap(12.0).px(8.0).py(16.0).child(conversation_start(s, c, p));
+    let now = crate::slow_mode::now_ms();
     for m in &c.messages {
-        messages = messages.child(message_row(s, c, m, p));
+        messages = messages.child(message_row(s, c, m, now, p));
     }
 
-    let composer = text_input(&s.dms.draft, theme::BODY)
+    let mut composer = text_input(&s.dms.draft, theme::BODY)
         .key("dms/composer")
         .label("Message")
         .placeholder(format!("Message @{}", c.contact.nickname), p.faint)
@@ -201,7 +203,11 @@ fn chat(s: &State, p: &Palette) -> El {
         .radius(10.0)
         .fill(p.surface)
         .on_edit(|s: &mut State| &mut s.dms.draft)
+        .on_input_key(|s: &mut State, event, _: &mut Tx| s.dm_reply_key(event))
         .on_submit(|s: &mut State, _| s.send_dm());
+    if let Some(bar) = reply::dm_bar(s, c, p) {
+        composer = col().grow(1.0).shrink().child(bar).child(composer.w_full().corners([0.0, 0.0, 10.0, 10.0]));
+    }
 
     body.child(
         col()
@@ -249,6 +255,7 @@ fn conversation_start(s: &State, c: &Conversation, p: &Palette) -> El {
     col()
         .w_full()
         .gap(8.0)
+        .px(8.0)
         .pb(8.0)
         .child(widgets::picture(s, c.contact.avatar, &c.contact.nickname, &c.contact.uid, 64.0, false, p))
         .child(text(c.contact.nickname.clone()).font(theme::HERO).color(p.text))
@@ -266,7 +273,7 @@ fn conversation_start(s: &State, c: &Conversation, p: &Palette) -> El {
         .child(text(format!("UID {}", c.contact.uid)).font(theme::MONO).color(p.faint).selectable(true))
 }
 
-fn message_row(s: &State, c: &Conversation, m: &DmMessage, p: &Palette) -> El {
+fn message_row(s: &State, c: &Conversation, m: &DmMessage, now: i64, p: &Palette) -> El {
     let (avatar, name, seed) = if m.outgoing {
         (s.me.avatar, s.me.nickname.clone(), s.me.uid.clone())
     } else {
@@ -291,14 +298,31 @@ fn message_row(s: &State, c: &Conversation, m: &DmMessage, p: &Palette) -> El {
                 .child(text("Queued on this device").font(theme::LABEL).color(p.warn)),
         );
     }
-    row()
-        .key(format!("dms/msg-{}", hex_id(&m.id)))
-        .w_full()
-        .gap(12.0)
-        .child(widgets::picture(s, avatar, &name, &seed, 38.0, false, p))
-        .child(content)
-}
-
-fn hex_id(id: &[u8; 16]) -> String {
-    id.iter().map(|b| format!("{b:02x}")).collect()
+    let key = crate::replies::dm_row_key(&m.id);
+    let id = m.id;
+    let mut msg = col().key(key.clone()).w_full().gap(2.0).px(8.0).py(2.0).radius(6.0).hover_fill(p.hover);
+    if let Some(answers) = &m.reply {
+        msg = msg.child(reply::dm_preview(s, c, m, answers, p));
+    }
+    msg = msg
+        .child(row().w_full().gap(12.0).child(widgets::picture(s, avatar, &name, &seed, 38.0, false, p)).child(content))
+        .on_hover_change(move |s: &mut State, inside, _: &mut Tx| s.hover_dm(id, inside))
+        .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| s.dm_message_menu(id, at, tx));
+    if s.replies.flashing(&key, now) {
+        msg = msg.fill(p.flash);
+    }
+    if s.replies.dm_hovered == Some(id) {
+        let button = reply::button(format!("{key}/reply-button"), p)
+            .on_press(move |s: &mut State, tx: &mut Tx| s.dm_reply_to(id, tx));
+        let actions = row()
+            .key(format!("{key}/actions"))
+            .padding(2.0)
+            .radius(8.0)
+            .fill(p.surface)
+            .border(1.0, p.separator)
+            .shadow(2.0, 8.0, Color::BLACK.alpha(0.3))
+            .child(button);
+        msg = msg.child(actions.pin(None, Some(-14.0), Some(12.0), None));
+    }
+    msg
 }

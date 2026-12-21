@@ -17,6 +17,8 @@ pub const MAX_SEALED_DM: usize = 8 * 1024;
 pub const DM_BATCH: usize = 64;
 /// Extension tag for padding (ignored by readers).
 pub const EXT_PADDING: u16 = 0;
+/// Extension tag for a [`DmReply`] (postcard).
+pub const EXT_REPLY: u16 = 1;
 
 /// An encrypted direct message, as the sender hands it to servers. Opaque to the server.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -91,6 +93,20 @@ pub struct DmEnvelope {
     pub extensions: Vec<DmExtension>,
 }
 
+/// The message a direct message answers, with a preview of it, as in [`crate::reply`]. Clients
+/// show their own copy of the original when they have it, and this preview otherwise (another of
+/// your devices sent it before this one existed, say).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct DmReply {
+    /// [`DmEnvelope::id`] of the original.
+    pub id: [u8; 16],
+    /// Who wrote it: the sender or the recipient.
+    pub author_uid: String,
+    /// See [`crate::reply::Original::snippet`].
+    pub snippet: String,
+    pub images: u8,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct DmExtension {
     pub tag: u16,
@@ -122,6 +138,26 @@ impl DmEnvelope {
         }
     }
 
+    /// The [`EXT_REPLY`] extension, if there is a readable one.
+    pub fn reply(&self) -> Option<DmReply> {
+        let ext = self.extensions.iter().find(|e| e.tag == EXT_REPLY)?;
+        let mut reply: DmReply = postcard::from_bytes(&ext.data).ok()?;
+        // A sender's client cuts the snippet; don't trust it to.
+        if reply.snippet.chars().count() > crate::reply::SNIPPET_CHARS
+            || reply.snippet.contains(|c: char| c != ' ' && c.is_whitespace())
+        {
+            reply.snippet = crate::reply::snippet(&reply.snippet).0;
+        }
+        Some(reply)
+    }
+
+    /// Adds (or replaces) the [`EXT_REPLY`] extension.
+    pub fn set_reply(&mut self, reply: &DmReply) {
+        self.extensions.retain(|e| e.tag != EXT_REPLY);
+        let data = postcard::to_stdvec(reply).expect("replies always serialize");
+        self.extensions.push(DmExtension { tag: EXT_REPLY, data });
+    }
+
     /// Parses a decrypted envelope and checks the body length.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut envelope: Self = postcard::from_bytes(bytes).ok()?;
@@ -147,6 +183,26 @@ mod tests {
             assert!(bytes.len() + 16 <= MAX_SEALED_DM);
             assert_eq!(DmEnvelope::from_bytes(&bytes), Some(envelope));
         }
+    }
+
+    #[test]
+    fn replies_ride_in_an_extension() {
+        let mut envelope = DmEnvelope { id: [1; 16], sent_at: 5, body: "yes".into(), extensions: vec![] };
+        assert_eq!(envelope.reply(), None);
+        let reply = DmReply { id: [9; 16], author_uid: "uid".into(), snippet: "you coming?".into(), images: 0 };
+        envelope.set_reply(&reply);
+        let back = DmEnvelope::from_bytes(&envelope.to_padded_bytes()).unwrap();
+        assert_eq!(back.reply(), Some(reply));
+        // Even the longest body with the longest snippet fits.
+        let mut big =
+            DmEnvelope { id: [1; 16], sent_at: 5, body: "\u{1F525}".repeat(MAX_TEXT_LEN / 4), extensions: vec![] };
+        big.set_reply(&DmReply {
+            id: [9; 16],
+            author_uid: "x".repeat(64),
+            snippet: "\u{1F525}".repeat(crate::reply::SNIPPET_CHARS),
+            images: 4,
+        });
+        assert!(big.to_padded_bytes().len() + 16 <= MAX_SEALED_DM);
     }
 
     #[test]

@@ -161,7 +161,7 @@ fn main() -> anyhow::Result<()> {
     // 1. Live delivery.
     alice.dm(DmCommand::Open { server: 1, uid: b_uid.clone() });
     alice.wait("conversation opened", |_, e| matches!(e, Event::Dm(DmEvent::Opened(u)) if *u == b_uid))?;
-    alice.dm(DmCommand::Send { peer: b_uid.clone(), body: "live hello".into() });
+    alice.dm(DmCommand::Send { peer: b_uid.clone(), body: "live hello".into(), reply: None });
     alice.wait("server stored the live message", |c, _| c.stored(&b_uid, "live hello"))?;
     bob.wait("live message arrived", |c, _| c.has_received(&a_uid, "live hello"))?;
     let conv = bob.conversation(&a_uid).unwrap();
@@ -179,7 +179,7 @@ fn main() -> anyhow::Result<()> {
     if !alice.reachable.contains(&b_uid) {
         bail!("bob should still count as reachable through the server he's been seen on");
     }
-    alice.dm(DmCommand::Send { peer: b_uid.clone(), body: "stored while you were away".into() });
+    alice.dm(DmCommand::Send { peer: b_uid.clone(), body: "stored while you were away".into(), reply: None });
     alice.wait("server stored it for offline bob", |c, _| c.stored(&b_uid, "stored while you were away"))?;
     bob.connect();
     bob.wait("stored message delivered on connect", |c, _| c.has_received(&a_uid, "stored while you were away"))?;
@@ -188,7 +188,7 @@ fn main() -> anyhow::Result<()> {
     // 3. Local queue: Alice offline, then her client restarts, then she reconnects.
     alice.core.send(Command::Disconnect { server: 1 });
     alice.wait("bob unreachable while offline", |c, _| !c.reachable.contains(&b_uid))?;
-    alice.dm(DmCommand::Send { peer: b_uid.clone(), body: "queued on my machine".into() });
+    alice.dm(DmCommand::Send { peer: b_uid.clone(), body: "queued on my machine".into(), reply: None });
     alice.wait("message queued locally", |c, _| c.queued(&b_uid, "queued on my machine"))?;
     alice.stop();
     let mut alice = Client::start("alice", &alice_dir, &invite.address, invite.fingerprint.clone())?;
@@ -199,7 +199,7 @@ fn main() -> anyhow::Result<()> {
     println!("PASS 3: local queue, persisted across a restart, flushed on connect");
 
     // 4. Reply, then check nothing is delivered twice.
-    bob.dm(DmCommand::Send { peer: a_uid.clone(), body: "got all three".into() });
+    bob.dm(DmCommand::Send { peer: a_uid.clone(), body: "got all three".into(), reply: None });
     alice.wait("reply arrived", |c, _| c.has_received(&b_uid, "got all three"))?;
     bob.dm(DmCommand::MarkRead { peer: a_uid.clone() });
     bob.wait("marked read", |c, _| c.conversation(&a_uid).is_some_and(|c| c.unread == 0))?;
