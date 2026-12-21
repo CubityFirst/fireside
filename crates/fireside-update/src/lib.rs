@@ -169,18 +169,36 @@ pub fn install(release: &Release) -> anyhow::Result<()> {
         bail!("checksum mismatch for {} (expected {expected}, got {actual})", release.asset_name);
     }
 
+    // Once replaced, Linux reports the running executable as "<path> (deleted)", so remember
+    // where it is for `restart`.
+    let exe = std::env::current_exe().context("finding the running executable")?;
     let staged = staging_path(&release.version);
-    std::fs::write(&staged, &bytes).with_context(|| format!("writing {}", staged.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
-    }
+    write_new(&staged, &bytes).with_context(|| format!("writing {}", staged.display()))?;
     let result = self_replace::self_replace(&staged).context("replacing the running executable");
     let _ = std::fs::remove_file(&staged);
     result?;
+    let _ = INSTALLED_EXE.set(exe);
     tracing::info!("installed {} from Fireside {}", release.asset_name, release.version);
     Ok(())
+}
+
+/// Path of the executable [`install`] replaced.
+static INSTALLED_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Creates `path` afresh (never reusing a file or link someone else left there) with `bytes`,
+/// executable on Unix.
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o755);
+    options.open(path)?.write_all(bytes)
+}
+
+/// The executable to relaunch: the one [`install`] replaced, else the running one.
+fn executable() -> std::io::Result<PathBuf> {
+    INSTALLED_EXE.get().cloned().map_or_else(std::env::current_exe, Ok)
 }
 
 /// Starts the (updated) executable with the same arguments and exits this process.
@@ -190,7 +208,7 @@ pub fn restart() -> ! {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        match std::env::current_exe() {
+        match executable() {
             Ok(exe) => {
                 let e = std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec();
                 tracing::error!("couldn't relaunch: {e}");
@@ -200,7 +218,7 @@ pub fn restart() -> ! {
         std::process::exit(1)
     }
     #[cfg(not(unix))]
-    match std::env::current_exe() {
+    match executable() {
         Ok(exe) => {
             if let Err(e) = std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn() {
                 tracing::error!("couldn't relaunch: {e}");
