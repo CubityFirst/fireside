@@ -1,26 +1,36 @@
 //! Fireside client engine. Owns the identity and every server connection, and runs on its own
 //! tokio runtime thread so the UI thread never blocks on the network.
 //!
+//! It also builds for browsers (`wasm32-unknown-unknown`), where it runs on the page's event
+//! loop, connects over WebTransport (see `conn::web`) and keeps its files in `localStorage` (see
+//! [`fs`]). Voice, screen sharing, GIF search, linked images and updates aren't in the browser
+//! build yet: screen sharing's commands and events don't exist there, and the rest do nothing.
+//!
 //! The UI talks to it through [`CoreHandle`] (commands in) and an event sink closure (events
 //! out). The core knows nothing about the UI toolkit, so it can be driven by tests, a CLI or a
 //! headless bot as easily as by the Rune app.
 
 mod conn;
 pub mod dm;
+pub mod fs;
 pub mod gifs;
 mod images;
 pub mod invite;
 pub mod link_images;
+mod rt;
 pub mod store;
+#[cfg(not(web))]
 mod tls;
+#[cfg(not(web))]
 pub mod update;
+#[cfg(not(web))]
 pub mod video;
 mod voice;
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context;
 
@@ -35,6 +45,7 @@ pub use fireside_identity::{DEFAULT_SECURITY_LEVEL, Identity, Uid};
 pub use voice::{AudioConfig, Traffic, VoiceStats};
 
 use crate::images::Images;
+use crate::rt::Instant;
 use crate::store::{Paths, Profile};
 
 /// The app's identifier for a saved server (its bookmark id).
@@ -191,9 +202,11 @@ pub enum Command {
         query: String,
     },
     /// Answered with [`Event::ScreenSources`], then an [`Event::ScreenThumbnail`] per source.
+    #[cfg(not(web))]
     ListScreenSources,
     /// Shares a screen or window in your voice channel on `server` (ending any other share).
     /// `source_size` is the source's size as listed, to plan the encoded size.
+    #[cfg(not(web))]
     StartScreenShare {
         server: ServerId,
         target: video::ShareTarget,
@@ -201,14 +214,17 @@ pub enum Command {
         resolution: video::Resolution,
         source_size: (u32, u32),
     },
+    #[cfg(not(web))]
     StopScreenShare,
     /// Starts receiving `session`'s share on `server`; decoded pictures go to `output` on the
     /// decoder thread. [`Event::WatchStats`] reports on it every second.
+    #[cfg(not(web))]
     WatchScreenShare {
         server: ServerId,
         session: SessionId,
         output: video::VideoOutput,
     },
+    #[cfg(not(web))]
     UnwatchScreenShare {
         server: ServerId,
         session: SessionId,
@@ -270,20 +286,25 @@ pub enum Event {
         result: Result<gifs::GifPage, String>,
     },
     /// Answer to [`Command::ListScreenSources`]: monitors, then windows.
+    #[cfg(not(web))]
     ScreenSources(Result<Vec<video::CaptureSource>, String>),
     /// A preview for one of the [`Event::ScreenSources`].
+    #[cfg(not(web))]
     ScreenThumbnail {
         id: video::SourceId,
         thumbnail: video::Thumbnail,
     },
     /// Your screen share, every second while it runs.
+    #[cfg(not(web))]
     Sharing(video::SharingStatus),
     /// Your screen share ended. `reason` is set when you didn't stop it yourself.
+    #[cfg(not(web))]
     ShareEnded {
         server: ServerId,
         reason: Option<String>,
     },
     /// A share you're watching, every second.
+    #[cfg(not(web))]
     WatchStats {
         server: ServerId,
         session: SessionId,
@@ -391,8 +412,10 @@ pub(crate) struct Shared {
     pub paths: Paths,
     pub sink: Sink,
     /// The audio engine and voice routing.
+    #[cfg(not(web))]
     pub audio: voice::Voice,
     /// Screen sharing: your share and the ones you watch.
+    #[cfg(not(web))]
     pub video: Arc<video::Video>,
     /// Direct message history and delivery.
     pub dms: dm::Dms,
@@ -449,7 +472,7 @@ impl Shared {
         let mut profile = self.profile.lock().unwrap();
         // Save the current one first, so stopping part-way leaves a copy of both on disk.
         store::save_saved_identity(&self.paths, &identity, &profile)?;
-        target.identity.save(&self.paths.identity()).context("writing identity.toml")?;
+        store::save_identity(&target.identity, &self.paths.identity()).context("writing identity.toml")?;
         // identity.toml decides who you are from here on, so carry on whatever happens next. The
         // saved copy stays until profile.toml matches; startup finishes the job if it doesn't.
         match target.profile.save(&self.paths.profile()) {
@@ -497,8 +520,8 @@ impl Shared {
     }
 
     fn save_identity(&self, identity: &Identity) {
-        if let Err(e) = identity.save(&self.paths.identity()) {
-            tracing::error!("saving identity: {e}");
+        if let Err(e) = store::save_identity(identity, &self.paths.identity()) {
+            tracing::error!("saving identity: {e:#}");
         }
     }
 
@@ -509,7 +532,17 @@ impl Shared {
     }
 }
 
+/// Starts the core on the page's event loop.
+#[cfg(web)]
+pub fn start(config: CoreConfig, sink: impl Fn(Event) + Send + Sync + 'static) -> CoreHandle {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let sink: Sink = Arc::new(sink);
+    wasm_bindgen_futures::spawn_local(run(config, sink, rx));
+    CoreHandle { tx }
+}
+
 /// Starts the core on a background thread.
+#[cfg(not(web))]
 pub fn start(config: CoreConfig, sink: impl Fn(Event) + Send + Sync + 'static) -> CoreHandle {
     let (tx, rx) = mpsc::unbounded_channel();
     let sink: Sink = Arc::new(sink);
@@ -553,9 +586,11 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
         voice: RwLock::new((config.self_mute, config.self_deaf)),
         images: Images::new(store::ImageStore::new(config.paths.images()), sink.clone()),
         profile: Mutex::new(profile),
+        #[cfg(not(web))]
         audio: voice::Voice::start(&config.audio, sink.clone()),
         dms: dm::Dms::load(config.paths.dms(uid), sink.clone()),
         paths: config.paths,
+        #[cfg(not(web))]
         video: video::Video::new(sink.clone()),
         sink: sink.clone(),
     });
@@ -568,15 +603,15 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
     shared.send_saved();
 
     let mut connections: HashMap<ServerId, conn::Handle> = HashMap::new();
+    #[cfg(not(web))]
     let available: Arc<Mutex<Option<update::Release>>> = Arc::default();
     let installed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut auto_update = config.auto_update_check;
     let improving: Arc<Mutex<Option<Arc<SearchProgress>>>> = Arc::default();
     // The UI runs the startup check itself; the ticker covers every hour after that.
-    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + UPDATE_INTERVAL, UPDATE_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ticker = rt::Interval::starting_at(Instant::now() + UPDATE_INTERVAL, UPDATE_INTERVAL);
     let mut watching_stats = false;
-    let mut stats_ticker = tokio::time::interval(voice::STATS_EVERY);
+    let mut stats_ticker = rt::Interval::new(voice::STATS_EVERY);
     let mut link_images = link_images::LinkImages::new(sink.clone());
     let gif_search = gifs::Gifs::new(sink.clone());
 
@@ -593,7 +628,10 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 Command::CheckForUpdate { manual: false }
             }
             _ = stats_ticker.tick(), if watching_stats => {
+                #[cfg(not(web))]
                 sink(Event::VoiceStats(shared.audio.stats()));
+                #[cfg(web)]
+                sink(Event::VoiceStats(None));
                 continue;
             }
         };
@@ -723,28 +761,56 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 *shared.voice.write().unwrap() = (self_mute, self_deaf);
                 // Stop transmitting first: the end-of-burst datagram must reach the server
                 // before the mute, or the server drops it and speaking indicators linger.
+                #[cfg(not(web))]
                 shared.audio.route((self_mute, self_deaf));
                 broadcast(&connections, ClientMsg::SetVoiceState { self_mute, self_deaf });
             }
+            #[cfg(not(web))]
             Command::SetAudio { mode, vad_threshold_db, input_device, output_device } => {
                 shared.audio.audio.set_mode(voice::transmit_mode(mode), vad_threshold_db);
                 shared.audio.audio.set_devices(input_device, output_device);
             }
+            #[cfg(not(web))]
             Command::SetVolumes { input, output } => shared.audio.audio.set_volumes(input, output),
+            #[cfg(not(web))]
             Command::PushToTalk(pressed) => shared.audio.audio.set_push_to_talk(pressed),
+            #[cfg(not(web))]
             Command::SetLocalUser { uid, muted, volume } => {
                 shared.audio.audio.set_local_user(uid, voice::local_user(store::LocalUser { muted, volume }));
             }
+            #[cfg(not(web))]
             Command::ListAudioDevices => shared.audio.audio.list_devices(),
+            #[cfg(not(web))]
             Command::PlayMentionCue => shared.audio.audio.play_cue(fireside_audio::Cue::Mention),
+            #[cfg(not(web))]
+            Command::MonitorInputLevel(on) => shared.audio.audio.set_monitor(on),
+            // No audio in the browser yet.
+            #[cfg(web)]
+            Command::SetAudio { .. }
+            | Command::SetVolumes { .. }
+            | Command::PushToTalk(_)
+            | Command::SetLocalUser { .. }
+            | Command::PlayMentionCue
+            | Command::MonitorInputLevel(_) => {}
+            #[cfg(web)]
+            Command::ListAudioDevices => sink(Event::AudioDevices { inputs: Vec::new(), outputs: Vec::new() }),
             Command::WatchVoiceStats(on) => {
                 if on && !watching_stats {
                     stats_ticker.reset_immediately();
                 }
                 watching_stats = on;
             }
-            Command::MonitorInputLevel(on) => shared.audio.audio.set_monitor(on),
             Command::SetAutoUpdateCheck(on) => auto_update = on,
+            // A page always runs the build its site serves.
+            #[cfg(web)]
+            Command::CheckForUpdate { manual } => {
+                if manual {
+                    sink(Event::Update(UpdateEvent::UpToDate));
+                }
+            }
+            #[cfg(web)]
+            Command::InstallUpdate => {}
+            #[cfg(not(web))]
             Command::CheckForUpdate { manual } => {
                 let (sink, available) = (sink.clone(), available.clone());
                 if manual {
@@ -771,12 +837,14 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                     }
                 });
             }
+            #[cfg(not(web))]
             Command::ListScreenSources => {
                 let sink = sink.clone();
                 tokio::task::spawn_blocking(move || list_screen_sources(&sink));
             }
             // In order on the video worker, so a quick Stop can't overtake its Start (or an
             // Unwatch a later Watch).
+            #[cfg(not(web))]
             Command::StartScreenShare { server, target, fps, resolution, source_size } => {
                 let (video, sink) = (shared.video.clone(), sink.clone());
                 shared.video.in_order(move || {
@@ -786,18 +854,22 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                     }
                 });
             }
+            #[cfg(not(web))]
             Command::StopScreenShare => {
                 let video = shared.video.clone();
                 shared.video.in_order(move || video.stop_share());
             }
+            #[cfg(not(web))]
             Command::WatchScreenShare { server, session, output } => {
                 let video = shared.video.clone();
                 shared.video.in_order(move || video.watch(server, session, output));
             }
+            #[cfg(not(web))]
             Command::UnwatchScreenShare { server, session } => {
                 let video = shared.video.clone();
                 shared.video.in_order(move || video.unwatch(server, session));
             }
+            #[cfg(not(web))]
             Command::InstallUpdate => {
                 let Some(release) = available.lock().unwrap().clone() else { continue };
                 let (sink, installed) = (sink.clone(), installed.clone());
@@ -835,6 +907,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
 }
 
 /// Lists capture sources, then fills in thumbnails one at a time.
+#[cfg(not(web))]
 fn list_screen_sources(sink: &Sink) {
     /// Thumbnail box in the share picker (2x for high-DPI screens).
     const THUMB: (u32, u32) = (320, 180);
@@ -861,6 +934,7 @@ fn broadcast(connections: &HashMap<ServerId, conn::Handle>, msg: ClientMsg) {
 
 /// Runs the multi-threaded identity search, saving each improvement as it's found and
 /// reporting progress twice a second.
+#[cfg(not(web))]
 fn start_improving(shared: &Arc<Shared>, slot: &Arc<Mutex<Option<Arc<SearchProgress>>>>, target: u8) {
     let target = target.min(MAX_SECURITY_LEVEL);
     let progress = {
@@ -935,6 +1009,84 @@ fn start_improving(shared: &Arc<Shared>, slot: &Arc<Mutex<Option<Arc<SearchProgr
                 profile.search_from = outcome.resume_from;
                 shared.save_profile(&profile);
             }
+            identity.security_level()
+        };
+        (shared.sink)(Event::Improve(ImproveEvent::Finished { level, reached: level >= target }));
+    });
+}
+
+/// The browser build's identity search. A page has no threads to spare, so it hashes in short
+/// slices on the page's event loop and yields between them, which keeps the page responsive but
+/// searches far slower than the desktop app.
+#[cfg(web)]
+fn start_improving(shared: &Arc<Shared>, slot: &Arc<Mutex<Option<Arc<SearchProgress>>>>, target: u8) {
+    /// Counters per slice: several milliseconds of hashing.
+    const SLICE: u64 = 1 << 14;
+    let target = target.min(MAX_SECURITY_LEVEL);
+    let progress = {
+        let mut slot = slot.lock().unwrap();
+        if slot.is_some() {
+            return; // Already running.
+        }
+        let progress = Arc::new(SearchProgress::default());
+        *slot = Some(progress.clone());
+        progress
+    };
+    let (public_key, mut best) = {
+        let id = shared.identity.read().unwrap();
+        (id.public_key(), id.security_level())
+    };
+    let mut counter =
+        shared.profile.lock().unwrap().search_from.max(shared.identity.read().unwrap().counter().saturating_add(1));
+    let started = Instant::now();
+    let (shared, slot) = (shared.clone(), slot.clone());
+    rt::spawn(async move {
+        // Silent once you've switched to another identity: the search is for the old key.
+        let report_current = || {
+            let identity = shared.identity.read().unwrap();
+            if identity.public_key() != public_key {
+                return;
+            }
+            let level = identity.security_level();
+            let tried = progress.tried.load(Ordering::Relaxed);
+            let secs = started.elapsed().as_secs_f64();
+            let rate = if secs > 0.0 { tried as f64 / secs } else { 0.0 };
+            let expected_secs = (rate > 0.0 && level < target).then(|| 2f64.powi(target as i32) / rate);
+            (shared.sink)(Event::Improve(ImproveEvent::Progress { level, target, tried, rate, expected_secs }));
+        };
+        report_current();
+        let mut reported = Instant::now();
+        while best < target && !progress.stop.load(Ordering::Relaxed) {
+            for c in counter..counter.saturating_add(SLICE) {
+                let level = fireside_identity::security_level(&public_key, c);
+                if level > best {
+                    best = level;
+                    let mut identity = shared.identity.write().unwrap();
+                    if identity.public_key() == public_key && identity.adopt_counter(c) {
+                        shared.save_identity(&identity);
+                        drop(identity);
+                        (shared.sink)(Event::Identity(shared.summary()));
+                    }
+                }
+            }
+            counter = counter.saturating_add(SLICE);
+            progress.tried.fetch_add(SLICE, Ordering::Relaxed);
+            if reported.elapsed() >= IMPROVE_REPORT_INTERVAL {
+                report_current();
+                reported = Instant::now();
+            }
+            // Lets the page draw and handle input before the next slice.
+            rt::sleep(Duration::ZERO).await;
+        }
+        *slot.lock().unwrap() = None;
+        let level = {
+            let identity = shared.identity.read().unwrap();
+            if identity.public_key() != public_key {
+                return; // The UI dropped this search's status when the identity changed.
+            }
+            let mut profile = shared.profile.lock().unwrap();
+            profile.search_from = counter;
+            shared.save_profile(&profile);
             identity.security_level()
         };
         (shared.sink)(Event::Improve(ImproveEvent::Finished { level, reached: level >= target }));

@@ -17,13 +17,22 @@
 //! Fetched bytes are kept in memory (bounded by [`CACHE_BYTES`]) for the rest of the run. Nothing
 //! is written to disk, so the app's data directory doesn't become a record of what you've seen.
 
+#[cfg(not(web))]
 use std::collections::{HashMap, VecDeque};
+#[cfg(not(web))]
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+#[cfg(not(web))]
+use std::net::ToSocketAddrs;
+use std::net::{IpAddr, Ipv4Addr};
+#[cfg(not(web))]
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(web))]
+use std::time::Instant;
 
+#[cfg(not(web))]
 use fireside_proto::image;
+#[cfg(not(web))]
 use tokio::sync::Semaphore;
 use url::Url;
 
@@ -38,8 +47,10 @@ pub const MAX_REDIRECTS: u32 = 3;
 pub const MAX_PER_MESSAGE: usize = 4;
 /// Memory kept for fetched images.
 pub const CACHE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(not(web))]
 /// Fetches running at once.
 const CONCURRENT: usize = 4;
+#[cfg(not(web))]
 /// Says what's asking without saying who: no version, platform or anything per-install.
 const USER_AGENT: &str = "Mozilla/5.0 (compatible; link preview)";
 /// Longest URL worth looking at.
@@ -136,6 +147,7 @@ impl Default for Limits {
     }
 }
 
+#[cfg(not(web))]
 /// Checks a URL before fetching it (the first one and every redirect target).
 fn check_url(url: &Url, limits: &Limits, deadline: Instant) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") {
@@ -171,6 +183,7 @@ fn check_url(url: &Url, limits: &Limits, deadline: Instant) -> Result<(), String
     Ok(())
 }
 
+#[cfg(not(web))]
 /// Looks `name` up, giving up at `deadline`. The system resolver can't be interrupted, so a slow
 /// lookup finishes on its own thread and is ignored.
 fn resolve(name: String, port: u16, deadline: Instant) -> Result<Vec<IpAddr>, String> {
@@ -220,6 +233,7 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         || a >= 240)
 }
 
+#[cfg(not(web))]
 fn agent(limits: &Limits) -> ureq::Agent {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -239,6 +253,7 @@ fn agent(limits: &Limits) -> ureq::Agent {
         .into()
 }
 
+#[cfg(not(web))]
 /// Fetches an image link. Blocking.
 pub fn fetch(url: &str, limits: &Limits) -> Result<Vec<u8>, String> {
     let agent = agent(limits);
@@ -296,10 +311,12 @@ pub fn fetch(url: &str, limits: &Limits) -> Result<Vec<u8>, String> {
     }
 }
 
+#[cfg(not(web))]
 fn too_big(limits: &Limits) -> String {
     format!("the image is larger than {} MB", limits.max_bytes / (1024 * 1024))
 }
 
+#[cfg(not(web))]
 fn describe(e: ureq::Error) -> String {
     match e {
         ureq::Error::Timeout(_) => "timed out".into(),
@@ -309,6 +326,7 @@ fn describe(e: ureq::Error) -> String {
     }
 }
 
+#[cfg(not(web))]
 /// In-memory cache of fetched bytes, oldest evicted first.
 #[derive(Default)]
 struct Cache {
@@ -317,6 +335,7 @@ struct Cache {
     total: usize,
 }
 
+#[cfg(not(web))]
 impl Cache {
     fn insert(&mut self, url: String, bytes: Arc<[u8]>) {
         if bytes.len() > CACHE_BYTES || self.bytes.contains_key(&url) {
@@ -334,6 +353,7 @@ impl Cache {
     }
 }
 
+#[cfg(not(web))]
 /// Answers [`crate::Command::FetchLinkImage`] with [`Event::LinkImage`].
 pub(crate) struct LinkImages {
     cache: Arc<Mutex<Cache>>,
@@ -344,6 +364,7 @@ pub(crate) struct LinkImages {
     sink: Sink,
 }
 
+#[cfg(not(web))]
 impl LinkImages {
     pub fn new(sink: Sink) -> Self {
         Self {
@@ -412,6 +433,27 @@ impl LinkImages {
             in_flight.remove(url);
         }
     }
+}
+
+/// The browser build can't fetch linked images yet: a page may only read images from hosts that
+/// allow it, and most don't. Every fetch is answered with an error.
+#[cfg(web)]
+pub(crate) struct LinkImages {
+    sink: Sink,
+}
+
+#[cfg(web)]
+impl LinkImages {
+    pub fn new(sink: Sink) -> Self {
+        Self { sink }
+    }
+
+    pub fn fetch(&mut self, url: String) {
+        let result = Err("images from links can't be shown in the browser yet".to_owned());
+        (self.sink)(Event::LinkImage { url, result });
+    }
+
+    pub fn cancel(&self, _: &[String]) {}
 }
 
 #[cfg(test)]

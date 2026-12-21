@@ -1,4 +1,4 @@
-//! Avatars and server icons: a disk cache plus bookkeeping so each image is fetched from a
+//! Avatars and server icons: a cache (see [`ImageStore`]) plus bookkeeping so each image is fetched from a
 //! server at most once and announced to the UI at most once per run.
 
 use std::collections::HashSet;
@@ -38,7 +38,7 @@ impl Images {
 
     /// Validates, caches and announces a picture the user picked.
     pub fn store_local(&self, bytes: &[u8]) -> anyhow::Result<ImageHash> {
-        let hash = self.store.put(bytes)?;
+        let hash = self.store.put_local(bytes)?;
         self.announce(hash, bytes);
         Ok(hash)
     }

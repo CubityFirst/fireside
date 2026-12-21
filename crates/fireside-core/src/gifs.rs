@@ -17,9 +17,13 @@
 //! redirects are never followed.
 
 use std::collections::HashMap;
+#[cfg(not(web))]
 use std::io::Read;
+use std::sync::Arc;
+#[cfg(not(web))]
+use std::sync::Mutex;
+#[cfg(not(web))]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
@@ -27,6 +31,7 @@ use fireside_identity::Identity;
 use fireside_proto::gifs::{AppKey, GifSearch};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+#[cfg(not(web))]
 use tokio::time::Instant;
 use url::Url;
 
@@ -42,14 +47,17 @@ pub const DEBOUNCE: Duration = Duration::from_millis(350);
 pub const BURST: u32 = 8;
 /// After a burst, one more request per this long.
 pub const REFILL: Duration = Duration::from_secs(3);
+#[cfg(not(web))]
 /// The whole request.
 const TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(web))]
 /// Largest answer read. A page of 24 GIF-only results is about 40 KB.
 const MAX_RESPONSE: u64 = 1024 * 1024;
 /// Longest search text sent.
 pub const MAX_QUERY_CHARS: usize = 100;
 /// Largest blurred placeholder decoded from an answer.
 const MAX_PLACEHOLDER: usize = 16 * 1024;
+#[cfg(not(web))]
 /// The same generic agent as linked images: no version, platform or anything per-install.
 const USER_AGENT: &str = "Mozilla/5.0 (compatible; link preview)";
 
@@ -99,6 +107,7 @@ pub struct Request {
 }
 
 impl Request {
+    #[cfg(not(web))]
     fn is_typed_search(&self) -> bool {
         !self.query.trim().is_empty() && self.page <= 1
     }
@@ -259,6 +268,7 @@ pub enum Call {
 /// Makes a call and returns the body. Swapped out in tests.
 pub type Fetch = Arc<dyn Fn(Call) -> Result<Vec<u8>, String> + Send + Sync>;
 
+#[cfg(not(web))]
 /// The real thing: no redirects (the key is in the path), no cookies, a size cap and a timeout.
 pub fn http_fetch() -> Fetch {
     Arc::new(|call| {
@@ -314,6 +324,7 @@ pub fn http_fetch() -> Fetch {
     })
 }
 
+#[cfg(not(web))]
 /// Token bucket: [`BURST`] back to back, then one per [`REFILL`].
 #[derive(Debug)]
 struct Limiter {
@@ -321,6 +332,7 @@ struct Limiter {
     at: Instant,
 }
 
+#[cfg(not(web))]
 impl Limiter {
     fn new(now: Instant) -> Self {
         Self { tokens: BURST as f64, at: now }
@@ -340,6 +352,7 @@ impl Limiter {
     }
 }
 
+#[cfg(not(web))]
 /// Answers [`crate::Command::SearchGifs`] with [`Event::Gifs`], and sends share events.
 pub(crate) struct Gifs {
     base: String,
@@ -350,6 +363,7 @@ pub(crate) struct Gifs {
     sink: Sink,
 }
 
+#[cfg(not(web))]
 impl Gifs {
     pub fn new(sink: Sink) -> Self {
         Self::with(API_BASE.into(), http_fetch(), sink)
@@ -417,6 +431,26 @@ impl Gifs {
             }
         });
     }
+}
+
+/// The browser build doesn't search yet: every search is answered with an error.
+#[cfg(web)]
+pub(crate) struct Gifs {
+    sink: Sink,
+}
+
+#[cfg(web)]
+impl Gifs {
+    pub fn new(sink: Sink) -> Self {
+        Self { sink }
+    }
+
+    pub fn search(&self, request: Request, _customer: String) {
+        let result = Err("GIF search isn't in the browser yet".to_owned());
+        (self.sink)(Event::Gifs { server: request.server, seq: request.seq, result });
+    }
+
+    pub fn shared(&self, _: &GifSearch, _: &str, _: &str, _: String) {}
 }
 
 #[cfg(test)]

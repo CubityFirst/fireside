@@ -59,9 +59,34 @@ pub fn parse(input: &str) -> Result<Invite, String> {
     Ok(Invite { address, fingerprint, privilege_key })
 }
 
+/// The URL of `/api/info` on a server's site (see the server's `[web]` settings), which says
+/// how browsers connect and carries the invite link. `address` is the site's host, with a port
+/// if it has one, or its URL. Plain HTTP only for this machine, which is all browsers allow.
+pub fn site_info_url(address: &str) -> String {
+    let address = address.trim().trim_end_matches('/');
+    if address.starts_with("https://") || address.starts_with("http://") {
+        return format!("{address}/api/info");
+    }
+    let host = match address.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => address.split(':').next().unwrap_or_default(),
+    };
+    let scheme = if matches!(host, "localhost" | "127.0.0.1" | "::1") { "http" } else { "https" };
+    format!("{scheme}://{address}/api/info")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn site_info_urls() {
+        assert_eq!(site_info_url("chat.example.com"), "https://chat.example.com/api/info");
+        assert_eq!(site_info_url("chat.example.com:8443/"), "https://chat.example.com:8443/api/info");
+        assert_eq!(site_info_url("https://chat.example.com/"), "https://chat.example.com/api/info");
+        assert_eq!(site_info_url("localhost:7780"), "http://localhost:7780/api/info");
+        assert_eq!(site_info_url("[::1]:7780"), "http://[::1]:7780/api/info");
+    }
 
     #[test]
     fn domains_without_a_port_stay_bare_for_srv() {

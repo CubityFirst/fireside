@@ -1,0 +1,317 @@
+//! One server connection: connect, authenticate, then pump messages both ways.
+//!
+//! The transport differs by build: QUIC natively ([`quic`]), WebTransport in the browser
+//! ([`web`]). Both hand over a control stream, and everything from the server's first reply on
+//! is shared and lives here.
+
+#[cfg(not(web))]
+mod quic;
+#[cfg(web)]
+mod web;
+
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::bail;
+use fireside_proto::{
+    Category, Channel, ClientMsg, FrameError, PROTOCOL_VERSION, Role, ServerInfo, ServerMsg, SessionId, UserInfo,
+    read_frame, write_frame,
+};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::rt::{self, MaybeSend};
+use crate::{Event, ServerEvent, ServerId, Shared};
+
+pub struct Params {
+    pub server: ServerId,
+    pub address: String,
+    pub fingerprint: Option<String>,
+    pub privilege_key: Option<String>,
+}
+
+pub struct Handle {
+    tx: mpsc::UnboundedSender<ClientMsg>,
+    task: rt::Task,
+    /// Set by [`Handle::close`]. A connection the core closed itself (replaced, removed, or
+    /// dropped for an identity switch) doesn't report its end: a late `Disconnected` would
+    /// land after the replacement's `Connecting` and mark a live server offline.
+    closed: Arc<AtomicBool>,
+}
+
+impl Handle {
+    pub fn send(&self, msg: ClientMsg) {
+        let _ = self.tx.send(msg);
+    }
+
+    /// Dropping the sender makes the task close the connection cleanly. The abort is a backstop
+    /// for a task still stuck connecting.
+    pub fn close(self) {
+        self.closed.store(true, Ordering::Relaxed);
+        drop(self.tx);
+        let task = self.task;
+        rt::spawn(async move {
+            rt::sleep(std::time::Duration::from_secs(2)).await;
+            task.abort();
+        });
+    }
+}
+
+pub fn spawn(params: Params, shared: Arc<Shared>) -> Handle {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let closed = Arc::new(AtomicBool::new(false));
+    let quiet = closed.clone();
+    // Who this connection signs in as. A switch swaps the identity before closing connections,
+    // so one still connecting mustn't pick up the new identity.
+    let uid = shared.identity.read().unwrap().uid();
+    let task = rt::spawn(async move {
+        let server = params.server;
+        let sink = shared.sink.clone();
+        let emit = |event| sink(Event::Server { server, event });
+        emit(ServerEvent::Connecting);
+        #[cfg(not(web))]
+        let served = quic::serve(params, &shared, rx, uid, &quiet).await;
+        #[cfg(web)]
+        let served = web::serve(params, &shared, rx, uid, &quiet).await;
+        let reason = match served {
+            Ok(reason) => reason,
+            Err(e) => format!("{e:#}"),
+        };
+        if !quiet.load(Ordering::Relaxed) {
+            emit(ServerEvent::Disconnected { reason });
+        }
+    });
+    Handle { tx, task, closed }
+}
+
+/// The `Hello` that signs in as `uid`, with `material` signed: TLS keying material natively, the
+/// server's challenge in the browser. Fails if the identity was switched meanwhile.
+fn hello(
+    shared: &Shared,
+    uid: fireside_identity::Uid,
+    material: &[u8],
+    privilege_key: Option<String>,
+) -> anyhow::Result<ClientMsg> {
+    let (avatar, profile) = {
+        let p = shared.profile.lock().unwrap();
+        (p.avatar_hash(), p.card.clone())
+    };
+    let id = shared.identity.read().unwrap();
+    anyhow::ensure!(id.uid() == uid, "switched identities");
+    Ok(ClientMsg::Hello {
+        version: PROTOCOL_VERSION,
+        public_key: id.public_key(),
+        counter: id.counter(),
+        nickname: id.nickname.clone(),
+        avatar,
+        signature: id.sign_session(material).to_vec(),
+        privilege_key,
+        profile,
+    })
+}
+
+/// What the server said to the `Hello`.
+enum Reply {
+    Welcomed(Welcome),
+    /// Rejected, or closed meanwhile: why, for display.
+    Ended(String),
+}
+
+/// A successful sign-in.
+struct Welcome {
+    session: SessionId,
+    info: ServerInfo,
+    roles: Vec<Role>,
+    channels: Vec<Channel>,
+    users: Vec<UserInfo>,
+    categories: Vec<Category>,
+}
+
+/// Reads the server's answer to the `Hello`.
+async fn read_reply<R: AsyncRead + Unpin>(
+    recv: &mut R,
+    shared: &Shared,
+    server: ServerId,
+    closed: &AtomicBool,
+) -> anyhow::Result<Reply> {
+    match read_frame::<_, ServerMsg>(recv).await? {
+        ServerMsg::Welcome { session, server: info, roles, channels, users, categories } => {
+            if closed.load(Ordering::Relaxed) {
+                return Ok(Reply::Ended("closed".to_owned()));
+            }
+            Ok(Reply::Welcomed(Welcome { session, info, roles, channels, users, categories }))
+        }
+        ServerMsg::Rejected(reason) => {
+            let text = reason.to_string();
+            (shared.sink)(Event::Server { server, event: ServerEvent::Rejected(reason) });
+            Ok(Reply::Ended(format!("rejected: {text}")))
+        }
+        other => bail!("unexpected first reply from server: {other:?}"),
+    }
+}
+
+impl Welcome {
+    /// Tells the UI, registers the connection for direct messages, and sends what the session
+    /// starts with: voice state and image fetches. Returns the channel for replies the core makes
+    /// itself (image fetches and uploads, DMs), separate from the UI's because the UI dropping its
+    /// sender is what closes the connection.
+    async fn start<W: AsyncWrite + Unpin>(
+        self,
+        send: &mut W,
+        shared: &Arc<Shared>,
+        server: ServerId,
+        link: usize,
+        uid: fireside_identity::Uid,
+    ) -> anyhow::Result<(mpsc::UnboundedSender<ClientMsg>, mpsc::UnboundedReceiver<ClientMsg>)> {
+        let Welcome { session, info, roles, channels, users, categories } = self;
+        let hashes = server_images(&info).chain(users.iter().filter_map(|u| u.avatar));
+        let fetches: Vec<ClientMsg> = hashes.filter_map(|h| shared.images.want(h)).collect();
+        let welcomed = (info.clone(), users.clone());
+        let event = ServerEvent::Connected { session, info, roles, channels, users, categories };
+        (shared.sink)(Event::Server { server, event });
+
+        let (self_mute, self_deaf) = shared.self_voice();
+        if self_mute || self_deaf {
+            write_frame(send, &ClientMsg::SetVoiceState { self_mute, self_deaf }).await?;
+        }
+        for msg in fetches {
+            write_frame(send, &msg).await?;
+        }
+        let (internal_tx, internal_rx) = mpsc::unbounded_channel::<ClientMsg>();
+        // Direct messages: send what's queued for people here, and stop when this connection ends.
+        let identity = shared.identity.read().unwrap();
+        anyhow::ensure!(identity.uid() == uid, "switched identities");
+        shared.dms.connected(server, link, &welcomed.0, &welcomed.1, internal_tx.clone(), &identity);
+        Ok((internal_tx, internal_rx))
+    }
+}
+
+/// How a session ended.
+enum End {
+    /// The UI closed it.
+    Closed,
+    /// The server or the network ended it: why, for display.
+    Lost(String),
+}
+
+/// Pumps a signed-in session until it ends: server messages to the UI (on their own task, so a
+/// read is never cancelled midway), and the UI's and the core's messages to the server.
+async fn run<W, R>(
+    send: &mut W,
+    mut recv: R,
+    shared: &Arc<Shared>,
+    server: ServerId,
+    uid: fireside_identity::Uid,
+    rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
+    internal: (mpsc::UnboundedSender<ClientMsg>, mpsc::UnboundedReceiver<ClientMsg>),
+) -> anyhow::Result<End>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin + MaybeSend + 'static,
+{
+    let (internal_tx, mut internal_rx) = internal;
+    let (ended_tx, ended) = oneshot::channel::<String>();
+    let reader = rt::spawn({
+        let shared = shared.clone();
+        async move {
+            let reason = loop {
+                match read_frame::<_, ServerMsg>(&mut recv).await {
+                    Ok(msg) => deliver(&shared, server, uid, msg, &internal_tx),
+                    Err(FrameError::Closed) => break "the server closed the connection".to_owned(),
+                    Err(e) => break format!("connection lost: {e}"),
+                }
+            };
+            let _ = ended_tx.send(reason);
+        }
+    });
+    let end = pump(send, rx, &mut internal_rx, ended).await;
+    reader.abort();
+    end
+}
+
+async fn pump<W: AsyncWrite + Unpin>(
+    send: &mut W,
+    rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
+    internal_rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
+    ended: impl Future<Output = Result<String, oneshot::error::RecvError>>,
+) -> anyhow::Result<End> {
+    tokio::pin!(ended);
+    loop {
+        tokio::select! {
+            Some(msg) = internal_rx.recv() => write_frame(send, &msg).await?,
+            msg = rx.recv() => match msg {
+                Some(msg) => write_frame(send, &msg).await?,
+                None => return Ok(End::Closed),
+            },
+            reason = &mut ended => {
+                return Ok(End::Lost(reason.unwrap_or_else(|_| "the connection's reader stopped".to_owned())));
+            }
+        }
+    }
+}
+
+/// Hands one server message to whatever needs it, and to the UI if it should see it.
+fn deliver(
+    shared: &Shared,
+    server: ServerId,
+    uid: fireside_identity::Uid,
+    msg: ServerMsg,
+    internal_tx: &mpsc::UnboundedSender<ClientMsg>,
+) {
+    #[cfg(not(web))]
+    {
+        shared.audio.message(server, &msg, shared.self_voice());
+        shared.video.message(server, &msg);
+    }
+    let msg = handle_images(shared, msg, internal_tx).and_then(|msg| {
+        let identity = shared.identity.read().unwrap();
+        // Closing after a switch: this connection's DMs are the old identity's.
+        (identity.uid() == uid).then(|| shared.dms.observe(server, msg, &identity)).flatten()
+    });
+    if let Some(msg) = msg {
+        (shared.sink)(Event::Server { server, event: ServerEvent::Message(msg) });
+    }
+}
+
+/// Deals with image traffic so the UI never sees raw bytes. Returns the message if the UI should
+/// get it.
+fn handle_images(shared: &Shared, msg: ServerMsg, out: &mpsc::UnboundedSender<ClientMsg>) -> Option<ServerMsg> {
+    let want = |hash: Option<fireside_proto::ImageHash>| {
+        if let Some(fetch) = hash.and_then(|h| shared.images.want(h)) {
+            let _ = out.send(fetch);
+        }
+    };
+    match &msg {
+        ServerMsg::NeedImage { hash } => {
+            match shared.images.bytes(hash) {
+                Some(bytes) => {
+                    let _ = out.send(ClientMsg::UploadImage { bytes });
+                }
+                None => tracing::warn!("server asked for an image this client doesn't have"),
+            }
+            return None;
+        }
+        ServerMsg::Image { hash, bytes } => {
+            shared.images.received(*hash, bytes);
+            return None;
+        }
+        ServerMsg::ImageUnavailable { hash } => {
+            shared.images.unavailable(*hash);
+            return None;
+        }
+        ServerMsg::UserJoined(user) | ServerMsg::UserUpdated(user) => want(user.avatar),
+        ServerMsg::KnownUser(user) => want(user.avatar),
+        ServerMsg::ServerUpdated(info) => server_images(info).for_each(|h| want(Some(h))),
+        // The members list shows offline people's pictures too.
+        ServerMsg::Members(members) => members.iter().for_each(|m| want(m.avatar)),
+        ServerMsg::MemberUpdated(member) => want(member.avatar),
+        _ => {}
+    }
+    Some(msg)
+}
+
+/// The server icon and custom emoji.
+fn server_images(info: &fireside_proto::ServerInfo) -> impl Iterator<Item = fireside_proto::ImageHash> + '_ {
+    info.icon.into_iter().chain(info.emoji.iter().map(|e| e.image))
+}

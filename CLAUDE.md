@@ -17,3 +17,12 @@ Instead:
   `FIRESIDE_HOME=<scratch dir> cargo run -p fireside -- --snap snaps/<name>.png --scene <scene>`.
   Add a scene in `crates/fireside/src/main.rs` for new UI.
 - **Any other client run** must set `FIRESIDE_HOME` to a scratch directory of your own.
+
+## The browser build
+
+`fireside-core` also compiles for browsers (`cfg(web)`, set by its `build.rs` for
+`wasm32-unknown-unknown`). After changing it, check both:
+`cargo clippy -p fireside-core --target wasm32-unknown-unknown` as well as the usual workspace
+clippy. Code shared by both builds uses `crate::rt` for tasks and timers and `crate::fs` for files,
+not tokio's runtime or `std::fs` directly, and `rt::Instant`/`rt::SystemTime` instead of
+`std::time`'s (which panic in browsers).

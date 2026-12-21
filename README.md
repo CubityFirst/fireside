@@ -18,7 +18,8 @@ crates/
   fireside-proto      wire protocol: control messages, framing, voice datagram layout
   fireside-audio      capture, playback, Opus, voice activity, jitter buffer, mixing (no UI)
   fireside-video      screen capture, scaling, H.264 encode/decode for screen sharing (no UI)
-  fireside-core       client engine: identity + server list on disk, QUIC connections (no UI)
+  fireside-core       client engine: identity + server list on disk, QUIC connections (no UI);
+                      also builds for browsers
   fireside-server     the self-hosted server binary (tokio + quinn + SQLite)
   fireside            the desktop client (Rune UI)
 ```
@@ -277,6 +278,35 @@ cloudflared tunnel route dns <tunnel> chat.example.com
   work the same way.
 - Browsers can't share or watch screens yet.
 
+### The client engine in a browser
+
+`fireside-core` also builds for `wasm32-unknown-unknown`, for the browser client:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo check -p fireside-core --target wasm32-unknown-unknown
+```
+
+There it runs on the page's event loop and keeps its files in the site's `localStorage`. Images
+other servers send are cached in memory only, since `localStorage` holds a few megabytes at most.
+To connect, it takes a server's **site** address (`chat.example.com`, or `localhost:7780` while
+testing), not its UDP address:
+
+1. It fetches `/api/info` from the site.
+2. It opens WebTransport with the certificate hashes listed there.
+3. It signs the server's challenge in its `Hello`.
+
+The invite link in `/api/info` carries the same certificate fingerprint the app pins. A bookmark
+pinned by the app or by an earlier visit is checked against it, so a reinstalled or impersonated
+server is refused either way. The identity search runs in short slices so the page stays
+responsive, which makes it slower than in the app.
+
+Not in the browser build yet:
+
+- voice and screen sharing (their commands do nothing, and screen sharing's commands don't exist)
+- GIF search and images from links (answered with an error)
+- updates
+
 ## Running the client
 
 ```sh
@@ -404,7 +434,8 @@ notarised yet, so the first launch needs right-click → Open.
 - [ ] Per-channel permission overrides
 - [ ] Identity export/import screen
 - [x] Server side of browser support: WebTransport, a site to put behind a tunnel
-- [ ] Browser build of the client (Rune on wasm32) and browser voice
+- [x] Browser build of the client engine (`fireside-core` on wasm32)
+- [ ] The app in a browser (Rune on wasm32) and browser voice
 - [ ] Post-quantum TLS key exchange (switch rustls from ring to aws-lc-rs)
 - [x] End-to-end encrypted direct messages
 - [ ] Forward secrecy for direct messages (a ratchet)

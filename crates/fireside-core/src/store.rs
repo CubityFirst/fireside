@@ -2,7 +2,8 @@
 //!
 //! Lives in the platform config directory (e.g. `%APPDATA%\Fireside` on Windows). Set
 //! `FIRESIDE_HOME` to use another directory, e.g. to run two clients with different identities
-//! on one machine.
+//! on one machine. In the browser it's the site's `localStorage` (see [`crate::fs`]), except the
+//! image cache.
 
 use std::path::{Path, PathBuf};
 
@@ -11,12 +12,21 @@ use fireside_identity::{Identity, Uid};
 use fireside_proto::{ImageHash, image};
 use serde::{Deserialize, Serialize};
 
+use crate::fs;
+
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub dir: PathBuf,
 }
 
 impl Paths {
+    /// In the browser, a fixed root inside the site's storage.
+    #[cfg(web)]
+    pub fn locate() -> anyhow::Result<Self> {
+        Ok(Self { dir: PathBuf::from("/fireside") })
+    }
+
+    #[cfg(not(web))]
     pub fn locate() -> anyhow::Result<Self> {
         if let Some(dir) = std::env::var_os("FIRESIDE_HOME") {
             return Ok(Self { dir: PathBuf::from(dir) });
@@ -77,12 +87,11 @@ fn uid_hex(uid: Uid) -> String {
 /// DMs used to sit directly in `dms/`, from before you could have more than one identity. They
 /// belong to the identity that was in use, which is still the active one the first time this runs.
 pub fn migrate_dms(paths: &Paths, active: Uid) {
-    let Ok(entries) = std::fs::read_dir(paths.dir.join("dms")) else { return };
     let into = paths.dms(active);
-    for path in entries.flatten().map(|e| e.path()) {
-        if path.is_file() && path.extension().is_some_and(|e| e == "toml") {
-            let moved = std::fs::create_dir_all(&into)
-                .and_then(|()| std::fs::rename(&path, into.join(path.file_name().unwrap_or_default())));
+    for path in fs::entries(&paths.dir.join("dms")) {
+        if fs::is_file(&path) && path.extension().is_some_and(|e| e == "toml") {
+            let moved = fs::create_dir_all(&into)
+                .and_then(|()| fs::rename(&path, &into.join(path.file_name().unwrap_or_default())));
             if let Err(e) = moved {
                 tracing::warn!("moving {} into {}: {e}", path.display(), into.display());
             }
@@ -92,20 +101,14 @@ pub fn migrate_dms(paths: &Paths, active: Uid) {
 
 /// Writes `text` to `path` via a temporary file, so a crash never leaves half a file.
 pub(crate) fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    fs::write_atomic(path, text.as_bytes()).with_context(|| format!("writing {}", path.display()))
 }
 
 fn load_toml<T: serde::de::DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
-    if !path.exists() {
+    if !fs::exists(path) {
         return Ok(T::default());
     }
-    let text = std::fs::read_to_string(path)?;
+    let text = fs::read_to_string(path)?;
     toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
@@ -243,14 +246,24 @@ impl Settings {
 }
 
 /// Content-addressed image cache on disk.
+///
+/// In the browser, images other servers send are only kept in memory: they'd soon fill the site's
+/// few megabytes of `localStorage`, and servers send them again after a reload. Pictures you
+/// picked yourself ([`ImageStore::put_local`]) are saved, since a server may ask for them.
 #[derive(Debug, Clone)]
 pub struct ImageStore {
     dir: PathBuf,
+    #[cfg(web)]
+    memory: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<ImageHash, Vec<u8>>>>,
 }
 
 impl ImageStore {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            #[cfg(web)]
+            memory: Default::default(),
+        }
     }
 
     fn path(&self, hash: &ImageHash) -> PathBuf {
@@ -259,32 +272,60 @@ impl ImageStore {
 
     /// The bytes for `hash`, if cached and intact.
     pub fn get(&self, hash: &ImageHash) -> Option<Vec<u8>> {
-        let bytes = std::fs::read(self.path(hash)).ok()?;
+        #[cfg(web)]
+        if let Some(bytes) = self.memory.lock().unwrap().get(hash) {
+            return Some(bytes.clone());
+        }
+        let bytes = fs::read(&self.path(hash)).ok()?;
         (image::hash(&bytes) == *hash).then_some(bytes)
     }
 
     pub fn contains(&self, hash: &ImageHash) -> bool {
-        self.path(hash).exists()
+        #[cfg(web)]
+        if self.memory.lock().unwrap().contains_key(hash) {
+            return true;
+        }
+        fs::exists(&self.path(hash))
     }
 
-    /// Validates and stores an image. Returns its hash.
+    /// Validates and caches an image from a server. Returns its hash.
     pub fn put(&self, bytes: &[u8]) -> anyhow::Result<ImageHash> {
+        #[cfg(web)]
+        {
+            let hash = image::validate(bytes).map_err(anyhow::Error::msg)?;
+            self.memory.lock().unwrap().insert(hash, bytes.to_vec());
+            Ok(hash)
+        }
+        #[cfg(not(web))]
+        self.put_local(bytes)
+    }
+
+    /// Validates and stores a picture the user picked, which is kept in the browser too.
+    pub fn put_local(&self, bytes: &[u8]) -> anyhow::Result<ImageHash> {
         let hash = image::validate(bytes).map_err(anyhow::Error::msg)?;
         let path = self.path(&hash);
-        if !path.exists() {
-            std::fs::create_dir_all(&self.dir)?;
-            let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, bytes)?;
-            std::fs::rename(tmp, &path)?;
+        if !fs::exists(&path) {
+            fs::write_atomic(&path, bytes)?;
         }
         Ok(hash)
     }
 }
 
+/// Reads an identity file (see [`Identity::to_file_string`]).
+pub fn load_identity(path: &Path) -> anyhow::Result<Identity> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    Identity::parse(&text, "").with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Writes an identity file. It holds the secret key.
+pub fn save_identity(identity: &Identity, path: &Path) -> anyhow::Result<()> {
+    write_atomic(path, &identity.to_file_string())
+}
+
 /// Loads the identity, creating one on first run.
 pub fn load_or_create_identity(path: &Path) -> anyhow::Result<Identity> {
-    if path.exists() {
-        return Identity::load(path).with_context(|| format!("loading identity from {}", path.display()));
+    if fs::exists(path) {
+        return load_identity(path).context("loading the identity");
     }
     let nickname = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
@@ -292,7 +333,7 @@ pub fn load_or_create_identity(path: &Path) -> anyhow::Result<Identity> {
         .and_then(|n| fireside_proto::clean_nickname(&n))
         .unwrap_or_else(|| "Wanderer".to_owned());
     let identity = Identity::generate(nickname)?;
-    identity.save(path)?;
+    save_identity(&identity, path)?;
     tracing::info!(uid = %identity.uid(), "created a new identity at {}", path.display());
     Ok(identity)
 }
@@ -308,14 +349,13 @@ pub struct SavedIdentity {
 /// Every saved identity, sorted by nickname. Skips unreadable ones (with a warning) and any copy
 /// of the active identity left by an interrupted switch.
 pub fn list_saved_identities(paths: &Paths, active: Uid) -> Vec<SavedIdentity> {
-    let Ok(entries) = std::fs::read_dir(paths.saved()) else { return Vec::new() };
-    let mut out: Vec<SavedIdentity> = entries
-        .filter_map(Result::ok)
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| match read_saved(&e.path()) {
+    let mut out: Vec<SavedIdentity> = fs::entries(&paths.saved())
+        .into_iter()
+        .filter(|dir| fs::is_dir(dir))
+        .filter_map(|dir| match read_saved(&dir) {
             Ok(saved) => Some(saved),
             Err(err) => {
-                tracing::warn!("skipping saved identity in {}: {err:#}", e.path().display());
+                tracing::warn!("skipping saved identity in {}: {err:#}", dir.display());
                 None
             }
         })
@@ -326,7 +366,7 @@ pub fn list_saved_identities(paths: &Paths, active: Uid) -> Vec<SavedIdentity> {
 }
 
 fn read_saved(dir: &Path) -> anyhow::Result<SavedIdentity> {
-    let identity = Identity::load(&dir.join("identity.toml"))?;
+    let identity = load_identity(&dir.join("identity.toml"))?;
     let profile = Profile::load(&dir.join("profile.toml")).unwrap_or_default();
     Ok(SavedIdentity { identity, profile })
 }
@@ -340,20 +380,21 @@ pub fn load_saved_identity(paths: &Paths, uid: Uid) -> anyhow::Result<SavedIdent
 /// Adds or overwrites a saved identity.
 pub fn save_saved_identity(paths: &Paths, identity: &Identity, profile: &Profile) -> anyhow::Result<()> {
     let dir = paths.saved_dir(identity.uid());
-    identity.save(&dir.join("identity.toml")).with_context(|| format!("saving the identity in {}", dir.display()))?;
+    save_identity(identity, &dir.join("identity.toml"))
+        .with_context(|| format!("saving the identity in {}", dir.display()))?;
     profile.save(&dir.join("profile.toml"))
 }
 
 pub fn delete_saved_identity(paths: &Paths, uid: Uid) -> anyhow::Result<()> {
     let dir = paths.saved_dir(uid);
-    std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))
+    fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))
 }
 
 /// Deletes a saved identity and its direct messages.
 pub fn forget_identity(paths: &Paths, uid: Uid) -> anyhow::Result<()> {
     delete_saved_identity(paths, uid)?;
     let dms = paths.dms(uid);
-    match std::fs::remove_dir_all(&dms) {
+    match fs::remove_dir_all(&dms) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             Err(e).with_context(|| format!("deleting {}", dms.display()))
         }
@@ -363,7 +404,7 @@ pub fn forget_identity(paths: &Paths, uid: Uid) -> anyhow::Result<()> {
 
 /// The identity with this UID, active or saved, read fresh from disk (for exporting).
 pub fn find_identity(paths: &Paths, uid: Uid) -> anyhow::Result<Identity> {
-    let active = Identity::load(&paths.identity()).context("reading the active identity")?;
+    let active = load_identity(&paths.identity()).context("reading the active identity")?;
     if active.uid() == uid {
         return Ok(active);
     }
@@ -388,10 +429,10 @@ struct BookmarkFile {
 }
 
 pub fn load_bookmarks(path: &Path) -> anyhow::Result<Vec<Bookmark>> {
-    if !path.exists() {
+    if !fs::exists(path) {
         return Ok(Vec::new());
     }
-    let text = std::fs::read_to_string(path)?;
+    let text = fs::read_to_string(path)?;
     let file: BookmarkFile = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     Ok(file.servers)
 }

@@ -2,17 +2,29 @@
 //! to, whether transmitting and playback are allowed, which codec settings apply, and who each
 //! voice sender is.
 
-use std::collections::{BTreeMap, HashMap};
+//!
+//! The browser build has no audio engine yet: only the settings and stats types are there.
+
+use std::collections::BTreeMap;
+#[cfg(not(web))]
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(not(web))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(web))]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(not(web))]
 use fireside_audio::{Audio, AudioEvent, AudioSettings, Cue, Source, TransmitMode};
-use fireside_proto::{Channel, ChannelId, ServerMsg, SessionId, UserInfo, VoiceSettings, VoiceState};
+use fireside_proto::VoiceSettings;
+#[cfg(not(web))]
+use fireside_proto::{Channel, ChannelId, ServerMsg, SessionId, UserInfo, VoiceState};
 
+use crate::ServerId;
 use crate::store::{self, LocalUser, VoiceMode};
-use crate::{Event, ServerId, Sink};
+#[cfg(not(web))]
+use crate::{Event, Sink};
 
 /// Initial audio settings, usually from [`store::Settings`] (see [`AudioConfig::from_settings`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +71,7 @@ impl AudioConfig {
     }
 }
 
+#[cfg(not(web))]
 pub(crate) fn transmit_mode(mode: VoiceMode) -> TransmitMode {
     match mode {
         VoiceMode::VoiceActivity => TransmitMode::VoiceActivity,
@@ -66,6 +79,7 @@ pub(crate) fn transmit_mode(mode: VoiceMode) -> TransmitMode {
     }
 }
 
+#[cfg(not(web))]
 pub(crate) fn local_user(user: LocalUser) -> fireside_audio::LocalUser {
     fireside_audio::LocalUser { muted: user.muted, volume: user.volume.clamp(0.0, 2.0) }
 }
@@ -108,6 +122,7 @@ pub struct VoiceStats {
     pub mtu: u16,
 }
 
+#[cfg(not(web))]
 /// Outgoing voice counters, updated from the capture thread.
 #[derive(Default)]
 struct SentCounters {
@@ -116,6 +131,7 @@ struct SentCounters {
     errors: AtomicU64,
 }
 
+#[cfg(not(web))]
 impl SentCounters {
     fn reset(&self) {
         for counter in [&self.packets, &self.bytes, &self.errors] {
@@ -124,6 +140,7 @@ impl SentCounters {
     }
 }
 
+#[cfg(not(web))]
 /// Voice-relevant state of one live connection.
 struct ConnVoice {
     conn: quinn::Connection,
@@ -141,6 +158,7 @@ struct ConnVoice {
     others: HashMap<SessionId, Option<ChannelId>>,
 }
 
+#[cfg(not(web))]
 /// The audio engine plus everything needed to decide where voice goes.
 pub(crate) struct Voice {
     pub audio: Audio,
@@ -152,12 +170,14 @@ pub(crate) struct Voice {
     self_voice: Mutex<(bool, bool)>,
 }
 
+#[cfg(not(web))]
 #[derive(Default)]
 struct Conns {
     by_server: HashMap<ServerId, ConnVoice>,
     joins: u64,
 }
 
+#[cfg(not(web))]
 impl Voice {
     pub fn start(config: &AudioConfig, sink: Sink) -> Self {
         let target: Arc<Mutex<Option<quinn::Connection>>> = Arc::default();
@@ -399,12 +419,14 @@ impl Voice {
     }
 }
 
+#[cfg(not(web))]
 /// A jump in a sender's sequence numbers bigger than this is a restart, not loss.
 const MAX_GAP: u16 = 100;
 
 /// How often [`crate::Event::VoiceStats`] reports while watched.
 pub(crate) const STATS_EVERY: Duration = Duration::from_secs(1);
 
+#[cfg(not(web))]
 fn channel_settings(channels: &[Channel]) -> HashMap<ChannelId, VoiceSettings> {
     channels.iter().map(|c| (c.id, c.voice)).collect()
 }
