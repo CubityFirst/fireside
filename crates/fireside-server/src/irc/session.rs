@@ -3240,6 +3240,36 @@ mod tests {
         assert!(join < away, "{lines:#?}");
     }
 
+    /// A server mute is the person's, however they connect: signing in over IRC again, with no
+    /// other device connected, doesn't lift it for the app.
+    #[tokio::test]
+    async fn a_server_mute_survives_reconnecting_over_irc() {
+        use crate::conn::tests::Device;
+        let s = server().await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", "").await;
+        let session = s.ctx.hub.user_by_uid("ash").unwrap().session;
+        admin
+            .send(ClientMsg::Admin(AdminAction::SetUserVoice { session, server_mute: true, server_deaf: false }))
+            .await;
+        assert!(s.ctx.hub.user(session).unwrap().voice.server_mute);
+
+        // Their only connection closes: the server has let go of it once the stream ends.
+        ash.send("QUIT").await;
+        while let Ok(Some(_)) = ash.reader.next_line().await {}
+        assert!(s.ctx.hub.user_by_uid("ash").is_none());
+
+        let (_ash, _) = Client::connect(&s.ctx, "ash", "").await;
+        let back = s.ctx.hub.user_by_uid("ash").unwrap();
+        assert_ne!(back.session, session);
+        assert!(back.voice.server_mute && !back.voice.server_deaf);
+        // So the app, connecting next, is muted too.
+        let _app = Device::connect(&s.ctx, "ash", false).await;
+        let theirs: Vec<bool> =
+            s.ctx.hub.users().iter().filter(|u| u.uid == "ash").map(|u| u.voice.server_mute).collect();
+        assert_eq!(theirs, [true, true]);
+    }
+
     #[tokio::test]
     async fn invisible_people_are_left_out() {
         let s = server().await;

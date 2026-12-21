@@ -786,6 +786,8 @@ impl Client {
                 | AdminAction::PruneMembers { .. }
                 // Overrides too: each merges into the stored one, so they mustn't interleave.
                 | AdminAction::SetChannelOverwrite { .. }
+                // A server mute is stored, then applied: two for one person mustn't interleave.
+                | AdminAction::SetUserVoice { .. }
         );
         let _guard = if role_change { Some(ctx.role_lock.lock().await) } else { None };
         let roles = ctx.roles();
@@ -887,7 +889,8 @@ impl Client {
                 }
                 ctx.channels_changed(None).await?;
             }
-            // Server mute and deafen are the person's, so another device doesn't get around them.
+            // Server mute and deafen are the person's, so another device doesn't get around them,
+            // and they're stored, so neither does connecting again or a restart.
             AdminAction::SetUserVoice { session, server_mute, server_deaf } => {
                 let Some(target) = ctx.hub.user(session) else {
                     self.error("that user has left");
@@ -901,10 +904,9 @@ impl Client {
                 check!(!mutes || self.need(&rank, Permissions::MUTE_MEMBERS));
                 check!(!deafens || self.need(&rank, Permissions::DEAFEN_MEMBERS));
                 check!(self.outranks_member(&rank, &target.nickname, &target.hierarchy(&roles)));
-                ctx.hub.update_identity(&target.uid, |u| {
-                    u.voice.server_mute = server_mute;
-                    u.voice.server_deaf = server_deaf;
-                });
+                // Stored first: if that fails, nothing has changed.
+                ctx.db.set_server_voice(&target.uid, server_mute, server_deaf).await?;
+                ctx.hub.set_server_voice(&target.uid, server_mute, server_deaf);
             }
             AdminAction::Kick { session, reason } => self.remove_user(&rank, &roles, session, reason, false).await?,
             AdminAction::Ban { session, reason } => self.remove_user(&rank, &roles, session, reason, true).await?,
@@ -1611,6 +1613,15 @@ pub(crate) mod tests {
         Server { ctx, path }
     }
 
+    impl Server {
+        /// Stops the server and starts it again on the same database: nobody's connected, and
+        /// only what was stored is left.
+        async fn restart(&mut self) {
+            let db = Db::open(&self.path).await.unwrap();
+            self.ctx = Arc::new(Ctx::new(Config::default(), self.path.with_extension("toml"), db).await.unwrap());
+        }
+    }
+
     /// The Administrator role the first migration makes.
     const ADMIN_ROLE: RoleId = 1;
 
@@ -1653,6 +1664,11 @@ pub(crate) mod tests {
 
         fn session(&self) -> SessionId {
             self.client.session
+        }
+
+        /// Closes the connection, as the end of a session does.
+        fn disconnect(self) {
+            self.client.ctx.hub.remove(self.client.session);
         }
 
         pub(crate) async fn send(&mut self, msg: ClientMsg) {
@@ -1856,6 +1872,151 @@ pub(crate) mod tests {
         assert!(s.ctx.hub.user(pc.session()).unwrap().voice.server_mute);
         assert!(!s.ctx.hub.user(misty.session()).unwrap().voice.server_mute);
     }
+
+    // ---- Server mute and deafen ----
+
+    fn set_voice(session: SessionId, server_mute: bool, server_deaf: bool) -> ClientMsg {
+        ClientMsg::Admin(AdminAction::SetUserVoice { session, server_mute, server_deaf })
+    }
+
+    /// `(server mute, server deafen)` of a device, as everyone sees it.
+    fn server_voice(ctx: &Ctx, device: &Device) -> (bool, bool) {
+        let voice = ctx.hub.user(device.session()).unwrap().voice;
+        (voice.server_mute, voice.server_deaf)
+    }
+
+    /// What's stored: everyone server muted or deafened.
+    async fn stored_voices(ctx: &Ctx) -> Vec<(String, bool, bool)> {
+        ctx.db.server_voices().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_server_mute_survives_reconnecting() {
+        let s = server().await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let (phone, pc) = (Device::connect(&s.ctx, "ash", false).await, Device::connect(&s.ctx, "ash", false).await);
+        let mut misty = Device::connect(&s.ctx, "misty", false).await;
+
+        admin.send(set_voice(phone.session(), true, false)).await;
+        assert_eq!((server_voice(&s.ctx, &phone), server_voice(&s.ctx, &pc)), ((true, false), (true, false)));
+        assert_eq!(stored_voices(&s.ctx).await, [("ash".to_owned(), true, false)]);
+
+        // One device connecting again while the other is still here comes back muted.
+        phone.disconnect();
+        let phone = Device::connect(&s.ctx, "ash", false).await;
+        assert_eq!(server_voice(&s.ctx, &phone), (true, false));
+
+        // So does the first one back after every device left.
+        phone.disconnect();
+        pc.disconnect();
+        assert!(s.ctx.hub.user_by_uid("ash").is_none());
+        let pc = Device::connect(&s.ctx, "ash", false).await;
+        assert_eq!(server_voice(&s.ctx, &pc), (true, false));
+        // And every device after it, with everyone told so as they join.
+        misty.received();
+        let phone = Device::connect(&s.ctx, "ash", false).await;
+        assert_eq!(server_voice(&s.ctx, &phone), (true, false));
+        let joined: Vec<bool> = misty
+            .received()
+            .iter()
+            .filter_map(|m| match m {
+                ServerMsg::UserJoined(u) => Some(u.voice.server_mute),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(joined, [true]);
+
+        // Deafening as well keeps the mute; it's the person's, so the row is theirs alone.
+        admin.send(set_voice(pc.session(), true, true)).await;
+        assert_eq!((server_voice(&s.ctx, &phone), server_voice(&s.ctx, &pc)), ((true, true), (true, true)));
+        assert_eq!(stored_voices(&s.ctx).await, [("ash".to_owned(), true, true)]);
+        assert_eq!(server_voice(&s.ctx, &misty), (false, false));
+    }
+
+    #[tokio::test]
+    async fn a_server_mute_survives_a_restart() {
+        let mut s = server().await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let ash = Device::connect(&s.ctx, "ash", false).await;
+        let brock = Device::connect(&s.ctx, "brock", false).await;
+        admin.send(set_voice(ash.session(), true, false)).await;
+        admin.send(set_voice(brock.session(), false, true)).await;
+        drop((admin, ash, brock));
+
+        s.restart().await;
+        let (ash, brock) = (Device::connect(&s.ctx, "ash", false).await, Device::connect(&s.ctx, "brock", false).await);
+        let misty = Device::connect(&s.ctx, "misty", false).await;
+        assert_eq!(server_voice(&s.ctx, &ash), (true, false));
+        assert_eq!(server_voice(&s.ctx, &brock), (false, true));
+        assert_eq!(server_voice(&s.ctx, &misty), (false, false));
+
+        // Still theirs to lift: an unmute after the restart is the end of it.
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        admin.send(set_voice(ash.session(), false, false)).await;
+        drop((admin, ash, brock, misty));
+        s.restart().await;
+        let (ash, brock) = (Device::connect(&s.ctx, "ash", false).await, Device::connect(&s.ctx, "brock", false).await);
+        assert_eq!(server_voice(&s.ctx, &ash), (false, false));
+        assert_eq!(server_voice(&s.ctx, &brock), (false, true));
+    }
+
+    #[tokio::test]
+    async fn lifting_a_server_mute_clears_what_was_stored() {
+        let s = server().await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let (phone, pc) = (Device::connect(&s.ctx, "ash", false).await, Device::connect(&s.ctx, "ash", false).await);
+        admin.send(set_voice(phone.session(), true, true)).await;
+        assert_eq!(stored_voices(&s.ctx).await, [("ash".to_owned(), true, true)]);
+
+        // Lifting one leaves the other, stored and on every device.
+        admin.send(set_voice(pc.session(), false, true)).await;
+        assert_eq!(stored_voices(&s.ctx).await, [("ash".to_owned(), false, true)]);
+        assert_eq!((server_voice(&s.ctx, &phone), server_voice(&s.ctx, &pc)), ((false, true), (false, true)));
+
+        // Lifting both leaves nothing, for the devices here and the next to connect.
+        admin.send(set_voice(phone.session(), false, false)).await;
+        assert!(stored_voices(&s.ctx).await.is_empty());
+        assert_eq!((server_voice(&s.ctx, &phone), server_voice(&s.ctx, &pc)), ((false, false), (false, false)));
+        phone.disconnect();
+        pc.disconnect();
+        let pc = Device::connect(&s.ctx, "ash", false).await;
+        assert_eq!(server_voice(&s.ctx, &pc), (false, false));
+    }
+
+    #[tokio::test]
+    async fn a_refused_server_mute_stores_nothing() {
+        let s = server().await;
+        let muters = s.ctx.db.create_role("Muters", None, Permissions::MUTE_MEMBERS, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        let admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut muter = Device::with_roles(&s.ctx, "muter", &[muters]).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        let misty = Device::connect(&s.ctx, "misty", false).await;
+        let refused = |device: &mut Device| device.received().iter().any(|m| matches!(m, ServerMsg::Error { .. }));
+
+        // Without the permission.
+        ash.send(set_voice(misty.session(), true, false)).await;
+        assert!(refused(&mut ash));
+        // With one of the two it takes: the mute isn't applied without the deafen.
+        muter.send(set_voice(misty.session(), true, true)).await;
+        assert!(refused(&mut muter));
+        // Against someone ranked above them.
+        muter.send(set_voice(admin.session(), true, false)).await;
+        assert!(refused(&mut muter));
+        assert!(stored_voices(&s.ctx).await.is_empty());
+        for device in [&admin, &misty] {
+            assert_eq!(server_voice(&s.ctx, device), (false, false));
+        }
+        misty.disconnect();
+        let misty = Device::connect(&s.ctx, "misty", false).await;
+        assert_eq!(server_voice(&s.ctx, &misty), (false, false));
+
+        // What they may do is stored.
+        muter.send(set_voice(misty.session(), true, false)).await;
+        assert!(!refused(&mut muter));
+        assert_eq!(stored_voices(&s.ctx).await, [("misty".to_owned(), true, false)]);
+    }
+
     // ---- Channel overrides ----
 
     async fn channel_named(ctx: &Ctx, name: &str) -> ChannelId {

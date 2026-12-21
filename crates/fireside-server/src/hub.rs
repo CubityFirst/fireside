@@ -50,6 +50,9 @@ impl Access {
 struct Sessions {
     map: HashMap<SessionId, Session>,
     access: Option<Arc<Access>>,
+    /// Identities under a server mute or deafen, as `(mute, deaf)` by UID, whether or not they're
+    /// connected: every session of theirs is registered with it. See [`Hub::set_server_voice`].
+    silenced: HashMap<String, (bool, bool)>,
 }
 
 impl Deref for Sessions {
@@ -144,8 +147,10 @@ impl Hub {
     /// by session.
     ///
     /// Each connection is a session of its own, so an identity can be here from several devices
-    /// at once. The new session takes the identity's server mute, deafen and presence from its
-    /// other sessions, so connecting again doesn't lift them, and starts out active.
+    /// at once. The new session comes in with the identity's server mute and deafen (see
+    /// [`Hub::set_server_voice`]), whatever `info` says and whether or not another device is
+    /// connected, so connecting again doesn't lift them. It takes the identity's presence from
+    /// its other sessions, and starts out active.
     pub fn register(
         &self,
         info: UserInfo,
@@ -171,9 +176,9 @@ impl Hub {
         if sessions.len() >= max_clients {
             return Err(Full);
         }
+        (info.voice.server_mute, info.voice.server_deaf) =
+            sessions.silenced.get(&info.uid).copied().unwrap_or_default();
         if let Some(other) = sessions.values().find(|s| s.info.uid == info.uid) {
-            info.voice.server_mute = other.info.voice.server_mute;
-            info.voice.server_deaf = other.info.voice.server_deaf;
             // Another device may have changed it since the caller read it from the database.
             info.presence = other.info.presence;
         }
@@ -271,6 +276,26 @@ impl Hub {
     /// sorted by session.
     pub fn update_identity(&self, uid: &str, change: impl Fn(&mut UserInfo)) -> Vec<UserInfo> {
         modify(&mut self.sessions.lock().unwrap(), uid, |s| change(&mut s.info))
+    }
+
+    /// Server mutes and deafens identity `uid` (or lifts both): on every session it has now, and
+    /// tells everyone, and on any it opens later, so disconnecting every device and coming back
+    /// doesn't lift them. It needn't be connected. Remembered and applied under the lock sessions
+    /// register under, so none can slip in between without it.
+    ///
+    /// Only in memory: the caller stores it first ([`crate::db::Db::set_server_voice`]), and the
+    /// server hands back what's stored when it starts.
+    pub fn set_server_voice(&self, uid: &str, mute: bool, deaf: bool) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if mute || deaf {
+            sessions.silenced.insert(uid.to_owned(), (mute, deaf));
+        } else {
+            sessions.silenced.remove(uid);
+        }
+        modify(&mut sessions, uid, |s| {
+            s.info.voice.server_mute = mute;
+            s.info.voice.server_deaf = deaf;
+        });
     }
 
     /// Records whether this device is idle. When every device of the identity is, its sessions'
@@ -631,12 +656,62 @@ mod tests {
     fn a_new_session_keeps_the_server_mute() {
         let hub = Hub::default();
         let (phone, _a) = join(&hub, "ash", "Ash");
-        hub.update_identity("ash", |u| u.voice.server_mute = true);
+        hub.set_server_voice("ash", true, false);
         let (pc, _b) = join(&hub, "ash", "Ash");
         assert!(hub.user(pc).unwrap().voice.server_mute);
         assert!(hub.user(phone).unwrap().voice.server_mute);
         let (misty, _c) = join(&hub, "misty", "Misty");
         assert!(!hub.user(misty).unwrap().voice.server_mute);
+    }
+
+    /// `(server mute, server deafen)` of a session.
+    fn server_voice(hub: &Hub, session: SessionId) -> (bool, bool) {
+        let voice = hub.user(session).unwrap().voice;
+        (voice.server_mute, voice.server_deaf)
+    }
+
+    #[test]
+    fn a_server_mute_outlasts_every_session_leaving() {
+        let hub = Hub::default();
+        let (phone, _a) = join(&hub, "ash", "Ash");
+        let (pc, _b) = join(&hub, "ash", "Ash");
+        let (misty, mut misty_rx) = join(&hub, "misty", "Misty");
+        while misty_rx.try_recv().is_ok() {}
+
+        // Both devices, and everyone hears of each.
+        hub.set_server_voice("ash", true, false);
+        assert_eq!((server_voice(&hub, phone), server_voice(&hub, pc)), ((true, false), (true, false)));
+        let told: Vec<_> = std::iter::from_fn(|| misty_rx.try_recv().ok()).collect();
+        let muted = |session| ServerMsg::UserUpdated(hub.user(session).unwrap());
+        assert_eq!(told, [muted(phone), muted(pc)]);
+
+        // Nobody of theirs is left to copy it from; it's still there when they come back.
+        hub.remove(phone);
+        hub.remove(pc);
+        let (pc, _b) = join(&hub, "ash", "Ash");
+        assert_eq!(server_voice(&hub, pc), (true, false));
+        // What the session says about itself doesn't come into it.
+        hub.remove(pc);
+        let mut wrong = info(&hub, "ash", "Ash");
+        wrong.voice = VoiceState { server_deaf: true, ..Default::default() };
+        let tablet = wrong.session;
+        let (tx, _c) = mpsc::unbounded_channel();
+        hub.register(wrong, tx, None, 100).unwrap();
+        assert_eq!(server_voice(&hub, tablet), (true, false));
+
+        // Changed while they're away, they come back to the newest.
+        hub.remove(tablet);
+        hub.set_server_voice("ash", false, true);
+        let (phone, _a) = join(&hub, "ash", "Ash");
+        assert_eq!(server_voice(&hub, phone), (false, true));
+
+        // Lifted, it's gone from the devices connected and from the next one.
+        hub.set_server_voice("ash", false, false);
+        assert_eq!(server_voice(&hub, phone), (false, false));
+        hub.remove(phone);
+        let (phone, _a) = join(&hub, "ash", "Ash");
+        assert_eq!(server_voice(&hub, phone), (false, false));
+        assert_eq!(server_voice(&hub, misty), (false, false));
     }
 
     #[test]

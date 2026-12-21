@@ -610,6 +610,29 @@ impl Db {
         Ok(())
     }
 
+    /// Stores `uid`'s server mute and deafen, so they outlast its connections and a restart.
+    /// Nothing is kept for someone with neither.
+    pub async fn set_server_voice(&self, uid: &str, mute: bool, deaf: bool) -> anyhow::Result<()> {
+        let query = if mute || deaf {
+            sqlx::query(
+                "INSERT INTO server_mutes (uid, muted, deafened) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (uid) DO UPDATE SET muted = ?2, deafened = ?3",
+            )
+            .bind(uid)
+            .bind(mute)
+            .bind(deaf)
+        } else {
+            sqlx::query("DELETE FROM server_mutes WHERE uid = ?").bind(uid)
+        };
+        query.execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Everyone server muted or deafened, as `(uid, mute, deaf)`.
+    pub async fn server_voices(&self) -> anyhow::Result<Vec<(String, bool, bool)>> {
+        Ok(sqlx::query_as("SELECT uid, muted, deafened FROM server_mutes ORDER BY uid").fetch_all(&self.pool).await?)
+    }
+
     /// Remembers the security level an identity connected with, for [`Self::known_user`].
     pub async fn set_security_level(&self, uid: &str, level: u8) -> anyhow::Result<()> {
         sqlx::query("UPDATE users SET security_level = ? WHERE uid = ?")
@@ -1915,6 +1938,29 @@ mod tests {
         // New messages come after, whatever the clock says.
         let next = db.insert_message(1, "x", "x", "", crate::db::Pings::default(), None).await.unwrap();
         assert!(next.sent_at >= 101);
+    }
+
+    #[tokio::test]
+    async fn server_mutes_are_stored_until_lifted() {
+        let (db, _guard) = open().await;
+        let stored = |uid: &str, mute, deaf| (uid.to_owned(), mute, deaf);
+        assert!(db.server_voices().await.unwrap().is_empty());
+        db.upsert_user("ash", &[0u8; 32], "ash", 8).await.unwrap();
+        db.set_server_voice("ash", true, false).await.unwrap();
+        db.set_server_voice("misty", false, true).await.unwrap();
+        assert_eq!(db.server_voices().await.unwrap(), [stored("ash", true, false), stored("misty", false, true)]);
+        // Setting it again replaces it: one row each.
+        db.set_server_voice("ash", true, true).await.unwrap();
+        assert_eq!(db.server_voices().await.unwrap(), [stored("ash", true, true), stored("misty", false, true)]);
+
+        // Pruning the member doesn't lift it, so staying away isn't a way out of one.
+        assert_eq!(db.prune_members(&["ash".to_owned()], now() + 1).await.unwrap(), ["ash"]);
+        assert_eq!(db.server_voices().await.unwrap(), [stored("ash", true, true), stored("misty", false, true)]);
+
+        // Lifting both leaves no row; lifting what was never set is nothing.
+        db.set_server_voice("ash", false, false).await.unwrap();
+        db.set_server_voice("brock", false, false).await.unwrap();
+        assert_eq!(db.server_voices().await.unwrap(), [stored("misty", false, true)]);
     }
 
     #[tokio::test]
