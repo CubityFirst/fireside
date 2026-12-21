@@ -716,6 +716,8 @@ pub struct State {
     pub page: Page,
     pub add_input: TextEdit,
     pub add_error: Option<String>,
+    /// First run in a browser: asking what to call you before connecting. See `welcome.rs`.
+    pub welcome: Option<crate::welcome::Welcome>,
     pub draft: TextEdit,
     /// `None` in headless scenes, where nothing touches the network or disk.
     pub core: Option<CoreHandle>,
@@ -974,6 +976,7 @@ impl State {
             servers,
             add_input: TextEdit::new(""),
             add_error: None,
+            welcome: None,
             draft: TextEdit::new(""),
             core,
             servers_path,

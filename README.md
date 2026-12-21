@@ -326,7 +326,8 @@ connects to that server. Others can be added by their **site** address (`chat.ex
 `localhost:7780` while testing), not their UDP address. The identity, bookmarks, settings and
 direct messages live in the site's `localStorage`, so each site the app is opened from keeps its
 own. Pictures and identity files are picked with the browser's file picker, and identity exports
-download.
+download. A browser has no account name to start from, so the first visit asks what to call
+you before it connects.
 
 Under the app, `fireside-core` runs on the page's event loop. Images other servers send are
 cached in memory only, since `localStorage` holds a few megabytes at most. To connect:
