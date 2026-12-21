@@ -22,6 +22,7 @@ mod members;
 mod pins;
 mod profile_card;
 mod profile_edit;
+mod reactions;
 mod reply;
 mod roles;
 mod schedule;

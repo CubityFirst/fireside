@@ -368,6 +368,7 @@ mod tests {
             reply: None,
             edited_at: None,
             pinned: None,
+            reactions: Vec::new(),
         };
         s.servers[0]
             .messages

@@ -144,8 +144,11 @@ fn role_editor(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleE
         out = out.child(display(form, editable, p));
     }
     // An older server drops a permission it doesn't know, so it isn't offered there.
-    let hidden =
+    let mut hidden =
         if server.supports(fireside_proto::PINS_SINCE) { Permissions::NONE } else { Permissions::PIN_MESSAGES };
+    if !server.supports(fireside_proto::reaction::SINCE) {
+        hidden |= Permissions::ADD_REACTIONS;
+    }
     out = out.child(permissions(hierarchy, form, editable, hidden, p));
     if editable && form.dirty() {
         out = out.child(save_bar(form, p));
@@ -362,7 +365,7 @@ fn permissions(hierarchy: &Hierarchy, form: &RoleEditor, editable: bool, hidden:
     body = body
         .child(separator(p).my(8.0))
         .child(text("General".to_uppercase()).font(theme::SECTION).color(p.faint).py(6.0));
-    for base in PERMISSIONS.iter().filter(|i| !i.is_parent && i.parent.is_none()) {
+    for base in PERMISSIONS.iter().filter(|i| !i.is_parent && i.parent.is_none() && !hidden.has(i.perm)) {
         body = body.child(row_for(base, false));
     }
     body
@@ -455,4 +458,25 @@ fn save_bar(form: &RoleEditor, p: &Palette) -> El {
         .child(text("Careful, you have unsaved changes.").font(theme::LABEL).color(p.text).grow(1.0).shrink())
         .child(button("roles/reset", "Reset", Kind::Ghost, p).on_press(|s: &mut State| s.reset_role()))
         .child(save)
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    /// A server from before reactions has no Add reactions to grant.
+    #[test]
+    fn add_reactions_shows_only_on_servers_with_reactions() {
+        let shown = |protocol: u32| {
+            let mut s = crate::offline_state();
+            crate::roles(&mut s);
+            s.servers[0].protocol = protocol;
+            let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            assert!(rt.find("roles/perm-send_messages").is_some());
+            rt.find("roles/perm-add_reactions").is_some()
+        };
+        assert!(shown(fireside_proto::reaction::SINCE));
+        assert!(!shown(fireside_proto::reaction::SINCE - 1));
+    }
 }

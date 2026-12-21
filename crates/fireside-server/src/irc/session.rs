@@ -10,7 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use fireside_identity::Uid;
 use fireside_proto::{
-    AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, Hierarchy, IDLE_AFTER_SECS, MAX_NICKNAME_CHARS,
+    AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, Hierarchy, IDLE_AFTER_SECS, MAX_NICKNAME_CHARS, MessageId,
     Permissions, Presence, Reply, Role, ServerInfo, ServerMsg, SessionId, TextLimit, TextMessage, UserInfo, VoiceState,
     mention,
 };
@@ -96,10 +96,29 @@ fn asks_for_dnd(reason: &str) -> bool {
     reason.eq_ignore_ascii_case("dnd") || reason.eq_ignore_ascii_case("do not disturb")
 }
 
+/// The message a msgid names: `<id>`, or `<id>-<n>` for a later line of a long one.
+fn message_id(msgid: &str) -> Option<MessageId> {
+    msgid.split('-').next()?.parse().ok()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Flow {
     Continue,
     Quit,
+}
+
+/// A reaction this connection asked for. Its echo only shows to clients with `echo-message`;
+/// the same reaction made on another of the identity's devices always shows.
+struct OwnReaction {
+    channel: ChannelId,
+    message: MessageId,
+    /// Its storage key ([`crate::reactions::key`]), the same however the emoji was spelled.
+    key: String,
+    added: bool,
+    /// How many events will have been read by the time its echo has, if the server sends one
+    /// (not for a reaction already there, or one it refuses). `None` while the request is being
+    /// handled; see [`Irc::queued`].
+    until: Option<u64>,
 }
 
 pub async fn run<S>(stream: S, peer: SocketAddr, secure: bool, ctx: Arc<Ctx>) -> anyhow::Result<()>
@@ -156,6 +175,10 @@ struct Irc<S> {
     /// are only shown to clients with `echo-message`; our identity's messages from other devices
     /// always are.
     own_sent: HashSet<i64>,
+    /// Reactions this connection asked for, until their echo comes back or can no longer come.
+    own_reactions: Vec<OwnReaction>,
+    /// Events read from the queue so far, to tell when an [`OwnReaction`]'s echo is overdue.
+    events: u64,
     /// Ids of messages shown as more than one line, whose edits a single EDIT can't replace.
     long_messages: HashSet<i64>,
     /// The latest read marker shown per target. Another connection's notice can arrive after a
@@ -219,6 +242,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             roles: Arc::default(),
             nicks: HashMap::new(),
             own_sent: HashSet::new(),
+            own_reactions: Vec::new(),
+            events: 0,
             long_messages: HashSet::new(),
             markers: HashMap::new(),
             channels: Vec::new(),
@@ -699,7 +724,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     Some(raw) => {
                         self.last_heard = Instant::now();
                         self.pinged = false;
-                        self.command(&raw).await?
+                        let flow = self.command(&raw).await?;
+                        self.queued(rx.len());
+                        flow
                     }
                 },
                 msg = rx.recv() => match msg {
@@ -867,7 +894,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         }
         match msg.command.as_str() {
             "PING" => self.pong(&msg),
-            "PONG" | "TAGMSG" => {}
+            "PONG" => {}
+            "TAGMSG" => self.tagmsg(&msg).await?,
             "QUIT" => {
                 self.fatal("Quit");
                 return Ok(Flow::Quit);
@@ -984,6 +1012,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     // ---- Fireside events ----
 
     async fn event(&mut self, msg: ServerMsg) -> anyhow::Result<Flow> {
+        self.events += 1;
         match msg {
             // Someone's other devices come and go without a JOIN or QUIT: IRC sees the person.
             // Someone going invisible looks like them leaving.
@@ -999,6 +1028,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             ServerMsg::UserLeft { session } => self.user_left(session),
             ServerMsg::Text(message) => self.live_text(&message).await?,
             ServerMsg::MessageEdited(message) => self.edited(&message),
+            ServerMsg::Reacted { channel, message, emoji, uid, added } => {
+                self.reacted(channel, message, &emoji, &uid, added)
+            }
             ServerMsg::RolesUpdated(roles) => {
                 let roles = Arc::new(roles);
                 let admin = |u: &UserInfo, roles: &[Role]| u.permissions(roles).has(Permissions::ADMINISTRATOR);
@@ -1099,6 +1131,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             format!("CHANNELLEN={CHANNELLEN}"),
             "CHANTYPES=#".to_owned(),
             format!("CHATHISTORY={CHATHISTORY_MAX}"),
+            // The only client-only tags passed on: replies and reactions. The rest (`+typing`,
+            // say) are dropped, so clients needn't send them.
+            "CLIENTTAGDENY=*,-draft/react,-draft/reply,-draft/unreact".to_owned(),
             "MODES=4".to_owned(),
             "MSGREFTYPES=timestamp,msgid".to_owned(),
             format!("NETWORK={network}"),
@@ -1477,6 +1512,76 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         }
     }
 
+    /// Someone reacted to a message, or took their reaction back: a TAGMSG with `+draft/react`
+    /// (or `+draft/unreact`) and `+draft/reply` naming the message, for clients with
+    /// `message-tags`. Others get nothing: a NOTICE for every reaction would drown the channel.
+    fn reacted(&mut self, channel: ChannelId, message: MessageId, emoji: &str, uid: &str, added: bool) {
+        let list = self.ctx.config().custom_emoji();
+        // Settled first, so an echo that isn't shown still isn't mistaken for a later one.
+        if uid == self.uid && self.own_reaction(channel, message, emoji, added, &list) && !self.has("echo-message") {
+            return;
+        }
+        if !self.has("message-tags") || self.parted.contains(&channel) {
+            return;
+        }
+        let Some(chan) = self.chan_names.get(&channel).cloned() else { return };
+        // The server's emoji as `:name:`, by the name they have now, as in message text.
+        let emoji = fireside_proto::emoji::untag(emoji, &list);
+        let kind = if added { "+draft/react" } else { "+draft/unreact" };
+        let source = Self::hostmask(&self.reactor_nick(uid), uid);
+        let mut line = Line::new(&source, "TAGMSG").tag(kind, &emoji).tag("+draft/reply", &message.to_string());
+        if self.has("server-time") {
+            line = line.tag("time", &text::server_time_ms(crate::db::now_ms()));
+        }
+        if self.has("account-tag") {
+            line = line.tag("account", uid);
+        }
+        let line = line.arg(&chan).done();
+        self.push(line);
+    }
+
+    /// Someone's IRC nickname, for a reaction. They're almost always here, but an invisible
+    /// person isn't, so they get a stand-in as for a message's author.
+    fn reactor_nick(&self, uid: &str) -> String {
+        if let Some(nick) = self.nicks.get(uid) {
+            return nick.clone();
+        }
+        let nickname = self.ctx.hub.user_by_uid(uid).map_or_else(|| uid.to_owned(), |u| u.nickname);
+        self.author_nick(uid, &nickname)
+    }
+
+    /// True if one of our identity's reactions is the echo of one this connection asked for,
+    /// which it then stops waiting for. Otherwise it came from another device.
+    fn own_reaction(
+        &mut self,
+        channel: ChannelId,
+        message: MessageId,
+        emoji: &str,
+        added: bool,
+        list: &[fireside_proto::CustomEmoji],
+    ) -> bool {
+        let Some((key, _)) = crate::reactions::key(emoji, list, false) else { return false };
+        let events = self.events;
+        let found = self.own_reactions.iter().position(|r| {
+            (r.channel, r.message, r.added) == (channel, message, added)
+                && r.key == key
+                && r.until.is_none_or(|until| events <= until)
+        });
+        found.map(|i| self.own_reactions.remove(i)).is_some()
+    }
+
+    /// Called after each command with how many events are queued. The server queues a
+    /// reaction's echo before it's done with the request, so the echo of any reaction the
+    /// command asked for is among those: one that hasn't come by the time they've been read
+    /// never will (nothing changed, or the server refused).
+    fn queued(&mut self, len: usize) {
+        let (events, until) = (self.events, self.events + len as u64);
+        self.own_reactions.retain(|r| r.until.is_none_or(|u| events < u));
+        for r in &mut self.own_reactions {
+            r.until.get_or_insert(until);
+        }
+    }
+
     /// What a reply answers, as a quote line for clients that can't see `+draft/reply`.
     fn quote(&self, reply: &Reply) -> String {
         let Some(original) = &reply.original else { return "> (original message deleted)".to_owned() };
@@ -1570,11 +1675,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     Some(id) => {
                         let (body, pings, role_pings) = self.pings(&body);
                         // `+draft/reply=<msgid>`: a later line of a long message stands for it.
-                        let reply_to = msg
-                            .tags
-                            .iter()
-                            .find(|(k, _)| k == "+draft/reply")
-                            .and_then(|(_, v)| v.split('-').next()?.parse().ok());
+                        let reply_to =
+                            msg.tags.iter().find(|(k, _)| k == "+draft/reply").and_then(|(_, v)| message_id(v));
                         self.fireside(ClientMsg::SendText { channel: id, body, pings, role_pings, reply_to }).await?
                     }
                 }
@@ -1652,6 +1754,55 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         };
         let (body, pings, role_pings) = self.pings(&body);
         self.fireside(ClientMsg::EditMessage { channel, message: message.id, body, pings, role_pings }).await
+    }
+
+    /// `@+draft/react=<emoji>;+draft/reply=<msgid> TAGMSG #channel` reacts to a message, and
+    /// `+draft/unreact` takes the reaction back. The server's emoji are `:name:`. Other TAGMSGs
+    /// (`+typing`, say) aren't passed on, nor is anything from a client without `message-tags`.
+    /// The server checks the emoji and permissions, and says what's wrong as usual.
+    async fn tagmsg(&mut self, msg: &Message) -> anyhow::Result<()> {
+        if !self.has("message-tags") {
+            return Ok(());
+        }
+        let tag = |key: &str| msg.tags.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        let (emoji, add) = match (tag("+draft/react"), tag("+draft/unreact")) {
+            (Some(emoji), _) => (emoji, true),
+            (None, Some(emoji)) => (emoji, false),
+            (None, None) => return Ok(()),
+        };
+        // A reaction is always to a message, which `+draft/reply` names.
+        let Some(message) = tag("+draft/reply").and_then(message_id) else { return Ok(()) };
+        let target = msg.param(0).unwrap_or("");
+        // Direct messages aren't available over IRC, so nor is reacting to them.
+        if !target.starts_with('#') {
+            return Ok(());
+        }
+        let channel = match self.channel_by_name(target) {
+            None => {
+                self.reply("403", &[target], "No such channel");
+                return Ok(());
+            }
+            Some(id) if self.parted.contains(&id) => {
+                self.reply("404", &[target], "Cannot send to channel (join it first)");
+                return Ok(());
+            }
+            Some(id) => id,
+        };
+        self.active().await?;
+        let list = self.ctx.config().custom_emoji();
+        // `:name:` of one of the server's emoji becomes its token, and otherwise a standard
+        // emoji's shortcode (`:thumbsup:`) that emoji. A standard emoji stays as it is.
+        let emoji = fireside_proto::emoji::tag(emoji, &list);
+        let shortcode = emoji.strip_prefix(':').and_then(|e| e.strip_suffix(':'));
+        let emoji = match shortcode.and_then(|code| emojis::get_by_shortcode(&code.to_ascii_lowercase())) {
+            Some(e) => e.as_str().to_owned(),
+            None => emoji,
+        };
+        // So its echo can be told from the same reaction made on another device.
+        if let Some((key, _)) = crate::reactions::key(&emoji, &list, false) {
+            self.own_reactions.push(OwnReaction { channel, message, key, added: add, until: None });
+        }
+        self.fireside(ClientMsg::React { channel, message, emoji, add }).await
     }
 
     async fn join(&mut self, msg: &Message) -> anyhow::Result<()> {
@@ -2203,8 +2354,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                 None => Err(("INVALID_PARAMS", arg.to_owned(), "Invalid timestamp")),
             }),
             "msgid" => {
-                // `<id>` or `<id>-<n>` (a later line of the same message).
-                let id = value.split('-').next().and_then(|id| id.parse::<i64>().ok());
+                let id = message_id(value);
                 let ms = match id {
                     Some(id) => self.ctx.db.message_ms(channel, id).await?,
                     None => None,
@@ -2485,6 +2635,7 @@ mod tests {
 
     use super::*;
     use crate::config::Config;
+    use crate::conn::tests::Device;
     use crate::db::Db;
 
     /// A server with a fresh database in a temp file, removed when the guard drops.
@@ -2498,6 +2649,8 @@ mod tests {
             for ext in ["", "-wal", "-shm"] {
                 let _ = std::fs::remove_file(format!("{}{ext}", self.path.display()));
             }
+            // Written by `Ctx::update_config`.
+            let _ = std::fs::remove_file(self.path.with_extension("toml"));
         }
     }
 
@@ -2948,6 +3101,212 @@ mod tests {
         s.ctx.db.delete_message(general, ids[0]).await.unwrap();
         let (_, welcome) = Client::connect(&s.ctx, "late", "server-time").await;
         assert_eq!(bodies(&welcome), ["> (original message deleted)", "same", "lost"]);
+    }
+
+    fn is_tagmsg(line: &str) -> bool {
+        line::parse(line).is_some_and(|m| m.command == "TAGMSG")
+    }
+
+    fn tagmsgs(lines: &[String]) -> Vec<Message> {
+        lines.iter().filter_map(|l| line::parse(l)).filter(|m| m.command == "TAGMSG").collect()
+    }
+
+    /// `(who, react or unreact, emoji)` of a reaction TAGMSG.
+    fn reaction(m: &Message) -> (&str, &str, &str) {
+        let who = m.source.as_deref().unwrap_or("");
+        match (tag(m, "+draft/react"), tag(m, "+draft/unreact")) {
+            (Some(emoji), None) => (who, "react", emoji),
+            (None, Some(emoji)) => (who, "unreact", emoji),
+            _ => panic!("not a reaction: {m:?}"),
+        }
+    }
+
+    /// A reaction TAGMSG as an IRC client sends it.
+    fn react_line(kind: &str, emoji: &str, msgid: &str) -> String {
+        format!("@+draft/{kind}={emoji};+draft/reply={msgid} TAGMSG #general")
+    }
+
+    /// `(emoji, who)` of each reaction to message `id`, as stored.
+    async fn reactions(ctx: &Ctx, channel: ChannelId, id: i64) -> Vec<(String, Vec<String>)> {
+        let mut messages = vec![ctx.db.message(channel, id).await.unwrap().unwrap()];
+        let list = ctx.config().custom_emoji();
+        ctx.db.add_reactions(channel, &mut messages, "", &list).await.unwrap();
+        messages[0].reactions.iter().map(|r| (r.emoji.clone(), r.uids.clone())).collect()
+    }
+
+    /// `(uid, emoji, added)` of every `Reacted` an app device was sent.
+    fn app_reacted(msgs: &[ServerMsg]) -> Vec<(String, String, bool)> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerMsg::Reacted { uid, emoji, added, .. } => Some((uid.clone(), emoji.clone(), *added)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Posts `body` from an app device. Everyone sees it after anything queued for them before.
+    async fn say(app: &mut Device, channel: ChannelId, body: &str) {
+        let msg = ClientMsg::SendText { channel, body: body.into(), pings: vec![], role_pings: vec![], reply_to: None };
+        app.send(msg).await;
+    }
+
+    #[tokio::test]
+    async fn reactions_reach_irc_clients_with_message_tags_as_tagmsg() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        let id = post(&s.ctx, general, 1).await[0];
+        let (mut ash, welcome) = Client::connect(&s.ctx, "ash", "message-tags server-time account-tag").await;
+        assert!(welcome.iter().any(|l| l.contains(" CLIENTTAGDENY=*,-draft/react,-draft/reply,-draft/unreact ")));
+        let (mut plain, _) = Client::connect(&s.ctx, "brock", "").await;
+        let mut app = Device::connect(&s.ctx, "misty", false).await;
+        let react = |emoji: &str, add| ClientMsg::React { channel: general, message: id, emoji: emoji.into(), add };
+
+        app.send(react("👍", true)).await;
+        let got = tagmsgs(&ash.until(is_tagmsg).await);
+        assert_eq!(got.len(), 1, "{got:#?}");
+        assert_eq!(reaction(&got[0]), ("misty!fs@misty", "react", "👍"));
+        assert_eq!(got[0].params, ["#general"]);
+        assert_eq!(tag(&got[0], "+draft/reply"), Some(id.to_string().as_str()));
+        assert_eq!(tag(&got[0], "account"), Some("misty"));
+        assert!(tag(&got[0], "time").and_then(text::parse_server_time).is_some());
+
+        // Taken back. The server spells a standard emoji fully qualified, however it was sent.
+        app.send(react("\u{2764}", true)).await;
+        app.send(react("👍", false)).await;
+        let got = ash.until(|l| l.contains("+draft/unreact")).await;
+        let got: Vec<_> = tagmsgs(&got).iter().map(|m| reaction(m).1.to_owned() + reaction(m).2).collect();
+        assert_eq!(got, ["react\u{2764}\u{fe0f}", "unreact👍"]);
+
+        // A client without message-tags hears nothing of it, not even a NOTICE.
+        say(&mut app, general, "done").await;
+        let got = plain.until(|l| l.ends_with("PRIVMSG #general :done")).await;
+        assert!(!got.iter().any(|l| is_tagmsg(l) || l.contains("NOTICE")), "{got:#?}");
+    }
+
+    #[tokio::test]
+    async fn tagmsg_reacts_from_irc() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        let id = post(&s.ctx, general, 1).await[0];
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", "message-tags").await;
+        let mut app = Device::connect(&s.ctx, "misty", false).await;
+
+        ash.ask(&react_line("react", "👍", &id.to_string())).await;
+        assert_eq!(reactions(&s.ctx, general, id).await, [("👍".to_owned(), vec!["ash".to_owned()])]);
+        assert_eq!(app_reacted(&app.received()), [("ash".to_owned(), "👍".to_owned(), true)]);
+        // A later line of a long message stands for it.
+        ash.ask(&react_line("unreact", "👍", &format!("{id}-1"))).await;
+        assert!(reactions(&s.ctx, general, id).await.is_empty());
+        assert_eq!(app_reacted(&app.received()), [("ash".to_owned(), "👍".to_owned(), false)]);
+
+        // The server checks the emoji and the message, and says what's wrong as usual.
+        ash.send(&react_line("react", "lol", &id.to_string())).await;
+        let got = ash.until(|l| l.contains(" NOTICE ")).await;
+        assert!(got.iter().any(|l| l.ends_with(" :that isn't an emoji you can react with")), "{got:#?}");
+        ash.send(&react_line("react", "👍", "999999")).await;
+        let got = ash.until(|l| l.contains(" NOTICE ")).await;
+        assert!(got.iter().any(|l| l.ends_with(" :no such message")), "{got:#?}");
+        let got = ash.ask("@+draft/react=👍;+draft/reply=1 TAGMSG #nope").await;
+        assert!(got.iter().any(|l| l.contains(" 403 ash #nope ")), "{got:#?}");
+
+        // Other TAGMSGs, and a reaction that doesn't say to what, go nowhere and aren't errors.
+        for line in ["@+typing=active TAGMSG #general", "@+draft/react=👍 TAGMSG #general"] {
+            let got = ash.ask(line).await;
+            assert!(!got.iter().any(|l| l.contains(" 421 ") || l.contains("NOTICE")), "{got:#?}");
+        }
+        // Nor does anything from a client without message-tags.
+        let (mut plain, _) = Client::connect(&s.ctx, "brock", "").await;
+        let got = plain.ask(&react_line("react", "👍", &id.to_string())).await;
+        assert!(!got.iter().any(|l| l.contains(" 421 ") || l.contains("NOTICE")), "{got:#?}");
+        assert!(reactions(&s.ctx, general, id).await.is_empty());
+        assert!(app_reacted(&app.received()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn server_emoji_react_by_name_both_ways() {
+        let s = server().await;
+        s.ctx
+            .update_config(|c| {
+                let id = c.new_emoji_id();
+                c.emoji.insert("parrot".into(), crate::config::Emoji { id, image: "ab".repeat(32) });
+            })
+            .unwrap();
+        let parrot = s.ctx.config().custom_emoji()[0].id;
+        let general = general(&s.ctx).await;
+        let id = post(&s.ctx, general, 1).await[0];
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", "message-tags").await;
+        let (mut misty, _) = Client::connect(&s.ctx, "misty", "message-tags").await;
+        let mut app = Device::connect(&s.ctx, "brock", false).await;
+
+        // `:name:` from IRC, in any case, is the emoji by id.
+        ash.ask(&react_line("react", ":Parrot:", &id.to_string())).await;
+        let token = format!("<:parrot:{parrot}>");
+        assert_eq!(reactions(&s.ctx, general, id).await, [(token.clone(), vec!["ash".to_owned()])]);
+        assert_eq!(app_reacted(&app.received()), [("ash".to_owned(), token, true)]);
+        let got = tagmsgs(&misty.until(is_tagmsg).await);
+        assert_eq!(reaction(&got[0]), ("ash!fs@ash", "react", ":parrot:"));
+
+        // Renamed, it goes to IRC by its new name, whatever name the app had for it.
+        s.ctx
+            .update_config(|c| {
+                let e = c.emoji.remove("parrot").unwrap();
+                c.emoji.insert("bird".into(), e);
+            })
+            .unwrap();
+        app.send(ClientMsg::React { channel: general, message: id, emoji: format!("<:parrot:{parrot}>"), add: true })
+            .await;
+        let got = tagmsgs(&misty.until(is_tagmsg).await);
+        assert_eq!(reaction(&got[0]), ("brock!fs@brock", "react", ":bird:"));
+        // And IRC names it by that too.
+        ash.ask(&react_line("unreact", ":bird:", &id.to_string())).await;
+        assert_eq!(reactions(&s.ctx, general, id).await, [(format!("<:bird:{parrot}>"), vec!["brock".to_owned()])]);
+        let got = tagmsgs(&misty.until(is_tagmsg).await);
+        assert_eq!(reaction(&got[0]), ("ash!fs@ash", "unreact", ":bird:"));
+
+        // A standard emoji's shortcode is that emoji.
+        ash.ask(&react_line("react", ":ThumbsUp:", &id.to_string())).await;
+        let got = tagmsgs(&misty.until(is_tagmsg).await);
+        assert_eq!(reaction(&got[0]), ("ash!fs@ash", "react", "👍"));
+    }
+
+    #[tokio::test]
+    async fn own_reactions_echo_only_with_echo_message() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        let msgid = post(&s.ctx, general, 1).await[0].to_string();
+        let (mut echo, _) = Client::connect(&s.ctx, "ash", "message-tags echo-message").await;
+        let (mut quiet, _) = Client::connect(&s.ctx, "ash", "message-tags").await;
+        let (mut misty, _) = Client::connect(&s.ctx, "misty", "message-tags").await;
+        let mut phone = Device::connect(&s.ctx, "ash", false).await;
+        let mut app = Device::connect(&s.ctx, "brock", false).await;
+
+        // With echo-message you see your own reaction. Your other connections see it as made on
+        // another device, which always shows, and everyone else sees it as usual.
+        echo.send(&react_line("react", "👍", &msgid)).await;
+        for client in [&mut echo, &mut quiet, &mut misty] {
+            let got = tagmsgs(&client.until(is_tagmsg).await);
+            assert_eq!(reaction(&got[0]), ("ash!fs@ash", "react", "👍"));
+        }
+
+        // Without echo-message you don't. A message posted after it comes after its echo would.
+        quiet.ask(&react_line("react", "🔥", &msgid)).await;
+        say(&mut app, general, "one").await;
+        let got = quiet.until(|l| l.ends_with(" :one")).await;
+        assert!(tagmsgs(&got).is_empty(), "{got:#?}");
+        assert_eq!(reaction(&tagmsgs(&echo.until(is_tagmsg).await)[0]), ("ash!fs@ash", "react", "🔥"));
+
+        // A reaction that changes nothing has no echo, and doesn't hide the same one made on
+        // another device later.
+        quiet.ask(&react_line("react", "🔥", &msgid)).await;
+        say(&mut app, general, "two").await;
+        assert!(tagmsgs(&quiet.until(|l| l.ends_with(" :two")).await).is_empty());
+        let react =
+            |add| ClientMsg::React { channel: general, message: msgid.parse().unwrap(), emoji: "🔥".into(), add };
+        phone.send(react(false)).await;
+        phone.send(react(true)).await;
+        let got = quiet.until(|l| l.contains("+draft/react=")).await;
+        let got: Vec<_> = tagmsgs(&got).iter().map(|m| reaction(m).1.to_owned()).collect();
+        assert_eq!(got, ["unreact", "react"]);
     }
 
     #[tokio::test]

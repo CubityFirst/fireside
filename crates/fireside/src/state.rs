@@ -2806,8 +2806,8 @@ impl State {
         self.send(ClientMsg::DeleteMessage { channel, message });
     }
 
-    /// Right-click on a chat message: copy it, pin it if you may, edit it if it's yours, and
-    /// delete it if it's yours or you may.
+    /// Right-click on a chat message: react to it, copy it, pin it if you may, edit it if it's
+    /// yours, and delete it if it's yours or you may.
     pub fn message_menu(&mut self, channel: ChannelId, message: MessageId, at: PointerPress, tx: &mut Tx) {
         let Some(server) = self.current() else { return };
         let Some(m) = server.messages.get(&channel).and_then(|l| l.iter().find(|m| m.id == message)) else { return };
@@ -2816,11 +2816,18 @@ impl State {
         let uid = m.author_uid.clone();
         let pin = m.pinned.is_none();
         let mut menu = PopupMenu::new();
-        if server.status == Status::Online
+        let react = server.can_react(channel);
+        let reply = server.status == Status::Online
             && server.can_in(channel, Permissions::SEND_MESSAGES)
-            && server.supports(crate::replies::SINCE)
-        {
-            menu = menu.item(PopupItem::new("reply", "Reply")).separator();
+            && server.supports(crate::replies::SINCE);
+        if react {
+            menu = menu.item(PopupItem::new("react", "Add reaction"));
+        }
+        if reply {
+            menu = menu.item(PopupItem::new("reply", "Reply"));
+        }
+        if react || reply {
+            menu = menu.separator();
         }
         menu = menu.item(PopupItem::new("copy", "Copy text")).item(PopupItem::new("copy-uid", "Copy author UID"));
         let can_edit = server.can_edit(m) && !self.is_editing(channel, message);
@@ -2839,6 +2846,7 @@ impl State {
             menu = menu.item(PopupItem::new("delete", "Delete message").destructive(true));
         }
         tx.popup_menu(menu, at, move |s: &mut State, pick, tx| match pick {
+            Some("react") => s.open_reaction_picker(channel, message, crate::reactions::button_key(message), tx),
             Some("reply") => s.reply_to(channel, message, tx),
             Some("copy") => tx.copy(body.clone()),
             Some("copy-uid") => tx.copy(uid.clone()),
@@ -3237,14 +3245,19 @@ impl State {
                             list.retain(|m| m.id != message);
                         }
                     }
-                    ServerMsg::MessageEdited(message) => {
+                    ServerMsg::MessageEdited(mut message) => {
                         let edited = s
                             .messages
                             .get_mut(&message.channel)
                             .and_then(|l| l.iter_mut().find(|m| m.id == message.id));
                         if let Some(m) = edited {
+                            // An edit comes without reactions; they're as they were.
+                            message.reactions = std::mem::take(&mut m.reactions);
                             *m = message;
                         }
+                    }
+                    ServerMsg::Reacted { channel, message, emoji, uid, added } => {
+                        s.apply_reaction(channel, message, &emoji, &uid, added)
                     }
                     ServerMsg::Members(list) => s.members = Some(list),
                     ServerMsg::ScheduledTexts(list) => s.scheduled = list,
@@ -3765,6 +3778,7 @@ mod tests {
             reply: None,
             edited_at: None,
             pinned: None,
+            reactions: Vec::new(),
         };
         let general = fireside_proto::Channel {
             id: 9,
@@ -4073,6 +4087,7 @@ mod tests {
                 reply: None,
                 edited_at: None,
                 pinned: None,
+                reactions: Vec::new(),
             }))
         };
         s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![text(1), text(2)])));

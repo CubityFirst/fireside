@@ -182,6 +182,10 @@ fn role_overrides(server: &Server, channel: &Channel, selected: fireside_proto::
         );
     }
     for &perm in channel_permissions_for(channel.kind) {
+        // An older server has no reactions to allow or deny.
+        if perm == Permissions::ADD_REACTIONS && !server.supports(fireside_proto::reaction::SINCE) {
+            continue;
+        }
         body = body.child(perm_row(server, channel, role, perm, OverrideState::of(o, perm), p));
     }
     if channel.kind == ChannelKind::Text && channel.slow_mode_secs == 0 {

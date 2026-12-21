@@ -239,6 +239,10 @@ Over IRC:
   - `draft/message-edit` (`EDIT`, from the IRCv3 work-in-progress spec): edit your own messages,
     and see others' edits in place. A message that's more than one line on IRC can only be
     edited from the app. Clients without it get a `NOTICE` in the channel with the new text.
+  - reactions (`+draft/react` on `TAGMSG`, with `message-tags`): react to messages and see
+    everyone's reactions live; `+draft/unreact` takes one back. The server's own emoji are
+    `:name:`. Clients without `message-tags` don't see reactions, and chat history doesn't
+    include them.
   - also: `account-tag`, `away-notify`, `batch`, `cap-notify`, `echo-message`, `extended-join`,
     `message-tags`, `multi-prefix`, `sasl`, `server-time`, `setname`, `userhost-in-names`
 - not available: voice, image uploads, pinned messages, direct messages (they're end-to-end encrypted and only
@@ -450,6 +454,13 @@ from the picker, autocomplete or by typing. Messages still carry the plain `:nam
 draw the server's image for it, fetched once by hash like avatars. The server keeps the list under
 `[emoji]` in `config.toml` and the images in its database.
 
+React to a message from the smiley on its hover toolbar, or **Add reaction** in its right-click
+menu. Each emoji shows once under the message with a count, yours outlined. Press one to add yours
+or take it back, and hover it to see who reacted. Reactions can be any standard emoji or one of the
+server's own, up to 20 different ones a message. Adding one needs the **Add reactions**
+permission, which `@everyone` has by default. A channel can deny it, and since it's separate from
+Send messages, read-only channels still take reactions unless it's denied there too.
+
 Start a message with `name:` (IRC style, Tab completes it) or write `@name` anywhere to ping
 someone: their message row lights up, they hear a chime, and the channel, server and taskbar
 show a count until they look. Typing `@` lists who's online, plus roles that allow mentions;
@@ -502,7 +513,8 @@ cargo run -p fireside -- --tree snaps/demo.json --scene demo
 
 Scenes include `demo`, `add`, `failed`, `update`, `chat` (formatted messages, jumbo emoji and the
 emoji picker), `emoji-suggest` (`:shortcode` autocomplete), `custom-emoji` (a server's own emoji
-in messages and the picker), `server-emoji` (managing them), the GIF picker (`gifs`,
+in messages and the picker), `server-emoji` (managing them), `reactions` and `reaction-picker`
+(reactions under messages, and picking one), the GIF picker (`gifs`,
 `gifs-search`, `gifs-empty`, `gifs-error`, `gifs-privacy`, `gifs-sent`) and screen sharing with
 generated pictures (`share-picker`, `watching`, `watching-full`), cameras and the call view
 (`call`, `call-focus`, `camera-picker`), the soundboard (`soundboard`, `server-soundboard`),
