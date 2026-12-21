@@ -704,7 +704,7 @@ mod tests {
         let mut wrong = info(&hub, "ash", "Ash");
         wrong.voice = VoiceState { server_deaf: true, ..Default::default() };
         let tablet = wrong.session;
-        let (tx, _c) = mpsc::unbounded_channel();
+        let (tx, _c) = crate::outbox::channel();
         hub.register(wrong, tx, None, 100).unwrap();
         assert_eq!(server_voice(&hub, tablet), (true, false));
 

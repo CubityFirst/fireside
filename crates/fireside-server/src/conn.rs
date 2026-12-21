@@ -1942,9 +1942,10 @@ async fn send_images(
 ) -> anyhow::Result<()> {
     while let Some((hash, turn)) = fetches.recv().await {
         tokio::select! {
-            () = tokio::time::sleep(turn.saturating_duration_since(Instant::now())) => {}
+            biased;
             // The connection went: nobody is waiting for the fetches it left behind.
             () = tx.closed() => continue,
+            () = tokio::time::sleep(turn.saturating_duration_since(Instant::now())) => {}
         }
         tx.caught_up().await;
         let _ = tx.send(image_answer(&ctx, hash).await?);
@@ -3407,6 +3408,28 @@ pub(crate) mod tests {
         timeout(SOON, heard).await.expect("the message is passed on");
         assert!(rx.len() <= 3, "{} answers queued", rx.len());
         assert!(!queue.has_overflowed());
+    }
+
+    #[tokio::test]
+    async fn a_request_with_a_big_answer_waits_while_the_client_is_behind() {
+        let s = server().await;
+        let (mut stream, queue, mut rx, _served) = serve(Device::connect(&s.ctx, "ash", false).await);
+        // Three pictures Ash hasn't read yet are more than the mark.
+        let big = ServerMsg::Image { hash: [0; 32], bytes: vec![0; MAX_IMAGE_BYTES] };
+        for _ in 0..3 {
+            s.ctx.hub.broadcast(&big, None);
+        }
+        assert!(queue.queued_bytes() > outbox::BEHIND_BYTES);
+        write_frame(&mut stream, &ClientMsg::FetchUser { uid: "nobody".into() }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(rx.len(), 3);
+
+        // It's answered once enough of them are read.
+        for _ in 0..3 {
+            assert_eq!(rx.recv().await.as_ref(), Some(&big));
+        }
+        let answer = timeout(SOON, rx.recv()).await.expect("answered once caught up");
+        assert_eq!(answer, Some(ServerMsg::UserUnknown { uid: "nobody".into() }));
     }
 
     #[tokio::test]
