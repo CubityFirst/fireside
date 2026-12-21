@@ -19,6 +19,7 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
         (ServerTab::Overview, "Overview"),
         (ServerTab::Channels, "Channels"),
         (ServerTab::Emoji, "Emoji"),
+        (ServerTab::Soundboard, "Soundboard"),
         (ServerTab::Roles, "Roles"),
         (ServerTab::Members, "Members"),
         (ServerTab::Local, "This device"),
@@ -39,6 +40,7 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
         ServerTab::Overview => ("Overview", overview(s, form, p)),
         ServerTab::Channels => ("Channels", channels(server, form, p)),
         ServerTab::Emoji => ("Emoji", super::custom_emoji::settings(s, p)),
+        ServerTab::Soundboard => ("Soundboard", super::soundboard::settings(s, p)),
         ServerTab::Roles => ("Roles", super::roles::page(server, form, p)),
         ServerTab::Members => {
             // The members table gets the room it needs.

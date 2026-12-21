@@ -124,6 +124,8 @@ const SCENES: &[Scene] = &[
     ("custom-emoji", custom_emoji_chat),
     ("emoji-saved", emoji_saved),
     ("server-emoji", server_emoji_settings),
+    ("soundboard", soundboard),
+    ("server-soundboard", server_soundboard_settings),
     ("gifs", gifs_trending),
     ("gifs-search", gifs_search),
     ("gifs-empty", gifs_empty),
@@ -386,6 +388,7 @@ fn demo(s: &mut State) {
         public_key: [0; 32],
         presence: Default::default(),
         idle: false,
+        entry_sound: None,
     };
     let quiet = VoiceState::default();
     let mut users = vec![
@@ -430,6 +433,7 @@ fn demo(s: &mut State) {
             icon: None,
             emoji: Vec::new(),
             direct_messages: true,
+            sounds: Vec::new(),
         },
         roles: demo_roles(),
         channels,
@@ -1769,6 +1773,39 @@ fn server_emoji_settings(s: &mut State) {
     let mut edit = rune::TextEdit::new("campfire");
     edit.set_caret(edit.text.len());
     s.emoji_admin.renaming = Some(("campfire".into(), edit));
+}
+
+/// Made-up soundboard sounds on Night Owls, with "drum roll" as your entry sound.
+fn demo_sounds(s: &mut State) {
+    let names = ["air horn", "drum roll", "sad trombone", "crickets", "applause", "ba dum tss", "wow", "door creak"];
+    let sounds = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| fireside_proto::Sound { id: i as u32 + 1, name: (*name).into(), clip: [i as u8; 32] })
+        .collect();
+    if let Some(info) = &mut s.servers[0].info {
+        info.sounds = sounds;
+    }
+    if let Some(me) = s.servers[0].users.iter_mut().find(|u| u.session == 1) {
+        me.entry_sound = Some(2);
+    }
+}
+
+/// The soundboard dialog, in Lounge.
+fn soundboard(s: &mut State) {
+    demo(s);
+    demo_sounds(s);
+    s.open_soundboard();
+}
+
+/// Server settings → Soundboard, one being renamed.
+fn server_soundboard_settings(s: &mut State) {
+    demo(s);
+    demo_sounds(s);
+    s.open_server_settings(ServerTab::Soundboard);
+    let mut edit = rune::TextEdit::new("air horn");
+    edit.set_caret(edit.text.len());
+    s.soundboard.renaming = Some((1, edit));
 }
 
 // ---------------------------------------------------------------------------------------------

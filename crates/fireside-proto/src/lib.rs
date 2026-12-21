@@ -70,12 +70,13 @@ pub mod profile;
 pub mod reply;
 pub mod scheduled;
 pub mod slow_mode;
+pub mod sound;
 pub mod video;
 pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 25;
+pub const PROTOCOL_VERSION: u32 = 26;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -151,6 +152,7 @@ pub use profile::{KnownUser, ProfileLink, UserProfile};
 pub use reply::{Original, Reply};
 pub use scheduled::{ScheduleFailure, ScheduledId, ScheduledText};
 pub use slow_mode::{MAX_SLOW_MODE_SECS, TextLimit};
+pub use sound::{Sound, SoundId};
 
 pub type MessageId = i64;
 
@@ -408,6 +410,10 @@ pub struct UserInfo {
     /// all of them.
     #[serde(default)]
     pub idle: bool,
+    /// The [sound](sound) clients play instead of the join chime when this person joins a voice
+    /// channel, if the server still has it. Belongs to the identity, like `presence`.
+    #[serde(default)]
+    pub entry_sound: Option<SoundId>,
 }
 
 impl UserInfo {
@@ -549,6 +555,9 @@ pub struct ServerInfo {
     pub emoji: Vec<CustomEmoji>,
     /// The server stores and forwards end-to-end encrypted direct messages.
     pub direct_messages: bool,
+    /// The soundboard (see [`sound`]). Empty from servers before [`sound::SOUNDBOARD_SINCE`].
+    #[serde(default)]
+    pub sounds: Vec<Sound>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -736,6 +745,22 @@ pub enum ClientMsg {
     /// Ask for a text channel's pinned messages. Answered with [`ServerMsg::Pins`].
     FetchPins {
         channel: ChannelId,
+    },
+    /// Play one of the server's [sounds](sound) to everyone in your voice channel, yourself
+    /// included, with [`ServerMsg::SoundPlayed`]. Needs `SPEAK`, and not being server muted or
+    /// deafened; at most one every [`sound::PLAY_COOLDOWN_MS`].
+    PlaySound {
+        sound: SoundId,
+    },
+    /// Pick the sound played instead of the join chime when you join a voice channel, or `None`
+    /// for the chime. Kept for your identity, so it follows you across devices; everyone sees it
+    /// in your [`UserInfo::entry_sound`].
+    SetEntrySound {
+        sound: Option<SoundId>,
+    },
+    /// Ask for a sound's clip by hash. Answered with [`ServerMsg::SoundClip`].
+    FetchSound {
+        hash: ImageHash,
     },
 }
 
@@ -927,6 +952,21 @@ pub enum AdminAction {
     /// Answered with [`ServerMsg::ServerUpdate`]. Needs `ADMINISTRATOR`.
     ServerUpdate {
         install: bool,
+    },
+    /// Adds a sound to the soundboard: a clip as described in [`sound`]. Needs `MANAGE_EMOJI`.
+    AddSound {
+        name: String,
+        #[serde(with = "serde_bytes")]
+        clip: Vec<u8>,
+    },
+    /// Needs `MANAGE_EMOJI`.
+    RenameSound {
+        sound: SoundId,
+        name: String,
+    },
+    /// Needs `MANAGE_EMOJI`. Anyone who had it as their entry sound gets the join chime again.
+    DeleteSound {
+        sound: SoundId,
     },
 }
 
@@ -1166,6 +1206,17 @@ pub enum ServerMsg {
     /// A message was pinned or unpinned: the whole message as it is now, [`TextMessage::pinned`]
     /// saying which. Replace the copy you have.
     PinChanged(TextMessage),
+    /// `session` played a sound in your voice channel (maybe you). Sent to everyone in it.
+    SoundPlayed {
+        session: SessionId,
+        sound: SoundId,
+    },
+    /// Answer to [`ClientMsg::FetchSound`]: the clip, or `None` if the server doesn't have it.
+    SoundClip {
+        hash: ImageHash,
+        #[serde(with = "serde_bytes")]
+        bytes: Option<Vec<u8>>,
+    },
 }
 
 /// What a browser's `Hello` signs instead of TLS keying material: the server's nonce, bound to
@@ -1420,6 +1471,7 @@ mod tests {
             public_key: [0; 32],
             presence: Presence::Online,
             idle: false,
+            entry_sound: None,
         }
     }
 

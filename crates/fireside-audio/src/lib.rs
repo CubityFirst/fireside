@@ -28,6 +28,7 @@ pub mod jitter;
 pub mod mixer;
 pub mod resample;
 mod settings;
+pub mod sound;
 pub mod vad;
 #[cfg(target_arch = "wasm32")]
 mod web;

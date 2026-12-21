@@ -12,10 +12,12 @@ use std::time::Duration;
 
 use fireside_audio::{Audio, AudioEvent, AudioSettings, Cue, Source, TransmitMode};
 use fireside_proto::{
-    Channel, ChannelId, Permissions, Role, RoleId, ServerMsg, SessionId, UserInfo, VoiceSettings, VoiceState,
+    Channel, ChannelId, ClientMsg, ImageHash, Permissions, Role, RoleId, ServerMsg, SessionId, Sound, SoundId,
+    UserInfo, VoiceSettings, VoiceState,
 };
 
-use crate::store::{self, LocalUser, VoiceMode};
+use crate::sounds::Sounds;
+use crate::store::{self, ImageStore, LocalUser, VoiceMode};
 use crate::{Event, ServerId, Sink};
 
 /// The transport's share of [`VoiceStats`].
@@ -216,6 +218,25 @@ struct ConnVoice {
     last_seq: HashMap<SessionId, u16>,
     /// Everyone else's voice channel, to chime when they come and go from yours.
     others: HashMap<SessionId, Option<ChannelId>>,
+    /// The server's soundboard: each sound's clip.
+    sounds: HashMap<SoundId, ImageHash>,
+}
+
+/// What to play for something that happened in voice.
+enum Chime {
+    Cue(Cue),
+    /// Someone joining: their entry sound if they have one and this client has its clip, otherwise
+    /// the cue.
+    Entry {
+        clip: Option<ImageHash>,
+        from: Option<Source>,
+        otherwise: Cue,
+    },
+    /// A soundboard sound someone played (`None`: you did).
+    Sound {
+        clip: ImageHash,
+        from: Option<Source>,
+    },
 }
 
 /// The audio engine plus everything needed to decide where voice goes.
@@ -227,6 +248,7 @@ pub(crate) struct Voice {
     sent: Arc<SentCounters>,
     /// `(self_mute, self_deaf)` as of the last [`Self::route`].
     self_voice: Mutex<(bool, bool)>,
+    sounds: Sounds,
 }
 
 #[derive(Default)]
@@ -236,7 +258,8 @@ struct Conns {
 }
 
 impl Voice {
-    pub fn start(config: &AudioConfig, sink: Sink) -> Self {
+    /// `sounds` caches soundboard clips.
+    pub fn start(config: &AudioConfig, sink: Sink, sounds: ImageStore) -> Self {
         let target: Arc<Mutex<Option<Link>>> = Arc::default();
         let sent: Arc<SentCounters> = Arc::default();
         let settings = AudioSettings {
@@ -275,7 +298,7 @@ impl Voice {
         for (uid, user) in &config.local_users {
             audio.set_local_user(uid.clone(), local_user(*user));
         }
-        Self { audio, conns: Mutex::default(), target, sent, self_voice: Mutex::default() }
+        Self { audio, conns: Mutex::default(), target, sent, self_voice: Mutex::default(), sounds: Sounds::new(sounds) }
     }
 
     /// A connection was established.
@@ -288,6 +311,7 @@ impl Voice {
         roles: &[Role],
         channels: &[Channel],
         users: &[UserInfo],
+        sounds: &[Sound],
         self_voice: (bool, bool),
     ) {
         {
@@ -315,6 +339,7 @@ impl Voice {
                         .filter(|u| u.session != session)
                         .map(|u| (u.session, u.voice_channel))
                         .collect(),
+                    sounds: sound_clips(sounds),
                 },
             );
         }
@@ -326,7 +351,7 @@ impl Voice {
 
     /// Watches control messages for anything that affects voice.
     pub fn message(&self, server: ServerId, msg: &ServerMsg, self_voice: (bool, bool)) {
-        let (changed, cue) = {
+        let (changed, chime) = {
             let mut guard = self.conns.lock().unwrap();
             let conns = &mut *guard;
             let Some(c) = conns.by_server.get_mut(&server) else { return };
@@ -339,8 +364,10 @@ impl Voice {
                         c.joined = conns.joins;
                     }
                     let cue = match (c.channel, user.voice_channel) {
-                        (before, Some(now)) if before != Some(now) => Some(Cue::Join),
-                        (Some(_), None) => Some(Cue::Leave),
+                        (before, Some(now)) if before != Some(now) => {
+                            Some(Chime::Entry { clip: c.entry_clip(user), from: None, otherwise: Cue::Join })
+                        }
+                        (Some(_), None) => Some(Chime::Cue(Cue::Leave)),
                         _ => None,
                     };
                     let changed = (c.channel, c.state, &c.my_roles) != (user.voice_channel, user.voice, &user.roles);
@@ -356,9 +383,10 @@ impl Voice {
                     let cue = if !hearing || before == user.voice_channel {
                         None
                     } else if user.voice_channel == mine {
-                        Some(Cue::PeerJoin)
+                        let from = Some(Source { server, session: user.session });
+                        Some(Chime::Entry { clip: c.entry_clip(user), from, otherwise: Cue::PeerJoin })
                     } else if before == mine {
-                        Some(Cue::PeerLeave)
+                        Some(Chime::Cue(Cue::PeerLeave))
                     } else {
                         None
                     };
@@ -368,7 +396,7 @@ impl Voice {
                     self.audio.remove_source(Source { server, session: *session });
                     c.last_seq.remove(session);
                     let before = c.others.remove(session).flatten();
-                    (false, (hearing && before.is_some() && before == c.channel).then_some(Cue::PeerLeave))
+                    (false, (hearing && before.is_some() && before == c.channel).then_some(Chime::Cue(Cue::PeerLeave)))
                 }
                 ServerMsg::ChannelsUpdated(channels) => {
                     c.channels = by_id(channels);
@@ -378,15 +406,58 @@ impl Voice {
                     c.roles.clone_from(roles);
                     (true, None)
                 }
+                ServerMsg::ServerUpdated(info) => {
+                    c.sounds = sound_clips(&info.sounds);
+                    (false, None)
+                }
+                ServerMsg::SoundPlayed { session, sound } => {
+                    let from = (*session != c.session).then_some(Source { server, session: *session });
+                    let clip = c.sounds.get(sound).copied().filter(|_| hearing);
+                    (false, clip.map(|clip| Chime::Sound { clip, from }))
+                }
                 _ => (false, None),
             }
         };
         // Before routing: a leave chime has to claim the speakers before playback stops.
-        if let Some(cue) = cue {
-            self.audio.play_cue(cue);
+        match chime {
+            Some(Chime::Cue(cue)) => self.audio.play_cue(cue),
+            Some(Chime::Entry { clip, from, otherwise }) => {
+                let played =
+                    clip.and_then(|clip| self.sounds.pcm(clip)).is_some_and(|pcm| self.audio.play_sound(&pcm, from));
+                if !played {
+                    self.audio.play_cue(otherwise);
+                }
+            }
+            Some(Chime::Sound { clip, from }) => match self.sounds.pcm(clip) {
+                Some(pcm) => {
+                    self.audio.play_sound(&pcm, from);
+                }
+                None => self.sounds.wait(clip, from),
+            },
+            None => {}
         }
         if changed {
             self.route(self_voice);
+        }
+    }
+
+    /// The messages that fetch the clips of these sounds that this client doesn't have yet.
+    pub fn fetch_sounds(&self, sounds: &[Sound]) -> Vec<ClientMsg> {
+        sounds.iter().filter_map(|s| self.sounds.want(s.clip)).collect()
+    }
+
+    /// A server answered [`ClientMsg::FetchSound`]: plays the sound if someone played it while
+    /// it was on its way.
+    pub fn sound_received(&self, clip: ImageHash, bytes: Option<&[u8]>) {
+        for (pcm, from) in self.sounds.received(clip, bytes) {
+            self.audio.play_sound(&pcm, from);
+        }
+    }
+
+    /// Plays a soundboard clip to yourself only, if this client has it.
+    pub fn preview_sound(&self, clip: ImageHash) {
+        if let Some(pcm) = self.sounds.pcm(clip) {
+            self.audio.play_sound(&pcm, None);
         }
     }
 
@@ -547,5 +618,16 @@ mod tests {
         assert!(may_speak(&roles, &[5], Some(&channel)));
         // A channel that's gone from your list: no.
         assert!(!may_speak(&roles, &[5], None));
+    }
+}
+
+fn sound_clips(sounds: &[Sound]) -> HashMap<SoundId, ImageHash> {
+    sounds.iter().map(|s| (s.id, s.clip)).collect()
+}
+
+impl ConnVoice {
+    /// The clip of `user`'s entry sound, if they have one and the server still lists it.
+    fn entry_clip(&self, user: &UserInfo) -> Option<ImageHash> {
+        user.entry_sound.and_then(|id| self.sounds.get(&id)).copied()
     }
 }

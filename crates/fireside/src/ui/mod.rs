@@ -34,6 +34,7 @@ mod server_settings;
 mod settings;
 mod settings_privacy;
 mod slow_mode;
+pub mod soundboard;
 mod welcome;
 mod widgets;
 
@@ -113,6 +114,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(picker) = call::camera_picker(s, &p) {
         root = root.child(picker);
+    }
+    if let Some(dialog) = soundboard::overlay(s, &p) {
+        root = root.child(dialog);
     }
     root.on_window_focus(|s: &mut State, focused, _: &mut Tx| s.window_focus(focused))
 }
@@ -294,6 +298,7 @@ fn breadcrumbs(s: &State) -> Vec<(String, Option<Crumb>)> {
                 ServerTab::Overview => "Overview",
                 ServerTab::Channels => "Channels",
                 ServerTab::Emoji => "Emoji",
+                ServerTab::Soundboard => "Soundboard",
                 ServerTab::Roles => "Roles",
                 ServerTab::Members => "Members",
                 ServerTab::Local => "This device",

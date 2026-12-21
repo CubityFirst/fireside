@@ -14,7 +14,7 @@ use fireside_proto::{
     MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PINS, MAX_PRUNE_DAYS, MAX_ROLE_NAME_CHARS, MAX_ROLES,
     MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member, Overwrite, PROTOCOL_VERSION,
     Permissions, Presence, RejectReason, Reply, Role, RoleId, ServerMsg, SessionId, UserInfo, UserProfile, VoiceState,
-    clean_color, clean_name, clean_nickname, clean_topic, emoji, image, mention, profile, read_frame, voice,
+    clean_color, clean_name, clean_nickname, clean_topic, emoji, image, mention, profile, read_frame, sound, voice,
     write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -146,6 +146,7 @@ where
         None => true,
     };
     let presence = ctx.db.presence(&uid).await?;
+    let entry_sound = ctx.db.entry_sound(&uid).await?;
     let session = ctx.hub.next_session_id();
     let me = UserInfo {
         session,
@@ -161,6 +162,7 @@ where
         public_key,
         presence,
         idle: false,
+        entry_sound,
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
     // Config guards are taken into locals so none is held across an await.
@@ -320,6 +322,8 @@ pub(crate) struct Client {
     /// echoes from the same identity's messages sent from another device. Drained with
     /// [`Client::take_sent_texts`].
     sent_texts: Vec<i64>,
+    /// When this session last played a sound, for [`sound::PLAY_COOLDOWN_MS`].
+    last_sound: Option<std::time::Instant>,
 }
 
 impl Client {
@@ -336,6 +340,7 @@ impl Client {
             dm_limiter: Default::default(),
             last_typing: None,
             sent_texts: Vec::new(),
+            last_sound: None,
         }
     }
 
@@ -813,8 +818,54 @@ impl Client {
                 self.set_presence_with(|_| presence).await?;
             }
             ClientMsg::SetIdle { idle } => ctx.hub.set_idle(self.session, idle),
+            ClientMsg::PlaySound { sound } => self.play_sound(sound),
+            ClientMsg::SetEntrySound { sound } => {
+                if sound.is_some_and(|id| !ctx.config().sounds.iter().any(|e| e.id == id)) {
+                    self.error("no such sound");
+                    return Ok(());
+                }
+                // Under `role_lock`, which registration holds while reading it, like the status.
+                let _guard = ctx.role_lock.lock().await;
+                ctx.db.set_entry_sound(&self.uid, sound).await?;
+                self.update_identity(|u| u.entry_sound = sound);
+            }
+            ClientMsg::FetchSound { hash } => {
+                // Only the soundboard's clips: avatars and icons live in the same store.
+                let listed = ctx.config().sounds.iter().any(|e| image::from_hex(&e.clip) == Some(hash));
+                let bytes = if listed { ctx.db.image(&hash).await? } else { None };
+                self.send(ServerMsg::SoundClip { hash, bytes });
+            }
         }
         Ok(())
+    }
+
+    /// Plays a soundboard sound to everyone in this session's voice channel.
+    fn play_sound(&mut self, sound: sound::SoundId) {
+        let Some(me) = self.me() else { return };
+        let Some(channel) = me.voice_channel else {
+            self.error("join a voice channel to play sounds");
+            return;
+        };
+        let Some((voice_channel, perms)) = self.channel_access(channel) else { return };
+        if !self.need_in(&voice_channel, perms, Permissions::SPEAK) {
+            return;
+        }
+        if me.voice.server_mute || me.voice.deafened() {
+            self.error("you can't play sounds while deafened or muted by a moderator");
+            return;
+        }
+        if !self.ctx.config().sounds.iter().any(|e| e.id == sound) {
+            self.error("no such sound");
+            return;
+        }
+        // Too soon after the last one: dropped quietly, as a double click would be.
+        let now = std::time::Instant::now();
+        let cooldown = Duration::from_millis(sound::PLAY_COOLDOWN_MS);
+        if self.last_sound.is_some_and(|last| now.duration_since(last) < cooldown) {
+            return;
+        }
+        self.last_sound = Some(now);
+        self.ctx.hub.send_to_voice_channel(channel, &ServerMsg::SoundPlayed { session: self.session, sound });
     }
 
     /// Runs an admin action after checking the permission and rank it needs (see
@@ -1109,6 +1160,67 @@ impl Client {
                     let info = ctx.update_config(|c| {
                         c.emoji.remove(&name);
                     })?;
+                    ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
+                }
+            }
+            AdminAction::AddSound { name, clip } => {
+                check!(self.need(&rank, Permissions::MANAGE_EMOJI));
+                let Some(name) = sound::clean_name(&name) else {
+                    self.error("sound names are 1 to 32 characters");
+                    return Ok(());
+                };
+                let hash = match sound::validate(&clip) {
+                    Ok(hash) => hash,
+                    Err(why) => {
+                        self.error(why);
+                        return Ok(());
+                    }
+                };
+                if ctx.config().sounds.len() >= sound::MAX_SOUNDS {
+                    self.error("this server has the most sounds it can have");
+                    return Ok(());
+                }
+                ctx.db.put_image(&hash, &clip).await?;
+                // Checked again under the config lock: another admin may have filled it meanwhile.
+                let mut full = false;
+                let info = ctx.update_config(|c| {
+                    full = c.sounds.len() >= sound::MAX_SOUNDS;
+                    if !full {
+                        let id = c.new_sound_id();
+                        c.sounds.push(crate::config::SoundEntry { id, name, clip: image::to_hex(&hash) });
+                    }
+                })?;
+                if full {
+                    self.error("this server has the most sounds it can have");
+                } else {
+                    ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
+                }
+            }
+            AdminAction::RenameSound { sound: id, name } => {
+                check!(self.need(&rank, Permissions::MANAGE_EMOJI));
+                let Some(name) = sound::clean_name(&name) else {
+                    self.error("sound names are 1 to 32 characters");
+                    return Ok(());
+                };
+                let mut found = false;
+                let info = ctx.update_config(|c| {
+                    if let Some(e) = c.sounds.iter_mut().find(|e| e.id == id) {
+                        e.name = name;
+                        found = true;
+                    }
+                })?;
+                if found {
+                    ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
+                } else {
+                    self.error("no such sound");
+                }
+            }
+            AdminAction::DeleteSound { sound: id } => {
+                check!(self.need(&rank, Permissions::MANAGE_EMOJI));
+                if ctx.config().sounds.iter().any(|e| e.id == id) {
+                    // Entry sounds that name it stay put: clients play the chime for an id the
+                    // server no longer lists, and ids aren't reused.
+                    let info = ctx.update_config(|c| c.sounds.retain(|e| e.id != id))?;
                     ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
                 }
             }
@@ -1721,6 +1833,11 @@ fn admin_summary(action: &AdminAction) -> String {
             change.0, allow.0, deny.0
         ),
         AdminAction::ServerUpdate { install } => format!("server-update install={install}"),
+        AdminAction::AddSound { name, clip } => {
+            format!("add-sound name_len={} clip_len={}", name.len(), clip.len())
+        }
+        AdminAction::RenameSound { sound, name } => format!("rename-sound sound={sound} name_len={}", name.len()),
+        AdminAction::DeleteSound { sound } => format!("delete-sound sound={sound}"),
     }
 }
 
@@ -1897,6 +2014,7 @@ pub(crate) mod tests {
                 public_key: [0; 32],
                 presence: Default::default(),
                 idle: false,
+                entry_sound: None,
             };
             let (tx, rx) = mpsc::unbounded_channel();
             ctx.hub.register(info, tx.clone(), None, 100).unwrap();

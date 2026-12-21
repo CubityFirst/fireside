@@ -269,8 +269,8 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
     info(
         P::MANAGE_EMOJI,
         "manage_emoji",
-        "Manage emoji",
-        "Add, rename and delete the server's custom emoji.",
+        "Manage emoji and sounds",
+        "Add, rename and delete the server's custom emoji and soundboard sounds.",
         Some(P::SERVER_MANAGEMENT),
         false,
     ),

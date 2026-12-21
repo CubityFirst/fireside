@@ -973,6 +973,7 @@ mod tests {
             public_key: identity.public_key(),
             presence: Default::default(),
             idle: false,
+            entry_sound: None,
         }
     }
 
@@ -984,6 +985,7 @@ mod tests {
             icon: None,
             emoji: Vec::new(),
             direct_messages: true,
+            sounds: Vec::new(),
         }
     }
 

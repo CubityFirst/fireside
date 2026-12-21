@@ -1,0 +1,351 @@
+//! The soundboard: short sounds a server keeps (see `fireside_proto::sound`). In a voice channel
+//! you play them to everyone there from the voice panel's dialog, and pick one as your entry
+//! sound, which plays instead of the join chime when you join a voice channel on that server.
+//! People with the Manage emoji and sounds permission add, rename and remove them in server
+//! settings.
+
+use fireside_core::Command;
+use fireside_proto::sound::{self as limits, SOUNDBOARD_SINCE, Sound, SoundId};
+use fireside_proto::{AdminAction, ChannelId, ClientMsg, Permissions};
+use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
+
+use super::settings::card;
+use super::widgets::{Kind, button, icon_button, input};
+use crate::icons;
+use crate::state::{Server, State};
+use crate::theme::{self, Palette};
+
+#[derive(Default)]
+pub struct Soundboard {
+    /// The dialog is open, for this voice channel (server bookmark id and channel). It closes
+    /// itself when you leave it.
+    pub open: Option<(u64, ChannelId)>,
+    /// Server settings: the sound being renamed.
+    pub renaming: Option<(SoundId, TextEdit)>,
+}
+
+fn sounds(server: &Server) -> &[Sound] {
+    server.info.as_ref().map_or(&[], |i| i.sounds.as_slice())
+}
+
+/// A name for an uploaded file: its stem, cut to fit.
+fn name_from_file(stem: &str) -> String {
+    let name: String = stem.replace(['_', '-'], " ").trim().chars().take(limits::MAX_NAME_CHARS).collect();
+    limits::clean_name(&name).unwrap_or_else(|| "sound".into())
+}
+
+/// Why you can't play sounds in your voice channel right now, if you can't.
+fn cant_play(s: &State, server: &Server) -> Option<&'static str> {
+    let me = server.me()?;
+    if !server.may_speak(me) {
+        Some("You don't have permission to speak here, so you can't play sounds.")
+    } else if me.voice.server_mute {
+        Some("A moderator has muted you, so you can't play sounds.")
+    } else if me.voice.deafened() || s.settings.self_deaf {
+        Some("Undeafen to play sounds.")
+    } else {
+        None
+    }
+}
+
+impl State {
+    pub fn open_soundboard(&mut self) {
+        self.soundboard.open = self
+            .voice_server()
+            .filter(|sv| sv.supports(SOUNDBOARD_SINCE))
+            .and_then(|sv| Some((sv.bookmark.id, sv.my_voice_channel()?)));
+    }
+
+    pub fn close_soundboard(&mut self) {
+        self.soundboard.open = None;
+    }
+
+    /// Plays a sound to everyone in your voice channel.
+    fn play_sound(&mut self, sound: SoundId) {
+        let Some(server) = self.voice_server().map(|sv| sv.bookmark.id) else { return };
+        self.command(Command::Send { server, msg: ClientMsg::PlaySound { sound } });
+    }
+
+    /// Your entry sound on the server you're in voice on, or `None` for the join chime.
+    fn set_entry_sound(&mut self, sound: Option<SoundId>) {
+        let Some(server) = self.voice_server().map(|sv| sv.bookmark.id) else { return };
+        self.command(Command::Send { server, msg: ClientMsg::SetEntrySound { sound } });
+    }
+
+    pub fn pick_sound(&mut self, tx: &mut Tx) {
+        let mut options = rune::FileDialogOptions::new().filter("Audio", fireside_core::sound::EXTENSIONS);
+        options.title = "Choose a sound".into();
+        self.pick_file(tx, options, |s, picked| {
+            let picked = match picked {
+                Ok(picked) => picked,
+                Err(why) => {
+                    s.error = Some(why);
+                    return;
+                }
+            };
+            match fireside_core::sound::from_file(picked.bytes) {
+                Ok(clip) => s.admin(AdminAction::AddSound { name: name_from_file(&picked.stem), clip }),
+                Err(why) => s.error = Some(why),
+            }
+        });
+    }
+
+    pub fn start_sound_rename(&mut self, sound: &Sound, tx: &mut Tx) {
+        let mut edit = TextEdit::new(&sound.name);
+        edit.set_selection(0, sound.name.len());
+        self.soundboard.renaming = Some((sound.id, edit));
+        tx.focus_when_shown(RENAME, false);
+    }
+
+    /// Saves the rename being typed.
+    pub fn finish_sound_rename(&mut self) {
+        let Some((id, edit)) = self.soundboard.renaming.take() else { return };
+        let Some(name) = limits::clean_name(&edit.text) else {
+            self.error = Some("Sound names are 1 to 32 characters.".into());
+            self.soundboard.renaming = Some((id, edit));
+            return;
+        };
+        let unchanged = self.current().is_some_and(|sv| sounds(sv).iter().any(|x| x.id == id && x.name == name));
+        if !unchanged {
+            self.admin(AdminAction::RenameSound { sound: id, name });
+        }
+    }
+}
+
+const RENAME: &str = "server/sound-rename";
+
+// ---------------------------------------------------------------------------------------------
+// Voice panel
+
+/// The voice panel's soundboard button, on servers that have soundboards.
+pub fn voice_button(s: &State, p: &Palette) -> Option<El> {
+    s.voice_server().filter(|sv| sv.supports(SOUNDBOARD_SINCE))?;
+    Some(icon_button("me/soundboard", &icons::MUSIC_NOTE, "Soundboard", p.muted, p).on_press(
+        |s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.open_soundboard()
+        },
+    ))
+}
+
+/// Sound tiles per row in the dialog.
+const COLUMNS: usize = 3;
+const DIALOG_W: f32 = 480.0;
+
+/// The soundboard dialog over everything, while it's open.
+pub fn overlay(s: &State, p: &Palette) -> Option<El> {
+    let (server, channel) = s.soundboard.open?;
+    let server = s.voice_server().filter(|sv| sv.bookmark.id == server)?;
+    let channel = server.my_voice_channel().filter(|id| *id == channel).and_then(|id| server.channel(id))?;
+    let list = sounds(server);
+    let entry = server.me().and_then(|u| u.entry_sound).filter(|id| list.iter().any(|x| x.id == *id));
+    let blocked = cant_play(s, server);
+
+    let header = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            col().grow(1.0).shrink().gap(2.0).child(text("Soundboard").font(theme::HEADING).color(p.text)).child(
+                text(format!("Everyone in {} hears what you play.", channel.name))
+                    .font(theme::LABEL)
+                    .color(p.muted)
+                    .truncate_fade(),
+            ),
+        )
+        .child(
+            icon_button("soundboard/close", &icons::CLOSE, "Close", p.muted, p)
+                .on_press(|s: &mut State| s.close_soundboard()),
+        );
+
+    let tile_w = (DIALOG_W - 48.0 - 8.0 * (COLUMNS - 1) as f32) / COLUMNS as f32;
+    let mut grid = col().w_full().gap(8.0);
+    for chunk in list.chunks(COLUMNS) {
+        let mut line = row().w_full().gap(8.0);
+        for sound in chunk {
+            line = line.child(tile(sound, entry == Some(sound.id), blocked.is_some(), tile_w, p));
+        }
+        grid = grid.child(line);
+    }
+    let body = if list.is_empty() {
+        let hint = if server.can(Permissions::MANAGE_EMOJI) {
+            "This server has no sounds yet. Add some in Server settings → Soundboard."
+        } else {
+            "This server has no sounds yet. Someone who can manage emoji and sounds can add some."
+        };
+        el().w_full().py(24.0).center().child(text(hint).font(theme::BODY).color(p.faint).wrap())
+    } else {
+        col().key("soundboard/grid").w_full().max_h(360.0).shrink().scroll(ScrollSpec::default()).child(grid)
+    };
+
+    let entry_words = match entry.and_then(|id| list.iter().find(|x| x.id == id)) {
+        Some(sound) => {
+            format!("Your entry sound here is “{}”. Press its star again to go back to the chime.", sound.name)
+        }
+        None => "Star a sound to play it instead of the chime when you join voice here.".to_owned(),
+    };
+    let mut dialog = col()
+        .key("soundboard")
+        .role("dialog")
+        .label("Soundboard")
+        .modal(true, |s: &mut State| s.close_soundboard())
+        .w(DIALOG_W)
+        .padding(24.0)
+        .gap(16.0)
+        .radius(14.0)
+        .fill(p.sidebar)
+        .border(1.0, p.separator)
+        .shadow(8.0, 28.0, Color::BLACK.alpha(0.4))
+        .child(header);
+    if let Some(why) = blocked {
+        dialog = dialog.child(text(why).font(theme::LABEL).color(p.warn).w_full().wrap());
+    }
+    dialog = dialog.child(body).child(text(entry_words).font(theme::LABEL).color(p.faint).w_full().wrap());
+    Some(
+        el().key("soundboard/backdrop")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .fill(Color::BLACK.alpha(0.55))
+            .child(dialog),
+    )
+}
+
+/// One sound in the dialog: press to play it, star it to make it your entry sound.
+fn tile(sound: &Sound, is_entry: bool, blocked: bool, w: f32, p: &Palette) -> El {
+    let id = sound.id;
+    let play = row()
+        .key(format!("soundboard/play-{id}"))
+        .role("button")
+        .label(format!("Play {}", sound.name))
+        .help(format!("Play “{}” to everyone in the channel", sound.name))
+        .grow(1.0)
+        .shrink()
+        .h(40.0)
+        .pl(10.0)
+        .gap(6.0)
+        .center_y()
+        .child(icon(&icons::PLAY, 16.0).color(if blocked { p.faint } else { p.accent }))
+        .child(text(sound.name.clone()).font(theme::LABEL).color(p.text).truncate_fade().shrink())
+        .disabled(blocked)
+        .on_press(move |s: &mut State| s.play_sound(id));
+    let (glyph, color, help) = if is_entry {
+        (&icons::STAR, p.warn, "Your entry sound. Press to go back to the join chime.")
+    } else {
+        (&icons::STAR_OUTLINE, p.faint, "Play this instead of the join chime when you join voice here")
+    };
+    let star = icon_button(&format!("soundboard/entry-{id}"), glyph, help, color, p)
+        .on_press(move |s: &mut State| s.set_entry_sound((!is_entry).then_some(id)));
+    row()
+        .key(format!("soundboard/sound-{id}"))
+        .w(w)
+        .h(40.0)
+        .pr(4.0)
+        .center_y()
+        .radius(8.0)
+        .fill(p.raised)
+        .hover_fill(p.selected)
+        .border(1.0, if is_entry { p.warn } else { Color::TRANSPARENT })
+        .child(play)
+        .child(star)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Server settings
+
+/// Server settings → Soundboard (needs Manage emoji and sounds).
+pub fn settings(s: &State, p: &Palette) -> El {
+    let Some(server) = s.current() else { return col() };
+    let list = sounds(server);
+    let full = list.len() >= limits::MAX_SOUNDS;
+    let header = row()
+        .w_full()
+        .gap(16.0)
+        .center_y()
+        .child(
+            col().grow(1.0).shrink().gap(6.0).child(text("Upload sounds").font(theme::TITLE).color(p.text)).child(
+                text(format!(
+                    "Everyone in a voice channel can play them, and pick one as their entry sound. MP3, WAV, \
+                     Ogg Vorbis or FLAC; only the first 5 seconds are kept. {} of {} used.",
+                    list.len(),
+                    limits::MAX_SOUNDS
+                ))
+                .font(theme::LABEL)
+                .color(p.faint)
+                .wrap(),
+            ),
+        )
+        .child(
+            button("server/sound-upload", "Upload sound", Kind::Primary, p)
+                .disabled(full)
+                .on_press(|s: &mut State, tx: &mut Tx| s.pick_sound(tx)),
+        );
+
+    let mut rows = col().w_full().gap(2.0);
+    if list.is_empty() {
+        rows = rows.child(text("No sounds yet.").font(theme::BODY).color(p.faint).py(8.0));
+    }
+    for sound in list {
+        let id = sound.id;
+        let renaming = s.soundboard.renaming.as_ref().filter(|(r, _)| *r == id);
+        let label = match renaming {
+            Some((_, edit)) => input(edit, RENAME, "Sound name", "name", p)
+                .single_line()
+                .w(240.0)
+                .on_edit(|s: &mut State| &mut s.soundboard.renaming.as_mut().expect("renaming").1)
+                .on_submit(|s: &mut State, _: &mut Tx| s.finish_sound_rename())
+                .on_escape(|s: &mut State, _: &mut Tx| s.soundboard.renaming = None),
+            None => text(sound.name.clone()).font(theme::BODY).color(p.text).single_line(),
+        };
+        let (clip, editing) = (sound.clip, sound.clone());
+        rows = rows.child(
+            row()
+                .key(format!("server/sound-{id}"))
+                .w_full()
+                .h(48.0)
+                .px(8.0)
+                .gap(14.0)
+                .center_y()
+                .radius(8.0)
+                .hover_fill(p.hover)
+                .child(
+                    icon_button(
+                        &format!("server/sound-{id}/preview"),
+                        &icons::PLAY,
+                        "Listen (only you hear it)",
+                        p.accent,
+                        p,
+                    )
+                    .on_press(move |s: &mut State| s.command(Command::PreviewSound(clip))),
+                )
+                .child(el().grow(1.0).shrink().child(label))
+                .child(icon_button(&format!("server/sound-{id}/rename"), &icons::EDIT, "Rename", p.muted, p).on_press(
+                    move |s: &mut State, tx: &mut Tx| {
+                        if s.soundboard.renaming.as_ref().is_some_and(|(r, _)| *r == editing.id) {
+                            s.finish_sound_rename();
+                        } else {
+                            s.start_sound_rename(&editing, tx);
+                        }
+                    },
+                ))
+                .child(
+                    icon_button(&format!("server/sound-{id}/delete"), &icons::TRASH, "Delete", p.danger, p)
+                        .on_press(move |s: &mut State| s.admin(AdminAction::DeleteSound { sound: id })),
+                ),
+        );
+    }
+    card(p).child(header).child(el().w_full().h(1.0).fill(p.separator)).child(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_uploads_after_the_file() {
+        assert_eq!(name_from_file("air_horn-final"), "air horn final");
+        assert_eq!(name_from_file("  "), "sound");
+        assert_eq!(name_from_file(&"x".repeat(80)).chars().count(), limits::MAX_NAME_CHARS);
+    }
+}

@@ -19,6 +19,7 @@ mod images;
 pub mod invite;
 pub mod link_images;
 mod rt;
+mod sounds;
 pub mod store;
 #[cfg(not(web))]
 mod tls;
@@ -44,6 +45,8 @@ use fireside_proto::{
 };
 use tokio::sync::mpsc;
 
+/// Making soundboard clips from audio files ([`sound::from_file`]).
+pub use fireside_audio::sound;
 pub use fireside_identity::{DEFAULT_SECURITY_LEVEL, Identity, Uid};
 pub use voice::{AudioConfig, Traffic, VoiceStats};
 
@@ -170,6 +173,9 @@ pub enum Command {
     ListAudioDevices,
     /// Plays the chime for someone mentioning you, in or out of voice.
     PlayMentionCue,
+    /// Plays a soundboard clip (by its hash, see `fireside_proto::Sound::clip`) to you alone, to
+    /// hear what it sounds like. Nothing plays until the clip has arrived from the server.
+    PreviewSound(ImageHash),
     /// While on, [`Event::VoiceStats`] reports the voice connection every second.
     WatchVoiceStats(bool),
     /// While on, the microphone stays open and [`Event::InputLevel`] reports its level (for a
@@ -631,7 +637,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
         idle: Default::default(),
         images: Images::new(store::ImageStore::new(config.paths.images()), sink.clone()),
         profile: Mutex::new(profile),
-        audio: voice::Voice::start(&config.audio, sink.clone()),
+        audio: voice::Voice::start(&config.audio, sink.clone(), store::ImageStore::sounds(config.paths.sounds())),
         dms: dm::Dms::load(config.paths.dms(uid), sink.clone()),
         paths: config.paths,
         #[cfg(not(web))]
@@ -828,6 +834,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
             }
             Command::ListAudioDevices => shared.audio.audio.list_devices(),
             Command::PlayMentionCue => shared.audio.audio.play_cue(fireside_audio::Cue::Mention),
+            Command::PreviewSound(clip) => shared.audio.preview_sound(clip),
             Command::MonitorInputLevel(on) => shared.audio.audio.set_monitor(on),
             Command::WatchVoiceStats(on) => {
                 if on && !watching_stats {

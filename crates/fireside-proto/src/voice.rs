@@ -19,6 +19,32 @@ use crate::SessionId;
 /// Largest Opus payload we send in one datagram. Well under typical QUIC datagram limits, and
 /// the reason the highest bitrates use 10 ms packets (see `VoiceSettings::MAX_20MS_BITRATE`).
 pub const MAX_OPUS_PAYLOAD: usize = 1000;
+/// Longest Opus packet, in samples per channel at 48 kHz (120 ms).
+pub const MAX_PACKET_SAMPLES: usize = 5760;
+
+/// Samples per channel in an Opus packet at 48 kHz, from its TOC byte and frame count
+/// (RFC 6716 section 3.1, like `opus_packet_get_nb_samples`). `None` for an empty or malformed
+/// packet.
+pub fn packet_samples(packet: &[u8]) -> Option<usize> {
+    let &toc = packet.first()?;
+    let config = toc >> 3;
+    // Per frame, in 48 kHz samples.
+    let frame = match config {
+        // SILK: 10, 20, 40, 60 ms.
+        0..=11 => [480, 960, 1920, 2880][config as usize % 4],
+        // Hybrid: 10, 20 ms.
+        12..=15 => [480, 960][config as usize % 2],
+        // CELT: 2.5, 5, 10, 20 ms.
+        _ => [120, 240, 480, 960][config as usize % 4],
+    };
+    let frames = match toc & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => (*packet.get(1)? & 0x3f) as usize,
+    };
+    let samples = frame * frames;
+    (frames > 0 && samples <= MAX_PACKET_SAMPLES).then_some(samples)
+}
 
 /// Builds a client-to-server packet.
 pub fn encode_outgoing(seq: u16, opus: &[u8]) -> Vec<u8> {

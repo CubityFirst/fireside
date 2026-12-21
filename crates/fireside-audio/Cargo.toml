@@ -11,6 +11,8 @@ publish.workspace = true
 fireside-proto = { workspace = true }
 opus-rs = { workspace = true }
 tracing = { workspace = true }
+# Reading audio files people pick for the soundboard (see `sound`).
+symphonia = { version = "0.5.5", default-features = false, features = ["flac", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal = { workspace = true }

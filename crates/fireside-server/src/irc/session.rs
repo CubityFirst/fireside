@@ -629,6 +629,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             public_key: ctx.db.user_public_key(&uid).await?.unwrap_or_default(),
             presence,
             idle: false,
+            entry_sound: None,
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let max_clients = ctx.config().max_clients;
@@ -1032,6 +1033,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::NeedImage { .. }
             | ServerMsg::Image { .. }
             | ServerMsg::ImageUnavailable { .. }
+            | ServerMsg::SoundPlayed { .. }
+            | ServerMsg::SoundClip { .. }
             | ServerMsg::ServerUpdated(_)
             | ServerMsg::CategoriesUpdated(_)
             | ServerMsg::KnownUser(_)
@@ -3333,6 +3336,7 @@ mod ping_tests {
             public_key: [0; 32],
             presence: Default::default(),
             idle: false,
+            entry_sound: None,
         }
     }
 

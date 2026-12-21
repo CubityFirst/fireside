@@ -440,6 +440,7 @@ pub(super) fn user_panel(s: &State, p: &Palette) -> El {
                                 .truncate_fade(),
                         ),
                     )
+                    .children(super::soundboard::voice_button(s, p))
                     .child(icon_button("me/call-stats", &icons::INFO, "Call stats", p.muted, p).on_press(
                         |s: &mut State, tx: &mut Tx| {
                             tx.instant();

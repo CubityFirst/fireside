@@ -149,7 +149,7 @@ pub(super) async fn serve(
         .map_err(|_| anyhow!("TLS keying material export failed"))?;
     write_frame(&mut send, &super::hello(shared, uid, &keying, params.privilege_key)?).await?;
     let welcome = match super::read_reply(&mut recv, shared, server, closed).await? {
-        Reply::Welcomed(welcome) => welcome,
+        Reply::Welcomed(welcome) => *welcome,
         Reply::Ended(reason) => return Ok(reason),
     };
     let (my_session, version) = (welcome.session, welcome.version);
@@ -160,6 +160,7 @@ pub(super) async fn serve(
         &welcome.roles,
         &welcome.channels,
         &welcome.users,
+        &welcome.info.sounds,
         shared.self_voice(),
     );
     // Unregisters from voice routing however this function exits, aborts included.

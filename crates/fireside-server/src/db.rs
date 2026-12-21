@@ -8,7 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fireside_proto::{
     Category, CategoryId, Channel, ChannelId, ChannelKind, EVERYONE_ROLE, Hierarchy, ImageHash, JOIN_KEY_PREFIX,
     JoinMethod, KnownUser, MAX_PINS, MassMention, Member, MessageId, Original, Overwrite, Permissions, Pin, Presence,
-    Reply, Role, RoleColor, RoleId, TextMessage, UserProfile, VoiceCodec, VoiceSettings,
+    Reply, Role, RoleColor, RoleId, SoundId, TextMessage, UserProfile, VoiceCodec, VoiceSettings,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
@@ -659,6 +659,22 @@ impl Db {
     /// Everyone server muted or deafened, as `(uid, mute, deaf)`.
     pub async fn server_voices(&self) -> anyhow::Result<Vec<(String, bool, bool)>> {
         Ok(sqlx::query_as("SELECT uid, muted, deafened FROM server_mutes ORDER BY uid").fetch_all(&self.pool).await?)
+    }
+
+    /// The soundboard sound `uid` plays on joining voice, if they picked one.
+    pub async fn entry_sound(&self, uid: &str) -> anyhow::Result<Option<SoundId>> {
+        let row: Option<(Option<i64>,)> =
+            sqlx::query_as("SELECT entry_sound FROM users WHERE uid = ?").bind(uid).fetch_optional(&self.pool).await?;
+        Ok(row.and_then(|(id,)| id).and_then(|id| SoundId::try_from(id).ok()))
+    }
+
+    pub async fn set_entry_sound(&self, uid: &str, sound: Option<SoundId>) -> anyhow::Result<()> {
+        sqlx::query("UPDATE users SET entry_sound = ? WHERE uid = ?")
+            .bind(sound.map(i64::from))
+            .bind(uid)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Remembers the security level an identity connected with, for [`Self::known_user`].
