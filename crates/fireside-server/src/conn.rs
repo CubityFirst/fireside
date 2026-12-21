@@ -377,14 +377,14 @@ impl Client {
     /// Serves the client's requests until it leaves, or until it's so far behind on reading
     /// that its queue overflowed (the caller disconnects it).
     async fn run(&mut self, recv: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<()> {
-        // Image fetches are answered off to one side (see `send_images`). As many may wait as the
-        // app ever asks for at once.
-        let (images, fetches) = mpsc::channel(Costly::Image.allowance().0 as usize);
-        let answered = send_images(self.ctx.clone(), self.tx.clone(), fetches);
+        // Fetches of pictures and sound clips are answered off to one side (see `send_stored`).
+        // As many may wait as the app ever asks for at once.
+        let (stored, fetches) = mpsc::channel(Costly::Image.allowance().0 as usize);
+        let answered = send_stored(self.ctx.clone(), self.tx.clone(), fetches);
         tokio::select! {
             biased;
-            ended = self.serve(recv, &images) => ended,
-            // Never first: it has no end while `images` is here to ask it for more.
+            ended = self.serve(recv, &stored) => ended,
+            // Never first: it has no end while `stored` is here to ask it for more.
             () = answered => Ok(()),
         }
     }
@@ -392,7 +392,7 @@ impl Client {
     async fn serve(
         &mut self,
         recv: &mut (impl AsyncRead + Unpin),
-        images: &mpsc::Sender<(ImageHash, Instant)>,
+        stored: &mpsc::Sender<(Stored, Instant)>,
     ) -> anyhow::Result<()> {
         let outbox = self.tx.clone();
         loop {
@@ -417,11 +417,11 @@ impl Client {
                 }
                 Err(e) => return Err(e.into()),
             };
-            if let ClientMsg::FetchImage { hash } = msg {
+            if let Some(fetch) = Stored::of(&msg) {
                 // Only a flood waits here: for room among the fetches already waiting.
                 let now = Instant::now();
                 let turn = now + self.throttle.take(Costly::Image, now);
-                let _ = images.send((hash, turn)).await;
+                let _ = stored.send((fetch, turn)).await;
                 continue;
             }
             self.pace(&msg).await?;
@@ -658,7 +658,7 @@ impl Client {
                 self.awaiting = rest.into();
                 queue.extend(ready.into_iter().map(|(_, m)| m));
             }
-            ClientMsg::FetchImage { hash } => self.send(image_answer(&ctx, hash).await?),
+            ClientMsg::FetchImage { hash } => self.send(Stored::Image(hash).answer(&ctx).await?),
             ClientMsg::SetVoiceState { self_mute, self_deaf } => self.update_me(|u| {
                 u.voice.self_deaf = self_deaf;
                 // Deafening also mutes, like every other voice app.
@@ -903,12 +903,7 @@ impl Client {
                 ctx.db.set_entry_sound(&self.uid, sound).await?;
                 self.update_identity(|u| u.entry_sound = sound);
             }
-            ClientMsg::FetchSound { hash } => {
-                // Only the soundboard's clips: avatars and icons live in the same store.
-                let listed = ctx.config().sounds.iter().any(|e| image::from_hex(&e.clip) == Some(hash));
-                let bytes = if listed { ctx.db.image(&hash).await? } else { None };
-                self.send(ServerMsg::SoundClip { hash, bytes });
-            }
+            ClientMsg::FetchSound { hash } => self.send(Stored::Sound(hash).answer(&ctx).await?),
         }
         Ok(())
     }
@@ -1926,18 +1921,52 @@ fn id_or_len(text: &str) -> String {
     }
 }
 
-async fn image_answer(ctx: &Ctx, hash: ImageHash) -> anyhow::Result<ServerMsg> {
-    Ok(match ctx.db.image(&hash).await? {
-        Some(bytes) => ServerMsg::Image { hash, bytes },
-        None => ServerMsg::ImageUnavailable { hash },
-    })
+/// Something clients fetch by its hash: a picture, or one of the soundboard's clips.
+#[derive(Clone, Copy)]
+enum Stored {
+    Image(ImageHash),
+    Sound(ImageHash),
 }
 
-/// Answers one connection's image fetches, each at its turn in what [`Throttle`] allows and
-/// once the client has read most of what it was sent already. The app asks for every picture it
-/// lacks at once, so they wait here as hashes, where they don't hold up whatever it sends next.
-async fn send_images(ctx: Arc<Ctx>, tx: Sender, mut fetches: mpsc::Receiver<(ImageHash, Instant)>) {
-    while let Some((hash, turn)) = fetches.recv().await {
+impl Stored {
+    fn of(msg: &ClientMsg) -> Option<Self> {
+        match *msg {
+            ClientMsg::FetchImage { hash } => Some(Self::Image(hash)),
+            ClientMsg::FetchSound { hash } => Some(Self::Sound(hash)),
+            _ => None,
+        }
+    }
+
+    async fn answer(self, ctx: &Ctx) -> anyhow::Result<ServerMsg> {
+        Ok(match self {
+            Self::Image(hash) => match ctx.db.image(&hash).await? {
+                Some(bytes) => ServerMsg::Image { hash, bytes },
+                None => ServerMsg::ImageUnavailable { hash },
+            },
+            Self::Sound(hash) => {
+                // Only the soundboard's clips: avatars and icons live in the same store.
+                let listed = ctx.config().sounds.iter().any(|e| image::from_hex(&e.clip) == Some(hash));
+                let bytes = if listed { ctx.db.image(&hash).await? } else { None };
+                ServerMsg::SoundClip { hash, bytes }
+            }
+        })
+    }
+
+    /// The answer that says the server has none.
+    fn missing(self) -> ServerMsg {
+        match self {
+            Self::Image(hash) => ServerMsg::ImageUnavailable { hash },
+            Self::Sound(hash) => ServerMsg::SoundClip { hash, bytes: None },
+        }
+    }
+}
+
+/// Answers one connection's fetches of pictures and sound clips, each at its turn in what
+/// [`Throttle`] allows and once the client has read most of what it was sent already. The app
+/// asks for every one it lacks at once, so they wait here as hashes, where they don't hold up
+/// whatever it sends next.
+async fn send_stored(ctx: Arc<Ctx>, tx: Sender, mut fetches: mpsc::Receiver<(Stored, Instant)>) {
+    while let Some((fetch, turn)) = fetches.recv().await {
         tokio::select! {
             biased;
             // The connection went: nobody is waiting for the fetches it left behind.
@@ -1947,9 +1976,9 @@ async fn send_images(ctx: Arc<Ctx>, tx: Sender, mut fetches: mpsc::Receiver<(Ima
         tx.caught_up().await;
         // One that can't be read goes without: not worth ending the session for, which may be
         // in the middle of a request.
-        let answer = image_answer(&ctx, hash).await.unwrap_or_else(|e| {
-            tracing::warn!("couldn't read image {}: {e:#}", image::to_hex(&hash));
-            ServerMsg::ImageUnavailable { hash }
+        let answer = fetch.answer(&ctx).await.unwrap_or_else(|e| {
+            tracing::warn!("couldn't read what a client fetched: {e:#}");
+            fetch.missing()
         });
         let _ = tx.send(answer);
     }
@@ -3392,10 +3421,18 @@ pub(crate) mod tests {
         let (mut stream, queue, rx, _served) = serve(Device::connect(&s.ctx, "ash", false).await);
         misty.received();
 
-        // More pictures than Ash's link has taken yet (nothing reads them here), then a message.
+        // More pictures than Ash's link has taken yet (nothing reads them here), and once it's
+        // behind on those a sound clip, then a message.
         for _ in 0..8 {
             write_frame(&mut stream, &ClientMsg::FetchImage { hash }).await.unwrap();
         }
+        let behind = async {
+            while queue.queued_bytes() <= outbox::BEHIND_BYTES {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(SOON, behind).await.expect("answers queue up");
+        write_frame(&mut stream, &ClientMsg::FetchSound { hash: [7; 32] }).await.unwrap();
         write_frame(&mut stream, &say(general, "still here")).await.unwrap();
 
         // The message is out while the pictures still wait their turn.
@@ -3438,10 +3475,10 @@ pub(crate) mod tests {
     async fn an_image_fetch_past_the_allowance_waits_for_its_turn() {
         let s = server().await;
         let (tx, mut rx) = outbox::channel();
-        let (images, fetches) = mpsc::channel(4);
-        let sent = tokio::spawn(send_images(s.ctx.clone(), tx, fetches));
+        let (stored, fetches) = mpsc::channel(4);
+        let sent = tokio::spawn(send_stored(s.ctx.clone(), tx, fetches));
         let turn = Instant::now() + Duration::from_millis(400);
-        images.send(([1; 32], turn)).await.unwrap();
+        stored.send((Stored::Image([1; 32]), turn)).await.unwrap();
 
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(rx.len(), 0);
@@ -3455,11 +3492,11 @@ pub(crate) mod tests {
     async fn an_image_that_cant_be_read_goes_without() {
         let s = server().await;
         let (tx, mut rx) = outbox::channel();
-        let (images, fetches) = mpsc::channel(4);
-        let sent = tokio::spawn(send_images(s.ctx.clone(), tx, fetches));
+        let (stored, fetches) = mpsc::channel(4);
+        let sent = tokio::spawn(send_stored(s.ctx.clone(), tx, fetches));
         s.ctx.db.pool.close().await;
         for hash in [[1; 32], [2; 32]] {
-            images.send((hash, Instant::now())).await.unwrap();
+            stored.send((Stored::Image(hash), Instant::now())).await.unwrap();
             let answer = timeout(SOON, rx.recv()).await.expect("answered all the same");
             assert_eq!(answer, Some(ServerMsg::ImageUnavailable { hash }));
         }

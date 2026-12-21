@@ -10,14 +10,15 @@ use std::time::{Duration, Instant};
 
 use fireside_proto::emoji::MAX_EMOJI;
 use fireside_proto::scheduled::MAX_SCHEDULED;
+use fireside_proto::sound::MAX_SOUNDS;
 use fireside_proto::{ClientMsg, MAX_MEMBERS_LISTED};
 
 /// A kind of request that's paced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Costly {
-    /// A page of a channel's messages.
+    /// A page of a channel's messages, or its pins.
     History,
-    /// An avatar, icon or emoji image.
+    /// An avatar, icon or emoji image, or a soundboard clip.
     Image,
     /// What the server remembers about one identity.
     User,
@@ -33,8 +34,10 @@ impl Costly {
     /// The kind of `msg`, if it's paced.
     pub fn of(msg: &ClientMsg) -> Option<Self> {
         Some(match msg {
-            ClientMsg::FetchHistory { .. } | ClientMsg::FetchHistoryBefore { .. } => Self::History,
-            ClientMsg::FetchImage { .. } => Self::Image,
+            ClientMsg::FetchHistory { .. } | ClientMsg::FetchHistoryBefore { .. } | ClientMsg::FetchPins { .. } => {
+                Self::History
+            }
+            ClientMsg::FetchImage { .. } | ClientMsg::FetchSound { .. } => Self::Image,
             ClientMsg::FetchUser { .. } => Self::User,
             ClientMsg::FetchMembers => Self::Members,
             ClientMsg::ScheduleText { .. } | ClientMsg::CancelScheduled { .. } => Self::Scheduled,
@@ -48,11 +51,13 @@ impl Costly {
             // The app asks for a channel's newest page when it's first opened, and for older
             // ones one at a time as each arrives: scrolling up, or following a reply to a
             // message far back, which is the longest run it makes (50 pages is 2,500 messages).
+            // It asks for a channel's pins each time their panel is opened.
             Self::History => (50.0, 5.0),
-            // The app asks for every picture it lacks at once: the icon, the emoji and everyone
-            // online when it connects, and every listed member when the member list opens.
-            // After that it has them cached, so only new ones trickle in.
-            Self::Image => ((MAX_MEMBERS_LISTED + MAX_EMOJI + 1) as f64, 20.0),
+            // The app asks for every picture and sound clip it lacks at once: the icon, the
+            // emoji, the soundboard and everyone online when it connects, and every listed
+            // member when the member list opens. After that it has them cached, so only new
+            // ones trickle in.
+            Self::Image => ((MAX_MEMBERS_LISTED + MAX_EMOJI + MAX_SOUNDS + 1) as f64, 20.0),
             // One for each profile card opened on someone who's offline.
             Self::User => (20.0, 2.0),
             // One each time the member list is opened.
@@ -110,7 +115,9 @@ mod tests {
         let paced = [
             (ClientMsg::FetchHistory { channel: 1 }, Costly::History),
             (ClientMsg::FetchHistoryBefore { channel: 1, before: 9 }, Costly::History),
+            (ClientMsg::FetchPins { channel: 1 }, Costly::History),
             (ClientMsg::FetchImage { hash: [0; 32] }, Costly::Image),
+            (ClientMsg::FetchSound { hash: [0; 32] }, Costly::Image),
             (ClientMsg::FetchUser { uid: "ash".into() }, Costly::User),
             (ClientMsg::FetchMembers, Costly::Members),
             (ClientMsg::CancelScheduled { id: 1 }, Costly::Scheduled),
