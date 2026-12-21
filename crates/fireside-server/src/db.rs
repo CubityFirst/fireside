@@ -1994,7 +1994,7 @@ mod tests {
         let options = SqliteConnectOptions::new().filename(&guard.0).create_if_missing(true);
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
         let mut before = sqlx::migrate!("./migrations");
-        before.migrations = before.migrations.iter().filter(|m| m.version < 18).cloned().collect::<Vec<_>>().into();
+        before.migrations = before.migrations.iter().filter(|m| m.version < 19).cloned().collect::<Vec<_>>().into();
         before.run(&pool).await.unwrap();
         for (name, perms) in [("Mods", Permissions::DELETE_MESSAGES), ("Topics", Permissions::SET_TOPICS)] {
             sqlx::query(
