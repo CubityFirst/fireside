@@ -1,7 +1,7 @@
 //! Per-server settings: overview, channels and roles for those allowed, local options for
 //! everyone.
 
-use fireside_proto::{ChannelKind, Permissions, ServerUpdateState, VoiceCodec, VoiceSettings};
+use fireside_proto::{ChannelKind, Permissions, ServerUpdateState, VoiceSettings};
 use rune::{El, Tx, col, icon, row, text};
 
 use super::settings::{card, layout, layout_width, nav_heading, nav_item};
@@ -160,7 +160,7 @@ fn channels(server: &Server, form: &ServerForm, p: &Palette) -> El {
             continue;
         }
         let detail = match c.kind {
-            ChannelKind::Voice => format!("{} · {} kbps", c.voice.codec.label(), c.voice.bitrate / 1000),
+            ChannelKind::Voice => format!("{} kbps", c.voice.bitrate / 1000),
             ChannelKind::Text => "Text".to_owned(),
         };
         let mut r = row()
@@ -230,7 +230,7 @@ fn channels(server: &Server, form: &ServerForm, p: &Palette) -> El {
     col().w_full().gap(16.0).child(list).child(create)
 }
 
-/// Inline editor for one channel: name, and for voice channels codec and bitrate.
+/// Inline editor for one channel: name, and for voice channels bitrate.
 fn channel_editor(kind: ChannelKind, form: &ServerForm, p: &Palette) -> El {
     let v = form.channel_voice;
     let mut editor =
@@ -243,37 +243,14 @@ fn channel_editor(kind: ChannelKind, form: &ServerForm, p: &Palette) -> El {
             p,
         ));
     if kind == ChannelKind::Voice {
-        let codecs = VoiceCodec::ALL
-            .iter()
-            .map(|&codec| {
-                segment(format!("server/codec-{codec:?}"), codec.label(), v.codec == codec, p)
-                    .on_press(move |s: &mut State| s.set_channel_voice(VoiceSettings { codec, ..v }.snapped()))
-            })
-            .collect();
-        let rates = VoiceSettings::bitrate_choices(v.codec)
+        let rates = VoiceSettings::BITRATE_CHOICES
             .iter()
             .map(|&kbps| {
                 segment(format!("server/bitrate-{kbps}"), &format!("{kbps}"), v.bitrate == kbps * 1000, p)
-                    .on_press(move |s: &mut State| s.set_channel_voice(VoiceSettings { bitrate: kbps * 1000, ..v }))
+                    .on_press(move |s: &mut State| s.set_channel_voice(VoiceSettings::new(kbps * 1000)))
             })
             .collect();
-        editor = editor
-            .child(field(
-                "Codec",
-                Some(
-                    "Opus Voice is tuned for speech. Opus Music keeps the full frequency range in stereo, for music and streams.",
-                ),
-                segments(codecs, p),
-                p,
-            ))
-            .child(field(
-                "Bitrate (kbps)",
-                Some(
-                    "Higher sounds better and uses more bandwidth for everyone in the channel. 64 is plenty for voice.",
-                ),
-                segments(rates, p),
-                p,
-            ));
+        editor = editor.child(field("Bitrate (kbps)", Some(&VoiceSettings::bitrate_hint()), segments(rates, p), p));
     }
     editor.child(
         row()

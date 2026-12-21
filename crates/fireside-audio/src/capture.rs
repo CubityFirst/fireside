@@ -190,7 +190,7 @@ impl Processor {
             }
             if channels == 2
                 && let Some(live) = self.dead_side.update(&frame)
-                && controls.codec.codec.channels() == 2
+                && controls.codec.clamped().codec.channels() == 2
             {
                 for side in frame.as_chunks_mut::<2>().0 {
                     side[1 - live] = side[live];
@@ -497,9 +497,11 @@ mod tests {
 
     #[test]
     fn a_dead_second_input_is_filled_from_the_live_one() {
-        let c = Controls { mode: TransmitMode::PushToTalk, push_to_talk: true, codec: music(128), ..vad_on() };
+        // An older server may still call a 128 kbps channel Opus Voice; it's coded stereo anyway.
+        let legacy = VoiceSettings { codec: fireside_proto::VoiceCodec::OpusVoice, bitrate: 128_000 };
         // Mic on input 1; input 2 digital silence, or a -90 dBFS noise floor.
-        for floor in [0.0, 3e-5] {
+        for (codec, floor) in [(music(128), 0.0), (music(128), 3e-5), (legacy, 0.0)] {
+            let c = Controls { mode: TransmitMode::PushToTalk, push_to_talk: true, codec, ..vad_on() };
             let mut p = Processor::new(music(128), -40.0);
             let mut seed = 7u32;
             let input: Vec<f32> = tone(0.3, 20)

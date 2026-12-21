@@ -2,7 +2,7 @@
 //! category, rename a category, confirm deleting a channel, a role or a message, prune
 //! members, and a channel's permission overrides (see [`super::channel_perms`]).
 
-use fireside_proto::{ChannelKind, MAX_TOPIC_CHARS, Permissions, VoiceCodec, VoiceSettings, slow_mode};
+use fireside_proto::{ChannelKind, MAX_TOPIC_CHARS, Permissions, VoiceSettings, slow_mode};
 use rune::{Color, El, TextEdit, Tx, col, el, row, spacer, text};
 
 use super::widgets::{Kind, button, dropdown, field, input, picture, segment, segments, toggle, user_picture};
@@ -296,43 +296,24 @@ fn slow_mode_field(secs: u32, enabled: bool, p: &Palette) -> El {
     if enabled { field } else { field.dim(0.5) }
 }
 
-/// Codec and bitrate pickers. Read-only without `EDIT_CHANNELS`.
+/// Bitrate picker; the codec follows from it. Read-only without `EDIT_CHANNELS`.
 fn voice_fields(v: VoiceSettings, enabled: bool, p: &Palette) -> El {
-    let codecs = VoiceCodec::ALL
-        .iter()
-        .map(|&codec| {
-            let seg = segment(format!("dialog/codec-{codec:?}"), codec.label(), v.codec == codec, p);
-            if !enabled {
-                return seg.disabled(true);
-            }
-            seg.on_press(move |s: &mut State| s.set_dialog_voice(VoiceSettings { codec, ..v }.snapped()))
-        })
-        .collect();
-    let rates = VoiceSettings::bitrate_choices(v.codec)
+    let rates = VoiceSettings::BITRATE_CHOICES
         .iter()
         .map(|&kbps| {
             let seg = segment(format!("dialog/bitrate-{kbps}"), &format!("{kbps}"), v.bitrate == kbps * 1000, p);
             if !enabled {
                 return seg.disabled(true);
             }
-            seg.on_press(move |s: &mut State| s.set_dialog_voice(VoiceSettings { bitrate: kbps * 1000, ..v }))
+            seg.on_press(move |s: &mut State| s.set_dialog_voice(VoiceSettings::new(kbps * 1000)))
         })
         .collect();
-    let fields = col()
-        .w_full()
-        .gap(16.0)
-        .child(field(
-            "Codec",
-            Some("Opus Voice is tuned for speech. Opus Music keeps the full range, in stereo."),
-            segments(codecs, p),
-            p,
-        ))
-        .child(field(
-            "Bitrate (kbps)",
-            Some("Higher sounds better and uses more bandwidth for everyone in the channel."),
-            segments(rates, p),
-            p,
-        ));
+    let fields = col().w_full().gap(16.0).child(field(
+        "Bitrate (kbps)",
+        Some(&VoiceSettings::bitrate_hint()),
+        segments(rates, p),
+        p,
+    ));
     if enabled { fields } else { fields.dim(0.5) }
 }
 

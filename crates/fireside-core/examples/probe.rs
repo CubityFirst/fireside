@@ -9,7 +9,7 @@
 //! and disconnects.
 //!
 //! - `PROBE_AVATAR=pic.png` sets that profile picture first.
-//! - `PROBE_ADMIN=1` also renames the first voice channel, sets it to Opus Music at 96 kbps with a
+//! - `PROBE_ADMIN=1` also renames the first voice channel, sets it to 96 kbps with a
 //!   topic, moves it above every category, creates a "Probed" category, server-mutes itself and
 //!   lists the members (needs the matching permissions, e.g. the built-in administrator role).
 //! - `PROBE_STATS=5` stays in voice (self-muted) for 5 seconds printing call stats, then leaves.
@@ -38,9 +38,7 @@ use std::time::Duration;
 
 use fireside_core::video::{Resolution, VideoOutput, VideoTarget};
 use fireside_core::{Command, Event, ServerEvent, invite, store};
-use fireside_proto::{
-    AdminAction, ChannelKind, ClientMsg, ProfileLink, ServerMsg, UserProfile, VoiceCodec, VoiceSettings,
-};
+use fireside_proto::{AdminAction, ChannelKind, ClientMsg, ProfileLink, ServerMsg, UserProfile, VoiceSettings};
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -59,12 +57,10 @@ fn main() -> anyhow::Result<()> {
 
     let stats_secs: Option<u64> = std::env::var("PROBE_STATS").ok().and_then(|s| s.parse().ok());
     let talk = stats_secs.is_some() && std::env::var_os("PROBE_TALK").is_some();
-    let voice = match std::env::var("PROBE_VOICE").ok().as_deref().and_then(|v| v.split_once(':')) {
-        Some((codec, kbps)) => VoiceSettings {
-            codec: if codec == "voice" { VoiceCodec::OpusVoice } else { VoiceCodec::OpusMusic },
-            bitrate: kbps.parse::<u32>()? * 1000,
-        },
-        None => VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 96_000 },
+    // `PROBE_VOICE=kbps` (the old `codec:kbps` still works; the codec follows the bitrate now).
+    let voice = match std::env::var("PROBE_VOICE").ok() {
+        Some(v) => VoiceSettings::new(v.rsplit(':').next().unwrap_or_default().parse::<u32>()? * 1000),
+        None => VoiceSettings::new(96_000),
     };
     let share = std::env::var("PROBE_SHARE").ok();
     let cameras: Vec<VideoTarget> = match std::env::var("PROBE_CAMERAS").ok() {

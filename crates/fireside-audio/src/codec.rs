@@ -249,8 +249,9 @@ pub(crate) mod tests {
 
     #[test]
     fn round_trips_speech_band_audio() {
-        for codec in VoiceCodec::ALL {
-            let mut enc = Encoder::new(VoiceSettings { codec, bitrate: 64_000 });
+        for bitrate in [64_000, 128_000] {
+            let codec = VoiceSettings::new(bitrate).codec;
+            let mut enc = Encoder::new(VoiceSettings::new(bitrate));
             let mut dec = Decoder::new();
             let mut out = Vec::new();
             for n in 0..20 {
@@ -314,29 +315,28 @@ pub(crate) mod tests {
     /// overshoot where it will. Prints the table with `--nocapture`.
     #[test]
     fn every_preset_fits_the_datagram_payload() {
-        for codec in VoiceCodec::ALL {
-            for &kbps in VoiceSettings::bitrate_choices(codec) {
-                let settings = VoiceSettings { codec, bitrate: kbps * 1000 };
-                let mut enc = Encoder::new(settings);
-                let mut seed = 0x1234_5678;
-                let (mut max, mut total, mut count) = (0, 0, 0);
-                for _ in 0..100 {
-                    for p in encode(&mut enc, &noise(2, &mut seed), 2) {
-                        max = max.max(p.len());
-                        total += p.len();
-                        count += 1;
-                    }
+        for kbps in VoiceSettings::BITRATE_CHOICES {
+            let settings = VoiceSettings::new(kbps * 1000);
+            let codec = settings.codec;
+            let mut enc = Encoder::new(settings);
+            let mut seed = 0x1234_5678;
+            let (mut max, mut total, mut count) = (0, 0, 0);
+            for _ in 0..100 {
+                for p in encode(&mut enc, &noise(2, &mut seed), 2) {
+                    max = max.max(p.len());
+                    total += p.len();
+                    count += 1;
                 }
-                let ms = settings.frame_ms();
-                println!(
-                    "{:<10} {kbps:>3} kbps  {ms:>2} ms  {}ch  max {max:>4} B  avg {:>4} B",
-                    codec.label(),
-                    codec.channels(),
-                    total / count
-                );
-                assert!(max <= MAX_OPUS_PAYLOAD, "{codec:?} {kbps} kbps: {max} bytes");
-                assert_eq!(count, 100 * (20 / ms) as usize);
             }
+            let ms = settings.frame_ms();
+            println!(
+                "{:<10} {kbps:>3} kbps  {ms:>2} ms  {}ch  max {max:>4} B  avg {:>4} B",
+                codec.label(),
+                codec.channels(),
+                total / count
+            );
+            assert!(max <= MAX_OPUS_PAYLOAD, "{codec:?} {kbps} kbps: {max} bytes");
+            assert_eq!(count, 100 * (20 / ms) as usize);
         }
     }
 
