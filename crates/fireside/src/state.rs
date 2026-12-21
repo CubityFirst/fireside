@@ -1265,6 +1265,27 @@ impl State {
         self.mark_read();
     }
 
+    /// The server took away the text channel you were writing in (deleted it, or you can no
+    /// longer see it) and another one is on screen now. A draft written for the old channel,
+    /// maybe a private one, mustn't go to the new one with a stray Enter, so it's cleared, along
+    /// with the `@` picks made for it, and the notice says so.
+    fn text_channel_lost(&mut self, index: usize, name: &str) {
+        let had_draft = !self.draft.text.trim().is_empty();
+        self.draft.clear();
+        self.mention_pick = None;
+        self.mention_dismissed = None;
+        self.tab_cycle = None;
+        self.chosen_pings.clear();
+        self.who = None;
+        let mut notice = format!("#{name} was removed, or you can no longer see it.");
+        if had_draft {
+            notice.push_str(" The message you were writing there was cleared.");
+        }
+        self.servers[index].notice = Some(notice);
+        // A refused message saved for the new channel can come back now the box is empty.
+        self.restore_refused();
+    }
+
     // -----------------------------------------------------------------------------------------
     // Mentions
 
@@ -2731,6 +2752,11 @@ impl State {
         let watching = (self.selected == Some(index) && self.page == Page::Server && self.window_focused)
             .then(|| self.servers[index].text_channel)
             .flatten();
+        // The channel the composer writes to, in case this update takes it away.
+        let composing = (self.selected == Some(index))
+            .then(|| self.servers[index].text_channel)
+            .flatten()
+            .and_then(|id| Some((id, self.servers[index].channel(id)?.name.clone())));
         {
             let s = &mut self.servers[index];
             match event {
@@ -2938,6 +2964,11 @@ impl State {
                     s.prune_count = None;
                 }
             }
+        }
+        if let Some((id, name)) = composing
+            && self.servers[index].text_channel != Some(id)
+        {
+            self.text_channel_lost(index, &name);
         }
         if save {
             self.save_bookmarks();
@@ -3358,6 +3389,63 @@ mod tests {
         s.apply(server_msg(ServerMsg::MembersRemoved { uids: vec!["m05".into()] }));
         assert_eq!(s.servers[0].members.as_ref().unwrap().len(), 29);
         assert_eq!(s.form_mut().member_selection.iter().collect::<Vec<_>>(), ["m06"]);
+    }
+
+    #[test]
+    fn a_draft_never_follows_a_channel_taken_away() {
+        let mut s = online(vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE)], vec![user(1, &[])]);
+        let text = |id: ChannelId, name: &str| Channel {
+            id,
+            name: name.into(),
+            kind: ChannelKind::Text,
+            position: id as i32,
+            voice: VoiceSettings::default(),
+            topic: String::new(),
+            category: None,
+            slow_mode_secs: 0,
+        };
+        let server_msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
+        s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![text(1, "general"), text(2, "staff")])));
+        let write = |s: &mut State| {
+            s.draft = TextEdit::new("@Alex the staff plan");
+            s.chosen_pings = vec![("Alex".to_owned(), Target::Person("alex".into()))];
+        };
+
+        // Switching channels yourself keeps what you're writing, as does an update that keeps it.
+        write(&mut s);
+        s.select_text_channel(2);
+        assert_eq!(s.draft.text, "@Alex the staff plan");
+        s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![text(1, "general"), text(2, "staff"), text(3, "new")])));
+        assert_eq!(s.draft.text, "@Alex the staff plan");
+        assert_eq!(s.chosen_pings.len(), 1);
+        assert_eq!(s.servers[0].notice, None);
+
+        // #staff goes away: the composer lands in #general, without the draft or its picks.
+        s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![text(1, "general"), text(3, "new")])));
+        assert_eq!(s.servers[0].text_channel, Some(1));
+        assert_eq!(s.draft.text, "");
+        assert!(s.chosen_pings.is_empty());
+        let notice = s.servers[0].notice.clone().unwrap();
+        assert!(notice.contains("#staff") && notice.contains("cleared"), "{notice}");
+
+        // Also when it's gone by the time you reconnect.
+        write(&mut s);
+        let info = s.servers[0].info.clone().unwrap();
+        s.apply(Event::Server { server: 1, event: ServerEvent::Disconnected { reason: "disconnected".into() } });
+        let event = ServerEvent::Connected {
+            version: fireside_proto::PROTOCOL_VERSION,
+            session: 1,
+            info,
+            roles: vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE)],
+            channels: vec![text(3, "new")],
+            users: vec![user(1, &[])],
+            categories: vec![],
+        };
+        s.apply(Event::Server { server: 1, event });
+        assert_eq!(s.servers[0].text_channel, Some(3));
+        assert_eq!(s.draft.text, "");
+        assert!(s.chosen_pings.is_empty());
+        assert!(s.servers[0].notice.as_deref().unwrap().contains("#general"));
     }
 
     #[test]
