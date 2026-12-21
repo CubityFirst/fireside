@@ -114,6 +114,10 @@ pub const MAX_NICKNAME_CHARS: usize = 32;
 pub const MAX_SERVER_NAME_CHARS: usize = 48;
 /// Longest message of the day, in characters.
 pub const MAX_MOTD_CHARS: usize = 500;
+/// Highest minimum security level a server can be raised to from a client (see
+/// [`AdminAction::UpdateServer`]). Each level doubles the work an identity takes, and every
+/// connection is checked against the minimum, so much past this nobody could connect again.
+pub const MAX_MIN_SECURITY_LEVEL: u8 = 40;
 /// Longest channel name, in characters.
 pub const MAX_CHANNEL_NAME_CHARS: usize = 32;
 /// Most channels a server can have.
@@ -724,7 +728,10 @@ pub enum AdminAction {
     /// Server name, message of the day, icon and minimum security level. An icon the server
     /// doesn't have triggers [`ServerMsg::NeedImage`] first.
     ///
-    /// Needs `EDIT_SERVER`.
+    /// Needs `EDIT_SERVER`. The minimum security level applies to everyone on every connection,
+    /// so raising it is refused past [`MAX_MIN_SECURITY_LEVEL`], past your own identity's level,
+    /// or past the level of anyone else who holds `ADMINISTRATOR`: it can't lock you or them out.
+    /// Keeping or lowering it is always allowed.
     UpdateServer {
         name: String,
         motd: String,

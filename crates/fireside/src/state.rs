@@ -2367,7 +2367,8 @@ impl State {
 
     pub fn nudge_min_level(&mut self, delta: i32) {
         if let Some(form) = &mut self.server_form {
-            form.min_level = (form.min_level as i32 + delta).clamp(0, 40) as u8;
+            let max = i32::from(fireside_proto::MAX_MIN_SECURITY_LEVEL);
+            form.min_level = (form.min_level as i32 + delta).clamp(0, max) as u8;
         }
     }
 

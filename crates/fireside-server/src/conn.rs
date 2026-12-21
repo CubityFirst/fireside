@@ -310,6 +310,8 @@ pub(crate) struct Client {
     ctx: Arc<Ctx>,
     /// Messages parked until the client uploads the image they refer to.
     awaiting: VecDeque<(ImageHash, ClientMsg)>,
+    /// What became of the admin action being handled, for its log line.
+    admin_log: AdminLog,
     public_key: [u8; 32],
     dm_limiter: crate::dm::Limiter,
     /// When the last typing notice was passed on.
@@ -329,6 +331,7 @@ impl Client {
             tx,
             ctx,
             awaiting: VecDeque::new(),
+            admin_log: AdminLog::default(),
             public_key: [0; 32],
             dm_limiter: Default::default(),
             last_typing: None,
@@ -377,7 +380,10 @@ impl Client {
     }
 
     fn error(&self, message: impl Into<String>) {
-        self.send(ServerMsg::Error { message: message.into() });
+        let message = message.into();
+        // Kept for the log line, in case it's an admin action being refused (see `admin`).
+        *self.admin_log.refused.lock().unwrap() = Some(message.clone());
+        self.send(ServerMsg::Error { message });
     }
 
     fn me(&self) -> Option<UserInfo> {
@@ -438,6 +444,7 @@ impl Client {
         if self.awaiting.len() >= MAX_AWAITING {
             self.awaiting.pop_front();
         }
+        self.admin_log.parked = true;
         self.awaiting.push_back((hash, msg));
         self.send(ServerMsg::NeedImage { hash });
     }
@@ -768,10 +775,21 @@ impl Client {
     }
 
     /// Runs an admin action after checking the permission and rank it needs (see
-    /// [`AdminAction`]).
+    /// [`AdminAction`]), then logs what became of it. Only its [`admin_summary`] is logged, and
+    /// only once the checks are done: anyone can send one, with a megabyte of text in it.
     async fn admin(&mut self, action: AdminAction, msg: &ClientMsg) -> anyhow::Result<()> {
+        let what = admin_summary(&action);
+        self.admin_log.begin();
+        let result = self.run_admin(action, msg).await;
+        if let Some(line) = self.admin_log.finish(&what, std::time::Instant::now()) {
+            tracing::info!(uid = %self.uid, "{line}");
+        }
+        result
+    }
+
+    /// The action itself. Go through [`Self::admin`], which logs it.
+    async fn run_admin(&mut self, action: AdminAction, msg: &ClientMsg) -> anyhow::Result<()> {
         let ctx = self.ctx.clone();
-        tracing::info!(uid = %self.uid, "admin action: {action:?}");
         // Role changes run one at a time, so each one's checks see the roles it changes.
         let role_change = matches!(
             action,
@@ -812,6 +830,7 @@ impl Client {
                     self.error("message of the day is too long");
                     return Ok(());
                 }
+                check!(self.may_require_level(min_security_level).await?);
                 if !self.have_image(icon, msg).await? {
                     return Ok(());
                 }
@@ -819,7 +838,7 @@ impl Client {
                     c.name = name;
                     c.motd = motd;
                     c.icon = icon.as_ref().map(image::to_hex);
-                    c.min_security_level = min_security_level.min(64);
+                    c.min_security_level = min_security_level;
                 })?;
                 ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
             }
@@ -1362,6 +1381,7 @@ impl Client {
     /// True if `rank` includes `need`; otherwise tells the client what's missing.
     fn need(&self, rank: &Hierarchy, need: Permissions) -> bool {
         if rank.perms.has(need) {
+            self.admin_log.permitted.store(true, std::sync::atomic::Ordering::Relaxed);
             return true;
         }
         let label = permission_info(need).map_or("required", |p| p.label);
@@ -1421,6 +1441,50 @@ impl Client {
              give it to someone else first",
         );
         Ok(false)
+    }
+
+    /// True if I may set the minimum security level to `wanted`; otherwise explains. Everyone is
+    /// held to the minimum each time they connect, returning members and administrators too, so
+    /// one that's too high shuts them out until someone edits `config.toml` on the server.
+    /// Raising it is refused past [`fireside_proto::MAX_MIN_SECURITY_LEVEL`], past the level I
+    /// connected with, or past the level of anyone else holding `ADMINISTRATOR`. Keeping or
+    /// lowering it locks nobody out who wasn't already.
+    async fn may_require_level(&self, wanted: u8) -> anyhow::Result<bool> {
+        let current = self.ctx.config().min_security_level;
+        if wanted <= current {
+            return Ok(true);
+        }
+        let max = fireside_proto::MAX_MIN_SECURITY_LEVEL;
+        if wanted > max {
+            self.error(format!("the minimum security level can be at most {max}"));
+            return Ok(false);
+        }
+        let mine = self.me().map_or(0, |u| u.security_level);
+        if wanted > mine {
+            self.error(format!(
+                "your own identity is at security level {mine}, so a minimum of {wanted} would lock you out; \
+                 raise yours first"
+            ));
+            return Ok(false);
+        }
+        // My other devices are mine to bring up to it; this one has shown it can.
+        let lowest = self.ctx.db.lowest_admin_level(&self.uid).await?;
+        if let Some((name, level)) = lowest.filter(|(_, level)| wanted > *level) {
+            // 0 is also what's stored for someone who hasn't connected since levels were recorded.
+            self.error(if level == 0 {
+                format!(
+                    "{name} is an administrator whose security level this server doesn't know (they haven't \
+                     connected since it began recording them), so a minimum of {wanted} could lock them out"
+                )
+            } else {
+                format!(
+                    "{name} is an administrator at security level {level}, so a minimum of {wanted} would lock \
+                     them out"
+                )
+            });
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Reloads the role cache and sends everyone the new list, then the channels they can now
@@ -1493,6 +1557,138 @@ impl Client {
         let categories = self.ctx.db.categories().await?;
         self.ctx.hub.broadcast(&ServerMsg::CategoriesUpdated(categories), None);
         Ok(())
+    }
+}
+
+/// A connection's refused admin actions are logged at most this often, so someone without
+/// permissions can't fill the log by asking over and over.
+const REFUSAL_LOG_GAP: Duration = Duration::from_secs(5);
+/// Most characters of the reason logged with a refused admin action.
+const MAX_LOGGED_REASON_CHARS: usize = 120;
+
+/// What the checks make of the admin action being handled, for the line [`Client::admin`] logs
+/// once it's done.
+#[derive(Default)]
+struct AdminLog {
+    /// A permission the action needs was held (see [`Client::need`]).
+    permitted: std::sync::atomic::AtomicBool,
+    /// Why it was refused: the last error sent to the client.
+    refused: std::sync::Mutex<Option<String>>,
+    /// It's waiting for an image, and will be handled again when that arrives.
+    parked: bool,
+    /// When a refusal was last logged, and how many have gone unlogged since.
+    last_refusal: Option<std::time::Instant>,
+    unlogged: u32,
+}
+
+impl AdminLog {
+    /// Forgets the action before.
+    fn begin(&mut self) {
+        *self.permitted.get_mut() = false;
+        *self.refused.get_mut().unwrap() = None;
+        self.parked = false;
+    }
+
+    /// The line to log for the action `what` (its [`admin_summary`]) now that it has been
+    /// handled, if it gets one.
+    fn finish(&mut self, what: &str, now: std::time::Instant) -> Option<String> {
+        if let Some(why) = self.refused.get_mut().unwrap().take() {
+            if self.last_refusal.is_some_and(|at| now.duration_since(at) < REFUSAL_LOG_GAP) {
+                self.unlogged = self.unlogged.saturating_add(1);
+                return None;
+            }
+            self.last_refusal = Some(now);
+            let why: String = why.chars().take(MAX_LOGGED_REASON_CHARS).collect();
+            let more = match std::mem::take(&mut self.unlogged) {
+                0 => String::new(),
+                n => format!(" ({n} more refused since the last one logged)"),
+            };
+            return Some(format!("admin action refused: {what}: {why:?}{more}"));
+        }
+        // No permission was needed where there turned out to be nothing to do (say, an edit that
+        // changes nothing), which anyone can ask for: no line. Nor for one that's parked; it
+        // gets its line when it's handled again.
+        (*self.permitted.get_mut() && !self.parked).then(|| format!("admin action: {what}"))
+    }
+}
+
+/// What an admin action is and what it targets, for the log: its kind, ids, flags and the
+/// lengths of its text, never the text itself. Short whatever the action holds, which can be
+/// a megabyte of text (see [`fireside_proto::MAX_FRAME`]) from someone with no permissions.
+fn admin_summary(action: &AdminAction) -> String {
+    let hash = |hash: &Option<ImageHash>| hash.as_ref().map_or_else(|| "none".to_owned(), image::to_hex);
+    match action {
+        AdminAction::UpdateServer { name, motd, icon, min_security_level } => format!(
+            "update-server name_len={} motd_len={} icon={} min_security_level={min_security_level}",
+            name.len(),
+            motd.len(),
+            hash(icon)
+        ),
+        AdminAction::CreateChannel { name, kind, category } => {
+            format!("create-channel name_len={} kind={kind:?} category={category:?}", name.len())
+        }
+        AdminAction::UpdateChannel { channel, name, voice: _, topic, slow_mode_secs } => format!(
+            "update-channel channel={channel} name_len={} topic_len={} slow_mode_secs={slow_mode_secs}",
+            name.len(),
+            topic.len()
+        ),
+        AdminAction::DeleteChannel { channel } => format!("delete-channel channel={channel}"),
+        AdminAction::SetUserVoice { session, server_mute, server_deaf } => {
+            format!("set-user-voice session={session} server_mute={server_mute} server_deaf={server_deaf}")
+        }
+        AdminAction::Kick { session, reason } => format!("kick session={session} reason_len={}", reason.len()),
+        AdminAction::Ban { session, reason } => format!("ban session={session} reason_len={}", reason.len()),
+        AdminAction::CreateCategory { name } => format!("create-category name_len={}", name.len()),
+        AdminAction::RenameCategory { category, name } => {
+            format!("rename-category category={category} name_len={}", name.len())
+        }
+        AdminAction::DeleteCategory { category } => format!("delete-category category={category}"),
+        AdminAction::MoveChannel { channel, category, index } => {
+            format!("move-channel channel={channel} category={category:?} index={index}")
+        }
+        AdminAction::MoveCategory { category, index } => format!("move-category category={category} index={index}"),
+        AdminAction::CreateRole { name, color: _, permissions, hoist, mentionable } => format!(
+            "create-role name_len={} permissions={:#x} hoist={hoist} mentionable={mentionable}",
+            name.len(),
+            permissions.0
+        ),
+        AdminAction::UpdateRole { role, name, color: _, permissions, hoist, mentionable } => format!(
+            "update-role role={role} name_len={} permissions={:#x} hoist={hoist} mentionable={mentionable}",
+            name.len(),
+            permissions.0
+        ),
+        AdminAction::DisconnectVoice { session } => format!("disconnect-voice session={session}"),
+        AdminAction::AddEmoji { name, image } => {
+            format!("add-emoji name={} image={}", id_or_len(name), image::to_hex(image))
+        }
+        AdminAction::DeleteEmoji { name } => format!("delete-emoji name={}", id_or_len(name)),
+        AdminAction::RenameEmoji { from, to } => {
+            format!("rename-emoji from={} to={}", id_or_len(from), id_or_len(to))
+        }
+        AdminAction::DeleteRole { role } => format!("delete-role role={role}"),
+        AdminAction::MoveRole { role, position } => format!("move-role role={role} position={position}"),
+        AdminAction::SetMemberRole { uid, role, granted } => {
+            format!("set-member-role uid={} role={role} granted={granted}", id_or_len(uid))
+        }
+        AdminAction::PruneMembers { days, include_roles, dry_run } => {
+            format!("prune-members days={days} include_roles={include_roles} dry_run={dry_run}")
+        }
+        AdminAction::SetChannelOverwrite { channel, role, change, allow, deny } => format!(
+            "set-channel-overwrite channel={channel} role={role} change={:#x} allow={:#x} deny={:#x}",
+            change.0, allow.0, deny.0
+        ),
+        AdminAction::ServerUpdate { install } => format!("server-update install={install}"),
+    }
+}
+
+/// `text` if it's short and plain enough to be an id (a UID, an emoji name); otherwise only how
+/// long it is.
+fn id_or_len(text: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    if (1..=32).contains(&text.len()) && text.bytes().all(plain) {
+        text.to_owned()
+    } else {
+        format!("<{} bytes>", text.len())
     }
 }
 
@@ -1601,6 +1797,8 @@ pub(crate) mod tests {
             for ext in ["", "-wal", "-shm"] {
                 let _ = std::fs::remove_file(format!("{}{ext}", self.path.display()));
             }
+            // The config, once a test has changed a setting.
+            let _ = std::fs::remove_file(self.path.with_extension("toml"));
         }
     }
 
@@ -1784,6 +1982,271 @@ pub(crate) mod tests {
         let msgs = ash.received();
         assert!(msgs.iter().any(|m| matches!(m, ServerMsg::Error { .. })), "{msgs:?}");
         assert!(!msgs.iter().any(|m| matches!(m, ServerMsg::ServerUpdate(_))), "{msgs:?}");
+    }
+
+    /// Gives `uid`'s identity security level `level`, as its connecting at that level would.
+    async fn set_level(ctx: &Ctx, uid: &str, level: u8) {
+        ctx.db.set_security_level(uid, level).await.unwrap();
+        ctx.hub.update_identity(uid, |u| u.security_level = level);
+    }
+
+    fn update_server(name: &str, min_security_level: u8) -> ClientMsg {
+        ClientMsg::Admin(AdminAction::UpdateServer {
+            name: name.into(),
+            motd: String::new(),
+            icon: None,
+            min_security_level,
+        })
+    }
+
+    #[tokio::test]
+    async fn raising_the_minimum_security_level_locks_no_administrator_out() {
+        let s = server().await;
+        let settings = || {
+            let config = s.ctx.config();
+            (config.name.clone(), config.min_security_level)
+        };
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        set_level(&s.ctx, "admin", 30).await;
+        // Another administrator, away, whose identity is at level 12.
+        s.ctx.db.upsert_user("owner", &[0; 32], "owner", 12).await.unwrap();
+        s.ctx.db.set_member_role("owner", ADMIN_ROLE, true).await.unwrap();
+        // Someone who isn't one, at level 8, doesn't hold it back.
+        let _ash = Device::connect(&s.ctx, "ash", false).await;
+        admin.received();
+
+        // 64 is the scenario: nobody's identity reaches it, so nobody could connect again. Then
+        // past the cap, past the admin's own level, and past the other administrator's.
+        for (level, why) in [(64, "at most 40"), (41, "at most 40"), (31, "your own identity"), (13, "owner")] {
+            admin.send(update_server("Locked", level)).await;
+            let refused = errors(&admin.received());
+            assert!(refused.len() == 1 && refused[0].contains(why), "level {level}: {refused:?}");
+            // Nothing in the request was applied.
+            assert_eq!(settings(), ("My Fireside".to_owned(), 8));
+        }
+
+        // Up to the lowest of them is fine, and everyone hears of it.
+        admin.send(update_server("Hearth", 12)).await;
+        let msgs = admin.received();
+        assert_eq!(errors(&msgs), Vec::<String>::new());
+        assert!(msgs.iter().any(|m| matches!(m, ServerMsg::ServerUpdated(info) if info.min_security_level == 12)));
+        assert_eq!(settings(), ("Hearth".to_owned(), 12));
+
+        // A minimum set in config.toml that's already past all that can stay while other
+        // settings change, and can come down, but can't go further up.
+        s.ctx.update_config(|c| c.min_security_level = 50).unwrap();
+        admin.send(update_server("Campfire", 50)).await;
+        assert_eq!(errors(&admin.received()), Vec::<String>::new());
+        assert_eq!(settings(), ("Campfire".to_owned(), 50));
+        admin.send(update_server("Campfire", 51)).await;
+        assert_eq!(errors(&admin.received()).len(), 1);
+        admin.send(update_server("Campfire", 10)).await;
+        assert_eq!(errors(&admin.received()), Vec::<String>::new());
+        assert_eq!(settings(), ("Campfire".to_owned(), 10));
+
+        // Edit server alone is held to the same: its holder's own level, then the administrators'.
+        let editors = s.ctx.db.create_role("Editors", None, Permissions::EDIT_SERVER, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        let mut editor = Device::with_roles(&s.ctx, "editor", &[editors]).await;
+        editor.send(update_server("Campfire", 11)).await;
+        assert!(errors(&editor.received())[0].contains("your own identity"));
+        set_level(&s.ctx, "editor", 40).await;
+        editor.received();
+        editor.send(update_server("Campfire", 13)).await;
+        assert!(errors(&editor.received())[0].contains("owner"));
+        assert_eq!(settings(), ("Campfire".to_owned(), 10));
+        editor.send(update_server("Campfire", 12)).await;
+        assert_eq!(errors(&editor.received()), Vec::<String>::new());
+        assert_eq!(settings(), ("Campfire".to_owned(), 12));
+
+        // An administrator from before levels were recorded (stored as 0) holds it where it is.
+        s.ctx.db.upsert_user("elder", &[0; 32], "elder", 0).await.unwrap();
+        s.ctx.db.set_member_role("elder", ADMIN_ROLE, true).await.unwrap();
+        s.ctx.db.set_security_level("owner", 40).await.unwrap();
+        admin.send(update_server("Campfire", 13)).await;
+        let refused = errors(&admin.received());
+        assert!(
+            refused.len() == 1 && refused[0].contains("elder") && refused[0].contains("doesn't know"),
+            "{refused:?}"
+        );
+        assert_eq!(settings(), ("Campfire".to_owned(), 12));
+    }
+
+    /// What's logged on this thread, from [`Logged::listen`] until its guard is dropped.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logged {
+        /// Hears this thread until the guard is dropped. tracing settles whether a log statement
+        /// is heard at all when the first thread reaches it, and with one listener it asks only
+        /// that thread's: another test getting there first, with none, would silence it here
+        /// too. A second listener that hears nothing makes it ask on every thread instead.
+        fn listen(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+            let log = self.clone();
+            let hears = tracing_subscriber::fmt().with_ansi(false).with_writer(move || log.clone()).finish();
+            let guard = tracing::subscriber::set_default(hears);
+            (guard, tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()))
+        }
+
+        /// The lines logged since the last call.
+        fn take(&self) -> Vec<String> {
+            let bytes = std::mem::take(&mut *self.0.lock().unwrap());
+            String::from_utf8(bytes).unwrap().lines().map(str::to_owned).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_actions_are_logged_after_the_checks_and_in_brief() {
+        let s = server().await;
+        let general = s.ctx.db.channels().await.unwrap().into_iter().find(|c| c.kind == ChannelKind::Text).unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        let log = Logged::default();
+        let _listening = log.listen();
+
+        // Someone with no permissions sends about the most text a frame carries, again and again.
+        let reason = "x".repeat(fireside_proto::MAX_FRAME - 1024);
+        for _ in 0..5 {
+            ash.send(ClientMsg::Admin(AdminAction::Kick { session: admin.session(), reason: reason.clone() })).await;
+        }
+        assert_eq!(errors(&ash.received()).len(), 5);
+        // One short line for the lot.
+        let lines = log.take();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let expected = format!("admin action refused: kick session={} reason_len={}", admin.session(), reason.len());
+        assert!(lines[0].contains(&expected) && lines[0].contains("uid=ash"), "{lines:?}");
+        assert!(lines[0].len() < 400, "{} bytes", lines[0].len());
+
+        // An edit that changes nothing needs no permission, so it's nothing to log either.
+        ash.send(ClientMsg::Admin(AdminAction::UpdateChannel {
+            channel: general.id,
+            name: general.name.clone(),
+            voice: general.voice,
+            topic: general.topic.clone(),
+            slow_mode_secs: general.slow_mode_secs,
+        }))
+        .await;
+        assert_eq!(errors(&ash.received()), Vec::<String>::new());
+        assert_eq!(log.take(), Vec::<String>::new());
+
+        // What someone with the permission does is logged every time, without its text.
+        for name in ["Secret plans", "More of them"] {
+            admin.send(ClientMsg::Admin(AdminAction::CreateCategory { name: name.into() })).await;
+        }
+        let lines = log.take();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for line in &lines {
+            assert!(line.contains("admin action: create-category name_len=12") && line.contains("uid=admin"), "{line}");
+            assert!(!line.contains("Secret") && !line.contains("More"), "{line}");
+        }
+    }
+
+    #[test]
+    fn refused_admin_actions_are_logged_once_in_a_while() {
+        let mut log = AdminLog::default();
+        let start = std::time::Instant::now();
+        let mut refused = |why: &str, after: Duration| {
+            log.begin();
+            *log.refused.get_mut().unwrap() = Some(why.to_owned());
+            log.finish("kick session=1 reason_len=4", start + after)
+        };
+        let line = refused("you need the Kick members permission", Duration::ZERO).unwrap();
+        assert_eq!(line, "admin action refused: kick session=1 reason_len=4: \"you need the Kick members permission\"");
+        // The next ones are counted, and the count goes out with the next line.
+        for ms in [1, 2000, 4999] {
+            assert_eq!(refused("no", Duration::from_millis(ms)), None);
+        }
+        let line = refused("no", REFUSAL_LOG_GAP).unwrap();
+        assert!(line.ends_with("\"no\" (3 more refused since the last one logged)"), "{line}");
+        // The reason is cut short, with nothing in it that could start a line of its own.
+        let line = refused(&"line\nbreak ".repeat(1000), REFUSAL_LOG_GAP * 2).unwrap();
+        assert!(line.len() < 250 && !line.contains('\n'), "{line}");
+
+        // Allowed is logged every time; parked for an image, or with no permission needed, not.
+        let mut handled = |permitted: bool, parked: bool| {
+            log.begin();
+            *log.permitted.get_mut() = permitted;
+            log.parked = parked;
+            log.finish("add-emoji name=parrot image=ab", start)
+        };
+        assert_eq!(handled(true, false).as_deref(), Some("admin action: add-emoji name=parrot image=ab"));
+        assert_eq!(handled(true, false).as_deref(), Some("admin action: add-emoji name=parrot image=ab"));
+        assert_eq!(handled(true, true), None);
+        assert_eq!(handled(false, false), None);
+    }
+
+    #[test]
+    fn admin_summaries_are_short_whatever_the_action_holds() {
+        // A megabyte, with a line break and an escape sequence in it.
+        let text = || "secret\n\u{1b}[31m ".repeat(fireside_proto::MAX_FRAME / 12);
+        let (id, session, bits) = (i64::MIN, u32::MAX, Permissions(u64::MAX));
+        let voice = fireside_proto::VoiceSettings::default();
+        let actions = [
+            AdminAction::UpdateServer { name: text(), motd: text(), icon: Some([0xAB; 32]), min_security_level: 255 },
+            AdminAction::CreateChannel { name: text(), kind: ChannelKind::Voice, category: Some(id) },
+            AdminAction::UpdateChannel { channel: id, name: text(), voice, topic: text(), slow_mode_secs: u32::MAX },
+            AdminAction::DeleteChannel { channel: id },
+            AdminAction::SetUserVoice { session, server_mute: false, server_deaf: false },
+            AdminAction::Kick { session, reason: text() },
+            AdminAction::Ban { session, reason: text() },
+            AdminAction::CreateCategory { name: text() },
+            AdminAction::RenameCategory { category: id, name: text() },
+            AdminAction::DeleteCategory { category: id },
+            AdminAction::MoveChannel { channel: id, category: Some(id), index: u32::MAX },
+            AdminAction::MoveCategory { category: id, index: u32::MAX },
+            AdminAction::CreateRole {
+                name: text(),
+                color: Some(u32::MAX),
+                permissions: bits,
+                hoist: false,
+                mentionable: false,
+            },
+            AdminAction::UpdateRole {
+                role: id,
+                name: text(),
+                color: Some(u32::MAX),
+                permissions: bits,
+                hoist: false,
+                mentionable: false,
+            },
+            AdminAction::DisconnectVoice { session },
+            AdminAction::AddEmoji { name: text(), image: [0xAB; 32] },
+            AdminAction::DeleteEmoji { name: text() },
+            AdminAction::RenameEmoji { from: text(), to: text() },
+            AdminAction::DeleteRole { role: id },
+            AdminAction::MoveRole { role: id, position: i32::MIN },
+            AdminAction::SetMemberRole { uid: text(), role: id, granted: false },
+            AdminAction::PruneMembers { days: u32::MAX, include_roles: false, dry_run: false },
+            AdminAction::SetChannelOverwrite { channel: id, role: id, change: bits, allow: bits, deny: bits },
+            AdminAction::ServerUpdate { install: false },
+        ];
+        for action in &actions {
+            let summary = admin_summary(action);
+            assert!(summary.len() <= 160, "{} bytes: {summary}", summary.len());
+            // Plain text on one line, with none of what the action said.
+            assert!(summary.bytes().all(|b| b.is_ascii_graphic() || b == b' '), "{summary}");
+            assert!(!summary.contains("secret"), "{summary}");
+        }
+
+        // What it does say: the kind, who or what it's aimed at, and how much text came with it.
+        let kick = AdminAction::Kick { session: 7, reason: "spam".into() };
+        assert_eq!(admin_summary(&kick), "kick session=7 reason_len=4");
+        let uid = fireside_identity::Uid::from_public_key(&[7; 32]).to_string();
+        let grant = AdminAction::SetMemberRole { uid: uid.clone(), role: 3, granted: true };
+        assert_eq!(admin_summary(&grant), format!("set-member-role uid={uid} role=3 granted=true"));
+        let rename = AdminAction::RenameEmoji { from: "parrot".into(), to: "party parrot".into() };
+        assert_eq!(admin_summary(&rename), "rename-emoji from=parrot to=<12 bytes>");
     }
 
     #[tokio::test]
