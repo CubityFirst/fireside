@@ -3,9 +3,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use fireside_core::dm::MessageId as DmId;
 use fireside_core::dm::{Conversation, DmCommand, DmEvent};
 use fireside_core::{Command, ServerId};
-use rune::TextEdit;
+use rune::{PointerPress, PopupItem, PopupMenu, TextEdit, Tx};
 
 use crate::state::{Page, State, Status};
 
@@ -96,8 +97,25 @@ impl State {
             self.dms.problems.insert(peer, problem);
             return;
         }
-        self.command(Command::Dm(DmCommand::Send { peer, body }));
+        let reply = self.current_dm_reply();
+        self.cancel_dm_reply();
+        self.command(Command::Dm(DmCommand::Send { peer, body, reply }));
         self.dms.draft.clear();
+    }
+
+    /// Right-click on a direct message: reply to it or copy it.
+    pub fn dm_message_menu(&mut self, message: DmId, at: PointerPress, tx: &mut Tx) {
+        let Some(m) = self.dms.current().and_then(|c| c.messages.iter().find(|m| m.id == message)) else { return };
+        let body = m.body.clone();
+        let menu = PopupMenu::new()
+            .item(PopupItem::new("reply", "Reply"))
+            .separator()
+            .item(PopupItem::new("copy", "Copy text"));
+        tx.popup_menu(menu, at, move |s: &mut State, pick, tx| match pick {
+            Some("reply") => s.dm_reply_to(message, tx),
+            Some("copy") => tx.copy(body.clone()),
+            _ => {}
+        });
     }
 
     fn mark_dm_read(&mut self) {

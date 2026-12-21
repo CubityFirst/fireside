@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use fireside_identity::dm::{Sealed, verify_key};
 use fireside_identity::{Identity, Uid};
-use fireside_proto::dm::DmEnvelope;
+use fireside_proto::dm::{DmEnvelope, DmReply};
 use fireside_proto::{
     ClientMsg, Dm, DmRejectReason, ImageHash, MAX_TEXT_LEN, SealedDm, ServerInfo, ServerMsg, SessionId, UserInfo, image,
 };
@@ -46,6 +46,8 @@ pub struct DmMessage {
     /// Outgoing only: servers (bookmark ids) that have stored it for the peer. Empty means it's
     /// still queued on this machine.
     pub stored_on: Vec<ServerId>,
+    /// The message this one answers, with the preview its sender saw.
+    pub reply: Option<DmReply>,
 }
 
 impl DmMessage {
@@ -91,8 +93,9 @@ pub enum DmCommand {
     /// Starts (or shows) a conversation with someone currently on `server`. Answered with
     /// [`DmEvent::Opened`].
     Open { server: ServerId, uid: String },
-    /// Sends a message, or queues it if no shared server is connected.
-    Send { peer: String, body: String },
+    /// Sends a message, or queues it if no shared server is connected. `reply` answers an
+    /// earlier message in the conversation.
+    Send { peer: String, body: String, reply: Option<MessageId> },
     /// You've read the conversation.
     MarkRead { peer: String },
 }
@@ -133,6 +136,32 @@ struct MessageFile {
     body: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     stored_on: Vec<ServerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply: Option<ReplyFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReplyFile {
+    id: String,
+    author_uid: String,
+    snippet: String,
+    #[serde(default)]
+    images: u8,
+}
+
+impl ReplyFile {
+    fn of(r: &DmReply) -> Self {
+        Self { id: hex::encode(r.id), author_uid: r.author_uid.clone(), snippet: r.snippet.clone(), images: r.images }
+    }
+
+    fn into_reply(self) -> Option<DmReply> {
+        Some(DmReply {
+            id: hex::decode(&self.id).ok()?.try_into().ok()?,
+            author_uid: self.author_uid,
+            snippet: self.snippet,
+            images: self.images,
+        })
+    }
 }
 
 impl ConversationFile {
@@ -153,6 +182,7 @@ impl ConversationFile {
                     sent_at: m.sent_at,
                     body: m.body.clone(),
                     stored_on: m.stored_on.clone(),
+                    reply: m.reply.as_ref().map(ReplyFile::of),
                 })
                 .collect(),
         }
@@ -173,6 +203,7 @@ impl ConversationFile {
                     sent_at: m.sent_at,
                     body: m.body,
                     stored_on: m.stored_on,
+                    reply: m.reply.and_then(ReplyFile::into_reply),
                 })
             })
             .collect();
@@ -362,7 +393,11 @@ impl Inner {
             if servers.is_empty() {
                 continue;
             }
-            let envelope = DmEnvelope { id: m.id, sent_at: m.sent_at, body: m.body.clone(), extensions: Vec::new() };
+            let mut envelope =
+                DmEnvelope { id: m.id, sent_at: m.sent_at, body: m.body.clone(), extensions: Vec::new() };
+            if let Some(reply) = &m.reply {
+                envelope.set_reply(reply);
+            }
             let sealed = match key.seal(&envelope.to_padded_bytes()) {
                 Ok(s) => SealedDm { format: s.format, nonce: s.nonce, ciphertext: s.ciphertext },
                 Err(e) => {
@@ -692,6 +727,7 @@ impl Dms {
                 id: envelope.id,
                 outgoing: false,
                 sent_at: envelope.sent_at,
+                reply: envelope.reply(),
                 body: envelope.body,
                 stored_on: Vec::new(),
             };
@@ -719,7 +755,7 @@ impl Dms {
             let mut inner = self.inner.lock().unwrap();
             match command {
                 DmCommand::Open { server, uid } => self.open(&mut inner, server, uid, identity, &mut out),
-                DmCommand::Send { peer, body } => self.send(&mut inner, peer, body, identity, &mut out),
+                DmCommand::Send { peer, body, reply } => self.send(&mut inner, peer, body, reply, identity, &mut out),
                 DmCommand::MarkRead { peer } => {
                     if let Some(conv) = inner.conversations.get_mut(&peer)
                         && conv.data.unread > 0
@@ -767,7 +803,15 @@ impl Dms {
         out.push(DmEvent::Opened(uid));
     }
 
-    fn send(&self, inner: &mut Inner, peer: String, body: String, identity: &Identity, out: &mut Out) {
+    fn send(
+        &self,
+        inner: &mut Inner,
+        peer: String,
+        body: String,
+        reply: Option<MessageId>,
+        identity: &Identity,
+        out: &mut Out,
+    ) {
         let body = body.trim().to_owned();
         if body.is_empty() {
             return;
@@ -786,7 +830,13 @@ impl Dms {
             return;
         }
         let Some(conv) = inner.conversations.get_mut(&peer) else { return };
-        conv.insert(DmMessage { id, outgoing: true, sent_at: now(), body, stored_on: Vec::new() });
+        // The preview travels with the reply, so the peer sees it even without the original.
+        let reply = reply.and_then(|to| conv.data.messages.iter().find(|m| m.id == to)).map(|original| {
+            let (snippet, images) = fireside_proto::reply::snippet(&original.body);
+            let author_uid = if original.outgoing { identity.uid().to_string() } else { peer.clone() };
+            DmReply { id: original.id, author_uid, snippet, images }
+        });
+        conv.insert(DmMessage { id, outgoing: true, sent_at: now(), body, stored_on: Vec::new(), reply });
         self.commit(&conv.data, out);
         inner.flush(&peer, identity, None);
     }
@@ -924,7 +974,9 @@ mod tests {
 
         let bob_uid = bob.identity.uid().to_string();
         alice.dms.command(DmCommand::Open { server: 1, uid: bob_uid.clone() }, &alice.identity);
-        alice.dms.command(DmCommand::Send { peer: bob_uid.clone(), body: "hi bob".into() }, &alice.identity);
+        alice
+            .dms
+            .command(DmCommand::Send { peer: bob_uid.clone(), body: "hi bob".into(), reply: None }, &alice.identity);
         let (dms, nonces) = deliver(&mut a_rx, &alice.identity, 10);
         assert_eq!(dms.len(), 1);
         assert!(conversation(&alice, &bob.identity).messages[0].queued());
@@ -959,6 +1011,38 @@ mod tests {
     }
 
     #[test]
+    fn replies_carry_their_preview_and_persist() {
+        let alice = side("alice");
+        let bob = side("bob");
+        let (a_tx, mut a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, _b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let users = [info(&alice.identity, 1), info(&bob.identity, 2)];
+        alice.dms.connected(1, 1, &server_info(), &users, a_tx, &alice.identity);
+        bob.dms.connected(1, 1, &server_info(), &users, b_tx, &bob.identity);
+        let bob_uid = bob.identity.uid().to_string();
+        alice.dms.command(DmCommand::Open { server: 1, uid: bob_uid.clone() }, &alice.identity);
+        let send = |body: &str, reply| DmCommand::Send { peer: bob_uid.clone(), body: body.into(), reply };
+        alice.dms.command(send("pizza\ntonight?", None), &alice.identity);
+        let first = conversation(&alice, &bob.identity).messages[0].id;
+        alice.dms.command(send("or tacos", Some(first)), &alice.identity);
+        // Unknown originals send as a plain message.
+        alice.dms.command(send("hm", Some([7; 16])), &alice.identity);
+
+        let (dms, _) = deliver(&mut a_rx, &alice.identity, 1);
+        bob.dms.observe(1, ServerMsg::DirectMessages(dms), &bob.identity);
+        let got = conversation(&bob, &alice.identity);
+        let reply = got.messages[1].reply.clone().unwrap();
+        assert_eq!(reply.id, first);
+        assert_eq!(reply.author_uid, alice.identity.uid().to_string());
+        assert_eq!(reply.snippet, "pizza tonight?");
+        assert_eq!(got.messages[2].reply, None);
+
+        let reloaded = Dms::load(bob.dir.clone(), Arc::new(|_| {}));
+        let back = reloaded.inner.lock().unwrap().conversations[&alice.identity.uid().to_string()].data.clone();
+        assert_eq!(back, got);
+    }
+
+    #[test]
     fn queues_offline_and_flushes_when_a_shared_server_connects() {
         let alice = side("alice");
         let bob = side("bob");
@@ -970,7 +1054,9 @@ mod tests {
         alice.dms.disconnected(1, 1);
         assert!(!alice.dms.inner.lock().unwrap().reachable.contains(&bob_uid));
 
-        alice.dms.command(DmCommand::Send { peer: bob_uid.clone(), body: "later".into() }, &alice.identity);
+        alice
+            .dms
+            .command(DmCommand::Send { peer: bob_uid.clone(), body: "later".into(), reply: None }, &alice.identity);
         while let Ok(msg) = a_rx.try_recv() {
             assert!(!matches!(msg, ClientMsg::SendDm { .. }), "nothing goes out while offline");
         }

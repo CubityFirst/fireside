@@ -23,6 +23,7 @@ mod identities;
 mod keybinds;
 mod profile;
 mod reconnect;
+mod replies;
 #[cfg(not(target_arch = "wasm32"))]
 mod screen_share;
 #[cfg(target_arch = "wasm32")]
@@ -98,6 +99,12 @@ const SCENES: &[Scene] = &[
     ("profile-card-pending", profile_card_pending),
     ("chat", chat_formatting),
     ("message-stack", message_stack),
+    ("reply-text", reply_text),
+    ("reply-attachment", reply_attachment),
+    ("reply-deleted", reply_deleted),
+    ("reply-composer", reply_composer),
+    ("reply-jump", reply_jump),
+    ("dms-reply", dms_reply),
     ("emoji-suggest", emoji_suggest),
     ("slow-mode", slow_mode),
     ("slow-mode-dialog", slow_mode_dialog),
@@ -200,6 +207,8 @@ fn main() {
                 s.apply(event);
                 // A dropped connection schedules its retry here.
                 s.reconnect_due(tx);
+                // A jump to an older message may have just loaded it.
+                s.reveal_pending(tx);
             }
         });
     });
@@ -350,6 +359,7 @@ fn demo(s: &mut State) {
         pings: Vec::new(),
         mass: None,
         role_pings: Vec::new(),
+        reply: None,
     };
     let event = ServerEvent::Connected {
         version: fireside_proto::PROTOCOL_VERSION,
@@ -621,6 +631,7 @@ fn mentions(s: &mut State) {
         pings: Vec::new(),
         mass: None,
         role_pings: Vec::new(),
+        reply: None,
     };
     let uid = |nick: &str| format!("{nick}-uid-0000000000000000000");
     let pinging = |mut m: TextMessage, who: &[&str]| {
@@ -720,6 +731,7 @@ fn rook_message(s: &mut State) -> String {
         pings: Vec::new(),
         mass: None,
         role_pings: Vec::new(),
+        reply: None,
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.insert(0, message);
@@ -950,6 +962,7 @@ fn chat_embeds(s: &mut State) {
         pings: Vec::new(),
         mass: None,
         role_pings: Vec::new(),
+        reply: None,
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.push(message(6, "Juniper", format!("sunset from the campsite last night {photo}")));
@@ -1014,6 +1027,7 @@ fn chat_formatting(s: &mut State) {
         pings: Vec::new(),
         mass: None,
         role_pings: Vec::new(),
+        reply: None,
     };
     let history = vec![
         message(
@@ -1056,6 +1070,7 @@ fn message_stack(s: &mut State) {
         pings: Vec::new(),
         mass: None,
         role_pings: Vec::new(),
+        reply: None,
     };
     let history = vec![
         message(1, "Juniper", 0, "anyone up for a round later?"),
@@ -1068,6 +1083,116 @@ fn message_stack(s: &mut State) {
         message(8, "ember", 30 * 60, "done, it's pinned"),
     ];
     s.servers[0].messages.insert(1, history);
+}
+
+/// A chat message for the reply scenes, from one of the demo people.
+fn chat_message(id: i64, nick: &str, sent_at: i64, body: &str, reply: Option<fireside_proto::Reply>) -> TextMessage {
+    TextMessage {
+        id,
+        channel: 1,
+        author_uid: format!("{nick}-uid-0000000000000000000"),
+        author_nickname: nick.into(),
+        body: body.into(),
+        sent_at,
+        pings: Vec::new(),
+        mass: None,
+        role_pings: Vec::new(),
+        reply,
+    }
+}
+
+/// What a reply to `history[i]` carries: its id and a preview (the server builds this).
+fn answering(history: &[TextMessage], id: i64) -> Option<fireside_proto::Reply> {
+    let m = history.iter().find(|m| m.id == id)?;
+    let original = fireside_proto::Original::of(&m.author_uid, &m.author_nickname, &m.body);
+    Some(fireside_proto::Reply { to: id, original: Some(original) })
+}
+
+/// Replies to text: the line from the avatar to a one-line preview of what it answers. A reply
+/// starts its own group even right after the same person's message; the message after it stacks
+/// under it. One pings you, one has a long original cut short.
+fn reply_text(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+    let mut history = vec![
+        chat_message(1, "Juniper", 0, "anyone up for a round later? 🎲", None),
+        chat_message(
+            2,
+            "kestrel",
+            60,
+            "Yes, but give me 20 minutes: I'm patching the server first, then rebooting the box, then making              sure the invite links still carry the right certificate fingerprint.",
+            None,
+        ),
+        chat_message(3, "Wren", 120, "it doesnt even load anymore 😭", None),
+    ];
+    history.push(chat_message(4, "ember", 150, "it works if you're signed in", answering(&history, 3)));
+    history.push(chat_message(5, "ember", 160, "try signing out and back in", None));
+    history.push(chat_message(6, "Wren", 200, "take your time, no rush", answering(&history, 2)));
+    let mut ping = chat_message(7, "Juniper", 230, "you in, ember?", answering(&history, 4));
+    ping.pings = vec!["ember-uid-0000000000000000000".into()];
+    history.push(ping);
+    s.servers[0].messages.insert(1, history);
+}
+
+/// A reply to a message that was only a GIF: "Click to see attachment" with an image icon.
+fn reply_attachment(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+    let mut history = vec![
+        chat_message(1, "Wren", 0, "https://media.example/gifs/cat-keyboard.gif", None),
+        chat_message(2, "Moss", 30, "look at this https://media.example/shots/new-icon.png", None),
+    ];
+    history.push(chat_message(3, "Bramble", 60, "why tho", answering(&history, 1)));
+    history.push(chat_message(4, "Juniper", 90, "ooh, nice colours", answering(&history, 2)));
+    s.servers[0].messages.insert(1, history);
+}
+
+/// A reply whose original was deleted afterwards.
+fn reply_deleted(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+    let gone = fireside_proto::Reply { to: 1, original: None };
+    let history = vec![
+        chat_message(2, "kestrel", 60, "server's back up", None),
+        chat_message(3, "Moss", 90, "lol, deleting that was the right call", Some(gone)),
+    ];
+    s.servers[0].messages.insert(1, history);
+}
+
+/// Writing a reply: the "Replying to" bar over the message box with its ping toggle, and the
+/// Reply button on a hovered message.
+fn reply_composer(s: &mut State) {
+    reply_text(s);
+    s.replies.to = Some(replies::ReplyDraft { server: 1, channel: 1, message: 3, ping: true });
+    s.draft = rune::TextEdit::new("restart it and it should come back");
+    s.hovered_message = Some(2);
+}
+
+/// Just after clicking a preview: the original is highlighted for a moment.
+fn reply_jump(s: &mut State) {
+    reply_text(s);
+    s.replies.flash = Some((replies::row_key(3), i64::MAX));
+}
+
+/// Replies in a direct message conversation, and writing one.
+fn dms_reply(s: &mut State) {
+    use fireside_core::dm::{DmEvent, DmMessage};
+    use fireside_proto::dm::DmReply;
+    dms(s);
+    let mut c = s.dms.current().cloned().expect("Juniper's conversation");
+    let first = c.messages[0].clone();
+    let (snippet, images) = fireside_proto::reply::snippet(&first.body);
+    c.messages.push(DmMessage {
+        id: [40; 16],
+        outgoing: false,
+        sent_at: first.sent_at + 600,
+        body: "also bring snacks this time".into(),
+        stored_on: vec![],
+        reply: Some(DmReply { id: first.id, author_uid: c.contact.uid.clone(), snippet, images }),
+    });
+    s.apply(fireside_core::Event::Dm(DmEvent::Conversation(Box::new(c))));
+    s.replies.dm = Some(("Juniper-uid-0000000000000000000".into(), [40; 16]));
+    s.dms.draft = rune::TextEdit::new("deal");
 }
 
 /// Typing a shortcode in the composer: the autocomplete popup.
@@ -1248,6 +1373,7 @@ fn custom_emoji_chat(s: &mut State) {
         pings: Vec::new(),
         mass: None,
         role_pings: Vec::new(),
+        reply: None,
     };
     let history = vec![
         message(1, "ember", "new emoji just dropped :ember_blob: :campfire: :gold_star: and the wide one :wide_logs:"),
@@ -1435,6 +1561,7 @@ fn gifs_sent(s: &mut State) {
         pings: Vec::new(),
         mass: None,
         role_pings: Vec::new(),
+        reply: None,
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.push(message(6, "Juniper", shown_url));
@@ -1596,6 +1723,7 @@ fn demo_conversations(s: &mut State) {
             sent_at: 1_766_000_000 + i64::from(n) * 60,
             body: body.into(),
             stored_on: if outgoing && stored { vec![1] } else { vec![] },
+            reply: None,
         }
     };
     let contact = |nick: &str, seen_on: &[u64]| Contact {

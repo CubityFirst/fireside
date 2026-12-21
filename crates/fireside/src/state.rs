@@ -126,7 +126,6 @@ pub struct PruneOptions {
 impl Server {
     /// Whether the server is new enough for a feature added in protocol version `since`. A
     /// client hides features the server lacks (see fireside-proto's docs on mixed versions).
-    #[allow(dead_code, reason = "for the first feature added after protocol v16")]
     pub fn supports(&self, since: u32) -> bool {
         self.protocol >= since
     }
@@ -755,6 +754,8 @@ pub struct State {
     pub chosen_pings: Vec<(String, Target)>,
     /// Asking which person or role a name in the draft meant, before sending it.
     pub who: Option<WhoPicker>,
+    /// The messages being answered, and jumps to the messages replies answer.
+    pub replies: crate::replies::Replies,
 }
 
 /// One row of the `@` list.
@@ -943,6 +944,7 @@ impl State {
             chosen_pings: Vec::new(),
             who: None,
             tab_cycle: None,
+            replies: Default::default(),
         }
     }
 
@@ -1581,7 +1583,15 @@ impl State {
             }
         };
         self.slow_mode_sent(&body);
-        self.send(ClientMsg::SendText { channel, body, pings: pings.uids, role_pings: pings.roles });
+        let (reply_to, answered) = self.take_reply();
+        let mut uids = pings.uids;
+        // Pinging the person you answer, if the reply's "@ ON".
+        if let Some(uid) = answered
+            && !uids.contains(&uid)
+        {
+            uids.push(uid);
+        }
+        self.send(ClientMsg::SendText { channel, body, pings: uids, role_pings: pings.roles, reply_to });
         // Your message ends the indicator others see, so typing again announces itself at once.
         self.typing_sent = None;
         self.draft.clear();
@@ -2452,13 +2462,19 @@ impl State {
         let Some(m) = server.messages.get(&channel).and_then(|l| l.iter().find(|m| m.id == message)) else { return };
         let body = m.body.clone();
         let uid = m.author_uid.clone();
-        let mut menu = PopupMenu::new()
-            .item(PopupItem::new("copy", "Copy text"))
-            .item(PopupItem::new("copy-uid", "Copy author UID"));
+        let mut menu = PopupMenu::new();
+        if server.status == Status::Online
+            && server.can(Permissions::SEND_MESSAGES)
+            && server.supports(crate::replies::SINCE)
+        {
+            menu = menu.item(PopupItem::new("reply", "Reply")).separator();
+        }
+        menu = menu.item(PopupItem::new("copy", "Copy text")).item(PopupItem::new("copy-uid", "Copy author UID"));
         if server.can_delete(m) {
             menu = menu.separator().item(PopupItem::new("delete", "Delete message").destructive(true));
         }
         tx.popup_menu(menu, at, move |s: &mut State, pick, tx| match pick {
+            Some("reply") => s.reply_to(channel, message, tx),
             Some("copy") => tx.copy(body.clone()),
             Some("copy-uid") => tx.copy(uid.clone()),
             // Rune doesn't promise modifier state for a native menu pick; when it has Shift, use it.
@@ -2694,8 +2710,14 @@ impl State {
     fn apply_server(&mut self, index: usize, event: ServerEvent) {
         let id = self.servers[index].bookmark.id;
         match &event {
-            ServerEvent::Message(msg) => self.apply_screen_message(id, msg),
-            ServerEvent::Connected { .. } | ServerEvent::Disconnected { .. } => self.screen_disconnected(id),
+            ServerEvent::Message(msg) => {
+                self.apply_screen_message(id, msg);
+                self.replies_saw(index, msg);
+            }
+            ServerEvent::Connected { .. } | ServerEvent::Disconnected { .. } => {
+                self.screen_disconnected(id);
+                self.replies_reset(id);
+            }
             _ => {}
         }
         let mut save = false;
@@ -3196,6 +3218,7 @@ mod tests {
             pings: Vec::new(),
             mass: None,
             role_pings: Vec::new(),
+            reply: None,
         };
         s.servers[0].messages.insert(9, vec![msg(1), msg(2)]);
         let server_msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };

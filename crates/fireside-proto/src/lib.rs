@@ -65,13 +65,14 @@ pub mod image;
 pub mod mention;
 pub mod perms;
 pub mod profile;
+pub mod reply;
 pub mod slow_mode;
 pub mod video;
 pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers.
 pub const MIN_PROTOCOL_VERSION: u32 = 16;
@@ -135,6 +136,7 @@ pub use perms::{
     Role, RoleColor, RoleId, effective_permissions,
 };
 pub use profile::{KnownUser, ProfileLink, UserProfile};
+pub use reply::{Original, Reply};
 pub use slow_mode::{MAX_SLOW_MODE_SECS, TextLimit};
 
 pub type MessageId = i64;
@@ -422,6 +424,8 @@ pub struct TextMessage {
     /// Roles this message pings with `@Role`: each named in `body` and either mentionable or
     /// pinged by someone with `MENTION_EVERYONE`. Never `@everyone`.
     pub role_pings: Vec<RoleId>,
+    /// The message this one answers, with a preview of it (see [`reply`]).
+    pub reply: Option<Reply>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -475,11 +479,15 @@ pub enum ClientMsg {
         pings: Vec<String>,
         /// Roles it pings (see [`TextMessage::role_pings`]). At most [`MAX_PINGS`].
         role_pings: Vec<RoleId>,
+        /// Answers this message in the same channel (see [`reply`]). One that doesn't exist there
+        /// (any more) is ignored. Its author may be in `pings` without being named in `body`:
+        /// that's how a reply pings the person it answers.
+        reply_to: Option<MessageId>,
     },
     /// Ask for everyone who has connected before, online or not, to manage their roles. Needs
     /// `ASSIGN_ROLES`. Answered with [`ServerMsg::Members`].
     FetchMembers,
-    /// Ask for the most recent messages in a text channel.
+    /// Ask for the most recent messages in a text channel. Answered with [`ServerMsg::History`].
     FetchHistory {
         channel: ChannelId,
     },
@@ -555,6 +563,12 @@ pub enum ClientMsg {
     /// WebTransport only: the first message, asking for the nonce that `Hello` signs. See
     /// [`web_auth_material`].
     Challenge,
+    /// Ask for the messages just before `before` in a text channel, to scroll further back.
+    /// Answered with [`ServerMsg::HistoryBefore`].
+    FetchHistoryBefore {
+        channel: ChannelId,
+        before: MessageId,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -901,6 +915,14 @@ pub enum ServerMsg {
         #[serde(with = "serde_bytes")]
         nonce: [u8; 32],
     },
+    /// Answer to [`ClientMsg::FetchHistoryBefore`]: the messages just before `before`, oldest
+    /// first. `start` means there are none older.
+    HistoryBefore {
+        channel: ChannelId,
+        before: MessageId,
+        messages: Vec<TextMessage>,
+        start: bool,
+    },
 }
 
 /// What a browser's `Hello` signs instead of TLS keying material: the server's nonce, bound to
@@ -1042,7 +1064,13 @@ mod tests {
 
     #[tokio::test]
     async fn frames_round_trip() {
-        let msg = ClientMsg::SendText { channel: 3, body: "hi".into(), pings: vec!["uid".into()], role_pings: vec![2] };
+        let msg = ClientMsg::SendText {
+            channel: 3,
+            body: "hi".into(),
+            pings: vec!["uid".into()],
+            role_pings: vec![2],
+            reply_to: Some(7),
+        };
         let mut buf = Vec::new();
         write_frame(&mut buf, &msg).await.unwrap();
         let back: ClientMsg = read_frame(&mut buf.as_slice()).await.unwrap();

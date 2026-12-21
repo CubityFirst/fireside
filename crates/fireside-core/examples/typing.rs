@@ -95,7 +95,13 @@ fn main() -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(1100)); // Past the throttle, so only the kind check refuses it.
         send(ClientMsg::Typing { channel: voice });
     }
-    send(ClientMsg::SendText { channel: text, body: "typed it".into(), pings: Vec::new(), role_pings: Vec::new() });
+    send(ClientMsg::SendText {
+        channel: text,
+        body: "typed it".into(),
+        pings: Vec::new(),
+        role_pings: Vec::new(),
+        reply_to: None,
+    });
 
     let seen: Vec<ServerMsg> = bob
         .messages(Duration::from_secs(2))

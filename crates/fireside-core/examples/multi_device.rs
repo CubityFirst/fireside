@@ -257,6 +257,7 @@ fn main() -> anyhow::Result<()> {
         body: phone_text.clone(),
         pings: Vec::new(),
         role_pings: Vec::new(),
+        reply_to: None,
     });
     let ash_uid = pc.uid.clone();
     pc.wait("gets the phone's message as its own", |_, e| {

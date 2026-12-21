@@ -10,8 +10,10 @@ use super::{custom_emoji, widgets};
 use crate::state::State;
 use crate::theme::{self, Palette};
 
-/// Key of the composer field, which the autocomplete popup sits above.
+/// Key of the composer field, for focusing it.
 pub const COMPOSER: &str = "chat/composer";
+/// The message box with its "Replying to" bar, which popups for the draft sit above.
+pub const COMPOSER_BOX: &str = "chat/composer-box";
 /// Key of the picker button, which the picker sits above.
 pub const BUTTON: &str = "chat/emoji";
 const SEARCH: &str = "emoji-picker/search";
@@ -212,7 +214,7 @@ pub fn autocomplete(s: &State, p: &Palette) -> Option<El> {
                 }),
         );
     }
-    Some(list.anchored(COMPOSER, Side::Top, Align::Start, 8.0))
+    Some(list.anchored(COMPOSER_BOX, Side::Top, Align::Start, 8.0))
 }
 
 /// How `choice` looks in the popup and picker: its glyph, or the server's image for it.

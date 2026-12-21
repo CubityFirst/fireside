@@ -84,6 +84,7 @@ fn main() -> anyhow::Result<()> {
                             body: format!("{label}#{i}"),
                             pings: Vec::new(),
                             role_pings: Vec::new(),
+                            reply_to: None,
                         });
                     }
                     println!("sent {value} messages in {:?}", sent.elapsed());

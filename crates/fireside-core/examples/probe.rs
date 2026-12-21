@@ -245,6 +245,7 @@ fn main() -> anyhow::Result<()> {
                             body: "hello from probe".into(),
                             pings: Vec::new(),
                             role_pings: Vec::new(),
+                            reply_to: None,
                         },
                     });
                     core.send(Command::Send { server: 1, msg: ClientMsg::FetchHistory { channel: t.id } });
