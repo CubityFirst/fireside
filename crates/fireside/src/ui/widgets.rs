@@ -291,7 +291,11 @@ pub fn presence_dot(presence: Presence, dot: f32, bezel: Color, p: &Palette) -> 
         }
     };
     let outer = dot + 2.0 * ring;
-    el().size(outer, outer).radius(outer / 2.0).fill(bezel).center().child(mark)
+    let base = el().size(outer, outer).radius(outer / 2.0).fill(bezel).center();
+    // The moon's bite reaches past the ring onto the picture; clip it to the ring, where it
+    // matches the ring's colour. (Clipping to the dot instead leaves a seam along its edge.)
+    let base = if presence == Presence::Away { base.clip_rounded(outer / 2.0) } else { base };
+    base.child(mark)
 }
 
 /// A round picture `size` across with a status dot on its bottom right corner (none for `None`),
