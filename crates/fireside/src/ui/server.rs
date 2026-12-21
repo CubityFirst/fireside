@@ -658,6 +658,8 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
             // is a tight column, and the runs keep the wider spacing between them.
             let mut group: Option<El> = None;
             let mut prev: Option<&TextMessage> = None;
+            // The picker reacting to a message keeps its controls up while the pointer is in it.
+            let reacting_to = s.reacting_to();
             for m in list {
                 let continues = prev.is_some_and(|before| continues_group(before, m));
                 prev = Some(m);
@@ -693,6 +695,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 let chips = chips(server, &nicknames, m);
                 let (channel, id) = (m.channel, m.id);
                 let edited = m.edited_at.is_some();
+                let active = s.hovered_message == Some(id) || reacting_to == Some(id);
                 if s.is_editing(channel, id) {
                     content = content.child(edit_box(s, p));
                 } else {
@@ -713,6 +716,9 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                     if image_only && edited {
                         content = content.child(markdown::edited_mark(p));
                     }
+                }
+                if let Some(chips) = super::reactions::under_message(s, server, m, active, p) {
+                    content = content.child(chips);
                 }
                 let pings_me = server.mentions_me(m);
                 let key = crate::replies::row_key(m.id);
@@ -738,10 +744,13 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 let can_reply = online && may_send && server.supports(crate::replies::SINCE);
                 let can_edit = server.can_edit(m) && !s.is_editing(channel, id);
                 let can_delete = server.can_delete(m);
+                let can_react = server.can_react(channel);
                 // Pin or unpin, as it is now.
                 let pin = server.can_pin(channel).then_some(m.pinned.is_some());
-                if s.hovered_message == Some(id) && (can_reply || can_edit || can_delete || pin.is_some()) {
-                    let actions = message_actions(channel, id, [can_reply, can_edit, can_delete], pin, p);
+                if active && (can_react || can_reply || can_edit || can_delete || pin.is_some()) {
+                    let reacting = reacting_to == Some(id);
+                    let actions =
+                        message_actions(channel, id, [can_react, can_reply, can_edit, can_delete], pin, reacting, p);
                     msg = msg.child(actions.pin(None, Some(-14.0), Some(12.0), None));
                 }
                 if !continues {
@@ -1085,13 +1094,15 @@ fn who_list(s: &State, server: &Server, who: &WhoPicker, p: &Palette) -> El {
     popup_card("chat/who", "Who did you mean", heading, rows, p)
 }
 
-/// The hover toolbar on a message, Discord-style: reply, pin (`pinned` says whether it is, `None`
-/// if you can't), edit (your own), and delete, which asks first unless Shift is held.
+/// The hover toolbar on a message, Discord-style: add a reaction, reply, pin (`pinned` says whether
+/// it is, `None` if you can't), edit (your own), and delete, which asks first unless Shift is
+/// held. `reacting` while the picker reacts to it.
 fn message_actions(
     channel: ChannelId,
     id: MessageId,
-    [reply, edit, delete]: [bool; 3],
+    [react, reply, edit, delete]: [bool; 4],
     pinned: Option<bool>,
+    reacting: bool,
     p: &Palette,
 ) -> El {
     let mut bar = row()
@@ -1102,6 +1113,14 @@ fn message_actions(
         .fill(p.surface)
         .border(1.0, p.separator)
         .shadow(2.0, 8.0, Color::BLACK.alpha(0.3));
+    if react {
+        let key = crate::reactions::button_key(id);
+        let button = icon_button(&key, &icons::ADD_REACTION, "Add reaction", p.muted, p)
+            .size(28.0, 28.0)
+            .fill(if reacting { p.selected } else { Color::TRANSPARENT })
+            .on_press(move |s: &mut State, tx: &mut Tx| s.open_reaction_picker(channel, id, key.clone(), tx));
+        bar = bar.child(button);
+    }
     if reply {
         bar = bar.child(
             reply::button(format!("msg-{id}/reply-button"), p)

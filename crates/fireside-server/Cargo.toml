@@ -26,6 +26,8 @@ base64 = { workspace = true }
 getrandom = { workspace = true }
 bytes = "1"
 anyhow = { workspace = true }
+# Which standard emoji a reaction may be.
+emojis = "0.9.1"
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

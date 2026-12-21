@@ -27,6 +27,7 @@ mod keybinds;
 mod picture;
 mod pins;
 mod profile;
+mod reactions;
 mod reconnect;
 mod replies;
 mod schedule;
@@ -126,6 +127,8 @@ const SCENES: &[Scene] = &[
     ("channel-gone", channel_gone),
     ("custom-emoji", custom_emoji_chat),
     ("emoji-saved", emoji_saved),
+    ("reactions", reactions_chat),
+    ("reaction-picker", reaction_picker),
     ("server-emoji", server_emoji_settings),
     ("soundboard", soundboard),
     ("server-soundboard", server_soundboard_settings),
@@ -428,6 +431,7 @@ fn demo(s: &mut State) {
         reply: None,
         edited_at: None,
         pinned: None,
+        reactions: Vec::new(),
     };
     let event = ServerEvent::Connected {
         version: fireside_proto::PROTOCOL_VERSION,
@@ -877,6 +881,7 @@ fn mentions(s: &mut State) {
         reply: None,
         edited_at: None,
         pinned: None,
+        reactions: Vec::new(),
     };
     let uid = |nick: &str| format!("{nick}-uid-0000000000000000000");
     let pinging = |mut m: TextMessage, who: &[&str]| {
@@ -1098,6 +1103,7 @@ fn rook_message(s: &mut State) -> String {
         reply: None,
         edited_at: None,
         pinned: None,
+        reactions: Vec::new(),
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.insert(0, message);
@@ -1343,6 +1349,7 @@ fn chat_embeds(s: &mut State) {
         reply: None,
         edited_at: None,
         pinned: None,
+        reactions: Vec::new(),
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.push(message(6, "Juniper", format!("sunset from the campsite last night {photo}")));
@@ -1410,6 +1417,7 @@ fn chat_formatting(s: &mut State) {
         reply: None,
         edited_at: None,
         pinned: None,
+        reactions: Vec::new(),
     };
     let history = vec![
         message(
@@ -1455,6 +1463,7 @@ fn message_stack(s: &mut State) {
         reply: None,
         edited_at: None,
         pinned: None,
+        reactions: Vec::new(),
     };
     let history = vec![
         message(1, "Juniper", 0, "anyone up for a round later?"),
@@ -1484,6 +1493,7 @@ fn chat_message(id: i64, nick: &str, sent_at: i64, body: &str, reply: Option<fir
         reply,
         edited_at: None,
         pinned: None,
+        reactions: Vec::new(),
     }
 }
 
@@ -1776,6 +1786,7 @@ fn custom_emoji_chat(s: &mut State) {
         reply: None,
         edited_at: None,
         pinned: None,
+        reactions: Vec::new(),
     };
     let history = vec![
         message(1, "ember", "new emoji just dropped :ember_blob: :campfire: :gold_star: and the wide one :wide_logs:"),
@@ -1807,6 +1818,38 @@ fn emoji_saved(s: &mut State) {
         .map(unicode)
         .chain([own("gold_star", 3), own("ember_blob", 1)])
         .collect();
+}
+
+/// Reactions under messages: yours outlined, one of the server's own among them, and the pointer on
+/// a message, showing its Add reaction controls.
+fn reactions_chat(s: &mut State) {
+    custom_emoji_chat(s);
+    s.chat.picker = None;
+    s.draft = rune::TextEdit::new("");
+    let r = |emoji: &str, count, nicks: &[&str]| fireside_proto::Reaction {
+        emoji: emoji.into(),
+        count,
+        uids: nicks.iter().map(|n| format!("{n}-uid-0000000000000000000")).collect(),
+    };
+    let list = s.servers[0].messages.get_mut(&1).expect("custom_emoji_chat loads #general");
+    list[0].reactions = vec![
+        r("🔥", 17, &["Juniper", "kestrel", "ember", "Moss", "Wren"]),
+        r("<:campfire:2>", 5, &["Wren", "Fennel"]),
+        r("👀", 2, &["Moss", "Bramble"]),
+        r("<:ember_blob:1>", 2, &["kestrel", "ember"]),
+        r("😂", 1, &["kestrel"]),
+    ];
+    list[2].reactions = vec![r("<:gold_star:3>", 3, &["Juniper", "Wren", "Moss"]), r("🎉", 1, &["Moss"])];
+    s.hovered_message = Some(3);
+}
+
+/// Picking a reaction for a message, from the button on its toolbar.
+fn reaction_picker(s: &mut State) {
+    reactions_chat(s);
+    let anchor = reactions::button_key(3);
+    let react = ui::emoji_picker::ReactTo { server: 1, channel: 1, message: 3, anchor };
+    s.chat.picker = Some(ui::emoji_picker::Picker { react: Some(react), ..ui::emoji_picker::Picker::new() });
+    s.hovered_message = None;
 }
 
 /// Server settings → Emoji, one being renamed.
@@ -2013,6 +2056,7 @@ fn gifs_sent(s: &mut State) {
         reply: None,
         edited_at: None,
         pinned: None,
+        reactions: Vec::new(),
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.push(message(6, "Juniper", shown_url));

@@ -23,6 +23,9 @@
 //!   clients without it get a NOTICE with the new text
 //! - `draft/read-marker` read markers are per identity, shared by all of its IRC connections
 //!   ([`Peers`] carries changes between them); the Fireside app keeps its read state locally
+//! - reactions are `TAGMSG`s with `+draft/react` (`+draft/unreact` takes one back) and
+//!   `+draft/reply` naming the message, both ways, for clients with `message-tags`; the server's
+//!   emoji are `:name:`. Clients without it don't see reactions, and history doesn't replay them
 //!
 //! Signing in needs an IRC password made with `fireside-server irc password <user>`, sent with
 //! SASL PLAIN or as the server password. The identity must have connected from the Fireside app

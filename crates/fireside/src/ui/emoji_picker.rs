@@ -1,9 +1,11 @@
 //! The composer's emoji extras: the picker (search box and a grid by category) and the
-//! `:shortcode` autocomplete popup, plus the chat view state they and spoilers need.
+//! `:shortcode` autocomplete popup, plus the chat view state they and spoilers need. The same
+//! picker also picks reactions, opened from a message instead of the composer.
 
 use std::collections::HashSet;
 
 use fireside_core::store::SavedEmoji;
+use fireside_proto::{ChannelId, MessageId};
 use rune::{
     Align, El, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, ScrollSpec, Side, TextEdit, TextStyle, Tx, col, el,
     row, text,
@@ -43,13 +45,26 @@ pub struct Picker {
     /// The tab chosen. One that isn't shown (nothing saved yet, or a server without emoji of its
     /// own) stands for the first that is.
     pub tab: Tab,
+    /// Reacting to a message rather than writing in the composer.
+    pub react: Option<ReactTo>,
 }
 
 impl Picker {
-    /// Opens on favourites and recently used emoji, if there are any.
+    /// Opens on favourites and recently used emoji, if there are any, for the composer.
     pub fn new() -> Self {
-        Self { search: TextEdit::new(""), tab: Tab::Saved }
+        Self { search: TextEdit::new(""), tab: Tab::Saved, react: None }
     }
+}
+
+/// The message a picker reacts to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactTo {
+    /// Bookmark id of its server.
+    pub server: u64,
+    pub channel: ChannelId,
+    pub message: MessageId,
+    /// Key of the control that opened it, which the picker sits beside.
+    pub anchor: String,
 }
 
 /// The picker's tabs, in order.
@@ -140,12 +155,51 @@ fn highlighted(s: &State, key: &str, len: usize) -> usize {
 }
 
 impl State {
+    /// The composer's smiley button: opens its picker, or closes it. A reaction picker open
+    /// meanwhile gives way to it.
     pub fn toggle_emoji_picker(&mut self, tx: &mut Tx) {
-        if self.chat.picker.is_some() {
+        if self.chat.picker.as_ref().is_some_and(|p| p.react.is_none()) {
             self.close_emoji_picker(tx);
         } else {
             self.chat.picker = Some(Picker::new());
             tx.focus_when_shown(SEARCH, false);
+        }
+    }
+
+    /// Opens the picker to react to a message in the server on screen, beside the control keyed
+    /// `anchor`. The same control again closes it.
+    pub fn open_reaction_picker(&mut self, channel: ChannelId, message: MessageId, anchor: String, tx: &mut Tx) {
+        let Some(server) = self.current().map(|s| s.bookmark.id) else { return };
+        let target = ReactTo { server, channel, message, anchor };
+        if self.chat.picker.as_ref().and_then(|p| p.react.as_ref()) == Some(&target) {
+            self.close_emoji_picker(tx);
+            return;
+        }
+        self.chat.picker = Some(Picker { react: Some(target), ..Picker::new() });
+        tx.focus_when_shown(SEARCH, false);
+    }
+
+    /// The message on screen the picker is reacting to, if it's open for one.
+    pub fn reacting_to(&self) -> Option<MessageId> {
+        let target = self.chat.picker.as_ref()?.react.as_ref()?;
+        let server = self.current()?;
+        (server.bookmark.id == target.server && server.text_channel == Some(target.channel))
+            .then_some(target.message)
+            .filter(|&m| server.message(target.channel, m).is_some())
+    }
+
+    /// Something was picked: a reaction to the message the picker is open for, or otherwise an
+    /// emoji for the composer. Either way the picker closes.
+    fn pick_emoji(&mut self, choice: &Choice, tx: &mut Tx) {
+        match self.chat.picker.as_ref().and_then(|p| p.react.clone()) {
+            Some(target) => {
+                if self.reacting_to() == Some(target.message) {
+                    self.react_with(target.channel, target.message, choice);
+                    self.note_emoji_used(choice);
+                }
+                self.close_emoji_picker(tx);
+            }
+            None => self.insert_emoji(choice, tx),
         }
     }
 
@@ -351,7 +405,7 @@ fn glyph(s: &State, choice: &Choice, size: f32, p: &Palette) -> El {
 
 /// The smiley button at the composer's right end.
 pub fn button(s: &State, enabled: bool, p: &Palette) -> El {
-    let open = s.chat.picker.is_some();
+    let open = s.chat.picker.as_ref().is_some_and(|p| p.react.is_none());
     let b = el()
         .key(BUTTON)
         .role("button")
@@ -401,7 +455,7 @@ fn cell(s: &State, choice: &Choice, section: Section, p: &Palette) -> El {
         .radius(6.0)
         .hover_fill(p.hover)
         .child(glyph(s, choice, 24.0, p))
-        .on_press(move |s: &mut State, tx: &mut Tx| s.insert_emoji(&chosen, tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.pick_emoji(&chosen, tx))
         .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| {
             s.emoji_menu(for_menu.clone(), section == Section::Recent, at, tx);
         })
@@ -410,6 +464,13 @@ fn cell(s: &State, choice: &Choice, section: Section, p: &Palette) -> El {
 /// The open picker, and a transparent layer behind it that closes it on an outside press.
 pub fn picker(s: &State, p: &Palette) -> Vec<El> {
     let Some(picker) = &s.chat.picker else { return Vec::new() };
+    // Beside the composer's button, or the control on the message it reacts to (while that
+    // message is on screen).
+    let anchor = match &picker.react {
+        Some(target) if s.reacting_to() == Some(target.message) => target.anchor.clone(),
+        Some(_) => return Vec::new(),
+        None => BUTTON.to_owned(),
+    };
     let query = picker.search.text.trim();
     let custom = custom_emoji::current(s);
     let favourites = usable(s, &s.settings.favourite_emoji, usize::MAX);
@@ -431,7 +492,7 @@ pub fn picker(s: &State, p: &Palette) -> Vec<El> {
         .on_submit(|s: &mut State, tx: &mut Tx| {
             let query = s.chat.picker.as_ref().map(|p| p.search.text.clone()).unwrap_or_default();
             if let Some(first) = emoji::search(&query, custom_emoji::current(s), 1).first() {
-                s.insert_emoji(first, tx);
+                s.pick_emoji(first, tx);
             }
         });
 
@@ -535,11 +596,11 @@ pub fn picker(s: &State, p: &Palette) -> Vec<El> {
         .child(tabs)
         .child(el().w_full().h(1.0).mt(6.0).fill(p.separator))
         .child(col().key("emoji-picker/grid").w_full().grow(1.0).shrink().scroll(ScrollSpec::default()).child(grid))
-        .anchored(BUTTON, Side::Top, Align::End, 8.0);
+        .anchored(anchor.clone(), Side::Top, Align::End, 8.0);
     let scrim = el()
         .key("emoji-picker/scrim")
         .size(8000.0, 8000.0)
-        .anchored_backdrop(BUTTON)
+        .anchored_backdrop(anchor)
         .on_press(|s: &mut State, tx: &mut Tx| s.close_emoji_picker(tx));
     vec![scrim, panel]
 }

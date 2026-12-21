@@ -317,6 +317,7 @@ mod tests {
             reply,
             edited_at: None,
             pinned: None,
+            reactions: Vec::new(),
         }
     }
 

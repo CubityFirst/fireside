@@ -197,6 +197,7 @@ impl Db {
                     reply: reply_from((to, o_uid, o_nick, o_body)),
                     edited_at: None,
                     pinned: None,
+                    reactions: Vec::new(),
                 },
                 ms,
             })

@@ -38,7 +38,9 @@ impl Server {
                 if let Some(m) =
                     self.messages.get_mut(&changed.channel).and_then(|l| l.iter_mut().find(|m| m.id == changed.id))
                 {
-                    *m = changed.clone();
+                    // It comes without reactions; they're as they were.
+                    let reactions = std::mem::take(&mut m.reactions);
+                    *m = TextMessage { reactions, ..changed.clone() };
                 }
                 if let Some(list) = self.pins.get_mut(&changed.channel) {
                     list.retain(|m| m.id != changed.id);
@@ -140,6 +142,7 @@ mod tests {
             reply: None,
             edited_at: None,
             pinned: pinned_at.map(|at| Pin { by_uid: "mod".into(), by_nickname: "Mod".into(), at }),
+            reactions: Vec::new(),
         }
     }
 

@@ -434,6 +434,13 @@ impl CoreHandle {
         // Only fails after the core thread has exited, i.e. during shutdown.
         let _ = self.tx.send(command);
     }
+
+    /// A handle with no core behind it: its commands queue up in the receiver. For tests of
+    /// what the app asks for.
+    pub fn detached() -> (Self, mpsc::UnboundedReceiver<Command>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self { tx }, rx)
+    }
 }
 
 pub struct CoreConfig {

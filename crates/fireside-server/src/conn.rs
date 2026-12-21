@@ -12,17 +12,17 @@ use fireside_proto::{
     AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, CategoryId, Channel, ChannelId, ChannelKind, ClientMsg,
     EVERYONE_NAME, Hierarchy, ImageHash, JoinMethod, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS,
     MAX_CHANNELS, MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PINS, MAX_PRUNE_DAYS, MAX_ROLE_NAME_CHARS,
-    MAX_ROLES, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member, Overwrite,
-    PROTOCOL_VERSION, Permissions, Presence, RejectReason, Reply, Role, RoleId, ServerMsg, SessionId, UserInfo,
-    UserProfile, VoiceState, clean_color, clean_name, clean_nickname, clean_topic, emoji, image, mention, profile,
-    read_frame, sound, voice, write_frame,
+    MAX_ROLES, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member, MessageId, Overwrite,
+    PROTOCOL_VERSION, Permissions, Presence, RejectReason, Reply, Role, RoleId, ServerMsg, SessionId, TextMessage,
+    UserInfo, UserProfile, VoiceState, clean_color, clean_name, clean_nickname, clean_topic, emoji, image, mention,
+    profile, reaction, read_frame, sound, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::Ctx;
-use crate::db::{Pings, Redeemed, Without};
+use crate::db::{Pings, Reacting, Redeemed, Without};
 use crate::link::Link;
 use crate::outbox::{self, Sender};
 use crate::throttle::{Costly, Throttle};
@@ -255,6 +255,10 @@ where
                 if version < emoji::TOKENS_SINCE {
                     untag_emoji(&mut msg, &ctx);
                 }
+                // It would only be skipped as unknown.
+                if version < reaction::SINCE && matches!(msg, ServerMsg::Reacted { .. }) {
+                    continue;
+                }
                 if write_frame(&mut send, &msg).await.is_err() {
                     break;
                 }
@@ -341,6 +345,7 @@ pub(crate) struct Client {
     sent_texts: Vec<i64>,
     /// When this session last played a sound, for [`sound::PLAY_COOLDOWN_MS`].
     last_sound: Option<std::time::Instant>,
+    reaction_limiter: crate::reactions::Limiter,
 }
 
 impl Client {
@@ -358,6 +363,7 @@ impl Client {
             last_typing: None,
             sent_texts: Vec::new(),
             last_sound: None,
+            reaction_limiter: Default::default(),
         }
     }
 
@@ -601,7 +607,8 @@ impl Client {
             ClientMsg::FetchHistory { channel } => {
                 // Nothing for a channel you can't see; you've been sent a list without it.
                 if self.channel_access(channel).is_some() {
-                    let messages = ctx.db.history(channel).await?;
+                    let mut messages = ctx.db.history(channel).await?;
+                    self.add_reactions(channel, &mut messages).await?;
                     // Checked again: access may have gone while reading.
                     if self.channel_access(channel).is_some() {
                         self.send(ServerMsg::History { channel, messages });
@@ -611,8 +618,9 @@ impl Client {
             ClientMsg::FetchHistoryBefore { channel, before } => {
                 // As FetchHistory: nothing for a channel you can't see, checked again after reading.
                 if self.channel_access(channel).is_some() {
-                    let messages = ctx.db.history_page(channel, before).await?;
+                    let mut messages = ctx.db.history_page(channel, before).await?;
                     let start = (messages.len() as i64) < crate::db::HISTORY_LIMIT;
+                    self.add_reactions(channel, &mut messages).await?;
                     if self.channel_access(channel).is_some() {
                         self.send(ServerMsg::HistoryBefore { channel, before, messages, start });
                     }
@@ -865,6 +873,7 @@ impl Client {
                     }
                 }
             }
+            ClientMsg::React { channel, message, emoji, add } => self.react(channel, message, &emoji, add).await?,
             ClientMsg::SendDm { to, sealed } => {
                 let sender = (self.uid.as_str(), self.public_key);
                 crate::dm::send(&ctx, sender, &self.tx, to, sealed).await?;
@@ -1582,6 +1591,57 @@ impl Client {
             }
             None => Ok(true),
         }
+    }
+
+    /// Adds or takes back my reaction to a message, and tells everyone who can see it.
+    async fn react(&mut self, channel: ChannelId, message: MessageId, emoji: &str, add: bool) -> anyhow::Result<()> {
+        let ctx = self.ctx.clone();
+        let Some((c, perms)) = self.channel_access(channel).filter(|(c, _)| c.kind == ChannelKind::Text) else {
+            self.error("no such message");
+            return Ok(());
+        };
+        // Taking yours back needs nothing more than seeing the channel.
+        if add && !self.need_in(&c, perms, Permissions::ADD_REACTIONS) {
+            return Ok(());
+        }
+        let list = ctx.config().custom_emoji();
+        let Some((key, name)) = crate::reactions::key(emoji, &list, add) else {
+            self.error("that isn't an emoji you can react with");
+            return Ok(());
+        };
+        if !self.reaction_limiter.take(std::time::Instant::now()) {
+            self.error("you're reacting too fast; wait a moment");
+            return Ok(());
+        }
+        let stored_name = if add {
+            match ctx.db.add_reaction(channel, message, &self.uid, &key, name.as_deref()).await? {
+                Reacting::Added => name,
+                Reacting::Already => return Ok(()),
+                Reacting::Full => {
+                    self.error(format!("a message can have at most {} different reactions", reaction::MAX_KINDS));
+                    return Ok(());
+                }
+                Reacting::NoMessage => {
+                    self.error("no such message");
+                    return Ok(());
+                }
+            }
+        } else {
+            match ctx.db.remove_reaction(channel, message, &self.uid, &key).await? {
+                Some(name) => name,
+                None => return Ok(()),
+            }
+        };
+        let emoji = crate::reactions::emoji(&key, stored_name.as_deref(), &list);
+        let reacted = ServerMsg::Reacted { channel, message, emoji, uid: self.uid.clone(), added: add };
+        ctx.broadcast_in(channel, &reacted, None);
+        Ok(())
+    }
+
+    /// Fills in the reactions of a page of history for me.
+    async fn add_reactions(&self, channel: ChannelId, messages: &mut [TextMessage]) -> anyhow::Result<()> {
+        let list = self.ctx.config().custom_emoji();
+        self.ctx.db.add_reactions(channel, messages, &self.uid, &list).await
     }
 
     /// Who a message from us may ping, of those it asks to.
@@ -2908,6 +2968,16 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// `(uid, emoji, added)` of every `Reacted` a device was sent.
+    fn reacted(msgs: &[ServerMsg]) -> Vec<(String, String, bool)> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerMsg::Reacted { uid, emoji, added, .. } => Some((uid.clone(), emoji.clone(), *added)),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[tokio::test]
     async fn pinning_needs_the_permission_and_everyone_who_can_see_hears_of_it() {
         let s = server().await;
@@ -2966,6 +3036,80 @@ pub(crate) mod tests {
         pinner.send(pin(general, rules, false)).await;
         assert_eq!(pin_changes(&ash.received()), [(rules, None)]);
         assert!(s.ctx.db.pins(general).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reacting_to_messages() {
+        let s = server().await;
+        s.ctx
+            .update_config(|c| {
+                let id = c.new_emoji_id();
+                c.emoji.insert("parrot".into(), crate::config::Emoji { id, image: "ab".repeat(32) });
+            })
+            .unwrap();
+        let general = channel_named(&s.ctx, "general").await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        let mut misty = Device::connect(&s.ctx, "misty", false).await;
+        admin.send(say(general, "hello")).await;
+        let message = s.ctx.db.history(general).await.unwrap()[0].id;
+        let react = |emoji: &str, add| ClientMsg::React { channel: general, message, emoji: emoji.into(), add };
+        let yes = |uid: &str, emoji: &str| (uid.to_owned(), emoji.to_owned(), true);
+        admin.received();
+
+        // Everyone who can see it is told, the reactor too; doing it twice is no change.
+        ash.send(react("👍", true)).await;
+        ash.send(react("👍", true)).await;
+        assert_eq!(reacted(&misty.received()), [yes("ash", "👍")]);
+        assert_eq!(reacted(&ash.received()), [yes("ash", "👍")]);
+        // The server's own go by id, sent back under their name.
+        misty.send(react("<:old_name:1>", true)).await;
+        assert_eq!(reacted(&ash.received()), [yes("misty", "<:parrot:1>")]);
+        // Only emoji.
+        misty.send(react("lol", true)).await;
+        misty.send(react("<:nope:99>", true)).await;
+        let got = misty.received();
+        assert_eq!(errors(&got).len(), 2);
+        assert_eq!(reacted(&got), [yes("misty", "<:parrot:1>")]);
+
+        // History has them, and says which are yours.
+        ash.send(ClientMsg::FetchHistory { channel: general }).await;
+        let history = ash.received().into_iter().find_map(|m| match m {
+            ServerMsg::History { messages, .. } => Some(messages),
+            _ => None,
+        });
+        let reactions = &history.unwrap()[0].reactions;
+        assert_eq!(reactions.len(), 2);
+        assert!(reactions[0].by("ash") && reactions[0].emoji == "👍");
+        assert!(reactions[1].by("misty") && reactions[1].count == 1);
+
+        // Taking one back.
+        ash.send(react("👍", false)).await;
+        ash.send(react("👍", false)).await;
+        let taken_back = ("ash".to_owned(), "👍".to_owned(), false);
+        assert_eq!(reacted(&admin.received()), [yes("ash", "👍"), yes("misty", "<:parrot:1>"), taken_back.clone()]);
+        assert_eq!(reacted(&ash.received()), [taken_back]);
+
+        // A read-only channel still takes reactions, unless they're denied too; taking yours
+        // back always works.
+        admin.send(overwrite(general, EVERYONE_ROLE, Permissions::NONE, Permissions::SEND_MESSAGES)).await;
+        ash.send(react("🔥", true)).await;
+        assert_eq!(reacted(&ash.received()), [yes("ash", "🔥")]);
+        let deny = Permissions::SEND_MESSAGES | Permissions::ADD_REACTIONS;
+        admin.send(overwrite(general, EVERYONE_ROLE, Permissions::NONE, deny)).await;
+        ash.received();
+        ash.send(react("🎉", true)).await;
+        ash.send(react("🔥", false)).await;
+        let got = ash.received();
+        assert_eq!(errors(&got), ["you need the Add reactions permission in #general to do that"]);
+        assert_eq!(reacted(&got), [("ash".to_owned(), "🔥".to_owned(), false)]);
+
+        // A channel you can't see is as good as missing.
+        admin.send(overwrite(general, EVERYONE_ROLE, Permissions::NONE, Permissions::VIEW_CHANNELS)).await;
+        ash.received();
+        ash.send(react("<:parrot:1>", false)).await;
+        assert_eq!(errors(&ash.received()), ["no such message"]);
+        assert_eq!(reacted(&misty.received()).len(), 3, "👍 taken back, 🔥 come and go, then nothing");
     }
 
     #[tokio::test]

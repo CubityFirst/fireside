@@ -67,6 +67,7 @@ pub mod mention;
 pub mod perms;
 pub mod pins;
 pub mod profile;
+pub mod reaction;
 pub mod reply;
 pub mod scheduled;
 pub mod slow_mode;
@@ -76,7 +77,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -152,6 +153,7 @@ pub use perms::{
 };
 pub use pins::{MAX_PINS, PINS_SINCE, Pin};
 pub use profile::{KnownUser, ProfileLink, UserProfile};
+pub use reaction::Reaction;
 pub use reply::{Original, Reply};
 pub use scheduled::{ScheduleFailure, ScheduledId, ScheduledText};
 pub use slow_mode::{MAX_SLOW_MODE_SECS, TextLimit};
@@ -544,6 +546,11 @@ pub struct TextMessage {
     pub edited_at: Option<i64>,
     /// Who pinned it to its channel and when, while it's pinned (see [`pins`]).
     pub pinned: Option<Pin>,
+    /// Reactions, in the order each emoji was first used (see [`reaction`]). Empty in
+    /// [`ServerMsg::MessageEdited`], [`ServerMsg::PinChanged`] and [`ServerMsg::Pins`]: editing or
+    /// pinning leaves them as they were, so keep the ones you have.
+    #[serde(default)]
+    pub reactions: Vec<Reaction>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -766,6 +773,17 @@ pub enum ClientMsg {
     /// Ask for a sound's clip by hash. Answered with [`ServerMsg::SoundClip`].
     FetchSound {
         hash: ImageHash,
+    },
+    /// Add your reaction to a message (`add`), or take it back (see [`reaction`]). `emoji` is a
+    /// standard emoji or a [token](emoji::token) for one of the server's own. Adding needs
+    /// `ADD_REACTIONS` in the channel, and is refused once the message has
+    /// [`reaction::MAX_KINDS`] other emoji. Answered with a broadcast [`ServerMsg::Reacted`] if
+    /// it changed anything.
+    React {
+        channel: ChannelId,
+        message: MessageId,
+        emoji: String,
+        add: bool,
     },
 }
 
@@ -1221,6 +1239,15 @@ pub enum ServerMsg {
         hash: ImageHash,
         #[serde(with = "serde_bytes")]
         bytes: Option<Vec<u8>>,
+    },
+    /// `uid` reacted to a message with `emoji` (`added`), or took that reaction back. Fold it in
+    /// with [`reaction::apply`]. Only clients from [`reaction::SINCE`] are sent this.
+    Reacted {
+        channel: ChannelId,
+        message: MessageId,
+        emoji: String,
+        uid: String,
+        added: bool,
     },
 }
 

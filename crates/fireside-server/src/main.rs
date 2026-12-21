@@ -17,6 +17,7 @@ mod hub;
 mod irc;
 mod link;
 mod outbox;
+mod reactions;
 mod scheduled;
 mod slow_mode;
 mod throttle;

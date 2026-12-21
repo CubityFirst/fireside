@@ -5,15 +5,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use fireside_proto::reaction;
 use fireside_proto::{
-    Category, CategoryId, Channel, ChannelId, ChannelKind, EVERYONE_ROLE, Hierarchy, ImageHash, JOIN_KEY_PREFIX,
-    JoinMethod, KnownUser, MAX_PINS, MassMention, Member, MessageId, Original, Overwrite, Permissions, Pin, Presence,
-    Reply, Role, RoleColor, RoleId, SoundId, TextMessage, UserProfile, VoiceCodec, VoiceSettings,
+    Category, CategoryId, Channel, ChannelId, ChannelKind, CustomEmoji, EVERYONE_ROLE, Hierarchy, ImageHash,
+    JOIN_KEY_PREFIX, JoinMethod, KnownUser, MAX_PINS, MassMention, Member, MessageId, Original, Overwrite, Permissions,
+    Pin, Presence, Reaction, Reply, Role, RoleColor, RoleId, SoundId, TextMessage, UserProfile, VoiceCodec,
+    VoiceSettings,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 /// How many recent messages `FetchHistory` returns.
 pub const HISTORY_LIMIT: i64 = 50;
+
+/// How [`Db::add_reaction`] went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reacting {
+    Added,
+    /// They had already reacted with that emoji.
+    Already,
+    /// The message has [`reaction::MAX_KINDS`] other emoji.
+    Full,
+    NoMessage,
+}
 /// The group that privilege keys created on first run grant. Redeeming it gives the
 /// highest-ranked role with `ADMINISTRATOR`.
 pub const ADMIN_GROUP: &str = fireside_proto::ADMIN_GROUP;
@@ -110,6 +123,7 @@ fn message_from_row(channel: ChannelId, row: MessageRow) -> TextMessage {
         reply: reply_from((to, o_uid, o_nick, o_body)),
         edited_at,
         pinned: pin_from((pinned_at, pinned_by, pinned_by_nickname)),
+        reactions: Vec::new(),
     }
 }
 /// uid, nickname, avatar, first_seen, last_seen, banned, security_level, joined_via, join_key,
@@ -1193,6 +1207,7 @@ impl Db {
             reply,
             edited_at: None,
             pinned: None,
+            reactions: Vec::new(),
         })
     }
 
@@ -1351,6 +1366,129 @@ impl Db {
         let rows: Vec<MessageRow> =
             sqlx::query_as(sql).bind(channel).bind(MAX_PINS as i64).fetch_all(&self.pool).await?;
         Ok(rows.into_iter().map(|row| message_from_row(channel, row)).collect())
+    }
+
+    /// Records `uid`'s reaction to message `id` in `channel` under `key` (see [`crate::reactions`]),
+    /// with `name` for one of the server's own, unless the message already has
+    /// [`reaction::MAX_KINDS`] other emoji.
+    pub async fn add_reaction(
+        &self,
+        channel: ChannelId,
+        id: MessageId,
+        uid: &str,
+        key: &str,
+        name: Option<&str>,
+    ) -> anyhow::Result<Reacting> {
+        // One statement, so two people adding new emoji at once can't both slip under the limit.
+        let added = sqlx::query(
+            "INSERT INTO reactions (message_id, uid, emoji, name)
+             SELECT ?1, ?2, ?3, ?4
+             WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND channel_id = ?5)
+               AND (EXISTS (SELECT 1 FROM reactions WHERE message_id = ?1 AND emoji = ?3)
+                    OR (SELECT COUNT(DISTINCT emoji) FROM reactions WHERE message_id = ?1) < ?6)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(uid)
+        .bind(key)
+        .bind(name)
+        .bind(channel)
+        .bind(reaction::MAX_KINDS as i64)
+        .execute(&self.pool)
+        .await?;
+        if added.rows_affected() > 0 {
+            return Ok(Reacting::Added);
+        }
+        if self.message_author(channel, id).await?.is_none() {
+            return Ok(Reacting::NoMessage);
+        }
+        let already: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM reactions WHERE message_id = ? AND emoji = ? AND uid = ?")
+                .bind(id)
+                .bind(key)
+                .bind(uid)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(if already.is_some() { Reacting::Already } else { Reacting::Full })
+    }
+
+    /// Takes back `uid`'s reaction under `key` to message `id` in `channel`. The name it was stored
+    /// with (`Some(None)` for a standard emoji), or `None` if there was no such reaction.
+    pub async fn remove_reaction(
+        &self,
+        channel: ChannelId,
+        id: MessageId,
+        uid: &str,
+        key: &str,
+    ) -> anyhow::Result<Option<Option<String>>> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "DELETE FROM reactions
+             WHERE message_id = ?1 AND uid = ?2 AND emoji = ?3
+               AND EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND channel_id = ?4)
+             RETURNING name",
+        )
+        .bind(id)
+        .bind(uid)
+        .bind(key)
+        .bind(channel)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(name,)| name))
+    }
+
+    /// Fills in the reactions of `messages` (in `channel`, oldest first) as `viewer` sees them:
+    /// each emoji in the order it was first used, naming the first [`reaction::MAX_LISTED`] who
+    /// used it, and `viewer` if they did. `list` is the server's emoji, for their names now.
+    pub async fn add_reactions(
+        &self,
+        channel: ChannelId,
+        messages: &mut [TextMessage],
+        viewer: &str,
+        list: &[CustomEmoji],
+    ) -> anyhow::Result<()> {
+        let (Some(first), Some(last)) = (messages.first().map(|m| m.id), messages.last().map(|m| m.id)) else {
+            return Ok(());
+        };
+        // message, key, name it was first used under, uid, how many used it
+        let rows: Vec<(i64, String, Option<String>, String, i64)> = sqlx::query_as(
+            "SELECT message_id, emoji, name, uid, total FROM (
+                 SELECT r.message_id, r.emoji, r.uid,
+                        FIRST_VALUE(r.name) OVER w AS name,
+                        ROW_NUMBER() OVER w AS n,
+                        COUNT(*) OVER (PARTITION BY r.message_id, r.emoji) AS total,
+                        MIN(r.id) OVER (PARTITION BY r.message_id, r.emoji) AS first
+                 FROM reactions r JOIN messages m ON m.id = r.message_id
+                 WHERE m.channel_id = ?1 AND r.message_id BETWEEN ?2 AND ?3
+                 WINDOW w AS (PARTITION BY r.message_id, r.emoji ORDER BY r.id)
+             )
+             WHERE n <= ?4 OR uid = ?5
+             ORDER BY message_id, first, n",
+        )
+        .bind(channel)
+        .bind(first)
+        .bind(last)
+        .bind(reaction::MAX_LISTED as i64)
+        .bind(viewer)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut rows = rows.into_iter().peekable();
+        for m in messages.iter_mut() {
+            m.reactions.clear();
+            let mut current: Option<String> = None;
+            while let Some((message, key, name, uid, total)) = rows.next_if(|r| r.0 <= m.id) {
+                if message != m.id {
+                    continue;
+                }
+                if current.as_ref() != Some(&key) {
+                    let emoji = crate::reactions::emoji(&key, name.as_deref(), list);
+                    let count = total.clamp(1, u32::MAX as i64) as u32;
+                    m.reactions.push(Reaction { emoji, count, uids: Vec::new() });
+                    current = Some(key);
+                }
+                m.reactions.last_mut().expect("pushed above").uids.push(uid);
+            }
+        }
+        Ok(())
     }
 
     /// The most recent messages in a channel, oldest first.
@@ -2057,6 +2195,58 @@ mod tests {
             db.insert_message(general, "bob", "Bob", "hi", Pings::default(), Some(reply.clone())).await.unwrap();
         let answer = db.edit_message(general, answer.id, "bob", "hi again", Pings::default()).await.unwrap().unwrap();
         assert_eq!(answer.reply, Some(reply));
+    }
+
+    #[tokio::test]
+    async fn reactions_are_stored_listed_and_limited() {
+        let (db, _guard) = open().await;
+        let channels = db.channels().await.unwrap();
+        let general = channels.iter().find(|c| c.name == "general").unwrap().id;
+        let other = channels.iter().find(|c| c.name != "general").unwrap().id;
+        let m = db.insert_message(general, "alice", "Alice", "hi", Pings::default(), None).await.unwrap();
+        let list = [CustomEmoji { id: 7, name: "bird".into(), image: [0; 32] }];
+
+        assert_eq!(db.add_reaction(general, m.id, "bob", "👍", None).await.unwrap(), Reacting::Added);
+        assert_eq!(db.add_reaction(general, m.id, "bob", "👍", None).await.unwrap(), Reacting::Already);
+        assert_eq!(db.add_reaction(other, m.id, "bob", "🔥", None).await.unwrap(), Reacting::NoMessage);
+        assert_eq!(db.add_reaction(general, m.id, "carol", "7", Some("parrot")).await.unwrap(), Reacting::Added);
+        for i in 0..reaction::MAX_LISTED + 2 {
+            db.add_reaction(general, m.id, &format!("u{i:02}"), "👍", None).await.unwrap();
+        }
+        db.add_reaction(general, m.id, "viewer", "👍", None).await.unwrap();
+
+        let mut history = db.history(general).await.unwrap();
+        db.add_reactions(general, &mut history, "viewer", &list).await.unwrap();
+        let r = &history[0].reactions;
+        assert_eq!(r.len(), 2);
+        // In the order each emoji was first used; the server's own under its name now.
+        assert_eq!((r[0].emoji.as_str(), r[1].emoji.as_str()), ("👍", "<:bird:7>"));
+        assert_eq!(r[0].count as usize, reaction::MAX_LISTED + 4);
+        let mut named = vec!["bob".to_owned()];
+        named.extend((0..reaction::MAX_LISTED - 1).map(|i| format!("u{i:02}")));
+        named.push("viewer".into());
+        assert_eq!(r[0].uids, named, "the earliest, then whoever's asking");
+        assert_eq!((r[1].count, r[1].uids.as_slice()), (1, ["carol".to_owned()].as_slice()));
+        // Deleted, the server's own keeps the name it was used under.
+        db.add_reactions(general, &mut history, "viewer", &[]).await.unwrap();
+        assert_eq!(history[0].reactions[1].emoji, "<:parrot:7>");
+
+        assert_eq!(db.remove_reaction(general, m.id, "carol", "7").await.unwrap(), Some(Some("parrot".into())));
+        assert_eq!(db.remove_reaction(general, m.id, "carol", "7").await.unwrap(), None);
+        assert_eq!(db.remove_reaction(other, m.id, "bob", "👍").await.unwrap(), None, "wrong channel");
+        assert_eq!(db.remove_reaction(general, m.id, "bob", "👍").await.unwrap(), Some(None));
+
+        // At most MAX_KINDS different emoji, but anyone can join one that's there.
+        for i in 1..reaction::MAX_KINDS {
+            db.add_reaction(general, m.id, "bob", &format!("k{i}"), None).await.unwrap();
+        }
+        assert_eq!(db.add_reaction(general, m.id, "bob", "🔥", None).await.unwrap(), Reacting::Full);
+        assert_eq!(db.add_reaction(general, m.id, "bob", "👍", None).await.unwrap(), Reacting::Added);
+
+        // They go with the message.
+        assert!(db.delete_message(general, m.id).await.unwrap());
+        let left: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM reactions").fetch_one(&db.pool).await.unwrap();
+        assert_eq!(left.0, 0);
     }
 
     #[tokio::test]
