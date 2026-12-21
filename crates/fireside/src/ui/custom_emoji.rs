@@ -1,13 +1,14 @@
-//! A server's own emoji. Messages carry them as `:name:` text; the server's list (in its
-//! `ServerInfo`) says which names are emoji and which image each one draws, fetched by hash like
-//! avatars. People with the Manage emoji permission add, rename and
-//! remove them in server settings.
+//! A server's own emoji. People type `:name:`, and the server stores each as a `<:name:id>` token
+//! (see `fireside_proto::emoji`), so a message keeps its emoji through a rename. The server's
+//! list (in its `ServerInfo`) says which image each id draws, fetched by hash like avatars.
+//! People with the Manage emoji permission add, rename and remove them in server settings.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
 use fireside_core::Command;
-use fireside_proto::emoji::{self as limits, CustomEmoji};
+use fireside_proto::emoji::{self as limits, CustomEmoji, EmojiId};
 use fireside_proto::{AdminAction, ImageHash};
 use rune::{El, InlineImage, SurfaceFit, TextEdit, Tx, col, el, row, text};
 
@@ -42,24 +43,30 @@ pub fn find<'a>(list: &'a [CustomEmoji], name: &str) -> Option<&'a CustomEmoji> 
     list.iter().find(|e| e.name == name)
 }
 
-/// Every `:name:` in `text` that's one of `list`, with its byte range.
-pub fn ranges<'a>(text: &str, list: &'a [CustomEmoji]) -> Vec<(Range<usize>, &'a CustomEmoji)> {
-    let mut found = Vec::new();
-    if list.is_empty() {
-        return found;
+/// The emoji with `id`.
+pub fn by_id(list: &[CustomEmoji], id: EmojiId) -> Option<&CustomEmoji> {
+    list.iter().find(|e| e.id == id)
+}
+
+/// Message text (not code) as it reads: each emoji [token](limits::token) becomes `:name:`, with
+/// the emoji's current name, or the one it was sent with if it's gone. Also where in the result
+/// each emoji the server still has is, for its image to cover (and copying gives `:name:`).
+pub fn shown<'a, 'e>(text: &'a str, list: &'e [CustomEmoji]) -> (Cow<'a, str>, Vec<(Range<usize>, &'e CustomEmoji)>) {
+    let tokens = limits::tokens(text);
+    if tokens.is_empty() {
+        return (Cow::Borrowed(text), Vec::new());
     }
-    let mut at = 0;
-    while let Some(i) = text[at..].find(':') {
-        let start = at + i;
-        match super::emoji::custom_at(&text[start..], |name| find(list, name).is_some()) {
-            Some((len, name)) => {
-                found.extend(find(list, &name).map(|e| (start..start + len, e)));
-                at = start + len;
-            }
-            None => at = start + 1,
-        }
+    let (mut out, mut found, mut from) = (String::with_capacity(text.len()), Vec::new(), 0);
+    for (range, name, id) in tokens {
+        out.push_str(&text[from..range.start]);
+        let e = by_id(list, id);
+        let start = out.len();
+        out.push_str(&format!(":{}:", e.map_or(name, |e| e.name.as_str())));
+        found.extend(e.map(|e| (start..out.len(), e)));
+        from = range.end;
     }
-    found
+    out.push_str(&text[from..]);
+    (Cow::Owned(out), found)
 }
 
 /// `e`'s image to stand on the text baseline, `height` points tall, or `None` until it has loaded.
@@ -249,17 +256,20 @@ mod tests {
     use super::*;
 
     fn emoji(name: &str) -> CustomEmoji {
-        CustomEmoji { name: name.into(), image: [0; 32] }
+        CustomEmoji { id: name.len() as EmojiId, name: name.into(), image: [0; 32] }
     }
 
     #[test]
-    fn finds_names_in_text() {
+    fn tokens_read_as_names() {
         let list = vec![emoji("parrot"), emoji("fire")];
-        let text = "a :parrot::Fire: :nope: :parrot";
-        let found: Vec<_> = ranges(text, &list).into_iter().map(|(r, e)| (&text[r], e.name.as_str())).collect();
-        assert_eq!(found, [(":parrot:", "parrot"), (":Fire:", "fire")]);
-        assert!(ranges("é:parrot:é", &list).len() == 1, "next to multi-byte characters");
-        assert!(ranges(":parrot:", &[]).is_empty());
+        let text = "a <:old_name:6><:fire:4> :parrot: <:gone:99> é<:fire:4>é";
+        let (shown, found) = shown(text, &list);
+        // Renamed: its current name. Deleted: the name it was sent with, and no image.
+        assert_eq!(shown, "a :parrot::fire: :parrot: :gone: é:fire:é");
+        let found: Vec<_> = found.into_iter().map(|(r, e)| (&shown[r], e.name.as_str())).collect();
+        assert_eq!(found, [(":parrot:", "parrot"), (":fire:", "fire"), (":fire:", "fire")]);
+        assert!(super::shown(text, &[]).1.is_empty());
+        assert!(matches!(super::shown("no emoji", &list).0, Cow::Borrowed(_)));
     }
 
     #[test]

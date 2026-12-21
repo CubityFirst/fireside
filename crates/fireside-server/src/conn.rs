@@ -226,10 +226,16 @@ where
     tracing::info!(%remote, %uid, session, "{nickname} connected from the {via} (security level {level}, protocol v{version})");
 
     // Writer: drains the outbound queue into the control stream.
-    let writer = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if write_frame(&mut send, &msg).await.is_err() {
-                break;
+    let writer = tokio::spawn({
+        let ctx = ctx.clone();
+        async move {
+            while let Some(mut msg) = rx.recv().await {
+                if version < emoji::TOKENS_SINCE {
+                    untag_emoji(&mut msg, &ctx);
+                }
+                if write_frame(&mut send, &msg).await.is_err() {
+                    break;
+                }
             }
         }
     });
@@ -485,7 +491,9 @@ impl Client {
                         mass: mention::mass(body).filter(|_| everyone),
                         roles: checked_role_pings(body, role_pings, &roles, everyone),
                     };
-                    let message = ctx.db.insert_message(channel, &self.uid, &me.nickname, body, pings, reply).await?;
+                    // The server's emoji go in by id, so renaming one doesn't lose it from here.
+                    let body = emoji::tag(body, &ctx.config().custom_emoji());
+                    let message = ctx.db.insert_message(channel, &self.uid, &me.nickname, &body, pings, reply).await?;
                     self.sent_text(message.id);
                     ctx.hub.broadcast(&ServerMsg::Text(message), None);
                 }
@@ -665,7 +673,11 @@ impl Client {
                     self.error("you can only edit your own messages");
                     return Ok(());
                 }
-                if current.body == body {
+                // The server's emoji go in by id, as when it was sent. The same text is no change,
+                // even with an emoji named as it's called now rather than as it was then.
+                let list = ctx.config().custom_emoji();
+                let tagged = emoji::tag(body, &list);
+                if emoji::untag(&current.body, &list) == emoji::untag(&tagged, &list) {
                     return Ok(());
                 }
                 // Not TextTooSoon: clients take that as the answer to a message they sent.
@@ -683,7 +695,7 @@ impl Client {
                 {
                     pings.people.push(uid.clone());
                 }
-                if let Some(edited) = ctx.db.edit_message(channel, message, &self.uid, body, pings).await? {
+                if let Some(edited) = ctx.db.edit_message(channel, message, &self.uid, &tagged, pings).await? {
                     self.sent_text(edited.id);
                     ctx.hub.broadcast(&ServerMsg::MessageEdited(edited), None);
                 }
@@ -937,9 +949,15 @@ impl Client {
                 let mut full = false;
                 let info = ctx.update_config(|c| {
                     full = !c.emoji.contains_key(&name) && c.emoji.len() >= emoji::MAX_EMOJI;
-                    if !full {
-                        c.emoji.insert(name, image::to_hex(&hash));
+                    if full {
+                        return;
                     }
+                    // A new image for one that's there keeps its id, so its messages show it.
+                    let id = match c.emoji.get(&name) {
+                        Some(e) => e.id,
+                        None => c.new_emoji_id(),
+                    };
+                    c.emoji.insert(name, crate::config::Emoji { id, image: image::to_hex(&hash) });
                 })?;
                 if full {
                     self.error("this server has the most emoji it can have");
@@ -1357,6 +1375,23 @@ pub(crate) fn close_soon(link: Option<Link>, why: &'static [u8]) {
     });
 }
 
+/// For a client before [`emoji::TOKENS_SINCE`]: the server's emoji in messages as `:name:`,
+/// which it reads by name.
+fn untag_emoji(msg: &mut ServerMsg, ctx: &Ctx) {
+    let messages = match msg {
+        ServerMsg::Text(m) | ServerMsg::MessageEdited(m) => std::slice::from_mut(m),
+        ServerMsg::History { messages, .. } | ServerMsg::HistoryBefore { messages, .. } => messages.as_mut_slice(),
+        _ => return,
+    };
+    let list = ctx.config().custom_emoji();
+    for m in messages {
+        m.body = emoji::untag(&m.body, &list);
+        if let Some(original) = m.reply.as_mut().and_then(|r| r.original.as_mut()) {
+            original.snippet = emoji::untag(&original.snippet, &list);
+        }
+    }
+}
+
 /// A client from before the self-describing protocol (version 15 or older): read its hello
 /// without decoding it and answer in its own encoding, so it says to update instead of failing
 /// to connect.
@@ -1525,6 +1560,67 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn emoji_go_in_by_id_and_older_clients_get_names() {
+        let s = server().await;
+        s.ctx
+            .update_config(|c| {
+                let id = c.new_emoji_id();
+                c.emoji.insert("parrot".into(), crate::config::Emoji { id, image: "ab".repeat(32) });
+            })
+            .unwrap();
+        let general = s.ctx.db.channels().await.unwrap().into_iter().find(|c| c.kind == ChannelKind::Text).unwrap().id;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let body = "hi :Parrot: `:parrot:`".to_owned();
+        let text = |body: &str, reply_to| ClientMsg::SendText {
+            channel: general,
+            body: body.into(),
+            pings: Vec::new(),
+            role_pings: Vec::new(),
+            reply_to,
+        };
+        admin.send(text(&body, None)).await;
+        let sent = admin.received().into_iter().find(|m| matches!(m, ServerMsg::Text(_))).unwrap();
+        let ServerMsg::Text(m) = &sent else { unreachable!() };
+        assert_eq!(m.body, "hi <:parrot:1> `:parrot:`");
+
+        // Renamed, it's still that emoji; a client from before tokens reads its new name.
+        admin.send(ClientMsg::Admin(AdminAction::RenameEmoji { from: "parrot".into(), to: "bird".into() })).await;
+        let mut old = sent.clone();
+        untag_emoji(&mut old, &s.ctx);
+        let ServerMsg::Text(m) = old else { unreachable!() };
+        assert_eq!(m.body, "hi :bird: `:parrot:`");
+        // So do older history and a reply's preview of it.
+        admin.send(text("same", Some(m.id))).await;
+        let messages = s.ctx.db.history(general).await.unwrap();
+        let mut history = ServerMsg::HistoryBefore { channel: general, before: 0, messages, start: true };
+        untag_emoji(&mut history, &s.ctx);
+        let ServerMsg::HistoryBefore { messages, .. } = history else { unreachable!() };
+        assert_eq!(messages[0].body, "hi :bird: `:parrot:`");
+        let original = messages[1].reply.as_ref().and_then(|r| r.original.as_ref()).unwrap();
+        assert_eq!(original.snippet, "hi :bird: `:parrot:`");
+
+        // Edits go in by id too; the same text by its new name is no change.
+        let edit = |body: &str| ClientMsg::EditMessage {
+            channel: general,
+            message: messages[0].id,
+            body: body.into(),
+            pings: Vec::new(),
+            role_pings: Vec::new(),
+        };
+        admin.received();
+        admin.send(edit("hi :bird: `:parrot:`")).await;
+        assert!(!admin.received().iter().any(|m| matches!(m, ServerMsg::MessageEdited(_))));
+        admin.send(edit("bye :Bird:")).await;
+        let edited = admin.received().into_iter().find(|m| matches!(m, ServerMsg::MessageEdited(_))).unwrap();
+        let ServerMsg::MessageEdited(m) = &edited else { unreachable!() };
+        assert_eq!(m.body, "bye <:bird:1>");
+        let mut old = edited.clone();
+        untag_emoji(&mut old, &s.ctx);
+        let ServerMsg::MessageEdited(m) = old else { unreachable!() };
+        assert_eq!(m.body, "bye :bird:");
     }
 
     #[tokio::test]

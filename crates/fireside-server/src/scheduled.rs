@@ -228,7 +228,9 @@ async fn post(ctx: &Ctx, uid: &str, s: ScheduledText) -> anyhow::Result<()> {
     if !ctx.db.claim_scheduled(s.id).await? {
         return Ok(());
     }
-    let message = ctx.db.insert_message(s.channel, uid, &nickname, &s.body, pings, None).await?;
+    // The server's emoji go in by id, as they do when sent straight away.
+    let body = fireside_proto::emoji::tag(&s.body, &ctx.config().custom_emoji());
+    let message = ctx.db.insert_message(s.channel, uid, &nickname, &body, pings, None).await?;
     tracing::debug!(%uid, channel = s.channel, "posted scheduled message {}", s.id);
     ctx.hub.broadcast(&ServerMsg::Text(message), None);
     Ok(())

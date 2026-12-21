@@ -1,5 +1,6 @@
 //! A server: channel sidebar | chat | member list.
 
+use std::borrow::Cow;
 use std::f32::consts::FRAC_PI_2;
 
 use fireside_proto::perms::hoisted_role;
@@ -595,7 +596,13 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 };
                 // Markdown, or big emoji when that's all the message is.
                 let custom = super::custom_emoji::of(s, server.bookmark.id);
-                let is_custom = |name: &str| super::custom_emoji::find(custom, name).is_some();
+                let is_custom = |id| super::custom_emoji::by_id(custom, id).is_some();
+                // An older server sends its emoji as `:name:`: tag them as a newer one would.
+                let text = if server.supports(fireside_proto::emoji::TOKENS_SINCE) {
+                    Cow::Borrowed(m.body.as_str())
+                } else {
+                    Cow::Owned(fireside_proto::emoji::tag(&m.body, custom))
+                };
                 let chips = markdown::Chips {
                     people: &nicknames,
                     mass: m.mass.is_some(),
@@ -611,12 +618,12 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 if s.is_editing(channel, id) {
                     content = content.child(edit_box(s, p));
                 } else {
-                    let body = match emoji::emoji_only_count(&m.body, is_custom) {
+                    let body = match emoji::emoji_only_count(&text, is_custom) {
                         Some(1..=3) if edited => {
-                            col().child(markdown::jumbo(s, server.bookmark.id, &m.body)).child(markdown::edited_mark(p))
+                            col().child(markdown::jumbo(s, server.bookmark.id, &text)).child(markdown::edited_mark(p))
                         }
-                        Some(1..=3) => markdown::jumbo(s, server.bookmark.id, &m.body),
-                        _ => markdown::message(s, (server.bookmark.id, m.id), &m.body, &chips, edited, p),
+                        Some(1..=3) => markdown::jumbo(s, server.bookmark.id, &text),
+                        _ => markdown::message(s, (server.bookmark.id, m.id), &text, &chips, edited, p),
                     };
                     let image_only = super::embeds::image_only(s, &m.body);
                     if !image_only {

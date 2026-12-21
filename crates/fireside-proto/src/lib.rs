@@ -74,7 +74,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -134,7 +134,7 @@ pub type ChannelId = i64;
 pub type CategoryId = i64;
 pub type SessionId = u32;
 pub use dm::{Dm, DmRejectReason, SealedDm};
-pub use emoji::CustomEmoji;
+pub use emoji::{CustomEmoji, EmojiId};
 pub use image::{ImageFormat, ImageHash, MAX_IMAGE_BYTES};
 pub use mention::MassMention;
 pub use perms::{
@@ -813,8 +813,9 @@ pub enum AdminAction {
     DisconnectVoice {
         session: SessionId,
     },
-    /// Adds a custom emoji, or replaces the image of one with the same name. An image the server
-    /// doesn't have triggers [`ServerMsg::NeedImage`] first. See [`emoji`] for the limits.
+    /// Adds a custom emoji, or replaces the image of one with the same name (it keeps its id, so
+    /// messages that have it show the new image). An image the server doesn't have triggers
+    /// [`ServerMsg::NeedImage`] first. See [`emoji`] for the limits.
     AddEmoji {
         name: String,
         image: ImageHash,
@@ -822,7 +823,7 @@ pub enum AdminAction {
     DeleteEmoji {
         name: String,
     },
-    /// Refused if `to` is taken.
+    /// Refused if `to` is taken. Messages that have it keep it (they carry its id).
     RenameEmoji {
         from: String,
         to: String,

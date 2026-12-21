@@ -1109,6 +1109,24 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Puts every message with a `:` in it through `rewrite`, in one transaction, and returns how
+    /// many changed. For one-off conversions of what's stored.
+    pub async fn rewrite_bodies(&self, rewrite: impl Fn(&str) -> String) -> anyhow::Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let rows: Vec<(i64, String)> =
+            sqlx::query_as("SELECT id, body FROM messages WHERE instr(body, ':') > 0").fetch_all(&mut *tx).await?;
+        let mut changed = 0;
+        for (id, body) in rows {
+            let new = rewrite(&body);
+            if new != body {
+                sqlx::query("UPDATE messages SET body = ? WHERE id = ?").bind(new).bind(id).execute(&mut *tx).await?;
+                changed += 1;
+            }
+        }
+        tx.commit().await?;
+        Ok(changed)
+    }
+
     /// The most recent messages in a channel, oldest first.
     pub async fn history(&self, channel: ChannelId) -> anyhow::Result<Vec<TextMessage>> {
         self.history_page(channel, MessageId::MAX).await

@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use fireside_proto::{CustomEmoji, EmojiId};
 use serde::{Deserialize, Serialize};
 
 /// `config.toml` in the data directory. Written with defaults on first run.
@@ -23,9 +24,11 @@ pub struct Config {
     /// SHA-256 (hex) of the server icon in the database. Set it with
     /// `fireside-server icon <file>` or from a client's server settings.
     pub icon: Option<String>,
-    /// Custom emoji: name to SHA-256 (hex) of the image in the database. Admins add them from a
-    /// client's server settings.
-    pub emoji: BTreeMap<String, String>,
+    /// Custom emoji by name. Admins add them from a client's server settings.
+    pub emoji: BTreeMap<String, Emoji>,
+    /// The id the next new emoji gets. Ids aren't reused, so an emoji in an old message never
+    /// turns into a different one.
+    pub next_emoji_id: EmojiId,
     /// GIF search. Off until `klipy_app_key` is set.
     pub gifs: crate::gifs::GifsConfig,
     /// The IRC gateway. Off unless `enabled = true`.
@@ -48,6 +51,33 @@ pub struct Config {
     pub dm_max_per_sender: u32,
     /// The browser side: a site with the web client, and WebTransport on `bind`'s port.
     pub web: WebConfig,
+}
+
+/// One custom emoji in `config.toml`: `[emoji.<name>]` with its `id` and `image`, the SHA-256
+/// (hex) of the image in the database.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(from = "StoredEmoji")]
+pub struct Emoji {
+    /// 0 until [`Config::assign_emoji_ids`] gives it one.
+    pub id: EmojiId,
+    pub image: String,
+}
+
+/// What `[emoji]` entries have looked like: a table, or before ids, just `name = "<hash>"`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredEmoji {
+    Entry { id: EmojiId, image: String },
+    Hash(String),
+}
+
+impl From<StoredEmoji> for Emoji {
+    fn from(stored: StoredEmoji) -> Self {
+        match stored {
+            StoredEmoji::Entry { id, image } => Self { id, image },
+            StoredEmoji::Hash(image) => Self { id: 0, image },
+        }
+    }
 }
 
 /// `[irc]` in `config.toml`: lets ordinary IRC clients read and write the text channels.
@@ -152,6 +182,7 @@ impl Default for Config {
             max_clients: 64,
             icon: None,
             emoji: BTreeMap::new(),
+            next_emoji_id: 1,
             gifs: Default::default(),
             irc: IrcConfig::default(),
             screen_share: Default::default(),
@@ -197,16 +228,39 @@ impl Config {
             motd: self.motd.clone(),
             min_security_level: self.min_security_level,
             icon: self.icon_hash(),
-            emoji: self
-                .emoji
-                .iter()
-                .filter_map(|(name, hex)| {
-                    let image = fireside_proto::image::from_hex(hex)?;
-                    Some(fireside_proto::CustomEmoji { name: name.clone(), image })
-                })
-                .collect(),
+            emoji: self.custom_emoji(),
             direct_messages: self.direct_messages,
         }
+    }
+
+    /// The emoji as clients see them.
+    pub fn custom_emoji(&self) -> Vec<CustomEmoji> {
+        self.emoji
+            .iter()
+            .filter(|(_, e)| e.id != 0)
+            .filter_map(|(name, e)| {
+                let image = fireside_proto::image::from_hex(&e.image)?;
+                Some(CustomEmoji { id: e.id, name: name.clone(), image })
+            })
+            .collect()
+    }
+
+    /// An id no emoji has had.
+    pub fn new_emoji_id(&mut self) -> EmojiId {
+        let id = self.next_emoji_id.max(1).max(self.emoji.values().map(|e| e.id + 1).max().unwrap_or(1));
+        self.next_emoji_id = id + 1;
+        id
+    }
+
+    /// Gives an id to each emoji from before they had them (in a config file from then). True if
+    /// there were any, so messages that name them should be [tagged](fireside_proto::emoji::tag).
+    pub fn assign_emoji_ids(&mut self) -> bool {
+        let names: Vec<String> = self.emoji.iter().filter(|(_, e)| e.id == 0).map(|(n, _)| n.clone()).collect();
+        for name in &names {
+            let id = self.new_emoji_id();
+            self.emoji.get_mut(name).expect("listed above").id = id;
+        }
+        !names.is_empty()
     }
 
     /// The host part of `public_address`, if one is set.
@@ -269,5 +323,24 @@ mod tests {
         assert_eq!(config.webtransport_host(), "2001:db8::1");
         config.web.webtransport_address = "203.0.113.7:9000".into();
         assert_eq!(config.webtransport_url(), "https://203.0.113.7:9000/fireside");
+    }
+
+    #[test]
+    fn emoji_from_before_ids_get_them() {
+        let hash = "ab".repeat(32);
+        let mut config: Config =
+            toml::from_str(&format!("[emoji]\nparrot = \"{hash}\"\n\n[emoji.fire]\nid = 5\nimage = \"{hash}\"\n"))
+                .unwrap();
+        assert!(config.custom_emoji().iter().all(|e| e.name == "fire"), "no id, not offered yet");
+        assert!(config.assign_emoji_ids());
+        assert!(!config.assign_emoji_ids());
+        let ids: Vec<_> = config.custom_emoji().iter().map(|e| (e.name.clone(), e.id)).collect();
+        assert_eq!(ids, [("fire".to_owned(), 5), ("parrot".to_owned(), 6)], "past any id already taken");
+
+        // Saved as tables, read back the same; a deleted emoji's id isn't given out again.
+        let mut again: Config = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
+        assert_eq!(again.emoji, config.emoji);
+        again.emoji.remove("parrot");
+        assert_eq!(again.new_emoji_id(), 7);
     }
 }

@@ -137,6 +137,18 @@ impl Server {
         self.protocol >= since
     }
 
+    /// An older server's emoji come without ids: give them ids here, so its messages can be
+    /// tagged as they're drawn (see [`fireside_proto::emoji::TOKENS_SINCE`]).
+    fn number_old_emoji(&mut self) {
+        if !self.supports(fireside_proto::emoji::TOKENS_SINCE)
+            && let Some(info) = &mut self.info
+        {
+            for (e, id) in info.emoji.iter_mut().zip(1..) {
+                e.id = id;
+            }
+        }
+    }
+
     pub fn new(bookmark: Bookmark) -> Self {
         Self {
             bookmark,
@@ -2713,7 +2725,8 @@ impl State {
     pub fn message_menu(&mut self, channel: ChannelId, message: MessageId, at: PointerPress, tx: &mut Tx) {
         let Some(server) = self.current() else { return };
         let Some(m) = server.messages.get(&channel).and_then(|l| l.iter().find(|m| m.id == message)) else { return };
-        let body = m.body.clone();
+        // The server's emoji as `:name:`, which pastes back in as the same emoji.
+        let body = fireside_proto::emoji::untag(&m.body, crate::ui::custom_emoji::current(self));
         let uid = m.author_uid.clone();
         let mut menu = PopupMenu::new();
         if server.status == Status::Online
@@ -3018,6 +3031,7 @@ impl State {
                     s.retry.connected();
                     s.session = Some(session);
                     s.info = Some(info);
+                    s.number_old_emoji();
                     s.users = users;
                     s.roles = roles;
                     s.messages.clear();
@@ -3080,6 +3094,7 @@ impl State {
                             save = true;
                         }
                         s.info = Some(info);
+                        s.number_old_emoji();
                     }
                     ServerMsg::CategoriesUpdated(categories) => {
                         s.collapsed.retain(|id| categories.iter().any(|c| c.id == *id));

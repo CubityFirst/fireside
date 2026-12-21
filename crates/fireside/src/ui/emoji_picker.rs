@@ -178,6 +178,8 @@ pub fn autocomplete(s: &State, p: &Palette) -> Option<El> {
         .radius(10.0)
         .fill(p.sidebar)
         .border(1.0, p.separator)
+        // Rows that drop out as the query narrows fade where they were; keep them in the box.
+        .clip_rounded(10.0)
         .child(
             text(format!("EMOJI MATCHING :{query}"))
                 .font(theme::SECTION)

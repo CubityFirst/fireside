@@ -18,11 +18,14 @@ pub struct Editing {
     /// (server bookmark id, channel, message).
     pub target: Option<(u64, ChannelId, MessageId)>,
     pub field: TextEdit,
+    /// The text it opened with. Saved as it is, nothing changes, even if one of its emoji was
+    /// renamed meanwhile (the old `:name:` would no longer be that emoji).
+    pub opened: String,
 }
 
 impl Default for Editing {
     fn default() -> Self {
-        Self { target: None, field: TextEdit::new("") }
+        Self { target: None, field: TextEdit::new(""), opened: String::new() }
     }
 }
 
@@ -53,7 +56,10 @@ impl State {
     pub fn start_editing(&mut self, channel: ChannelId, message: MessageId, tx: &mut Tx) {
         let Some(server) = self.current() else { return };
         let Some(m) = server.message(channel, message).filter(|m| server.can_edit(m)) else { return };
-        self.edit = Editing { target: Some((server.bookmark.id, channel, message)), field: TextEdit::new(&m.body) };
+        // The server's emoji as `:name:`, as they were typed.
+        let text = fireside_proto::emoji::untag(&m.body, crate::ui::custom_emoji::of(self, server.bookmark.id));
+        let field = TextEdit::new(&text);
+        self.edit = Editing { target: Some((server.bookmark.id, channel, message)), field, opened: text };
         tx.focus(FIELD, false);
         tx.scroll_into_view(format!("msg-{message}"));
     }
@@ -109,7 +115,8 @@ impl State {
             self.request_delete_message(channel, id, false);
             return;
         }
-        if body == message.body {
+        let untagged = fireside_proto::emoji::untag(&message.body, crate::ui::custom_emoji::of(self, server_id));
+        if self.edit.field.text == self.edit.opened || body == untagged {
             self.cancel_edit(tx);
             return;
         }
