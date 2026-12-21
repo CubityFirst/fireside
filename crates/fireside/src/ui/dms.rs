@@ -156,8 +156,11 @@ fn chat(s: &State, p: &Palette) -> El {
     let routes = s.dm_routes(uid);
 
     let reach = if reachable {
-        let via = if routes.is_empty() { "a connected server".to_owned() } else { routes.join(", ") };
-        text(format!("Delivered through {via}")).font(theme::LABEL).color(p.faint).single_line().shrink()
+        text(route_label(&routes)).font(theme::LABEL).color(p.faint).single_line().shrink().help(format!(
+            "Messages are handed to these servers to pass on. A server confirms it has stored one, not that {} got \
+             it.",
+            c.contact.nickname
+        ))
     } else {
         text("Not on any server you're connected to").font(theme::LABEL).color(p.warn).single_line().shrink()
     };
@@ -232,6 +235,14 @@ fn chat(s: &State, p: &Palette) -> El {
 
 fn short_uid(uid: &str) -> String {
     uid.chars().take(8).collect()
+}
+
+/// The header's line about where messages to this contact go. It says "sent", never
+/// "delivered": a server confirms only that it took a message, and it could be lying or lose it.
+/// Nothing from the contact's own client says a message arrived.
+fn route_label(routes: &[String]) -> String {
+    let via = if routes.is_empty() { "a connected server".to_owned() } else { routes.join(", ") };
+    format!("Sent through {via}")
 }
 
 fn unreachable_banner(nickname: &str, queued: bool, p: &Palette) -> El {
@@ -333,4 +344,17 @@ fn message_row(s: &State, c: &Conversation, m: &DmMessage, now: i64, p: &Palette
         msg = msg.child(actions.pin(None, Some(-14.0), Some(12.0), None));
     }
     msg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server's confirmation isn't proof the contact has the message, so the header mustn't
+    /// claim it.
+    #[test]
+    fn the_route_line_says_sent_and_never_delivered() {
+        assert_eq!(route_label(&["Night Owls".into(), "Raid HQ".into()]), "Sent through Night Owls, Raid HQ");
+        assert_eq!(route_label(&[]), "Sent through a connected server");
+    }
 }

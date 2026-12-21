@@ -90,6 +90,12 @@ under the button at the top of the server rail.
   deletes it once their client confirms it's saved. The same message arriving through two
   servers is kept once. If no shared server is connected, the message waits on your machine and
   goes out when one is.
+- **A server's "stored" is only its word.** A server could confirm a message and throw it away,
+  so one server's confirmation doesn't stand for the others: a shared server that was offline,
+  refused the message for now or dropped the connection is offered it again when it can take it
+  (until the app is restarted). The app says a message was sent through a server, not that it
+  was delivered; nothing yet tells it the other person's client received one. If the only
+  server you share with someone drops your messages, nothing here can tell.
 - **What servers see:** who messaged whom, when, and roughly how long it was. Not the contents.
   Sending is rate-limited per connection. Server owners can turn DMs off with
   `direct_messages = false` in `config.toml`.

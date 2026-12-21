@@ -1060,7 +1060,9 @@ pub enum ServerMsg {
     /// most [`dm::DM_BATCH`]), then each new one as it arrives. Acknowledge with
     /// [`ClientMsg::AckDms`] or they come again on the next connect.
     DirectMessages(Vec<Dm>),
-    /// The server stored the DM with this nonce for `to`.
+    /// The server stored the DM with this nonce for `to`. That's the server's word that it took
+    /// the message, not proof that `to` gets it: don't show it as delivered, and don't let it
+    /// stand for the other servers the two share.
     DmStored {
         to: String,
         #[serde(with = "serde_bytes")]

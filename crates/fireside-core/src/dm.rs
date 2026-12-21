@@ -5,7 +5,9 @@
 //!   and is used only if it hashes to their UID, so a server can't substitute its own.
 //! - **Sending.** A message goes to every connected server where the peer is online or has been
 //!   seen before, as the same sealed blob. Until at least one server confirms it's stored, it
-//!   stays queued here and goes out when a shared server connects.
+//!   stays queued here and goes out when a shared server connects. A confirmation is only that
+//!   server's word (it could drop the message), so it settles nothing for the peer's other
+//!   servers: each is still offered the message until it has stored it too.
 //! - **Receiving.** Each delivered DM is decrypted, written to disk, and only then acknowledged,
 //!   so the server can delete it. The same message can arrive through several servers; the
 //!   random envelope id keeps just one copy.
@@ -43,8 +45,8 @@ pub struct DmMessage {
     /// The sender's clock, Unix seconds.
     pub sent_at: i64,
     pub body: String,
-    /// Outgoing only: servers (bookmark ids) that have stored it for the peer. Empty means it's
-    /// still queued on this machine.
+    /// Outgoing only: servers (bookmark ids) that say they've stored it for the peer. That's their
+    /// word, not proof the peer has it. Empty means it's still queued on this machine.
     pub stored_on: Vec<ServerId>,
     /// The message this one answers, with the preview its sender saw.
     pub reply: Option<DmReply>,
@@ -304,6 +306,13 @@ struct Inner {
     links: HashMap<ServerId, Link>,
     /// Sent and not answered yet: `(server, nonce)` → `(peer, message id)`.
     inflight: HashMap<(ServerId, [u8; 24]), (String, MessageId)>,
+    /// Messages some server has stored, each with the peer's servers at that moment that haven't
+    /// stored it yet. Those servers are still offered the message until they store it too, so
+    /// one that confirms a message and drops it can't keep it from another that would have
+    /// delivered it. Servers the peer turns up on later aren't added: they get new messages, not
+    /// old ones. Kept in memory only, so after a restart a message some server has stored isn't
+    /// offered to the rest.
+    owed: HashMap<MessageId, BTreeSet<ServerId>>,
     reachable: BTreeSet<String>,
 }
 
@@ -361,17 +370,65 @@ impl Inner {
         self.links.values().flat_map(|l| l.online.values()).find(|p| p.uid == uid)
     }
 
-    /// Offers `peer`'s queued messages to the servers that should get them (all of them, or just
-    /// `only`), skipping any already waiting on an answer from that server.
+    /// Whether `m` should be offered to `server`: it hasn't stored it, and either no server has,
+    /// or it was one of the peer's servers when the first one did.
+    fn owes(&self, m: &DmMessage, server: ServerId) -> bool {
+        m.outgoing
+            && !m.stored_on.contains(&server)
+            && (m.stored_on.is_empty() || self.owed.get(&m.id).is_some_and(|servers| servers.contains(&server)))
+    }
+
+    /// `server` confirmed storing the message sent to it with `nonce`. Returns the conversation
+    /// if that's news, for saving.
+    fn stored(&mut self, server: ServerId, nonce: [u8; 24]) -> Option<&Conversation> {
+        let (peer, id) = self.inflight.remove(&(server, nonce))?;
+        let online = self.online_on(&peer);
+        let conv = self.conversations.get_mut(&peer)?;
+        let m = conv.data.messages.iter_mut().find(|m| m.id == id)?;
+        if m.stored_on.contains(&server) {
+            return None;
+        }
+        if m.stored_on.is_empty() {
+            // The first server to take it. Its word isn't proof, so the peer's other servers
+            // stay owed the message.
+            let mut servers = conv.data.contact.seen_on.clone();
+            servers.extend(online);
+            self.owed.insert(id, servers);
+        }
+        m.stored_on.push(server);
+        // Nothing more is owed to a server that has it, or for a message they all have.
+        if let Some(servers) = self.owed.get_mut(&id) {
+            servers.remove(&server);
+            if servers.is_empty() {
+                self.owed.remove(&id);
+            }
+        }
+        Some(&conv.data)
+    }
+
+    /// Offers `peer`'s messages to the servers that should have them and don't (all of them, or
+    /// just `only`), skipping any already waiting on an answer from that server.
     fn flush(&mut self, peer: &str, identity: &Identity, only: Option<ServerId>) {
         let Some(conv) = self.conversations.get(peer) else { return };
-        let queued: Vec<&DmMessage> = conv.data.messages.iter().filter(|m| m.queued()).collect();
-        if queued.is_empty() {
-            return;
-        }
         let targets: Vec<ServerId> =
             self.targets(&conv.data.contact).into_iter().filter(|s| only.is_none_or(|o| o == *s)).collect();
         if targets.is_empty() {
+            return;
+        }
+        let waiting: HashSet<(ServerId, MessageId)> =
+            self.inflight.iter().filter(|(_, (p, _))| p == peer).map(|((s, _), (_, id))| (*s, *id)).collect();
+        // Each message that has somewhere to go, with where.
+        let offers: Vec<(&DmMessage, Vec<ServerId>)> = conv
+            .data
+            .messages
+            .iter()
+            .filter_map(|m| {
+                let servers: Vec<ServerId> =
+                    targets.iter().copied().filter(|s| self.owes(m, *s) && !waiting.contains(&(*s, m.id))).collect();
+                (!servers.is_empty()).then_some((m, servers))
+            })
+            .collect();
+        if offers.is_empty() {
             return;
         }
         let contact = &conv.data.contact;
@@ -385,14 +442,8 @@ impl Inner {
                 return;
             }
         };
-        let waiting: HashSet<(ServerId, MessageId)> =
-            self.inflight.iter().filter(|(_, (p, _))| p == peer).map(|((s, _), (_, id))| (*s, *id)).collect();
         let mut sends = Vec::new();
-        for m in queued {
-            let servers: Vec<ServerId> = targets.iter().copied().filter(|s| !waiting.contains(&(*s, m.id))).collect();
-            if servers.is_empty() {
-                continue;
-            }
+        for (m, servers) in offers {
             let mut envelope =
                 DmEnvelope { id: m.id, sent_at: m.sent_at, body: m.body.clone(), extensions: Vec::new() };
             if let Some(reply) = &m.reply {
@@ -418,8 +469,12 @@ impl Inner {
     }
 
     fn flush_all(&mut self, identity: &Identity, only: Option<ServerId>) {
-        let peers: Vec<String> =
-            self.conversations.values().filter(|c| c.data.has_queued()).map(|c| c.data.contact.uid.clone()).collect();
+        let peers: Vec<String> = self
+            .conversations
+            .values()
+            .filter(|c| c.data.messages.iter().any(|m| m.queued() || self.owed.contains_key(&m.id)))
+            .map(|c| c.data.contact.uid.clone())
+            .collect();
         for peer in peers {
             self.flush(&peer, identity, only);
         }
@@ -602,13 +657,8 @@ impl Dms {
                     None
                 }
                 ServerMsg::DmStored { to, nonce } => {
-                    if let Some((peer, id)) = inner.inflight.remove(&(server, nonce))
-                        && let Some(conv) = inner.conversations.get_mut(&peer)
-                        && let Some(m) = conv.data.messages.iter_mut().find(|m| m.id == id)
-                        && !m.stored_on.contains(&server)
-                    {
-                        m.stored_on.push(server);
-                        self.commit(&conv.data, &mut out);
+                    if let Some(conv) = inner.stored(server, nonce) {
+                        self.commit(conv, &mut out);
                     } else {
                         tracing::debug!(server, %to, "stored confirmation for an unknown send");
                     }
@@ -1087,6 +1137,129 @@ mod tests {
         // Opened from server 1, but Bob is on both, so both are offline routes to him.
         alice.dms.command(DmCommand::Open { server: 1, uid: bob_uid.clone() }, &alice.identity);
         assert_eq!(conversation(&alice, &bob.identity).contact.seen_on, BTreeSet::from([1, 2]));
+    }
+
+    /// A server only has to list someone to be sent their messages, and its "stored" proves
+    /// nothing. Whatever it says, the servers the two really share still get the message.
+    #[test]
+    fn a_server_that_confirms_and_discards_cannot_swallow_a_message() {
+        let alice = side("alice");
+        let bob = side("bob");
+        let bob_uid = bob.identity.uid().to_string();
+        let users = [info(&alice.identity, 1), info(&bob.identity, 2)];
+        let send = |body: &str| DmCommand::Send { peer: bob_uid.clone(), body: body.into(), reply: None };
+
+        // Server 1 is honest and both are on it. The conversation starts there, then it drops.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        alice.dms.connected(1, 1, &server_info(), &users, tx, &alice.identity);
+        alice.dms.command(DmCommand::Open { server: 1, uid: bob_uid.clone() }, &alice.identity);
+        alice.dms.disconnected(1, 1);
+
+        // Server 2 is hostile. Bob has never been there; it lists him anyway, with his real key
+        // (which is public), and that alone makes it a route.
+        let (tx, mut hostile_rx) = tokio::sync::mpsc::unbounded_channel();
+        alice.dms.connected(2, 1, &server_info(), &users, tx, &alice.identity);
+        assert!(conversation(&alice, &bob.identity).contact.seen_on.contains(&2));
+
+        // Alice writes while only the hostile server is connected. It confirms, and discards.
+        alice.dms.command(send("meet at eight"), &alice.identity);
+        let (discarded, nonces) = deliver(&mut hostile_rx, &alice.identity, 1);
+        assert_eq!(discarded.len(), 1);
+        alice.dms.observe(2, ServerMsg::DmStored { to: bob_uid.clone(), nonce: nonces[0] }, &alice.identity);
+        assert_eq!(conversation(&alice, &bob.identity).messages[0].stored_on, vec![2]);
+
+        // The honest server comes back, without Bob online. It's offered the message too.
+        let (tx, mut honest_rx) = tokio::sync::mpsc::unbounded_channel();
+        alice.dms.connected(1, 2, &server_info(), &[info(&alice.identity, 5)], tx, &alice.identity);
+        let (dms, nonces) = deliver(&mut honest_rx, &alice.identity, 1);
+        assert_eq!(dms.len(), 1, "the honest server gets the message whatever the other one said");
+        bob.dms.observe(1, ServerMsg::DirectMessages(dms), &bob.identity);
+        assert_eq!(conversation(&bob, &alice.identity).messages[0].body, "meet at eight");
+
+        // Once it's stored there as well, nothing is left to offer anyone.
+        alice.dms.observe(1, ServerMsg::DmStored { to: bob_uid.clone(), nonce: nonces[0] }, &alice.identity);
+        assert_eq!(conversation(&alice, &bob.identity).messages[0].stored_on, vec![2, 1]);
+        assert!(alice.dms.inner.lock().unwrap().owed.is_empty());
+        alice.dms.retry(&alice.identity);
+        assert!(deliver(&mut honest_rx, &alice.identity, 1).0.is_empty());
+        assert!(deliver(&mut hostile_rx, &alice.identity, 1).0.is_empty());
+    }
+
+    /// Refusing for now and dropping the connection are the ordinary ways a server misses a
+    /// message. Another server's confirmation mustn't end the retries it would otherwise get.
+    #[test]
+    fn a_server_that_refused_or_never_answered_is_offered_the_message_again() {
+        let alice = side("alice");
+        let bob = side("bob");
+        let bob_uid = bob.identity.uid().to_string();
+        let users = [info(&alice.identity, 1), info(&bob.identity, 2)];
+        let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel();
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+        alice.dms.connected(1, 1, &server_info(), &users, tx1, &alice.identity);
+        alice.dms.connected(2, 1, &server_info(), &users, tx2, &alice.identity);
+        alice.dms.command(DmCommand::Open { server: 1, uid: bob_uid.clone() }, &alice.identity);
+        alice
+            .dms
+            .command(DmCommand::Send { peer: bob_uid.clone(), body: "hello".into(), reply: None }, &alice.identity);
+        let stored = |nonce| ServerMsg::DmStored { to: bob_uid.clone(), nonce };
+        let asked = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMsg>| deliver(rx, &alice.identity, 1).1;
+
+        // Both are sent it. Server 2 confirms; server 1 is busy and refuses.
+        let (first, second) = (asked(&mut rx1), asked(&mut rx2));
+        assert_eq!((first.len(), second.len()), (1, 1));
+        alice.dms.observe(2, stored(second[0]), &alice.identity);
+        let refusal =
+            ServerMsg::DmRejected { to: bob_uid.clone(), nonce: first[0], reason: DmRejectReason::RateLimited };
+        alice.dms.observe(1, refusal, &alice.identity);
+
+        // The next retry offers it to server 1 again, and only to server 1.
+        alice.dms.retry(&alice.identity);
+        assert_eq!(asked(&mut rx1).len(), 1);
+        assert!(asked(&mut rx2).is_empty());
+        // While that's unanswered it isn't sent a second time.
+        alice.dms.retry(&alice.identity);
+        assert!(asked(&mut rx1).is_empty());
+
+        // The connection drops before server 1 answers. When it's back, it's offered once more.
+        alice.dms.disconnected(1, 1);
+        let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel();
+        alice.dms.connected(1, 2, &server_info(), &users, tx1, &alice.identity);
+        let again = asked(&mut rx1);
+        assert_eq!(again.len(), 1);
+        alice.dms.observe(1, stored(again[0]), &alice.identity);
+        assert_eq!(conversation(&alice, &bob.identity).messages[0].stored_on, vec![2, 1]);
+        alice.dms.retry(&alice.identity);
+        assert!(asked(&mut rx1).is_empty());
+        assert!(asked(&mut rx2).is_empty());
+    }
+
+    /// A server that starts listing someone gets what's written from then on. Handing it earlier
+    /// messages too would tell any server how much you've been writing to whoever it lists.
+    #[test]
+    fn a_server_the_peer_turns_up_on_later_is_not_offered_older_messages() {
+        let alice = side("alice");
+        let bob = side("bob");
+        let bob_uid = bob.identity.uid().to_string();
+        let users = [info(&alice.identity, 1), info(&bob.identity, 2)];
+        let send = |body: &str| DmCommand::Send { peer: bob_uid.clone(), body: body.into(), reply: None };
+        let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel();
+        alice.dms.connected(1, 1, &server_info(), &users, tx1, &alice.identity);
+        alice.dms.command(DmCommand::Open { server: 1, uid: bob_uid.clone() }, &alice.identity);
+        alice.dms.command(send("first"), &alice.identity);
+        let (_, nonces) = deliver(&mut rx1, &alice.identity, 1);
+        alice.dms.observe(1, ServerMsg::DmStored { to: bob_uid.clone(), nonce: nonces[0] }, &alice.identity);
+
+        // Server 2 connects and lists Bob, which makes it a route.
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+        alice.dms.connected(2, 1, &server_info(), &users, tx2, &alice.identity);
+        assert!(conversation(&alice, &bob.identity).contact.seen_on.contains(&2));
+        alice.dms.retry(&alice.identity);
+        assert!(deliver(&mut rx2, &alice.identity, 1).0.is_empty(), "the message from before isn't offered");
+
+        // What's written now goes to both.
+        alice.dms.command(send("second"), &alice.identity);
+        assert_eq!(deliver(&mut rx1, &alice.identity, 1).0.len(), 1);
+        assert_eq!(deliver(&mut rx2, &alice.identity, 1).0.len(), 1);
     }
 
     #[test]
