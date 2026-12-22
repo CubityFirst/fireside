@@ -1,0 +1,1343 @@
+//! Files on messages: the ones waiting in the message box, the ones on their way out, and the
+//! pictures and files of messages on screen. The core moves the bytes
+//! ([`fireside_core::files`]); drawing is in `ui/attachments.rs`.
+//!
+//! Attaching a file only reads it into memory. Nothing is uploaded until the message is sent.
+//!
+//! Pictures load by themselves once they scroll into view, from the server their message is on,
+//! so nobody else learns you looked. They're decoded within the same limits as linked images
+//! ([`crate::ui::embeds::DECODE_LIMITS`]), at the size they're drawn, and only so many are kept.
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use fireside_core::dm::{DmMessage, MessageId as DmId};
+use fireside_core::files::{self, FileCommand, FileEvent, FileKey, JobId, OutgoingFile, Place, Post, Source};
+use fireside_core::{Command, ServerEvent};
+use fireside_proto::attachment::{
+    self, MAX_FILE_BYTES, MAX_PER_MESSAGE, UNKNOWN_TYPE, clean_media_type, clean_name, is_picture, size_label,
+};
+use fireside_proto::image::{ImageFormat, sniff};
+use fireside_proto::{ChannelId, MessageId, Permissions, RoleId, ServerMsg, TextMessage};
+use rune::{ClipboardContent, FileDialogOptions, FileHandle, SurfaceFit, TextEdit, Tx};
+
+use crate::files::{Incoming, Read};
+use crate::state::{Page, State, Status};
+use crate::ui::embeds;
+
+/// Pictures larger than this wait for a click before they load.
+pub const AUTO_LOAD_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Most memory the files waiting in message boxes and on their way out may take together.
+const MAX_HELD_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Most pictures kept decoded, and the memory they may take, besides those on screen.
+const MAX_PICTURES: usize = 200;
+const MAX_PICTURE_BYTES: usize = 128 * 1024 * 1024;
+
+/// The largest a picture opened from the chat is decoded, in points, and pixels to the point.
+const VIEWER_SIZE: [f32; 2] = [1600.0, 1000.0];
+const VIEWER_SCALE: f32 = 2.0;
+
+/// A message box: a channel's (server bookmark id, channel) or a conversation's (peer UID).
+/// Files stay with the one they were added to, so switching channels can't post them elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Spot {
+    Channel(u64, ChannelId),
+    Dm(String),
+}
+
+/// A file waiting in a message box.
+#[derive(Clone)]
+pub struct Draft {
+    pub file: OutgoingFile,
+    /// The picture, if it is one.
+    pub preview: Option<rune::Image>,
+}
+
+/// Where a message with files has got to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stage {
+    /// `sent` of `total` bytes are on the server.
+    Sending { sent: u64, total: u64 },
+    /// The files are there and the server has been asked to post the message.
+    Posting,
+    /// Nothing was posted, and why.
+    Failed(String),
+}
+
+enum What {
+    Post { pings: Vec<String>, role_pings: Vec<RoleId>, reply_to: Option<MessageId> },
+    Dm { reply: Option<DmId> },
+}
+
+/// A message with files on its way out.
+pub struct Outgoing {
+    pub job: JobId,
+    pub spot: Spot,
+    pub files: Vec<Draft>,
+    pub body: String,
+    pub stage: Stage,
+    what: What,
+}
+
+/// A picture on a message.
+pub enum Shown {
+    Loading,
+    /// Handed to Rune's image cache; it may still be decoding.
+    Ready(rune::Image),
+    Failed(String),
+}
+
+struct Picture {
+    source: Source,
+    shown: Shown,
+    /// It was in sight when last heard of. See [`Attach::on_screen`].
+    seen: bool,
+    /// The view pass that last drew it.
+    drawn: Cell<u64>,
+    /// When it last came into sight or left it, by [`Attach::clock`].
+    used: u64,
+}
+
+/// A picture opened to fill the window.
+pub struct Viewer {
+    pub source: Source,
+    pub name: String,
+    pub shown: Shown,
+}
+
+/// A file being saved.
+struct Saving {
+    to: FileHandle,
+    received: u64,
+}
+
+#[derive(Default)]
+pub struct Attach {
+    drafts: HashMap<Spot, Vec<Draft>>,
+    /// Files being read from disk, by message box.
+    reading: HashMap<Spot, usize>,
+    /// Why a file wasn't attached, shown over the message box.
+    problems: HashMap<Spot, String>,
+    pub outgoing: Vec<Outgoing>,
+    last_job: JobId,
+    pictures: HashMap<FileKey, Picture>,
+    clock: u64,
+    /// Counts view passes.
+    view: Cell<u64>,
+    pub viewer: Option<Viewer>,
+    saving: HashMap<FileKey, Saving>,
+    saved: HashSet<FileKey>,
+    /// Files are being dragged over the chat.
+    pub drop_over: bool,
+}
+
+/// A file on a message, as the chat draws it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub source: Source,
+    pub name: String,
+    pub media_type: String,
+}
+
+impl Item {
+    pub fn of_channel(server: u64, m: &TextMessage) -> Vec<Self> {
+        let item = |a: &fireside_proto::Attachment| Self {
+            source: Source::Channel { server, id: a.id, size: a.size },
+            name: clean_name(&a.name),
+            media_type: a.media_type.clone(),
+        };
+        m.attachments.iter().take(MAX_PER_MESSAGE).map(item).collect()
+    }
+
+    pub fn of_dm(peer: &str, m: &DmMessage) -> Vec<Self> {
+        let item = |a: &fireside_proto::dm::DmAttachment| Self {
+            source: Source::Dm { peer: peer.to_owned(), file: a.clone() },
+            name: clean_name(&a.name),
+            media_type: a.media_type.clone(),
+        };
+        m.attachments.iter().take(MAX_PER_MESSAGE).map(item).collect()
+    }
+
+    pub fn is_picture(&self) -> bool {
+        is_picture(&self.media_type)
+    }
+}
+
+impl Attach {
+    pub fn drafts(&self, spot: &Spot) -> &[Draft] {
+        self.drafts.get(spot).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn reading(&self, spot: &Spot) -> usize {
+        self.reading.get(spot).copied().unwrap_or(0)
+    }
+
+    pub fn problem(&self, spot: &Spot) -> Option<&str> {
+        self.problems.get(spot).map(String::as_str)
+    }
+
+    pub fn picture(&self, key: &FileKey) -> Option<&Shown> {
+        self.pictures.get(key).map(|p| &p.shown)
+    }
+
+    /// [`Self::picture`], to draw it now.
+    pub fn draw_picture(&self, key: &FileKey) -> Option<&Shown> {
+        let p = self.pictures.get(key)?;
+        p.drawn.set(self.view.get());
+        Some(&p.shown)
+    }
+
+    /// The view is about to be built again.
+    pub fn begin_view(&self) {
+        self.view.set(self.view.get() + 1);
+    }
+
+    /// Whether a picture is in sight. One that's gone from the page altogether (another channel
+    /// is open now) never hears that it left, but isn't drawn any more either.
+    fn on_screen(&self, p: &Picture) -> bool {
+        p.seen && p.drawn.get() == self.view.get()
+    }
+
+    /// How much of a file being saved is here.
+    pub fn saving(&self, key: &FileKey) -> Option<u64> {
+        self.saving.get(key).map(|s| s.received)
+    }
+
+    pub fn is_saved(&self, key: &FileKey) -> bool {
+        self.saved.contains(key)
+    }
+
+    /// The memory the files of every message box and unsent message take.
+    fn held(&self) -> u64 {
+        let files = self.drafts.values().flatten().chain(self.outgoing.iter().flat_map(|o| &o.files));
+        files.map(|d| d.file.bytes.len() as u64).sum()
+    }
+
+    fn take(&mut self, spot: &Spot) -> Vec<Draft> {
+        self.problems.remove(spot);
+        self.drafts.remove(spot).unwrap_or_default()
+    }
+
+    /// The message with files that `m` is, if it's one of ours that was waiting to be posted.
+    pub fn job_of(&self, server: u64, m: &TextMessage) -> Option<JobId> {
+        let spot = Spot::Channel(server, m.channel);
+        let posted =
+            |o: &&Outgoing| o.spot == spot && o.files.iter().all(|d| m.attachments.iter().any(|a| a.id == d.file.id));
+        (!m.attachments.is_empty()).then(|| self.outgoing.iter().find(posted)).flatten().map(|o| o.job)
+    }
+
+    /// Lets go of the pictures seen longest ago when there are too many. Those on screen stay.
+    fn trim(&mut self) {
+        loop {
+            let size = |p: &Picture| match &p.shown {
+                Shown::Ready(image) => image.decoded_bytes(),
+                _ => 0,
+            };
+            let bytes: usize = self.pictures.values().map(size).sum();
+            if self.pictures.len() <= MAX_PICTURES && bytes <= MAX_PICTURE_BYTES {
+                return;
+            }
+            let hidden = self.pictures.iter().filter(|(_, p)| !self.on_screen(p) && !matches!(p.shown, Shown::Loading));
+            let Some(oldest) = hidden.min_by_key(|(_, p)| p.used).map(|(k, _)| k.clone()) else { return };
+            self.pictures.remove(&oldest);
+        }
+    }
+}
+
+/// What a file is, for whoever gets it: a picture only if its bytes say so.
+fn media_type(mime: Option<&str>, bytes: &[u8]) -> String {
+    match sniff(bytes) {
+        Some(ImageFormat::Png) => "image/png".into(),
+        Some(ImageFormat::Jpeg) => "image/jpeg".into(),
+        Some(ImageFormat::Webp) => "image/webp".into(),
+        Some(ImageFormat::Gif) => "image/gif".into(),
+        None => {
+            let named = clean_media_type(mime.unwrap_or_default());
+            if is_picture(&named) { UNKNOWN_TYPE.into() } else { named }
+        }
+    }
+}
+
+/// `name`, or `name-2`, `name-3`… if `taken` has it already.
+fn unique_name(name: String, taken: &[Draft]) -> String {
+    let free = |n: &str| !taken.iter().any(|d| d.file.name == n);
+    if free(&name) {
+        return name;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name.as_str(), ""),
+    };
+    // There are at most a handful.
+    (2..).map(|n| clean_name(&format!("{stem}-{n}{ext}"))).find(|n| free(n)).unwrap_or(name)
+}
+
+impl State {
+    // -----------------------------------------------------------------------------------------
+    // Message boxes
+
+    /// The message box of the channel on screen.
+    pub fn channel_spot(&self) -> Option<Spot> {
+        let server = self.current()?;
+        Some(Spot::Channel(server.bookmark.id, server.text_channel?))
+    }
+
+    /// The message box of the open conversation.
+    pub fn dm_spot(&self) -> Option<Spot> {
+        self.dms.current().map(|c| Spot::Dm(c.contact.uid.clone()))
+    }
+
+    fn spot_on_screen(&self) -> Option<Spot> {
+        match self.page {
+            Page::Server => self.channel_spot(),
+            Page::Dms => self.dm_spot(),
+            _ => None,
+        }
+    }
+
+    /// The largest file you may attach there, or why you can't.
+    pub fn attach_limit(&self, spot: &Spot) -> Result<u64, &'static str> {
+        const NO_FILES: &str = "This server doesn't take files.";
+        match spot {
+            Spot::Channel(server, channel) => {
+                let server = self.servers.iter().find(|s| s.bookmark.id == *server);
+                let Some(server) = server.filter(|s| s.status == Status::Online && s.channel(*channel).is_some())
+                else {
+                    return Err("You're not connected to that channel.");
+                };
+                let Some(limits) = server.takes_files() else { return Err(NO_FILES) };
+                if !server.can_in(*channel, Permissions::SEND_MESSAGES | Permissions::ATTACH_FILES) {
+                    return Err("You don't have permission to attach files in this channel.");
+                }
+                Ok(limits)
+            }
+            Spot::Dm(peer) => {
+                let most = self.dm_servers(peer).filter_map(|s| s.takes_files()).max();
+                most.ok_or("No server you share with them that you're connected to takes files.")
+            }
+        }
+    }
+
+    /// The paperclip: asks for files and attaches them to the message box on screen.
+    pub fn pick_attachments(&mut self, tx: &mut Tx) {
+        let Some(spot) = self.spot_on_screen() else { return };
+        if let Err(why) = self.attach_limit(&spot) {
+            self.attach.problems.insert(spot, why.into());
+            return;
+        }
+        // Nothing here should turn up in Recent files because it was sent privately.
+        let options = FileDialogOptions { title: "Attach files".into(), add_to_recent: false, ..Default::default() };
+        tx.pick_files(options, move |s: &mut State, result, _| match result {
+            Ok(Some(handles)) => s.attach_files(spot, handles.into_iter().map(Incoming::Handle).collect()),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!("file dialog failed: {e}");
+                s.error = Some(crate::files::PICKER_FAILED.into());
+            }
+        });
+    }
+
+    /// Files dropped on the chat.
+    pub fn drop_attachments(&mut self, handles: &[FileHandle]) {
+        self.attach.drop_over = false;
+        if let Some(spot) = self.spot_on_screen() {
+            self.attach_files(spot, handles.iter().cloned().map(Incoming::Handle).collect());
+        }
+    }
+
+    /// A paste into the message box. Takes files, and a copied picture (a screenshot) that came
+    /// without text. True when there was one, so nothing else is pasted.
+    pub fn paste_attachments(&mut self, content: &ClipboardContent) -> bool {
+        let files = content.files().iter().map(|path| Incoming::Handle(FileHandle::from_path(path.clone())));
+        let mut incoming: Vec<Incoming> = files.collect();
+        if incoming.is_empty() {
+            incoming = content.web_files().iter().cloned().map(Incoming::Web).collect();
+        }
+        // Copied text can bring a picture of itself (from a spreadsheet, say): the text wins.
+        if incoming.is_empty()
+            && content.text().trim().is_empty()
+            && let Some(image) = content.image()
+        {
+            incoming.push(Incoming::Bytes { name: "image.png".into(), bytes: image.png().to_vec() });
+        }
+        if incoming.is_empty() {
+            return false;
+        }
+        if let Some(spot) = self.spot_on_screen() {
+            self.attach_files(spot, incoming);
+        }
+        true
+    }
+
+    /// Reads files and puts them in a message box, if they're allowed there.
+    pub fn attach_files(&mut self, spot: Spot, mut incoming: Vec<Incoming>) {
+        self.attach.problems.remove(&spot);
+        let max = match self.attach_limit(&spot) {
+            Ok(max) => max.min(MAX_FILE_BYTES),
+            Err(why) => {
+                self.attach.problems.insert(spot, why.into());
+                return;
+            }
+        };
+        let room = MAX_PER_MESSAGE.saturating_sub(self.attach.drafts(&spot).len() + self.attach.reading(&spot));
+        if incoming.len() > room {
+            self.attach.problems.insert(spot.clone(), too_many());
+            incoming.truncate(room);
+        }
+        if incoming.is_empty() {
+            return;
+        }
+        *self.attach.reading.entry(spot.clone()).or_default() += incoming.len();
+        self.read_incoming(incoming, max, move |s, read| s.attach_read(spot, max, read));
+    }
+
+    fn attach_read(&mut self, spot: Spot, max: u64, read: Vec<Result<Read, String>>) {
+        if let Some(n) = self.attach.reading.get_mut(&spot) {
+            *n = n.saturating_sub(read.len());
+            if *n == 0 {
+                self.attach.reading.remove(&spot);
+            }
+        }
+        // The channel may have gone while they were read.
+        if let Err(why) = self.attach_limit(&spot) {
+            if self.spot_on_screen().as_ref() == Some(&spot) {
+                self.attach.problems.insert(spot, why.into());
+            }
+            return;
+        }
+        for file in read {
+            let added = file.and_then(|f| self.add_draft(&spot, max, f));
+            if let Err(why) = added {
+                self.attach.problems.insert(spot.clone(), why);
+            }
+        }
+    }
+
+    fn add_draft(&mut self, spot: &Spot, max: u64, read: Read) -> Result<(), String> {
+        let Read { name, mime, bytes } = read;
+        let name = clean_name(&name);
+        let size = bytes.len() as u64;
+        if size > max {
+            return Err(too_big(&name, size, max));
+        }
+        if self.attach.held() + size > MAX_HELD_BYTES {
+            let most = size_label(MAX_HELD_BYTES);
+            return Err(format!("{name} wasn't attached: files waiting to be sent can take {most} together."));
+        }
+        let drafts = self.attach.drafts(spot);
+        if drafts.len() >= MAX_PER_MESSAGE {
+            return Err(too_many());
+        }
+        let name = unique_name(name, drafts);
+        let media_type = media_type(mime.as_deref(), &bytes);
+        let bytes: Arc<[u8]> = bytes.into();
+        let preview =
+            self.image_cache.as_ref().filter(|_| is_picture(&media_type)).map(|c| embeds::decode(c, bytes.clone()));
+        let file = OutgoingFile { id: files::new_id()?, name, media_type, bytes };
+        self.attach.drafts.entry(spot.clone()).or_default().push(Draft { file, preview });
+        Ok(())
+    }
+
+    /// The X on a file waiting in a message box.
+    pub fn remove_draft(&mut self, spot: &Spot, id: fireside_proto::AttachmentId) {
+        if let Some(list) = self.attach.drafts.get_mut(spot) {
+            list.retain(|d| d.file.id != id);
+            if list.is_empty() {
+                self.attach.drafts.remove(spot);
+            }
+        }
+        self.attach.problems.remove(spot);
+    }
+
+    pub fn dismiss_attach_problem(&mut self, spot: &Spot) {
+        self.attach.problems.remove(spot);
+    }
+
+    /// Whether a message box has files that can go out now. With files still being read, or that
+    /// may not be sent there any more, `Err`: the message waits (and says why if it's the latter).
+    pub fn files_ready(&mut self, spot: &Spot) -> Result<bool, ()> {
+        if self.attach.reading(spot) > 0 {
+            return Err(());
+        }
+        if self.attach.drafts(spot).is_empty() {
+            return Ok(false);
+        }
+        self.attach_limit(spot).map(|_| true).map_err(|why| {
+            self.attach.problems.insert(spot.clone(), why.into());
+        })
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Sending
+
+    /// Uploads the files in a channel's message box and posts a message with them.
+    pub fn post_with_files(&mut self, server: u64, post: Post) {
+        let Post { channel, body, pings, role_pings, reply_to } = post;
+        self.start_job(Spot::Channel(server, channel), body, What::Post { pings, role_pings, reply_to });
+    }
+
+    /// Encrypts and uploads the files in a conversation's message box, and sends a message with
+    /// them.
+    pub fn send_dm_with_files(&mut self, peer: String, body: String, reply: Option<DmId>) {
+        self.start_job(Spot::Dm(peer), body, What::Dm { reply });
+    }
+
+    fn start_job(&mut self, spot: Spot, body: String, what: What) {
+        let files = self.attach.take(&spot);
+        self.attach.last_job += 1;
+        let job = self.attach.last_job;
+        self.attach.outgoing.push(Outgoing { job, spot, files, body, stage: Stage::Posting, what });
+        self.run_job(job);
+    }
+
+    fn run_job(&mut self, job: JobId) {
+        let Some(o) = self.attach.outgoing.iter_mut().find(|o| o.job == job) else { return };
+        o.stage = Stage::Sending { sent: 0, total: o.files.iter().map(|d| d.file.bytes.len() as u64).sum() };
+        let files = o.files.iter().map(|d| d.file.clone()).collect();
+        let body = o.body.clone();
+        let command = match (&o.spot, &o.what) {
+            (Spot::Channel(server, channel), What::Post { pings, role_pings, reply_to }) => FileCommand::Post {
+                job,
+                server: *server,
+                post: Post {
+                    channel: *channel,
+                    body,
+                    pings: pings.clone(),
+                    role_pings: role_pings.clone(),
+                    reply_to: *reply_to,
+                },
+                files,
+            },
+            (Spot::Dm(peer), What::Dm { reply }) => {
+                FileCommand::Dm { job, peer: peer.clone(), body, reply: *reply, files }
+            }
+            _ => return,
+        };
+        self.command(Command::File(command));
+    }
+
+    /// Tries a message whose files didn't make it again.
+    pub fn retry_job(&mut self, job: JobId) {
+        if self.attach.outgoing.iter().any(|o| o.job == job && matches!(o.stage, Stage::Failed(_))) {
+            self.run_job(job);
+        }
+    }
+
+    /// Stops sending a message and puts it back in its message box, before anything already there.
+    pub fn take_back_job(&mut self, job: JobId) {
+        let Some(o) = self.end_job(job) else { return };
+        let drafts = self.attach.drafts.entry(o.spot.clone()).or_default();
+        drafts.splice(0..0, o.files);
+        drafts.truncate(MAX_PER_MESSAGE);
+        if o.body.is_empty() || self.spot_on_screen() != Some(o.spot.clone()) {
+            return;
+        }
+        let field = if matches!(o.spot, Spot::Dm(_)) { &mut self.dms.draft } else { &mut self.draft };
+        let text = if field.text.trim().is_empty() { o.body } else { format!("{}\n{}", o.body, field.text) };
+        *field = TextEdit::new(&text);
+    }
+
+    /// Forgets a message that couldn't be sent.
+    pub fn discard_job(&mut self, job: JobId) {
+        self.end_job(job);
+    }
+
+    fn end_job(&mut self, job: JobId) -> Option<Outgoing> {
+        let i = self.attach.outgoing.iter().position(|o| o.job == job)?;
+        self.command(Command::File(FileCommand::Cancel(job)));
+        self.slow_mode.forget_job(job);
+        Some(self.attach.outgoing.remove(i))
+    }
+
+    pub(crate) fn fail_job(&mut self, job: JobId, why: String) {
+        if let Some(o) = self.attach.outgoing.iter_mut().find(|o| o.job == job) {
+            o.stage = Stage::Failed(why);
+        }
+        self.slow_mode.forget_job(job);
+    }
+
+    /// Fails every message on `server` that's waiting to be posted.
+    fn fail_posting(&mut self, server: u64, why: &str) {
+        let posting = |o: &&Outgoing| o.stage == Stage::Posting && matches!(o.spot, Spot::Channel(s, _) if s == server);
+        let jobs: Vec<JobId> = self.attach.outgoing.iter().filter(posting).map(|o| o.job).collect();
+        jobs.into_iter().for_each(|job| self.fail_job(job, why.to_owned()));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // What the core and servers say
+
+    pub fn apply_file(&mut self, event: FileEvent) {
+        match event {
+            FileEvent::Sending { job, sent, total } => {
+                if let Some(o) = self.attach.outgoing.iter_mut().find(|o| o.job == job)
+                    && matches!(o.stage, Stage::Sending { .. })
+                {
+                    o.stage = Stage::Sending { sent, total };
+                }
+            }
+            FileEvent::Sent(job) => {
+                let Some(i) = self.attach.outgoing.iter().position(|o| o.job == job) else { return };
+                match self.attach.outgoing[i].spot {
+                    // Shown until the server says it's posted, in case it refuses.
+                    Spot::Channel(server, channel) => {
+                        self.attach.outgoing[i].stage = Stage::Posting;
+                        self.slow_mode.sent_files((server, channel), job, crate::slow_mode::now_ms());
+                    }
+                    // It's in the conversation now, queued or not.
+                    Spot::Dm(_) => {
+                        self.attach.outgoing.remove(i);
+                    }
+                }
+            }
+            FileEvent::Failed { job, why } => self.fail_job(job, sentence(&why)),
+            FileEvent::Fetching { key, received, .. } => {
+                if let Some(saving) = self.attach.saving.get_mut(&key) {
+                    saving.received = received;
+                }
+            }
+            FileEvent::Fetched { key, result } => self.fetched(key, result),
+        }
+    }
+
+    /// Before a server's event is applied: messages of yours it has posted or refused.
+    pub(crate) fn attach_event(&mut self, index: usize, event: &ServerEvent) {
+        let server = self.servers[index].bookmark.id;
+        let messages: &[TextMessage] = match event {
+            ServerEvent::Message(ServerMsg::Text(m)) => std::slice::from_ref(m),
+            ServerEvent::Message(ServerMsg::History { messages, .. } | ServerMsg::HistoryBefore { messages, .. }) => {
+                messages
+            }
+            // Errors don't say what they're about. If it's about something else, the message
+            // turning up settles it.
+            ServerEvent::Message(ServerMsg::Error { message }) => {
+                return self.fail_posting(server, &sentence(message));
+            }
+            ServerEvent::Disconnected { .. } => {
+                return self.fail_posting(server, "The connection was lost before the server answered.");
+            }
+            _ => return,
+        };
+        for m in messages.iter().filter(|m| m.author_uid == self.me.uid) {
+            if let Some(job) = self.attach.job_of(server, m) {
+                self.attach.outgoing.retain(|o| o.job != job);
+            }
+        }
+    }
+
+    /// After a server's event: lets go of what belongs to channels and messages that are gone,
+    /// and tries failed pictures again once there's a new connection.
+    pub(crate) fn attach_after(&mut self, server: u64, connected: bool) {
+        self.forget_spots(server);
+        if !connected {
+            return self.forget_files(server);
+        }
+        let mut again = Vec::new();
+        let view = self.attach.view.get();
+        self.attach.pictures.retain(|key, p| {
+            let on_screen = p.seen && p.drawn.get() == view;
+            let place = matches!(&key.place, Place::Server(s) if *s == server) || matches!(key.place, Place::Dm(_));
+            if place && matches!(p.shown, Shown::Failed(_)) {
+                if on_screen {
+                    p.shown = Shown::Loading;
+                    again.push(p.source.clone());
+                }
+                return on_screen;
+            }
+            true
+        });
+        again.into_iter().for_each(|source| self.command(Command::File(FileCommand::Fetch(source))));
+    }
+
+    /// Whether to run [`Self::attach_after`] after an event, and whether it's a new connection.
+    pub(crate) fn attach_scan(event: &ServerEvent) -> Option<bool> {
+        match event {
+            ServerEvent::Connected { .. } => Some(true),
+            ServerEvent::Message(
+                ServerMsg::MessageDeleted { .. } | ServerMsg::ChannelsUpdated(_) | ServerMsg::History { .. },
+            ) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Drops the files waiting in, and on their way to, channels that are gone.
+    fn forget_spots(&mut self, server: u64) {
+        let s = self.servers.iter().find(|s| s.bookmark.id == server);
+        // While it's offline its channels aren't gone, only out of reach.
+        let gone = |spot: &Spot| {
+            matches!(spot, Spot::Channel(id, channel)
+                if *id == server && s.is_none_or(|s| s.status == Status::Online && s.channel(*channel).is_none()))
+        };
+        let jobs: Vec<JobId> = self.attach.outgoing.iter().filter(|o| gone(&o.spot)).map(|o| o.job).collect();
+        let a = &mut self.attach;
+        a.drafts.retain(|spot, _| !gone(spot));
+        a.problems.retain(|spot, _| !gone(spot));
+        a.reading.retain(|spot, _| !gone(spot));
+        jobs.into_iter().for_each(|job| self.discard_job(job));
+    }
+
+    /// Drops the pictures and downloads of messages that are gone.
+    fn forget_files(&mut self, server: u64) {
+        let s = self.servers.iter().find(|s| s.bookmark.id == server);
+        let a = &mut self.attach;
+        let on_messages: HashSet<_> = s
+            .into_iter()
+            .flat_map(|s| s.messages.values().chain(s.pins.values()))
+            .flatten()
+            .flat_map(|m| &m.attachments)
+            .map(|a| a.id)
+            .collect();
+        let kept = |key: &FileKey| key.place != Place::Server(server) || on_messages.contains(&key.id);
+        let mut stop: Vec<FileKey> = Vec::new();
+        a.pictures.retain(|key, p| {
+            if !kept(key) && matches!(p.shown, Shown::Loading) {
+                stop.push(key.clone());
+            }
+            kept(key)
+        });
+        stop.extend(a.saving.extract_if(|key, _| !kept(key)).map(|(key, _)| key));
+        a.saved.retain(kept);
+        if a.viewer.as_ref().is_some_and(|v| !kept(&v.source.key())) {
+            a.viewer = None;
+        }
+        stop.into_iter().for_each(|key| self.command(Command::File(FileCommand::CancelFetch(key))));
+    }
+
+    /// Drops everything about a server that was removed from the rail.
+    pub(crate) fn forget_server_files(&mut self, server: u64) {
+        self.forget_spots(server);
+        self.forget_files(server);
+    }
+
+    /// Drops everything, for another identity: files and conversations were the old one's.
+    pub(crate) fn reset_files(&mut self) {
+        // The core stopped every transfer. Job numbers go on, so its last events mean nothing.
+        self.attach = Attach { last_job: self.attach.last_job, ..Default::default() };
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Files on messages
+
+    fn wanted(&self, key: &FileKey) -> bool {
+        matches!(self.attach.picture(key), Some(Shown::Loading))
+            || self.attach.saving.contains_key(key)
+            || self.attach.viewer.as_ref().is_some_and(|v| matches!(v.shown, Shown::Loading) && v.source.key() == *key)
+    }
+
+    /// A picture came on screen, or left it.
+    pub fn picture_seen(&mut self, source: &Source, on_screen: bool) {
+        self.attach.clock += 1;
+        let (key, used) = (source.key(), self.attach.clock);
+        if let Some(p) = self.attach.pictures.get_mut(&key) {
+            (p.seen, p.used) = (on_screen, used);
+            // Scrolled past before it got here: don't fetch what nobody's looking at.
+            if !on_screen && matches!(p.shown, Shown::Loading) {
+                self.attach.pictures.remove(&key);
+                if !self.wanted(&key) {
+                    self.command(Command::File(FileCommand::CancelFetch(key)));
+                }
+            }
+        } else if on_screen && source.size() <= AUTO_LOAD_BYTES {
+            self.load_picture(source);
+        }
+    }
+
+    /// Loads a picture that's too big to load by itself, or that failed.
+    pub fn load_picture(&mut self, source: &Source) {
+        self.attach.clock += 1;
+        let picture = Picture {
+            source: source.clone(),
+            shown: Shown::Loading,
+            seen: true,
+            drawn: self.attach.view.clone(),
+            used: self.attach.clock,
+        };
+        self.attach.pictures.insert(source.key(), picture);
+        self.command(Command::File(FileCommand::Fetch(source.clone())));
+    }
+
+    /// Opens a picture as large as fits.
+    pub fn open_picture(&mut self, item: &Item) {
+        self.attach.viewer =
+            Some(Viewer { source: item.source.clone(), name: item.name.clone(), shown: Shown::Loading });
+        self.command(Command::File(FileCommand::Fetch(item.source.clone())));
+    }
+
+    pub fn close_picture(&mut self) {
+        let Some(key) = self.attach.viewer.take().map(|v| v.source.key()) else { return };
+        if !self.wanted(&key) {
+            self.command(Command::File(FileCommand::CancelFetch(key)));
+        }
+    }
+
+    /// Asks where to save a file, then downloads it there. Nothing is written until all of it is
+    /// here and checked.
+    pub fn save_attachment(&mut self, item: &Item, tx: &mut Tx) {
+        let source = item.source.clone();
+        let options = FileDialogOptions {
+            title: "Save file".into(),
+            file_name: Some(item.name.clone()),
+            add_to_recent: false,
+            ..Default::default()
+        };
+        tx.pick_save_file(options, move |s: &mut State, result, _| match result {
+            Ok(Some(to)) => {
+                let key = source.key();
+                s.attach.saved.remove(&key);
+                s.attach.saving.insert(key, Saving { to, received: 0 });
+                s.command(Command::File(FileCommand::Fetch(source)));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!("file dialog failed: {e}");
+                s.error = Some(crate::files::PICKER_FAILED.into());
+            }
+        });
+    }
+
+    pub fn cancel_save(&mut self, key: &FileKey) {
+        self.attach.saving.remove(key);
+        if !self.wanted(key) {
+            self.command(Command::File(FileCommand::CancelFetch(key.clone())));
+        }
+    }
+
+    fn fetched(&mut self, key: FileKey, result: Result<Arc<[u8]>, String>) {
+        if let Some(saving) = self.attach.saving.remove(&key) {
+            match &result {
+                Ok(bytes) => {
+                    let done = key.clone();
+                    self.write_download(saving.to, bytes.to_vec(), move |s, written| match written {
+                        Ok(_) => {
+                            s.attach.saved.insert(done);
+                        }
+                        Err(e) => s.error = Some(format!("Couldn't save the file: {e}")),
+                    });
+                }
+                Err(why) => self.error = Some(format!("Couldn't download the file: {why}.")),
+            }
+        }
+        let decode = |size: [f32; 2], scale: f32| match (&result, &self.image_cache) {
+            (Ok(bytes), Some(cache)) if sniff(bytes).is_some() => Shown::Ready(cache.load_resized_with_limits(
+                bytes.clone(),
+                size,
+                scale,
+                SurfaceFit::Fit,
+                embeds::DECODE_LIMITS,
+            )),
+            (Ok(_), Some(_)) => Shown::Failed("it isn't a picture".into()),
+            (Ok(_), None) => Shown::Failed("pictures aren't available yet".into()),
+            (Err(why), _) => Shown::Failed(why.clone()),
+        };
+        let small = self
+            .attach
+            .pictures
+            .get(&key)
+            .filter(|p| matches!(p.shown, Shown::Loading))
+            .map(|_| decode([embeds::MAX_W, embeds::MAX_H], embeds::DECODE_SCALE));
+        let large = self
+            .attach
+            .viewer
+            .as_ref()
+            .filter(|v| v.source.key() == key && matches!(v.shown, Shown::Loading))
+            .map(|_| decode(VIEWER_SIZE, VIEWER_SCALE));
+        if let (Some(shown), Some(p)) = (small, self.attach.pictures.get_mut(&key)) {
+            p.shown = shown;
+        }
+        if let (Some(shown), Some(v)) = (large, &mut self.attach.viewer) {
+            v.shown = shown;
+        }
+        self.attach.trim();
+    }
+}
+
+pub(crate) fn too_big(name: &str, size: u64, max: u64) -> String {
+    format!("{name} is {}. Files here can be at most {}.", size_label(size), size_label(max))
+}
+
+fn too_many() -> String {
+    format!("A message can have at most {} files.", attachment::MAX_PER_MESSAGE)
+}
+
+/// A reason from the core or a server, to follow "Not sent:". It may start with a file's name, so
+/// the case of its first letter is left alone.
+fn sentence(why: &str) -> String {
+    let end = if why.ends_with(['.', '!', '?']) { "" } else { "." };
+    format!("{why}{end}")
+}
+
+#[cfg(test)]
+mod tests {
+    use fireside_core::Event;
+    use fireside_proto::TextLimit;
+    use rune::{ClipboardImage, Env, Key, KeyEvent, Mods, Runtime};
+
+    use super::*;
+    use crate::ui::emoji_picker::COMPOSER;
+
+    const HERE: Spot = Spot::Channel(1, 1);
+
+    fn app(scene: fn(&mut State)) -> Runtime<State> {
+        let mut s = crate::offline_state();
+        crate::ensure_image_cache(&mut s);
+        scene(&mut s);
+        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn chat(s: &mut State) {
+        crate::demo(s);
+        s.select_text_channel(1);
+    }
+
+    fn apply(s: &mut State, msg: ServerMsg) {
+        s.apply(Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    }
+
+    fn bytes(name: &str, len: usize) -> Incoming {
+        Incoming::Bytes { name: name.into(), bytes: vec![b'x'; len] }
+    }
+
+    /// Draws what the state is now, however it got that way.
+    fn draw(rt: &mut Runtime<State>, at: f64) {
+        rt.invalidate();
+        rt.frame(at);
+    }
+
+    fn press(rt: &mut Runtime<State>, key: Key) {
+        rt.key(KeyEvent { key, mods: Mods::default() });
+    }
+
+    fn names(s: &State, spot: &Spot) -> Vec<String> {
+        s.attach.drafts(spot).iter().map(|d| d.file.name.clone()).collect()
+    }
+
+    fn screenshot() -> ClipboardContent {
+        ClipboardContent::new("").with_image(ClipboardImage::from_rgba(2, 1, &[255; 8]).unwrap())
+    }
+
+    /// A scratch folder with made-up files, removed at the end.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("fireside-attach-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn file(&self, name: &str, contents: &[u8]) -> std::path::PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, contents).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The message `job` is posted as, from the server.
+    fn posted(s: &State, job: JobId) -> TextMessage {
+        let o = s.attach.outgoing.iter().find(|o| o.job == job).unwrap();
+        let mut m = crate::chat_message(90, "ember", 0, &o.body, None);
+        m.author_uid = s.me.uid.clone();
+        m.attachments = o
+            .files
+            .iter()
+            .map(|d| fireside_proto::Attachment {
+                id: d.file.id,
+                name: d.file.name.clone(),
+                media_type: d.file.media_type.clone(),
+                size: d.file.bytes.len() as u64,
+            })
+            .collect();
+        m
+    }
+
+    #[test]
+    fn a_pasted_screenshot_waits_until_enter_and_shows_until_posted() {
+        let mut rt = app(chat);
+        rt.click(COMPOSER);
+        draw(&mut rt, 0.0);
+        rt.paste_content(screenshot());
+        draw(&mut rt, 0.0);
+        assert_eq!(names(&rt.state, &HERE), ["image.png"]);
+        assert_eq!(rt.state.attach.drafts(&HERE)[0].file.media_type, "image/png");
+        assert!(rt.state.attach.outgoing.is_empty(), "nothing goes out before it's sent");
+        assert!(rt.state.draft.text.is_empty());
+
+        // A second one gets a name of its own; its X takes it off.
+        rt.paste_content(screenshot());
+        draw(&mut rt, 0.0);
+        assert_eq!(names(&rt.state, &HERE), ["image.png", "image-2.png"]);
+        let id = rt.state.attach.drafts(&HERE)[1].file.id.to_hex();
+        rt.click(&format!("attach/draft-{id}/remove"));
+        draw(&mut rt, 0.0);
+        assert_eq!(names(&rt.state, &HERE), ["image.png"]);
+
+        // No text needed.
+        rt.click(COMPOSER);
+        press(&mut rt, Key::Enter);
+        draw(&mut rt, 0.0);
+        assert!(rt.state.attach.drafts(&HERE).is_empty());
+        let job = rt.state.attach.outgoing[0].job;
+        assert!(matches!(rt.state.attach.outgoing[0].stage, Stage::Sending { sent: 0, .. }));
+        assert!(rt.find(&format!("attach/job-{job}/cancel")).is_some());
+
+        let s = &mut rt.state;
+        s.apply(Event::File(FileEvent::Sent(job)));
+        assert_eq!(s.attach.outgoing[0].stage, Stage::Posting);
+        let message = posted(s, job);
+        // Someone else's message doesn't settle it.
+        apply(s, ServerMsg::Text(TextMessage { author_uid: "them".into(), ..message.clone() }));
+        assert_eq!(s.attach.outgoing.len(), 1);
+        apply(s, ServerMsg::Text(message));
+        assert!(s.attach.outgoing.is_empty());
+        draw(&mut rt, 0.0);
+        assert!(rt.find("msg-90/file-0/seen").is_some());
+    }
+
+    #[test]
+    fn text_still_pastes_as_text() {
+        let mut rt = app(chat);
+        rt.click(COMPOSER);
+        draw(&mut rt, 0.0);
+        rt.paste("hello");
+        // A spreadsheet copies its cells as text and as a picture of them.
+        let cells = ClipboardContent::new(" cells").with_image(ClipboardImage::from_rgba(1, 1, &[0; 4]).unwrap());
+        rt.paste_content(cells);
+        draw(&mut rt, 0.0);
+        assert_eq!(rt.state.draft.text, "hello cells");
+        assert!(rt.state.attach.drafts(&HERE).is_empty());
+    }
+
+    #[test]
+    fn files_can_be_dropped_and_picked() {
+        let dir = Scratch::new("drop");
+        let (notes, photo) = (dir.file("notes.txt", b"hi"), dir.file("photo.txt", &crate::sunset_png(8, 8)));
+        let mut rt = app(chat);
+        rt.drag_files(vec![notes.clone()], Some((600.0, 400.0)));
+        draw(&mut rt, 0.0);
+        draw(&mut rt, 0.0);
+        assert!(rt.find("attach/drop").is_some(), "says where they'd go");
+        rt.drop_files(vec![notes, photo, dir.0.clone()], Some((600.0, 400.0)));
+        draw(&mut rt, 0.0);
+        draw(&mut rt, 0.1);
+        assert!(rt.find("attach/drop").is_none());
+        assert_eq!(names(&rt.state, &HERE), ["notes.txt", "photo.txt"]);
+        let problem = rt.state.attach.problem(&HERE).unwrap();
+        assert!(problem.contains("isn't a file"), "a folder: {problem}");
+        // What it is comes from its bytes, not its name.
+        assert_eq!(rt.state.attach.drafts(&HERE)[1].file.media_type, "image/png");
+
+        rt.click("attach/button");
+        draw(&mut rt, 0.0);
+        rt.resolve_file_dialog_handles(Some(vec![FileHandle::from_bytes("more.bin", vec![1, 2, 3])])).unwrap();
+        draw(&mut rt, 0.0);
+        assert_eq!(names(&rt.state, &HERE), ["notes.txt", "photo.txt", "more.bin"]);
+        assert_eq!(rt.state.attach.problem(&HERE), None, "the old problem is out of date");
+    }
+
+    #[test]
+    fn limits_hold_before_anything_is_sent() {
+        let mut rt = app(chat);
+        let s = &mut rt.state;
+        s.servers[0].info.as_mut().unwrap().attachments = Some(fireside_proto::AttachmentLimits { max_bytes: 100 });
+        s.attach_files(HERE, vec![bytes("big.bin", 101), bytes("ok.bin", 100)]);
+        assert_eq!(names(s, &HERE), ["ok.bin"]);
+        assert!(s.attach.problem(&HERE).unwrap().contains("big.bin is 101 B"));
+        // From disk too, where a big one isn't even read.
+        let dir = Scratch::new("limits");
+        let big = dir.file("huge.bin", &[0; 500]);
+        s.attach_files(HERE, vec![Incoming::Handle(FileHandle::from_path(big))]);
+        assert!(s.attach.problem(&HERE).unwrap().contains("huge.bin is 500 B"));
+        s.attach_files(HERE, (0..12).map(|n| bytes(&format!("{n}"), 1)).collect());
+        assert_eq!(s.attach.drafts(&HERE).len(), MAX_PER_MESSAGE);
+        assert!(s.attach.problem(&HERE).unwrap().contains("at most 10 files"));
+        // Names that would do harm on someone's disk.
+        s.attach.drafts.clear();
+        s.attach_files(HERE, vec![bytes("../../evil\u{202e}gpj.exe", 1), bytes("CON", 1)]);
+        assert_eq!(names(s, &HERE), ["evilgpj.exe", "_CON"]);
+    }
+
+    #[test]
+    fn files_need_permission_and_a_server_that_takes_them() {
+        let mut rt = app(crate::attachments_denied);
+        assert!(rt.state.attach.problem(&HERE).unwrap().contains("permission"));
+        rt.click("attach/button");
+        assert!(rt.file_dialog().is_none());
+        rt.state.attach_files(HERE, vec![bytes("a", 1)]);
+        assert!(rt.state.attach.drafts(&HERE).is_empty());
+
+        // Older servers, and ones that turned files off, don't offer it at all.
+        for old in [true, false] {
+            let mut rt = app(chat);
+            if old {
+                rt.state.servers[0].protocol = attachment::SINCE - 1;
+            } else {
+                rt.state.servers[0].info.as_mut().unwrap().attachments = None;
+            }
+            draw(&mut rt, 0.1);
+            assert!(rt.find("attach/button").is_none());
+            rt.state.attach_files(HERE, vec![bytes("a", 1)]);
+            assert!(rt.state.attach.drafts(&HERE).is_empty());
+        }
+
+        // Taken away between attaching and sending: the message stays in the box.
+        let mut rt = app(chat);
+        let s = &mut rt.state;
+        s.attach_files(HERE, vec![bytes("a", 1)]);
+        s.draft = TextEdit::new("hi");
+        s.servers[0].info.as_mut().unwrap().attachments = None;
+        s.send_draft();
+        assert!(s.attach.outgoing.is_empty());
+        assert_eq!((s.draft.text.as_str(), s.attach.drafts(&HERE).len()), ("hi", 1));
+        assert!(s.attach.problem(&HERE).is_some());
+    }
+
+    #[test]
+    fn files_stay_with_their_channel() {
+        let mut rt = app(chat);
+        let s = &mut rt.state;
+        let other = s.servers[0].channels.iter().find(|c| c.kind == fireside_proto::ChannelKind::Text && c.id != 1);
+        let other = other.expect("a second text channel").id;
+        s.attach_files(HERE, vec![bytes("secret.txt", 3)]);
+        s.select_text_channel(other);
+        s.draft = TextEdit::new("hello all");
+        s.send_draft();
+        assert!(s.attach.outgoing.is_empty(), "the file wasn't for this channel");
+        assert_eq!(names(s, &HERE), ["secret.txt"]);
+        // The channel goes, and what was waiting there with it.
+        s.select_text_channel(1);
+        s.send_draft();
+        s.attach_files(HERE, vec![bytes("another.txt", 3)]);
+        assert_eq!(s.attach.outgoing.len(), 1);
+        let channels = s.servers[0].channels.iter().filter(|c| c.id != 1).cloned().collect();
+        apply(s, ServerMsg::ChannelsUpdated(channels));
+        assert!(s.attach.drafts.is_empty() && s.attach.outgoing.is_empty());
+        assert!(s.servers[0].notice.as_ref().unwrap().contains("was cleared"));
+    }
+
+    #[test]
+    fn a_message_that_isnt_posted_can_be_tried_again() {
+        let mut rt = app(chat);
+        let s = &mut rt.state;
+        let send = |s: &mut State| {
+            s.attach_files(HERE, vec![bytes("a.txt", 3)]);
+            s.draft = TextEdit::new("look");
+            s.send_draft();
+            s.attach.outgoing.last().unwrap().job
+        };
+        let job = send(s);
+        let id = s.attach.outgoing[0].files[0].file.id;
+        let why = |s: &State| match &s.attach.outgoing[0].stage {
+            Stage::Failed(why) => why.clone(),
+            other => panic!("{other:?}"),
+        };
+        let sent = |s: &mut State| s.apply(Event::File(FileEvent::Sent(job)));
+
+        // An error while it uploads is about something else.
+        apply(s, ServerMsg::Error { message: "no such role".into() });
+        assert!(matches!(s.attach.outgoing[0].stage, Stage::Sending { .. }));
+        s.apply(Event::File(FileEvent::Failed { job, why: "a.txt: the server is full".into() }));
+        assert_eq!(why(s), "a.txt: the server is full.", "the name is left as it is");
+        s.retry_job(job);
+        sent(s);
+        apply(s, ServerMsg::TextTooSoon { channel: 1, retry_after_ms: 2_500, reason: TextLimit::Flood });
+        assert!(why(s).contains("3 s"));
+        assert_eq!(s.draft.text, "", "its text stays with its files");
+        s.retry_job(job);
+        sent(s);
+        apply(s, ServerMsg::Error { message: "some of its files are gone".into() });
+        assert!(why(s).contains("files are gone"));
+        s.retry_job(job);
+        sent(s);
+        s.apply(Event::Server { server: 1, event: ServerEvent::Disconnected { reason: "lost".into() } });
+        assert!(why(s).contains("connection was lost"));
+        assert_eq!(s.attach.outgoing[0].files[0].file.id, id, "so it can't be posted twice with new ones");
+        // It had been posted after all: the history says so.
+        let message = posted(s, job);
+        apply(s, ServerMsg::History { channel: 1, messages: vec![message] });
+        assert!(s.attach.outgoing.is_empty());
+    }
+
+    #[test]
+    fn cancelling_puts_the_message_back() {
+        let mut rt = app(chat);
+        rt.state.attach_files(HERE, vec![bytes("a.txt", 3)]);
+        rt.state.draft = TextEdit::new("look");
+        rt.state.send_draft();
+        assert!(rt.state.draft.text.is_empty());
+        rt.state.draft = TextEdit::new("and this");
+        rt.state.attach_files(HERE, vec![bytes("b.txt", 3)]);
+        draw(&mut rt, 0.1);
+        let job = rt.state.attach.outgoing[0].job;
+        rt.click(&format!("attach/job-{job}/cancel"));
+        assert_eq!(names(&rt.state, &HERE), ["a.txt", "b.txt"]);
+        assert_eq!(rt.state.draft.text, "look\nand this");
+        assert!(rt.state.attach.outgoing.is_empty());
+        // Files don't go out on a schedule yet.
+        rt.state.submit_draft(Some(crate::state::unix_now() + 3600));
+        assert!(rt.state.servers[0].notice.as_ref().unwrap().contains("can't be scheduled"));
+        assert_eq!(rt.state.attach.drafts(&HERE).len(), 2);
+    }
+
+    #[test]
+    fn direct_messages_take_files() {
+        let mut rt = app(crate::dms);
+        let peer = "Juniper-uid-0000000000000000000".to_owned();
+        let spot = Spot::Dm(peer);
+        rt.click("dms/composer");
+        draw(&mut rt, 0.0);
+        rt.paste_content(screenshot());
+        draw(&mut rt, 0.0);
+        assert_eq!(names(&rt.state, &spot), ["image.png"]);
+        press(&mut rt, Key::Enter);
+        draw(&mut rt, 0.0);
+        let job = rt.state.attach.outgoing[0].job;
+        assert!(rt.find(&format!("attach/job-{job}")).is_some());
+        rt.state.apply(Event::File(FileEvent::Sent(job)));
+        assert!(rt.state.attach.outgoing.is_empty(), "it's in the conversation now");
+
+        // Nobody to leave files with.
+        rt.state.servers[0].info.as_mut().unwrap().attachments = None;
+        draw(&mut rt, 0.1);
+        assert!(rt.find("attach/button").is_none());
+        rt.state.attach_files(spot.clone(), vec![bytes("a", 1)]);
+        assert!(rt.state.attach.drafts(&spot).is_empty());
+    }
+
+    #[test]
+    fn pictures_load_when_seen_and_only_real_ones_show() {
+        let mut rt = app(chat);
+        let picture = |n| crate::demo_attachment(n, "a.png", "image/png", 40);
+        let mut history: Vec<TextMessage> =
+            (1..60).map(|i| crate::chat_message(i, "Moss", i * 1000, "a line of chat", None)).collect();
+        history[0].attachments = vec![picture(1)];
+        history[58].attachments = vec![picture(2), crate::demo_attachment(3, "huge.png", "image/png", 1 << 30)];
+        apply(&mut rt.state, ServerMsg::History { channel: 1, messages: history });
+        draw(&mut rt, 0.1);
+        draw(&mut rt, 0.2);
+        let key = |n: u8| FileKey { place: Place::Server(1), id: fireside_proto::AttachmentId([n; 16]) };
+        assert!(matches!(rt.state.attach.picture(&key(2)), Some(Shown::Loading)));
+        assert!(rt.state.attach.picture(&key(1)).is_none(), "far above what's on screen");
+        assert!(rt.state.attach.picture(&key(3)).is_none(), "too big to load by itself");
+        assert!(rt.find("msg-59/file-1/show").is_some());
+
+        // It says it's a picture and isn't: no decoder sees it.
+        let result = Ok(Arc::from(&b"<svg onload=...>"[..]));
+        rt.state.apply(Event::File(FileEvent::Fetched { key: key(2), result }));
+        assert!(matches!(rt.state.attach.picture(&key(2)), Some(Shown::Failed(_))));
+        // Trying again works, with a real one.
+        draw(&mut rt, 0.3);
+        rt.click("msg-59/file-0/show");
+        let png = crate::sunset_png(16, 9);
+        rt.state.apply(Event::File(FileEvent::Fetched { key: key(2), result: Ok(png.into()) }));
+        assert!(matches!(rt.state.attach.picture(&key(2)), Some(Shown::Ready(_))));
+
+        // Leaving the channel says it's off screen, so it can be let go of.
+        rt.state.open_add();
+        draw(&mut rt, 0.4);
+        draw(&mut rt, 0.5);
+        assert!(!rt.state.attach.on_screen(&rt.state.attach.pictures[&key(2)]));
+        // Its message is deleted: gone from memory too.
+        apply(&mut rt.state, ServerMsg::MessageDeleted { channel: 1, message: 59 });
+        assert!(rt.state.attach.pictures.is_empty());
+    }
+
+    #[test]
+    fn pictures_open_and_close() {
+        let mut rt = app(crate::attachments);
+        rt.click("msg-1/file-0");
+        draw(&mut rt, 0.1);
+        assert!(rt.find("viewer").is_some());
+        press(&mut rt, Key::Escape);
+        draw(&mut rt, 0.2);
+        assert!(rt.state.attach.viewer.is_none());
+        // One that's deleted closes on everyone looking at it.
+        rt.click("msg-1/file-0");
+        apply(&mut rt.state, ServerMsg::MessageDeleted { channel: 1, message: 1 });
+        assert!(rt.state.attach.viewer.is_none());
+    }
+
+    #[test]
+    fn saving_writes_the_whole_file_or_nothing() {
+        let dir = Scratch::new("save");
+        let to = dir.0.join("maps.zip");
+        let mut rt = app(crate::attachments);
+        let key = FileKey { place: Place::Server(1), id: fireside_proto::AttachmentId([3; 16]) };
+        let save = |rt: &mut Runtime<State>| {
+            rt.click("msg-2/file-1/save");
+            draw(rt, 0.1);
+            assert_eq!(rt.file_dialog().unwrap().1.file_name.as_deref(), Some("maps.zip"));
+            rt.resolve_file_dialog(Some(to.clone())).unwrap();
+            draw(rt, 0.2);
+        };
+        save(&mut rt);
+        rt.state.apply(Event::File(FileEvent::Fetching { key: key.clone(), received: 65_536, total: 21_400_000 }));
+        draw(&mut rt, 0.3);
+        assert_eq!(rt.state.attach.saving(&key), Some(65_536));
+        rt.click("msg-2/file-1/stop");
+        rt.state.apply(Event::File(FileEvent::Fetched { key: key.clone(), result: Ok(b"late"[..].into()) }));
+        assert!(!to.exists(), "stopped");
+
+        draw(&mut rt, 0.4);
+        save(&mut rt);
+        rt.state.apply(Event::File(FileEvent::Fetched { key: key.clone(), result: Err("it's gone".into()) }));
+        assert!(!to.exists());
+        assert!(rt.state.error.take().unwrap().contains("it's gone"));
+
+        draw(&mut rt, 0.5);
+        save(&mut rt);
+        rt.state.apply(Event::File(FileEvent::Fetched { key: key.clone(), result: Ok(b"zip"[..].into()) }));
+        assert_eq!(std::fs::read(&to).unwrap(), b"zip");
+        assert!(rt.state.attach.is_saved(&key));
+        #[cfg(windows)]
+        {
+            let mut mark = to.into_os_string();
+            mark.push(":Zone.Identifier");
+            assert!(std::fs::read_to_string(mark).unwrap().contains("ZoneId=3"));
+        }
+    }
+
+    #[test]
+    fn only_so_many_pictures_are_kept() {
+        let mut s = crate::offline_state();
+        crate::ensure_image_cache(&mut s);
+        for n in 0..MAX_PICTURES as u32 + 5 {
+            let mut id = [0; 16];
+            id[..4].copy_from_slice(&n.to_le_bytes());
+            let source = Source::Channel { server: 1, id: fireside_proto::AttachmentId(id), size: 1 };
+            s.picture_seen(&source, true);
+            let result = Err("no".into());
+            s.apply(Event::File(FileEvent::Fetched { key: source.key(), result }));
+            // The first few stay on screen.
+            if n > 2 {
+                s.picture_seen(&source, false);
+            }
+        }
+        s.attach.trim();
+        assert_eq!(s.attach.pictures.len(), MAX_PICTURES);
+        assert_eq!(s.attach.pictures.values().filter(|p| s.attach.on_screen(p)).count(), 3);
+    }
+
+    #[test]
+    fn another_identity_starts_with_nothing() {
+        let mut rt = app(chat);
+        let s = &mut rt.state;
+        s.attach_files(HERE, vec![bytes("a", 1)]);
+        s.send_draft();
+        s.attach_files(HERE, vec![bytes("b", 1)]);
+        let old = s.attach.outgoing[0].job;
+        s.apply(Event::IdentitySwitched);
+        assert!(s.attach.drafts.is_empty() && s.attach.outgoing.is_empty());
+        s.attach.last_job += 1;
+        assert!(s.attach.last_job > old);
+    }
+}

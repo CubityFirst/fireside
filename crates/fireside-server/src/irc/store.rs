@@ -180,7 +180,7 @@ impl Db {
         if newest {
             rows.reverse();
         }
-        Ok(rows
+        let mut messages: Vec<Stored> = rows
             .into_iter()
             .map(|(id, author_uid, author_nickname, body, sent_at, ms, to, o_uid, o_nick, o_body)| Stored {
                 // IRC shows the text; who it pinged only matters to the app.
@@ -198,10 +198,13 @@ impl Db {
                     edited_at: None,
                     pinned: None,
                     reactions: Vec::new(),
+                    attachments: Vec::new(),
                 },
                 ms,
             })
-            .collect())
+            .collect();
+        self.add_attachments(messages.iter_mut().map(|s| &mut s.message)).await?;
+        Ok(messages)
     }
 
     /// Every channel with messages, and when its latest was sent (ms).

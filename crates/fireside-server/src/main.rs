@@ -8,6 +8,7 @@
 //! fireside-server irc password alice   # make an IRC password for someone (see [irc] in config.toml)
 //! ```
 
+mod attachments;
 mod config;
 mod conn;
 mod db;
@@ -113,6 +114,8 @@ pub struct Ctx {
     pub video: video::Video,
     /// IRC connections, so one can reach the others of its identity.
     pub irc: irc::Peers,
+    /// Files attached to messages.
+    pub attachments: attachments::Store,
     /// Wakes the scheduled message loop when a message is scheduled.
     pub scheduler: tokio::sync::Notify,
     /// Self-updates requested by administrators.
@@ -124,7 +127,9 @@ impl Ctx {
         let channels = db.channels().await?;
         let slow_mode = slow_mode::SlowMode::default();
         slow_mode.set_channels(&channels);
+        let data = config_path.parent().unwrap_or(std::path::Path::new(""));
         let ctx = Self {
+            attachments: attachments::Store::new(&config.attachments, data),
             config: RwLock::new(config),
             config_path,
             roles: RwLock::new(Arc::new(db.roles().await?)),
@@ -346,8 +351,10 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
     }
 
     let ctx = Arc::new(Ctx::new(config, config_path, db).await?);
+    attachments::start(&ctx).await;
     irc::start(&ctx, &data).await?;
     tokio::spawn(dm::purge_loop(ctx.clone()));
+    tokio::spawn(attachments::run(ctx.clone()));
     if let Some(web) = &web {
         web::site::spawn(web, ctx.clone(), invite.clone())?;
     }

@@ -28,9 +28,11 @@ pub enum Costly {
     Scheduled,
     /// A search through every message.
     Search,
+    /// Starting to send a file, or a piece of one you're fetching.
+    File,
 }
 
-const KINDS: usize = 6;
+const KINDS: usize = 7;
 
 impl Costly {
     /// The kind of `msg`, if it's paced.
@@ -45,6 +47,7 @@ impl Costly {
             ClientMsg::FetchMembers => Self::Members,
             ClientMsg::ScheduleText { .. } | ClientMsg::CancelScheduled { .. } => Self::Scheduled,
             ClientMsg::SearchMessages { .. } => Self::Search,
+            ClientMsg::StartUpload { .. } | ClientMsg::FetchAttachment { .. } => Self::File,
             _ => return None,
         })
     }
@@ -70,6 +73,9 @@ impl Costly {
             Self::Scheduled => ((MAX_SCHEDULED + 5) as f64, 1.0),
             // One each time someone presses Enter, changes a filter or asks for more results.
             Self::Search => (10.0, 1.0),
+            // Pieces are asked for a few at a time as they arrive, so this is only a cap on the
+            // speed of a download: the first 16 MB as fast as they go, then 16 MB a second.
+            Self::File => (256.0, 256.0),
         }
     }
 }
@@ -83,7 +89,15 @@ pub struct Throttle {
 
 impl Throttle {
     pub fn new(now: Instant) -> Self {
-        let kinds = [Costly::History, Costly::Image, Costly::User, Costly::Members, Costly::Scheduled, Costly::Search];
+        let kinds = [
+            Costly::History,
+            Costly::Image,
+            Costly::User,
+            Costly::Members,
+            Costly::Scheduled,
+            Costly::Search,
+            Costly::File,
+        ];
         let mut tokens = [0.0; KINDS];
         for kind in kinds {
             tokens[kind as usize] = kind.allowance().0;
@@ -105,10 +119,19 @@ impl Throttle {
 
 #[cfg(test)]
 mod tests {
+    use fireside_proto::AttachmentId;
+
     use super::*;
 
-    const ALL: [Costly; KINDS] =
-        [Costly::History, Costly::Image, Costly::User, Costly::Members, Costly::Scheduled, Costly::Search];
+    const ALL: [Costly; KINDS] = [
+        Costly::History,
+        Costly::Image,
+        Costly::User,
+        Costly::Members,
+        Costly::Scheduled,
+        Costly::Search,
+        Costly::File,
+    ];
 
     #[test]
     fn every_kind_has_its_own_slot() {
@@ -130,6 +153,7 @@ mod tests {
             (ClientMsg::FetchUser { uid: "ash".into() }, Costly::User),
             (ClientMsg::FetchMembers, Costly::Members),
             (ClientMsg::CancelScheduled { id: 1 }, Costly::Scheduled),
+            (ClientMsg::FetchAttachment { id: AttachmentId([0; 16]), offset: 0 }, Costly::File),
         ];
         for (msg, kind) in paced {
             assert_eq!(Costly::of(&msg), Some(kind), "{msg:?}");

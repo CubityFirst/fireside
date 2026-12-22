@@ -149,6 +149,9 @@ fn role_editor(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleE
     if !server.supports(fireside_proto::reaction::SINCE) {
         hidden |= Permissions::ADD_REACTIONS;
     }
+    if !server.supports(fireside_proto::attachment::SINCE) {
+        hidden |= Permissions::ATTACH_FILES;
+    }
     out = out.child(permissions(hierarchy, form, editable, hidden, p));
     if editable && form.dirty() {
         out = out.child(save_bar(form, p));

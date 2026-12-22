@@ -116,7 +116,8 @@ impl State {
             self.cancel_edit(tx);
             return;
         };
-        if body.is_empty() {
+        // One with files can do without text.
+        if body.is_empty() && message.attachments.is_empty() {
             self.cancel_edit(tx);
             self.request_delete_message(channel, id, false);
             return;

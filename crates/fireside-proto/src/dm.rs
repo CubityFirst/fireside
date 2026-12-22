@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::MAX_TEXT_LEN;
+use crate::attachment::{self, AttachmentId};
 
 /// Envelopes are padded to a multiple of this many bytes, so the ciphertext length only gives
 /// away the message length roughly.
@@ -22,6 +23,8 @@ pub const MAX_DM_ACKS: usize = 4 * DM_BATCH;
 pub const EXT_PADDING: u16 = 0;
 /// Extension tag for a [`DmReply`] (postcard).
 pub const EXT_REPLY: u16 = 1;
+/// Extension tag for the message's files, a `Vec` of [`DmAttachment`] (postcard).
+pub const EXT_ATTACHMENTS: u16 = 2;
 
 /// An encrypted direct message, as the sender hands it to servers. Opaque to the server.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -66,6 +69,9 @@ pub enum DmRejectReason {
     Invalid,
     /// You already have the most undelivered messages one person may leave for the recipient.
     TooManyFromYou,
+    /// Files the message names aren't on this server (any more). Only sent about messages with
+    /// files, so clients from before [`crate::attachment::SINCE`] never see it.
+    FilesMissing,
 }
 
 impl std::fmt::Display for DmRejectReason {
@@ -77,6 +83,7 @@ impl std::fmt::Display for DmRejectReason {
             Self::RateLimited => "sending too fast",
             Self::Invalid => "the server refused the message",
             Self::TooManyFromYou => "too many of your messages are already waiting for them here",
+            Self::FilesMissing => "the server no longer has the files you sent with it",
         })
     }
 }
@@ -108,6 +115,26 @@ pub struct DmReply {
     /// See [`crate::reply::Original::snippet`].
     pub snippet: String,
     pub images: u8,
+}
+
+/// A file on a direct message. The servers that hold it only have it encrypted with `key`, under
+/// `id`; everything here is inside the encrypted message.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct DmAttachment {
+    pub id: AttachmentId,
+    /// Random, for this file only (see `fireside_identity::file`).
+    pub key: [u8; 32],
+    pub name: String,
+    pub media_type: String,
+    /// Of the file itself, before padding and encryption.
+    pub size: u64,
+}
+
+impl std::fmt::Debug for DmAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Not the key, which would end up in logs.
+        f.debug_struct("DmAttachment").field("id", &self.id).field("size", &self.size).finish_non_exhaustive()
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -161,6 +188,29 @@ impl DmEnvelope {
         self.extensions.push(DmExtension { tag: EXT_REPLY, data });
     }
 
+    /// The files in the [`EXT_ATTACHMENTS`] extension, with their names and types made safe to
+    /// use. Leaves out what no client would have sent: too many, or too big.
+    pub fn attachments(&self) -> Vec<DmAttachment> {
+        let Some(ext) = self.extensions.iter().find(|e| e.tag == EXT_ATTACHMENTS) else { return Vec::new() };
+        let mut files: Vec<DmAttachment> = postcard::from_bytes(&ext.data).unwrap_or_default();
+        files.truncate(attachment::MAX_PER_MESSAGE);
+        files.retain(|f| f.size <= attachment::MAX_FILE_BYTES);
+        for file in &mut files {
+            file.name = attachment::clean_name(&file.name);
+            file.media_type = attachment::clean_media_type(&file.media_type);
+        }
+        files
+    }
+
+    /// Adds (or replaces) the [`EXT_ATTACHMENTS`] extension.
+    pub fn set_attachments(&mut self, files: &[DmAttachment]) {
+        self.extensions.retain(|e| e.tag != EXT_ATTACHMENTS);
+        if !files.is_empty() {
+            let data = postcard::to_stdvec(files).expect("attachments always serialize");
+            self.extensions.push(DmExtension { tag: EXT_ATTACHMENTS, data });
+        }
+    }
+
     /// Parses a decrypted envelope and checks the body length.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut envelope: Self = postcard::from_bytes(bytes).ok()?;
@@ -206,6 +256,58 @@ mod tests {
             images: 4,
         });
         assert!(big.to_padded_bytes().len() + 16 <= MAX_SEALED_DM);
+    }
+
+    fn file(n: u8) -> DmAttachment {
+        DmAttachment {
+            id: AttachmentId([n; 16]),
+            key: [n; 32],
+            name: format!("{n}.png"),
+            media_type: "image/png".into(),
+            size: 1234,
+        }
+    }
+
+    #[test]
+    fn files_ride_in_an_extension() {
+        let mut envelope = DmEnvelope { id: [1; 16], sent_at: 5, body: String::new(), extensions: vec![] };
+        assert_eq!(envelope.attachments(), []);
+        envelope.set_attachments(&[file(1), file(2)]);
+        let back = DmEnvelope::from_bytes(&envelope.to_padded_bytes()).unwrap();
+        assert_eq!(back.attachments(), [file(1), file(2)]);
+        assert!(!format!("{back:?} {:?}", back.attachments()).contains("1.png"), "nothing private in a log line");
+
+        // Everything at its longest at once still fits what servers take.
+        let mut big = DmEnvelope { id: [1; 16], sent_at: i64::MAX, body: "x".repeat(MAX_TEXT_LEN), extensions: vec![] };
+        big.set_reply(&DmReply {
+            id: [9; 16],
+            author_uid: "x".repeat(64),
+            snippet: "\u{1F525}".repeat(crate::reply::SNIPPET_CHARS),
+            images: 4,
+        });
+        let longest = DmAttachment {
+            name: "n".repeat(attachment::MAX_NAME),
+            media_type: "t".repeat(attachment::MAX_MEDIA_TYPE),
+            size: attachment::MAX_FILE_BYTES,
+            ..file(3)
+        };
+        big.set_attachments(&vec![longest; attachment::MAX_PER_MESSAGE]);
+        assert!(big.to_padded_bytes().len() + 16 <= MAX_SEALED_DM);
+    }
+
+    #[test]
+    fn a_peers_file_details_arent_trusted() {
+        let mut envelope = DmEnvelope { id: [1; 16], sent_at: 5, body: String::new(), extensions: vec![] };
+        let nasty = DmAttachment { name: "../../run\u{202e}gpj.exe".into(), media_type: "<b>".into(), ..file(1) };
+        let huge = DmAttachment { size: u64::MAX, ..file(2) };
+        envelope.set_attachments(&[nasty, huge]);
+        let files = envelope.attachments();
+        assert_eq!(files.len(), 1);
+        assert_eq!((files[0].name.as_str(), files[0].media_type.as_str()), ("rungpj.exe", attachment::UNKNOWN_TYPE));
+        envelope.set_attachments(&vec![file(1); 50]);
+        assert_eq!(envelope.attachments().len(), attachment::MAX_PER_MESSAGE);
+        envelope.extensions = vec![DmExtension { tag: EXT_ATTACHMENTS, data: vec![0xFF; 9] }];
+        assert_eq!(envelope.attachments(), []);
     }
 
     #[test]

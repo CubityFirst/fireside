@@ -205,6 +205,7 @@ impl Welcome {
         // Direct messages: send what's queued for people here, and stop when this connection ends.
         let identity = shared.identity.read().unwrap();
         anyhow::ensure!(identity.uid() == uid, "switched identities");
+        shared.files.connected(server, link, version, &welcomed.0, internal_tx.clone());
         shared.dms.connected(server, link, &welcomed.0, &welcomed.1, internal_tx.clone(), &identity);
         Ok((internal_tx, internal_rx))
     }
@@ -368,7 +369,8 @@ fn deliver(
     shared.audio.message(server, &msg, shared.self_voice());
     #[cfg(not(web))]
     shared.video.message(server, &msg);
-    let msg = handle_images(shared, msg, internal_tx).and_then(|msg| {
+    let msg = shared.files.observe(server, msg).and_then(|msg| handle_images(shared, msg, internal_tx));
+    let msg = msg.and_then(|msg| {
         let identity = shared.identity.read().unwrap();
         // Closing after a switch: this connection's DMs are the old identity's.
         (identity.uid() == uid).then(|| shared.dms.observe(server, msg, &identity)).flatten()

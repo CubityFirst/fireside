@@ -16,7 +16,8 @@ use rune::{
 use super::widgets::{
     self, Kind, button, icon_button, ping_badge, section, separator, user_picture, user_picture_presence, voice_badges,
 };
-use super::{emoji, emoji_picker, gif_picker, markdown, reply};
+use super::{attachments, emoji, emoji_picker, gif_picker, markdown, reply};
+use crate::attach::Item;
 use crate::channel_admin::{CategoryDrag, ChannelDrag, DialogKind, Dragged, DropSlot};
 use crate::compose::{self, Target};
 use crate::icons;
@@ -732,7 +733,9 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                         _ => markdown::message(s, (server.bookmark.id, m.id), &text, &chips, edited, p),
                     };
                     let image_only = super::embeds::image_only(s, &m.body);
-                    if !image_only {
+                    // Files alone need no text over them.
+                    let files_only = m.body.is_empty() && !m.attachments.is_empty();
+                    if !image_only && !files_only {
                         content = content.child(body);
                     }
                     if let Some(embeds) = super::embeds::under_message(s, m.id, &m.body, p) {
@@ -741,6 +744,11 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                     if image_only && edited {
                         content = content.child(markdown::edited_mark(p));
                     }
+                }
+                // Under the text, and still there while it's edited.
+                let files = Item::of_channel(server.bookmark.id, m);
+                if let Some(files) = attachments::under_message(s, &format!("msg-{id}"), files, p) {
+                    content = content.child(files);
                 }
                 if let Some(chips) = super::reactions::under_message(s, server, m, active, p) {
                     content = content.child(chips);
@@ -819,7 +827,10 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 || s.reply_key(event)
                 || s.edit_last_message(event, tx)
         })
+        .on_input_paste(|s: &mut State, content, _| s.paste_attachments(content))
         .on_submit(|s: &mut State, _| s.send_draft());
+    let spot = s.channel_spot();
+    let attach = spot.as_ref().and_then(|spot| attachments::attach_button(s, spot, online && may_send, p));
     // Shift+Return adds lines (for code blocks and quotes); the field grows up to 10 of them.
     let mut composer = row()
         .grow(1.0)
@@ -828,6 +839,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         .pr(5.0)
         .radius(10.0)
         .fill(p.surface)
+        .children(attach.map(|b| col().h_full().pt(5.0).pl(5.0).child(b)))
         .child(col().grow(1.0).shrink().child(rune::auto_grow(field, 1, 10)))
         .children(gif_picker::button(s, online && may_send, p).map(|b| col().h_full().pt(5.0).child(b)))
         .child(col().h_full().pt(5.0).child(emoji_picker::button(s, online && may_send, p)))
@@ -864,7 +876,11 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         .children(super::search::detached_bar(s, p))
         .child(crate::typing::indicator(server, p))
         .children(super::schedule::list(s, server, p))
+        .children(spot.as_ref().and_then(|spot| attachments::tray(s, spot, p)))
         .child(composer_row);
+    if let (Some(spot), Some(c)) = (&spot, channel) {
+        body = attachments::drop_target(body).children(attachments::drop_hint(s, spot, &format!("#{}", c.name), p));
+    }
     if let Some(popup) = emoji_picker::autocomplete(s, p) {
         body = body.child(popup);
     }

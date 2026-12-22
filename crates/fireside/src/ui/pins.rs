@@ -5,7 +5,8 @@ use fireside_proto::{MAX_PINS, TextMessage};
 use rune::{Align, Color, El, ScrollSpec, Side, Tx, col, el, icon, row, spacer, text};
 
 use super::widgets::{self, Kind, icon_button, user_picture};
-use super::{emoji, markdown};
+use super::{attachments, emoji, markdown};
+use crate::attach::Item;
 use crate::icons;
 use crate::pins::BUTTON;
 use crate::schedule;
@@ -187,8 +188,14 @@ fn card(
         .radius(8.0)
         .fill(p.bg)
         .border(1.0, p.separator)
-        .child(top)
-        .child(text_el);
+        .child(top);
+    if !m.body.is_empty() || m.attachments.is_empty() {
+        card = card.child(text_el);
+    }
+    let files = Item::of_channel(server.bookmark.id, m);
+    if let Some(files) = attachments::under_message(s, &format!("chat/pins/{id}"), files, p) {
+        card = card.child(files);
+    }
     if let Some(pin) = &m.pinned {
         let by = server.user_by_uid(&pin.by_uid).map_or(pin.by_nickname.as_str(), |u| u.nickname.as_str());
         let when = schedule::describe(&schedule::local(pin.at), now);

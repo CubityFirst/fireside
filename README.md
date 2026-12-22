@@ -129,6 +129,42 @@ under the button at the top of the server rail.
   one device has saved it, so a device that was offline then never sees it. Messages you send
   aren't copied to your other devices.
 
+## Files on messages
+
+Attach files to a channel or direct message with the paperclip in the message box, by dropping
+them on the chat, or by pasting (a screenshot, or files you copied). They wait above the message
+box, where you can check and remove them; **nothing is uploaded until you send the message**. A
+message can have up to 10. Pictures (PNG, JPEG, WebP and GIF) show in the chat and open larger
+with a click; anything else shows its name and size, with a button to save it.
+
+- **Who can fetch a file:** whoever can see its channel, checked against the server's permissions
+  for every piece of the download, not just when it's posted. Attaching needs the **Attach files**
+  permission, which roles and channels can allow or deny.
+- **Direct messages** stay end-to-end encrypted. Each file is encrypted on your machine with a key
+  of its own (XChaCha20-Poly1305), and the key, name, type and exact size travel inside the
+  encrypted message. A server holds a sealed blob of a padded length, and knows who left it for
+  whom. If no server you share with someone is connected and takes files, the message isn't sent;
+  there's no unencrypted fallback. The files stay on the server for `dm_retention_days`, so save
+  the ones you want to keep: the client doesn't store them with your history.
+- **Deleting** a message, or its channel, deletes its files from the server.
+- **What's sent is the file as it is**, including anything a camera wrote in it (such as where a
+  photo was taken).
+- **Older clients and IRC** see a line with the files' names.
+- Files can't be scheduled yet.
+
+Limits go in the server's `config.toml`:
+
+```toml
+[attachments]
+enabled = true
+max_file_mb = 25       # largest file, up to 100
+max_member_mb = 1024   # one member's files together
+max_total_mb = 5120    # every file on the server; new ones are refused past it
+dir = "attachments"    # in the data directory; an absolute path can be on another disk
+```
+
+Include that folder when you back up the server's database.
+
 ## Running a server
 
 ```sh
@@ -247,7 +283,7 @@ Over IRC:
     include them.
   - also: `account-tag`, `away-notify`, `batch`, `cap-notify`, `echo-message`, `extended-join`,
     `message-tags`, `multi-prefix`, `sasl`, `server-time`, `setname`, `userhost-in-names`
-- not available: voice, image uploads, pinned messages, direct messages (they're end-to-end encrypted and only
+- not available: voice, sending or fetching files, pinned messages, direct messages (they're end-to-end encrypted and only
   kept until delivered, so a nickname's chat history is always empty)
 
 ## Screen sharing
@@ -589,6 +625,7 @@ notarised yet, so the first launch needs right-click → Open.
 - [ ] Screen and camera capture on macOS and Linux, and hardware video encoding
 - [x] Roles and permissions, `@mentions` of people, roles, `@everyone` and `@here`
 - [x] Editing your own messages (pencil on hover, right-click, or Up in an empty message box)
+- [x] Files on channel and direct messages: attach, paste or drop them, up to the server's size limit
 - [x] Pinned messages: the pin in a channel's header lists them; people with the Pin messages
   permission pin from a message's hover bar or right-click menu
 - [ ] Per-channel permission overrides

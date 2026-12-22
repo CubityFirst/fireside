@@ -122,7 +122,10 @@ pub fn dm_preview(s: &State, c: &Conversation, m: &DmMessage, reply: &DmReply, p
         (c.contact.avatar, c.contact.nickname.as_str(), c.contact.uid.as_str())
     };
     let (text, images) = match local {
-        Some(o) => fireside_proto::reply::snippet(&o.body),
+        Some(o) => {
+            let (text, images) = fireside_proto::reply::snippet(&o.body);
+            (text, images.saturating_add(o.attachments.len() as u8))
+        }
         None => (reply.snippet.clone(), reply.images),
     };
     let pic = widgets::picture(s, avatar, name, uid, SMALL_PICTURE, false, p);

@@ -7,9 +7,10 @@
 use fireside_core::dm::{Conversation, DmMessage};
 use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, spacer, text, text_input};
 
-use super::reply;
 use super::server::user_panel;
 use super::widgets::{self, separator};
+use super::{attachments, reply};
+use crate::attach::{Item, Spot};
 use crate::icons;
 use crate::state::State;
 use crate::theme::{self, Palette};
@@ -64,7 +65,10 @@ fn sidebar(s: &State, p: &Palette) -> El {
 /// The last message, as a one-line preview.
 fn preview(c: &Conversation) -> String {
     let Some(m) = c.messages.last() else { return "No messages yet".into() };
-    let body: String = m.body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut body: String = m.body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if body.is_empty() {
+        body = m.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+    }
     match (m.outgoing, m.queued()) {
         (true, true) => format!("Queued: {body}"),
         (true, false) => format!("You: {body}"),
@@ -208,7 +212,7 @@ fn chat(s: &State, p: &Palette) -> El {
         messages = messages.child(message_row(s, c, m, now, p));
     }
 
-    let mut composer = text_input(&s.dms.draft, theme::BODY)
+    let field = text_input(&s.dms.draft, theme::BODY)
         .key("dms/composer")
         .label("Message")
         .placeholder(format!("Message @{}", c.contact.nickname), p.faint)
@@ -216,26 +220,39 @@ fn chat(s: &State, p: &Palette) -> El {
         .grow(1.0)
         .h(44.0)
         .padding(12.0)
-        .radius(10.0)
-        .fill(p.surface)
         .on_edit(|s: &mut State| &mut s.dms.draft)
         .on_input_key(|s: &mut State, event, _: &mut Tx| s.dm_reply_key(event))
+        .on_input_paste(|s: &mut State, content, _| s.paste_attachments(content))
         .on_submit(|s: &mut State, _| s.send_dm());
+    let spot = Spot::Dm(uid.clone());
+    let attach = attachments::attach_button(s, &spot, true, p);
+    let mut composer = row()
+        .grow(1.0)
+        .shrink()
+        .h(44.0)
+        .center_y()
+        .radius(10.0)
+        .fill(p.surface)
+        .children(attach.map(|b| col().pl(5.0).child(b)))
+        .child(field);
     if let Some(bar) = reply::dm_bar(s, c, p) {
         composer = col().grow(1.0).shrink().child(bar).child(composer.w_full().corners([0.0, 0.0, 10.0, 10.0]));
     }
 
-    body.child(
-        col()
-            .key("dms/messages")
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .scroll(ScrollSpec { stick_bottom: true })
-            .scroll_edge_fade(16.0)
-            .child(messages),
-    )
-    .child(row().w_full().px(16.0).pb(16.0).child(composer))
+    let body = body
+        .child(
+            col()
+                .key("dms/messages")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .scroll(ScrollSpec { stick_bottom: true })
+                .scroll_edge_fade(16.0)
+                .child(messages),
+        )
+        .children(attachments::tray(s, &spot, p))
+        .child(row().w_full().px(16.0).pb(16.0).child(composer));
+    attachments::drop_target(body).children(attachments::drop_hint(s, &spot, &c.contact.nickname, p))
 }
 
 fn short_uid(uid: &str) -> String {
@@ -310,15 +327,31 @@ fn message_row(s: &State, c: &Conversation, m: &DmMessage, now: i64, p: &Palette
             .single_line()
             .help(super::timestamp::full(m.sent_at)),
     );
-    let mut content = col().grow(1.0).shrink().gap(3.0).child(heading).child(
-        super::markdown::with_message_links(s, &m.body, p)
-            .font(theme::BODY)
-            .color(if m.queued() { p.muted } else { p.text })
-            .w_full()
-            .wrap()
-            .selectable(true),
-    );
-    if m.queued() {
+    let mut content = col().grow(1.0).shrink().gap(3.0).child(heading);
+    if !m.body.is_empty() || m.attachments.is_empty() {
+        content = content.child(
+            super::markdown::with_message_links(s, &m.body, p)
+                .font(theme::BODY)
+                .color(if m.queued() { p.muted } else { p.text })
+                .w_full()
+                .wrap()
+                .selectable(true),
+        );
+    }
+    let files = Item::of_dm(&c.contact.uid, m);
+    let row_key = crate::replies::dm_row_key(&m.id);
+    content = content.children(attachments::under_message(s, &row_key, files, p));
+    if m.files_lost() {
+        content = content.child(
+            row().gap(5.0).center_y().child(icon(&icons::INFO, 13.0).color(p.danger)).child(
+                text("Not sent: no server has its files any more. Send them again.")
+                    .font(theme::LABEL)
+                    .color(p.danger)
+                    .shrink()
+                    .wrap(),
+            ),
+        );
+    } else if m.queued() {
         content = content.child(
             row()
                 .gap(5.0)
@@ -328,7 +361,7 @@ fn message_row(s: &State, c: &Conversation, m: &DmMessage, now: i64, p: &Palette
                 .child(text("Queued on this device").font(theme::LABEL).color(p.warn)),
         );
     }
-    let key = crate::replies::dm_row_key(&m.id);
+    let key = row_key;
     let id = m.id;
     let mut msg = col().key(key.clone()).w_full().gap(2.0).px(8.0).py(2.0).radius(6.0).hover_fill(p.hover);
     if let Some(answers) = &m.reply {

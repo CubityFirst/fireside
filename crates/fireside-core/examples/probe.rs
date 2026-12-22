@@ -288,6 +288,7 @@ fn main() -> anyhow::Result<()> {
                             pings: Vec::new(),
                             role_pings: Vec::new(),
                             reply_to: None,
+                            attachments: Vec::new(),
                         },
                     });
                     core.send(Command::Send { server: 1, msg: ClientMsg::FetchHistory { channel: t.id } });
