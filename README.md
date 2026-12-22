@@ -543,6 +543,93 @@ channel there (to you and to everyone already in it). Press the star again for t
   soundboard, so saving a role from one leaves that as it was. On an older server the app shows
   the one permission it has.
 
+## Webhooks and apps
+
+People with the **Manage webhooks** permission set these up in *Server settings → Webhooks and
+apps*, for text channels they can see; the chats of voice channels don't have them. What they post
+carries a WEBHOOK or APP badge (on IRC, and in older apps, the name says so), can't use a member's
+or role's name, and never pings anyone, whatever it says. Otherwise it's an ordinary message: it can
+be searched, pinned, replied to and deleted.
+
+### Webhooks
+
+A webhook lets a program, like a build system, post in one channel:
+
+```sh
+curl -H "Content-Type: application/json" -d '{"text": "**Build 418** passed"}' \
+    https://chat.example.com/api/webhooks/1/YOUR-WEBHOOK-SECRET
+```
+
+Webhooks use the server's site, so they need `[web]` on (see [Browsers](#browsers-optional)). It's
+off by default, and they don't open a port of their own.
+
+- **The URL is the password.** It's shown once, when you make the webhook or give it a new URL, and
+  the server keeps only a hash of its secret. A new URL, or deleting the webhook, stops the old one
+  at once. Deleting the channel deletes its webhooks. A proxy in front of the site may log URLs, so
+  check its settings.
+- **Answers:** `200` with the message's `id`, or an `error` saying why not: `400` (not JSON, or
+  `text` is empty or over 4000 bytes), `403` (paused), `404` (no such webhook, or a wrong secret),
+  `408` (the body took over 10 seconds to arrive after the headers), `413` (over 16 KB), `415` (not
+  `application/json`) or `429` (too many; wait for `Retry-After` seconds). The site closes a
+  connection, without an answer, that takes over 75 seconds to send its headers or that has been
+  idle for that long.
+
+### Apps
+
+An app adds slash commands to the channels you pick. Type `/` in the message box to see them. When
+someone runs one, the server POSTs this to the app's address, and nothing else:
+
+```json
+{"version": 1, "id": "…", "command": "deploy", "arguments": "api now",
+ "user": {"id": "…", "name": "ember"}, "channel": {"id": 1, "name": "general"}}
+```
+
+The app answers with `{"text": "…"}`, which is posted under its name with who ran what, or with
+`204` to post nothing. If it fails, only whoever ran the command is told.
+
+- **Check the signature.** `X-Fireside-Signature` is `v1=` and the hex HMAC-SHA256 of
+  `<X-Fireside-Timestamp>.<body>`, keyed with the signing secret you're shown once when you make
+  the app. Refuse a request whose signature is wrong or whose timestamp (Unix seconds) is more than
+  a few minutes old. In Python:
+
+  ```python
+  expected = "v1=" + hmac.new(secret.encode(), timestamp.encode() + b"." + body, "sha256").hexdigest()
+  genuine = hmac.compare_digest(expected, signature) and abs(time.time() - int(timestamp)) < 300
+  ```
+
+  The server needs the secret to sign with, so unlike a webhook's it's in the database as it is.
+- **Where it may be:** the address has to be `https://` with a certificate from a public authority,
+  and lead to the public internet. The server checks the address it really connects to, doesn't
+  follow redirects, and reads at most 16 KB. To run an app on your own network, list it in
+  `allow_private`.
+- Commands run from the app and the browser, not from IRC. Apps can't read messages.
+
+### Who answers for them
+
+A webhook or app works for as long as its owner, whoever made it, could still set it up. If they
+leave, are banned, or lose Manage webhooks or sight of one of its channels, it's **paused**, and
+starts again if they get that back. Someone else takes over a webhook by giving it a new URL, and an
+app by saving it or giving it a new signing secret.
+
+### Limits
+
+These are the defaults, in `config.toml`. A third of a minute's worth may come at once.
+
+```toml
+[webhooks]
+per_minute = 30            # messages from one webhook
+server_per_minute = 120    # and from all of them
+
+[apps]
+enabled = true
+timeout_secs = 10          # how long an app has to answer
+per_minute = 12            # commands from one person
+server_per_minute = 60     # and from everyone
+allow_private = []         # e.g. ["127.0.0.1:9000"]: these may be private, and use http://
+```
+
+A server can have 50 webhooks, and 20 apps with 10 commands each.
+
 ## Running the client
 
 ```sh

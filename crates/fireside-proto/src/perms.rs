@@ -9,7 +9,7 @@
 //! ├─ SERVER_MANAGEMENT          EDIT_SERVER, MANAGE_ROLES, ASSIGN_ROLES, MANAGE_EMOJI,
 //! │                             MANAGE_SOUNDBOARD
 //! ├─ CHANNEL_MANAGEMENT         CREATE_CHANNELS, EDIT_CHANNELS, DELETE_CHANNELS,
-//! │                             MANAGE_CATEGORIES, ARRANGE_CHANNELS
+//! │                             MANAGE_CATEGORIES, ARRANGE_CHANNELS, MANAGE_WEBHOOKS
 //! ├─ TEXT_MANAGEMENT            DELETE_MESSAGES, SET_TOPICS, MENTION_EVERYONE,
 //! │                             BYPASS_SLOW_MODE, PIN_MESSAGES
 //! ├─ VOICE_MANAGEMENT           MUTE_MEMBERS, DEAFEN_MEMBERS
@@ -96,6 +96,8 @@ impl Permissions {
     pub const MANAGE_CATEGORIES: Self = Self(1 << 19);
     /// Reorder channels and categories, and move channels between categories.
     pub const ARRANGE_CHANNELS: Self = Self(1 << 20);
+    /// Set up webhooks and apps in the channels you can see (see [`crate::integration`]).
+    pub const MANAGE_WEBHOOKS: Self = Self(1 << 21);
 
     // Text management.
     /// Delete other people's messages. Anyone may delete their own.
@@ -357,6 +359,14 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
         false,
     ),
     info(
+        P::MANAGE_WEBHOOKS,
+        "manage_webhooks",
+        "Manage webhooks",
+        "Let other programs post in the channels they can see, and add apps with slash commands there.",
+        Some(P::CHANNEL_MANAGEMENT),
+        false,
+    ),
+    info(
         P::TEXT_MANAGEMENT,
         "text_management",
         "Text management",
@@ -501,9 +511,9 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
 pub const GROUPS: &[PermissionInfo] = &[
     PERMISSIONS[1],  // SERVER_MANAGEMENT
     PERMISSIONS[7],  // CHANNEL_MANAGEMENT
-    PERMISSIONS[13], // TEXT_MANAGEMENT
-    PERMISSIONS[19], // VOICE_MANAGEMENT
-    PERMISSIONS[23], // MEMBER_MANAGEMENT
+    PERMISSIONS[14], // TEXT_MANAGEMENT
+    PERMISSIONS[20], // VOICE_MANAGEMENT
+    PERMISSIONS[24], // MEMBER_MANAGEMENT
 ];
 
 /// Looks up the metadata for a single permission bit.

@@ -288,6 +288,7 @@ mod tests {
             (Permissions::ADD_REACTIONS, "roles/perm-add_reactions"),
             (Permissions::ATTACH_FILES, "roles/perm-attach_files"),
             (Permissions::MANAGE_SOUNDBOARD, "roles/perm-manage_soundboard"),
+            (Permissions::MANAGE_WEBHOOKS, "roles/perm-manage_webhooks"),
         ];
         // From a version after this one, and from before the server was put back to 23.
         let unknown = Permissions(1 << 60);

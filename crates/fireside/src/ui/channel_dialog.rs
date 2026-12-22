@@ -5,7 +5,8 @@
 use fireside_proto::{ChannelKind, MAX_TOPIC_CHARS, Permissions, VoiceSettings, slow_mode};
 use rune::{Color, El, TextEdit, Tx, col, el, row, spacer, text};
 
-use super::widgets::{Kind, button, dropdown, field, input, picture, segment, segments, toggle, user_picture};
+use super::integrations;
+use super::widgets::{Kind, button, dropdown, field, input, segment, segments, toggle, user_picture};
 use crate::channel_admin::DialogKind;
 use crate::state::{PruneOptions, State};
 use crate::theme::{self, Palette};
@@ -92,7 +93,7 @@ pub fn overlay(s: &State, window_h: f32, p: &Palette) -> Option<El> {
             let author = current.users.iter().find(|u| u.uid == m.author_uid);
             let pic = match author {
                 Some(u) => user_picture(s, u, 32.0, false, p),
-                None => picture(s, None, &m.author_nickname, &m.author_uid, 32.0, false, p),
+                None => integrations::author_picture(s, current, &m.author_uid, &m.author_nickname, 32.0, p),
             };
             let name = author.map_or(m.author_nickname.clone(), |u| u.nickname.clone());
             let color = author.and_then(|u| current.user_color(u)).unwrap_or(p.text);
@@ -110,7 +111,11 @@ pub fn overlay(s: &State, window_h: f32, p: &Palette) -> Option<El> {
                         .grow(1.0)
                         .shrink()
                         .gap(3.0)
-                        .child(text(name).font(theme::TITLE).color(color).single_line())
+                        .child(integrations::badged(
+                            text(name).font(theme::TITLE).color(color).single_line(),
+                            &m.author_uid,
+                            p,
+                        ))
                         .child(
                             text(clip(&fireside_proto::emoji::untag(&m.body, super::custom_emoji::current(s)), 280))
                                 .font(theme::BODY)

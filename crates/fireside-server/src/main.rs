@@ -16,6 +16,7 @@ mod db;
 mod dm;
 mod gifs;
 mod hub;
+mod integrations;
 mod irc;
 mod link;
 mod outbox;
@@ -137,6 +138,8 @@ pub struct Ctx {
     pub scheduler: tokio::sync::Notify,
     /// Self-updates requested by administrators.
     pub updater: update::Updater,
+    /// Webhooks and apps.
+    pub integrations: integrations::Integrations,
 }
 
 impl Ctx {
@@ -164,8 +167,10 @@ impl Ctx {
             reads: Default::default(),
             scheduler: Default::default(),
             updater: Default::default(),
+            integrations: Default::default(),
         };
         ctx.sync_access();
+        ctx.integrations.reload(&ctx.db).await?;
         // Server mutes and deafens outlast a restart: the hub puts them on whoever connects.
         for (uid, mute, deaf) in ctx.db.server_voices().await? {
             ctx.hub.set_server_voice(&uid, mute, deaf);
@@ -257,19 +262,26 @@ impl Ctx {
         self.slow_mode.set_channels(&channels);
         *self.channels.write().unwrap() = channels;
         self.sync_access();
-        self.send_channel_lists(only);
+        // Webhooks go with their channel. When that leaves none, people are told once more.
+        let any = !self.integrations.is_empty();
+        self.integrations.reload(&self.db).await?;
+        self.send_channel_lists(only, any);
         Ok(())
     }
 
     /// [`Ctx::channels_changed`] for when only roles changed, so the cache is still good.
     pub async fn resend_channels(&self, only: Option<&str>) {
         let _guard = self.channel_lock.lock().await;
-        self.send_channel_lists(only);
+        self.send_channel_lists(only, false);
     }
 
-    fn send_channel_lists(&self, only: Option<&str>) {
+    /// `integrations` sends what's available of those even if there are none.
+    fn send_channel_lists(&self, only: Option<&str>, integrations: bool) {
         let (channels, roles) = (self.channels(), self.roles());
         self.hub.send_each(only, |u| ServerMsg::ChannelsUpdated(visible(&channels, &roles, u)));
+        if integrations || !self.integrations.is_empty() {
+            self.hub.send_each(only, |u| ServerMsg::Available(self.integrations.available(self, u)));
+        }
         self.enforce_voice();
         // Shares in channels someone can no longer see (or now can) go from (or onto) their list.
         self.video.announce_to(self, only);

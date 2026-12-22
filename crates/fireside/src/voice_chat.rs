@@ -10,6 +10,7 @@ use fireside_proto::{Channel, ChannelId, ChannelKind, Permissions, VOICE_CHAT_SI
 use rune::TextEdit;
 
 use crate::compose::Target;
+use crate::integrations::Held;
 use crate::replies::ReplyDraft;
 use crate::state::{Server, State, Status};
 
@@ -108,6 +109,8 @@ struct Kept {
     pings: Vec<(String, Target)>,
     /// The message it answers. That can be all there is so far.
     reply: Option<ReplyDraft>,
+    /// Set if it's a command, which mustn't be posted as a message.
+    held: Option<Held>,
     /// Where it would have been sent when it was put away.
     from: Option<Spot>,
 }
@@ -121,6 +124,11 @@ impl Drafts {
     /// What the drafts put away answer.
     pub(crate) fn replies(&mut self) -> impl Iterator<Item = &mut Option<ReplyDraft>> {
         self.kept.values_mut().map(|k| &mut k.reply)
+    }
+
+    /// Drops the commands among those put away: they'd run as whoever you are next.
+    pub(crate) fn forget_commands(&mut self) {
+        self.kept.retain(|_, k| k.held.is_none());
     }
 
     /// The server was removed.
@@ -215,17 +223,19 @@ impl State {
         let draft = std::mem::replace(&mut self.draft, TextEdit::new(""));
         let pings = std::mem::take(&mut self.chosen_pings);
         let reply = self.replies.to.take();
+        let held = self.integrations.held.take();
         self.mention_pick = None;
         self.mention_dismissed = None;
         self.tab_cycle = None;
         self.who = None;
         let was = std::mem::replace(&mut self.voice_drafts.of, of);
         if !draft.text.is_empty() || reply.is_some() {
-            self.voice_drafts.kept.insert(was, Kept { draft, pings, reply, from });
+            self.voice_drafts.kept.insert(was, Kept { draft, pings, reply, held, from });
         }
         if let Some(kept) = self.voice_drafts.kept.remove(&of) {
             self.draft = kept.draft;
             self.replies.to = kept.reply;
+            self.integrations.held = kept.held;
             // Picks name people and roles on the server they were made on.
             let same = of.is_some() || kept.from.map(|(server, _)| server) == here.map(|(server, _)| server);
             self.chosen_pings = if same { kept.pings } else { Vec::new() };

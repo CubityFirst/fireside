@@ -5,7 +5,7 @@ use fireside_proto::{MAX_PINS, TextMessage};
 use rune::{Align, Color, El, ScrollSpec, Side, Tx, col, el, icon, row, spacer, text};
 
 use super::widgets::{self, Kind, icon_button, user_picture};
-use super::{attachments, emoji, markdown};
+use super::{attachments, emoji, integrations, markdown};
 use crate::attach::Item;
 use crate::icons;
 use crate::pins::BUTTON;
@@ -135,7 +135,7 @@ fn card(
     let author = server.user_by_uid(&m.author_uid);
     let pic = match author {
         Some(u) => user_picture(s, u, 28.0, false, p),
-        None => widgets::picture(s, None, &m.author_nickname, &m.author_uid, 28.0, false, p),
+        None => integrations::author_picture(s, server, &m.author_uid, &m.author_nickname, 28.0, p),
     };
     let name = author.map_or(m.author_nickname.clone(), |u| u.nickname.clone());
     let color = author.and_then(|u| server.user_color(u)).unwrap_or(p.text);
@@ -150,7 +150,11 @@ fn card(
             col()
                 .grow(1.0)
                 .shrink()
-                .child(text(name.clone()).font(theme::TITLE).color(color).single_line())
+                .child(integrations::badged(
+                    text(name.clone()).font(theme::TITLE).color(color).single_line(),
+                    &m.author_uid,
+                    p,
+                ))
                 .child(text(sent).font(theme::LABEL).color(p.faint).single_line()),
         )
         .child(

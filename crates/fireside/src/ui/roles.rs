@@ -491,20 +491,25 @@ fn save_bar(form: &RoleEditor, saving: bool, refused: Option<String>, p: &Palett
 mod tests {
     use rune::{Env, Runtime};
 
-    /// A server from before reactions has no Add reactions to grant.
+    /// A server from before reactions has no Add reactions to grant, and likewise for webhooks.
     #[test]
-    fn add_reactions_shows_only_on_servers_with_reactions() {
-        let shown = |protocol: u32| {
+    fn newer_permissions_show_only_on_servers_that_have_them() {
+        let shown = |key: &str, protocol: u32| {
             let mut s = crate::offline_state();
             crate::roles(&mut s);
             s.servers[0].protocol = protocol;
             let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
             rt.frame(0.0);
             assert!(rt.find("roles/perm-send_messages").is_some());
-            rt.find("roles/perm-add_reactions").is_some()
+            rt.find(key).is_some()
         };
-        assert!(shown(fireside_proto::reaction::SINCE));
-        assert!(!shown(fireside_proto::reaction::SINCE - 1));
+        for (key, since) in [
+            ("roles/perm-add_reactions", fireside_proto::reaction::SINCE),
+            ("roles/perm-manage_webhooks", fireside_proto::integration::SINCE),
+        ] {
+            assert!(shown(key, since), "{key}");
+            assert!(!shown(key, since - 1), "{key}");
+        }
     }
 
     /// The permission is described as the server on screen takes it, in roles and in a channel.

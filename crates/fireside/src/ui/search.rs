@@ -5,7 +5,8 @@ use fireside_proto::TextMessage;
 use fireside_proto::attachment::{self, MAX_PER_MESSAGE};
 use rune::{Align, Color, El, ScrollSpec, Span, Tx, col, el, icon, rich, row, spacer, text};
 
-use super::widgets::{self, Kind, button as push_button, dropdown, icon_button, input, separator, user_picture};
+use super::integrations;
+use super::widgets::{Kind, button as push_button, dropdown, icon_button, input, separator, user_picture};
 use crate::icons;
 use crate::schedule;
 use crate::search::{CHANNEL_MENU, DM_INPUT, DmHit, DmHits, Excerpt, Found, INPUT};
@@ -262,7 +263,7 @@ pub fn card(s: &State, server: &Server, f: &Found, key: &str, mark: Option<El>, 
     let author = server.user_by_uid(&m.author_uid);
     let pic = match author {
         Some(u) => user_picture(s, u, 24.0, false, p),
-        None => widgets::picture(s, None, &m.author_nickname, &m.author_uid, 24.0, false, p),
+        None => integrations::author_picture(s, server, &m.author_uid, &m.author_nickname, 24.0, p),
     };
     let name = author.map_or(&m.author_nickname, |u| &u.nickname);
     let place = server.channel(channel).map_or(String::new(), |c| format!("{} \u{b7} ", voice_chat::label(c)));
@@ -288,13 +289,15 @@ pub fn card(s: &State, server: &Server, f: &Found, key: &str, mark: Option<El>, 
                     col()
                         .grow(1.0)
                         .shrink()
-                        .child(
+                        .child(integrations::badged(
                             text(name.clone())
                                 .font(theme::TITLE)
                                 .color(author.and_then(|u| server.user_color(u)).unwrap_or(p.text))
                                 .single_line()
                                 .truncate_fade(),
-                        )
+                            &m.author_uid,
+                            p,
+                        ))
                         .child(
                             text(format!("{place}{when}"))
                                 .font(theme::LABEL)

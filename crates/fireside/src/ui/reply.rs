@@ -4,11 +4,12 @@
 
 use fireside_core::dm::{Conversation, DmMessage};
 use fireside_proto::dm::DmReply;
+use fireside_proto::integration::author_kind;
 use fireside_proto::{Reply, TextMessage};
 use rune::{Color, El, Span, Tx, el, icon, rich, row, text};
 
-use super::custom_emoji;
 use super::widgets::{self, icon_button, user_picture};
+use super::{custom_emoji, integrations};
 use crate::icons;
 use crate::state::{Server, State};
 use crate::theme::{self, Palette};
@@ -96,13 +97,17 @@ pub fn channel_preview(s: &State, server: &Server, m: &TextMessage, reply: &Repl
     let online = server.user_by_uid(&original.author_uid);
     let pic = match online {
         Some(u) => user_picture(s, u, SMALL_PICTURE, false, p),
-        None => widgets::picture(s, None, &original.author_nickname, &original.author_uid, SMALL_PICTURE, false, p),
+        None => {
+            let (uid, name) = (&original.author_uid, &original.author_nickname);
+            integrations::author_picture(s, server, uid, name, SMALL_PICTURE, p)
+        }
     };
     let name = online.map_or(original.author_nickname.as_str(), |u| u.nickname.as_str());
     let color = online.and_then(|u| server.user_color(u)).unwrap_or(p.text);
     let (channel, to) = (m.channel, reply.to);
     line(key, &format!("Replying to {name}. Show their message"), p)
         .children(author(pic, name, color))
+        .children(integrations::badge(&original.author_uid, p))
         .children(snippet(s, Some(server.bookmark.id), &original.snippet, original.images, p))
         .on_press(move |s: &mut State, tx: &mut Tx| s.jump_to(channel, to, tx))
 }
@@ -136,8 +141,8 @@ pub fn dm_preview(s: &State, c: &Conversation, m: &DmMessage, reply: &DmReply, p
         .on_press(move |s: &mut State, tx: &mut Tx| s.dm_jump_to(to, tx))
 }
 
-/// "Replying to name" over the message box, with the ping toggle (`ping` is `None` for your own
-/// message) and a close button.
+/// "Replying to name" over the message box, with the ping toggle (`ping` is `None` when there's
+/// nobody to ping) and a close button.
 fn bar(key: &str, name: &str, ping: Option<bool>, p: &Palette) -> El {
     let words = format!("Replying to {name}");
     let bold = Span::new(words.len() - name.len(), words.len()).weight(650.0).color(p.text);
@@ -188,9 +193,10 @@ pub fn channel_bar(s: &State, server: &Server, p: &Palette) -> Option<El> {
     let r = s.current_reply()?;
     let m = server.message(r.channel, r.message)?;
     let name = server.user_by_uid(&m.author_uid).map_or(m.author_nickname.as_str(), |u| u.nickname.as_str());
-    let mine = server.is_my_uid(&m.author_uid);
+    // Your own message, or one from a webhook or app.
+    let nobody = server.is_my_uid(&m.author_uid) || author_kind(&m.author_uid).is_some();
     let key = "chat/replying";
-    Some(bar(key, name, (!mine).then_some(r.ping), p).child(close(key, p).on_press(|s: &mut State, tx: &mut Tx| {
+    Some(bar(key, name, (!nobody).then_some(r.ping), p).child(close(key, p).on_press(|s: &mut State, tx: &mut Tx| {
         s.cancel_reply();
         tx.focus(super::emoji_picker::COMPOSER, false);
     })))

@@ -3,7 +3,7 @@
 //!
 //! Both are keyed by identity UID rather than by session, so reconnecting doesn't reset them.
 //! After a restart the last-post times are gone; the first message each identity sends in a slow
-//! channel looks its previous one up in the database instead (see [`Verdict::Lookup`]).
+//! channel looks its previous one (or command) up in the database instead (see [`Verdict::Lookup`]).
 
 use std::collections::HashMap;
 use std::sync::Mutex;

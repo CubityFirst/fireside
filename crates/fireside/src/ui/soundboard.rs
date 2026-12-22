@@ -448,6 +448,7 @@ mod tests {
             (P::MANAGE_EMOJI, ServerTab::Emoji),
             (P::MANAGE_SOUNDBOARD, ServerTab::Soundboard),
             (P::MANAGE_SOUNDBOARD | P::MANAGE_ROLES, ServerTab::Roles),
+            (P::MANAGE_WEBHOOKS, ServerTab::Integrations),
             (P::NONE, ServerTab::Local),
         ] {
             let mut s = crate::offline_state();

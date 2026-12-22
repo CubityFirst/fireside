@@ -11,6 +11,7 @@ use std::collections::HashSet;
 
 use fireside_core::Command;
 use fireside_core::dm::MessageId as DmId;
+use fireside_proto::integration::author_kind;
 use fireside_proto::{ChannelId, ClientMsg, MessageId, Original, SEARCH_SINCE, ServerMsg, TextMessage};
 use rune::{Key, KeyEvent, Tx};
 
@@ -95,8 +96,8 @@ impl State {
         // Its menu may have been open while you were moved to another channel.
         let Some(server) = self.current().filter(|s| s.text_channel == Some(channel)) else { return };
         let Some(m) = server.message(channel, message) else { return };
-        // Pinging yourself would do nothing.
-        let ping = !server.is_my_uid(&m.author_uid);
+        // Pinging yourself would do nothing, and nor would pinging a webhook or app.
+        let ping = !server.is_my_uid(&m.author_uid) && author_kind(&m.author_uid).is_none();
         self.replies.to = Some(ReplyDraft { server: server.bookmark.id, channel, message, ping });
         tx.focus(crate::ui::emoji_picker::COMPOSER, false);
     }

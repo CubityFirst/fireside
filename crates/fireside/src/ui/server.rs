@@ -16,7 +16,7 @@ use rune::{
 use super::widgets::{
     self, Kind, button, icon_button, ping_badge, section, separator, user_picture, user_picture_presence, voice_badges,
 };
-use super::{attachments, emoji, emoji_picker, gif_picker, markdown, reply};
+use super::{attachments, emoji, emoji_picker, gif_picker, integrations, markdown, reply};
 use crate::attach::Item;
 use crate::channel_admin::{CategoryDrag, ChannelDrag, DialogKind, Dragged, DropSlot};
 use crate::compose::{self, Target};
@@ -758,7 +758,7 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
                     let author = server.users.iter().find(|u| u.uid == m.author_uid);
                     let mut pic = match author {
                         Some(u) => user_picture(s, u, 38.0, false, p),
-                        None => widgets::picture(s, None, &m.author_nickname, &m.author_uid, 38.0, false, p),
+                        None => integrations::author_picture(s, server, &m.author_uid, &m.author_nickname, 38.0, p),
                     };
                     let mut name = text(author.map_or(m.author_nickname.clone(), |u| u.nickname.clone()))
                         .font(theme::TITLE)
@@ -769,14 +769,20 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
                     // Authors open their card; offline ones show what the server remembers.
                     let session = author.map(|u| u.session);
                     let (pic_key, name_key) = (format!("msg-{}/avatar", m.id), format!("msg-{}/author", m.id));
-                    pic = pic.key(pic_key.clone()).role("button").on_press(on_author(session, m, pic_key));
-                    name = name.key(name_key.clone()).role("button").on_press(on_author(session, m, name_key));
+                    let badge = integrations::badge(&m.author_uid, p);
+                    if badge.is_none() {
+                        pic = pic.key(pic_key.clone()).role("button").on_press(on_author(session, m, pic_key));
+                        name = name.key(name_key.clone()).role("button").on_press(on_author(session, m, name_key));
+                    } else {
+                        // Webhooks and apps have no card. The badge stays in sight past a long name.
+                        name = name.truncate_fade().shrink();
+                    }
                     let sent = text(super::timestamp::header(m.sent_at))
                         .font(theme::LABEL)
                         .color(p.faint)
                         .single_line()
                         .help(super::timestamp::full(m.sent_at));
-                    let heading = row().w_full().gap(8.0).center_y().child(name).child(sent);
+                    let heading = row().w_full().gap(8.0).center_y().child(name).children(badge).child(sent);
                     (pic, col().grow(1.0).shrink().gap(3.0).child(heading))
                 };
                 // Markdown, or big emoji when that's all the message is.
@@ -899,10 +905,12 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
         .on_input_key(|s: &mut State, event, tx| {
             s.typed(event);
             s.composer_key(event, tx)
+                || s.command_key(event, tx)
                 || s.mention_key(event, tx)
                 || s.reply_key(event)
                 || s.edit_last_message(event, tx)
         })
+        .on_input_change(|s: &mut State, _: &mut Tx| s.draft_edited())
         .on_input_paste(|s: &mut State, content, _| s.paste_attachments(content))
         .on_submit(|s: &mut State, _| s.send_draft());
     let spot = s.channel_spot();
@@ -958,6 +966,7 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
         .child(crate::typing::indicator(server, p))
         .children(super::schedule::list(s, server, p))
         .children(spot.as_ref().and_then(|spot| attachments::tray(s, spot, p)))
+        .children(integrations::status(s, server, p))
         // No room next to the message box there.
         .children(cooldown.map(|badge| row().w_full().px(16.0).pb(8.0).child(badge)))
         .child(composer_row);
@@ -983,6 +992,10 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
             8.0,
         ));
     }
+    if let Some(list) = s.command_list().filter(|_| online && may_send) {
+        let popup = integrations::command_list(&list, p);
+        body = body.child(popup.anchored(emoji_picker::COMPOSER_BOX, Side::Top, Align::Start, 8.0));
+    }
     // Beside a call they leave its header free, under the title bar.
     let picker_h = if beside_call { window_h - 160.0 } else { f32::INFINITY };
     body.children(emoji_picker::picker(s, p, picker_h))
@@ -992,11 +1005,11 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
 }
 
 /// Height of one row in the `@` and "who did you mean" lists.
-const POPUP_ROW: f32 = 40.0;
+pub(super) const POPUP_ROW: f32 = 40.0;
 
 /// The floating card both lists sit in: a heading, then rows that scroll past
 /// [`compose::VISIBLE_SUGGESTIONS`].
-fn popup_card(key: &str, label: &str, heading: El, rows: Vec<El>, p: &Palette) -> El {
+pub(super) fn popup_card(key: &str, label: &str, heading: El, rows: Vec<El>, p: &Palette) -> El {
     let shown = rows.len().min(compose::VISIBLE_SUGGESTIONS) as f32;
     let mut list = col().w_full().gap(1.0);
     for r in rows {

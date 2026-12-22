@@ -37,11 +37,16 @@ h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt
 h3-quinn = "0.0.12"
 http = "1"
 time = { version = "0.3", default-features = false, features = ["std"] }
-hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
+http-body = "1"
 http-body-util = "0.1"
 futures-util = "0.3"
 serde_json = "1"
+# Requests to apps (see integrations/request.rs).
+url = { workspace = true }
+webpki-roots = "1"
+hmac = "0.13"
 # Unpacking a release's build of the browser client (see web/install.rs).
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
