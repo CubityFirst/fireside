@@ -128,9 +128,9 @@ pub fn voice_button(s: &State, p: &Palette) -> Option<El> {
     ))
 }
 
-/// Sound tiles per row in the dialog.
-const COLUMNS: usize = 3;
 const DIALOG_W: f32 = 480.0;
+/// The narrowest a sound tile gets: three to a row in the full-width dialog, fewer in a narrow one.
+const MIN_TILE_W: f32 = 130.0;
 
 /// The soundboard dialog over everything, while it's open.
 pub fn overlay(s: &State, p: &Palette) -> Option<El> {
@@ -158,14 +158,9 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                 .on_press(|s: &mut State| s.close_soundboard()),
         );
 
-    let tile_w = (DIALOG_W - 48.0 - 8.0 * (COLUMNS - 1) as f32) / COLUMNS as f32;
-    let mut grid = col().w_full().gap(8.0);
-    for chunk in list.chunks(COLUMNS) {
-        let mut line = row().w_full().gap(8.0);
-        for sound in chunk {
-            line = line.child(tile(sound, entry == Some(sound.id), blocked.is_some(), tile_w, p));
-        }
-        grid = grid.child(line);
+    let mut grid = el().w_full().auto_fill_columns(MIN_TILE_W).gap(8.0);
+    for sound in list {
+        grid = grid.child(tile(sound, entry == Some(sound.id), blocked.is_some(), p));
     }
     let body = if list.is_empty() {
         let hint = if server.can(Permissions::MANAGE_EMOJI) {
@@ -173,7 +168,7 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
         } else {
             "This server has no sounds yet. Someone who can manage emoji and sounds can add some."
         };
-        el().w_full().py(24.0).center().child(text(hint).font(theme::BODY).color(p.faint).wrap())
+        text(hint).key("soundboard/empty").font(theme::BODY).color(p.faint).w_full().wrap()
     } else {
         col().key("soundboard/grid").w_full().max_h(360.0).shrink().scroll(ScrollSpec::default()).child(grid)
     };
@@ -190,6 +185,8 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
         .label("Soundboard")
         .modal(true, |s: &mut State| s.close_soundboard())
         .w(DIALOG_W)
+        .max_w_full()
+        .max_h_full()
         .padding(24.0)
         .gap(16.0)
         .radius(14.0)
@@ -200,12 +197,14 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
     if let Some(why) = blocked {
         dialog = dialog.child(text(why).font(theme::LABEL).color(p.warn).w_full().wrap());
     }
-    dialog = dialog.child(body).child(text(entry_words).font(theme::LABEL).color(p.faint).w_full().wrap());
+    let footer = text(entry_words).key("soundboard/footer").font(theme::LABEL).color(p.faint).w_full().wrap_anywhere();
+    dialog = dialog.child(body).child(footer);
     Some(
         el().key("soundboard/backdrop")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
+            .padding(16.0)
             .center()
             .fill(Color::BLACK.alpha(0.55))
             .child(dialog),
@@ -213,7 +212,7 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
 }
 
 /// One sound in the dialog: press to play it, star it to make it your entry sound.
-fn tile(sound: &Sound, is_entry: bool, blocked: bool, w: f32, p: &Palette) -> El {
+fn tile(sound: &Sound, is_entry: bool, blocked: bool, p: &Palette) -> El {
     let id = sound.id;
     let play = row()
         .key(format!("soundboard/play-{id}"))
@@ -239,7 +238,7 @@ fn tile(sound: &Sound, is_entry: bool, blocked: bool, w: f32, p: &Palette) -> El
         .on_press(move |s: &mut State| s.set_entry_sound((!is_entry).then_some(id)));
     row()
         .key(format!("soundboard/sound-{id}"))
-        .w(w)
+        .w_full()
         .h(40.0)
         .pr(4.0)
         .center_y()
@@ -347,5 +346,46 @@ mod tests {
         assert_eq!(name_from_file("air_horn-final"), "air horn final");
         assert_eq!(name_from_file("  "), "sound");
         assert_eq!(name_from_file(&"x".repeat(80)).chars().count(), limits::MAX_NAME_CHARS);
+    }
+
+    /// The dialog's content stays inside its padding, and the dialog inside the window.
+    #[test]
+    fn dialog_content_keeps_its_insets() {
+        let scenes: [fn(&mut State); 4] =
+            [crate::soundboard_empty, crate::soundboard_empty_member, crate::soundboard_long, crate::soundboard_full];
+        let sizes = [(1240.0, 700.0, 3), (400.0, 700.0, 2), (940.0, 560.0, 3), (320.0, 400.0, 1)];
+        for (n, scene) in scenes.into_iter().enumerate() {
+            for (window_w, window_h, columns) in sizes {
+                let mut s = crate::offline_state();
+                scene(&mut s);
+                let view = |s: &State, _: &mut rune::Cx<State>| {
+                    el().w_full().h_full().child(overlay(s, &theme::palette()).expect("open"))
+                };
+                let mut rt = rune::Runtime::new(s, view, (window_w, window_h), rune::Env::new(true, 1.0));
+                rt.frame(0.0);
+                let rect = |key: &str| rt.presented(key).unwrap_or_else(|| panic!("scene {n}: no {key}")).0;
+
+                let [x, y, w, h] = rect("soundboard");
+                assert!(x >= 16.0 && x + w <= window_w - 16.0, "scene {n} at {window_w}: dialog {x} + {w}");
+                assert!(y >= 16.0 && y + h <= window_h - 16.0, "scene {n} at {window_h} high: dialog {y} + {h}");
+                let body = if n < 2 { "soundboard/empty" } else { "soundboard/grid" };
+                for key in [body, "soundboard/close", "soundboard/footer"] {
+                    let [cx, cy, cw, ch] = rect(key);
+                    let inside = cx >= x + 24.0 && cx + cw <= x + w - 24.0;
+                    assert!(inside, "scene {n} at {window_w}: {key} {cx} + {cw} in {x} + {w}");
+                    let inside = cy >= y + 24.0 && cy + ch <= y + h - 24.0;
+                    assert!(inside, "scene {n} at {window_h} high: {key} {cy} + {ch} in {y} + {h}");
+                }
+                if n >= 2 {
+                    // At least two rows of tiles show, clear of the footer.
+                    let [_, gy, _, gh] = rect("soundboard/grid");
+                    assert!(gh >= 88.0, "scene {n} at {window_w}x{window_h}: grid {gh} high");
+                    assert!(gy + gh <= rect("soundboard/footer")[1], "scene {n} at {window_h} high: grid over footer");
+                    let top = rect("soundboard/sound-1")[1];
+                    let in_first_row = (1..=8).filter(|i| rect(&format!("soundboard/sound-{i}"))[1] == top).count();
+                    assert_eq!(in_first_row, columns);
+                }
+            }
+        }
     }
 }
