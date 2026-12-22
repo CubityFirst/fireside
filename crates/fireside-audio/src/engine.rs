@@ -14,6 +14,8 @@ use fireside_proto::{VoiceCodec, VoiceSettings};
 use crate::capture::{Controls, Output, Processor};
 use crate::cues::{self, Cue};
 use crate::device;
+use crate::enhance::Enhancer;
+use crate::microphone::Microphone;
 use crate::mixer::Mixer;
 use crate::{AudioEvent, AudioSettings, LocalUser, SAMPLE_RATE, Source, TransmitMode};
 
@@ -26,12 +28,16 @@ const CUE_TAIL: Duration = Duration::from_millis(400);
 type EventSink = Arc<dyn Fn(AudioEvent) + Send + Sync>;
 type PacketSink = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 
-/// [`Controls`] as atomics, so the input callback never waits on a lock.
+/// [`Controls`] as atomics, so that most can change without the input callback's lock. What
+/// decides whether sound may be sent only changes under it ([`Audio::controls`]).
 #[derive(Default)]
 struct AtomicControls {
     push_to_talk: AtomicBool,
     transmit: AtomicBool,
     monitor: AtomicBool,
+    hear: AtomicBool,
+    echo_cancellation: AtomicBool,
+    noise_suppression: AtomicBool,
     /// 0 voice activity, 1 push-to-talk.
     mode: AtomicU8,
     threshold_bits: AtomicU32,
@@ -45,6 +51,7 @@ impl AtomicControls {
         let controls = Self::default();
         controls.set_mode(settings.mode, settings.vad_threshold_db);
         controls.set_codec(VoiceSettings::default());
+        controls.set_cleanup(settings.echo_cancellation, settings.noise_suppression);
         controls.input_gain_bits.store(settings.input_volume.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
         controls
     }
@@ -54,6 +61,11 @@ impl AtomicControls {
         self.threshold_bits.store(threshold_db.to_bits(), Ordering::Relaxed);
     }
 
+    fn set_cleanup(&self, echo_cancellation: bool, noise_suppression: bool) {
+        self.echo_cancellation.store(echo_cancellation, Ordering::Relaxed);
+        self.noise_suppression.store(noise_suppression, Ordering::Relaxed);
+    }
+
     fn set_codec(&self, settings: VoiceSettings) {
         let codec = matches!(settings.codec, VoiceCodec::OpusMusic) as u64;
         self.codec.store(codec << 32 | settings.bitrate as u64, Ordering::Relaxed);
@@ -61,6 +73,11 @@ impl AtomicControls {
 
     fn wants_input(&self) -> bool {
         self.transmit.load(Ordering::Relaxed) || self.monitor.load(Ordering::Relaxed)
+    }
+
+    /// Your own microphone is playing on the speakers.
+    fn hearing(&self) -> bool {
+        self.monitor.load(Ordering::Relaxed) && self.hear.load(Ordering::Relaxed)
     }
 
     fn snapshot(&self) -> Controls {
@@ -75,6 +92,9 @@ impl AtomicControls {
             push_to_talk: self.push_to_talk.load(Ordering::Relaxed),
             transmit: self.transmit.load(Ordering::Relaxed),
             monitor: self.monitor.load(Ordering::Relaxed),
+            hear: self.hear.load(Ordering::Relaxed),
+            echo_cancellation: self.echo_cancellation.load(Ordering::Relaxed),
+            noise_suppression: self.noise_suppression.load(Ordering::Relaxed),
             codec: VoiceSettings {
                 codec: if codec >> 32 == 1 { VoiceCodec::OpusMusic } else { VoiceCodec::OpusVoice },
                 bitrate: codec as u32,
@@ -88,10 +108,10 @@ struct State {
     controls: AtomicControls,
     playback: AtomicBool,
     mixer: Arc<Mutex<Mixer>>,
-    /// Lives across input streams so sequence numbers and bursts carry over a device switch. Only
-    /// the input callback locks it while a stream runs; the control thread locks it after
-    /// closing one.
-    processor: Arc<Mutex<Processor>>,
+    /// Lives across input streams so sequence numbers and bursts carry over a device switch. The
+    /// input callback holds it while it runs; others only for a moment, to note a change in what
+    /// may be sent, or around opening and closing a stream.
+    microphone: Mutex<Microphone>,
     events: EventSink,
     outgoing: PacketSink,
 }
@@ -101,7 +121,7 @@ impl State {
         match output {
             Output::Datagram(datagram) => (self.outgoing)(datagram),
             Output::Speaking(on) => (self.events)(AudioEvent::LocalSpeaking(on)),
-            Output::Level(db) => (self.events)(AudioEvent::InputLevel(db)),
+            Output::Level { db, raw_db } => (self.events)(AudioEvent::InputLevel { db, raw_db }),
         }
     }
 }
@@ -114,6 +134,8 @@ enum Ctl {
         output: Option<String>,
     },
     ListDevices,
+    /// Monitoring started: say so again if the microphone can't be opened.
+    Monitoring,
     /// Keep the speakers open for a chime this long.
     Cue(Duration),
     StreamFailed {
@@ -141,11 +163,13 @@ impl Audio {
         events: impl Fn(AudioEvent) + Send + Sync + 'static,
         outgoing: impl Fn(Vec<u8>) + Send + Sync + 'static,
     ) -> Self {
+        let mixer = Mixer::with_volume(settings.output_volume);
+        let processor = Processor::new(VoiceSettings::default(), settings.vad_threshold_db, &mixer);
         let state = Arc::new(State {
             controls: AtomicControls::new(&settings),
             playback: AtomicBool::new(false),
-            mixer: Arc::new(Mutex::new(Mixer::with_volume(settings.output_volume))),
-            processor: Arc::new(Mutex::new(Processor::new(VoiceSettings::default(), settings.vad_threshold_db))),
+            mixer: Arc::new(Mutex::new(mixer)),
+            microphone: Mutex::new(Microphone::new(processor)),
             events: Arc::new(events),
             outgoing: Arc::new(outgoing),
         });
@@ -173,23 +197,33 @@ impl Audio {
         Self { state, ctl: ctl_tx }
     }
 
-    /// Runs `f`, then asks the control thread to open or close the microphone if that changed
-    /// whether it's needed.
+    /// Runs `f`, which may change what's sent, then asks the control thread to open or close the
+    /// microphone if that changed whether it's needed.
     fn controls(&self, f: impl FnOnce(&AtomicControls)) {
-        let before = self.state.controls.wants_input();
-        f(&self.state.controls);
-        if self.state.controls.wants_input() != before {
+        let state = &self.state;
+        // Changed and noted under the callback's lock: it sees either all of it or nothing, and
+        // changes made at the same time are noted in the order they take effect.
+        let mut microphone = state.microphone.lock();
+        let before = state.controls.wants_input();
+        f(&state.controls);
+        let after = state.controls.wants_input();
+        // A poisoned lock means the callback panicked, so nothing is sent any more.
+        if let Ok(microphone) = &mut microphone {
+            microphone.changed(&state.controls.snapshot(), Instant::now(), &mut |output| state.emit(output));
+        }
+        drop(microphone);
+        if after != before {
             let _ = self.ctl.send(Ctl::Reconcile);
         }
     }
 
     pub fn set_mode(&self, mode: TransmitMode, vad_threshold_db: f32) {
-        self.state.controls.set_mode(mode, vad_threshold_db);
+        self.controls(|c| c.set_mode(mode, vad_threshold_db));
     }
 
     /// Push-to-talk key pressed or released.
     pub fn set_push_to_talk(&self, pressed: bool) {
-        self.state.controls.push_to_talk.store(pressed, Ordering::Relaxed);
+        self.controls(|c| c.push_to_talk.store(pressed, Ordering::Relaxed));
     }
 
     /// Whether the microphone may transmit at all (in a voice channel, not muted or deafened).
@@ -197,19 +231,43 @@ impl Audio {
     /// datagram goes out ahead of anything the caller sends next (e.g. a mute the server would
     /// drop it for).
     pub fn set_transmit(&self, allowed: bool) {
-        let was = self.state.controls.transmit.load(Ordering::Relaxed);
         self.controls(|c| c.transmit.store(allowed, Ordering::Relaxed));
-        if was && !allowed {
-            let state = &self.state;
-            if let Ok(mut processor) = state.processor.lock() {
-                processor.end(&mut |output| state.emit(output));
-            }
+    }
+
+    /// Whether anything may be sent now: it's allowed, and the microphone isn't being tested.
+    pub fn may_send(&self) -> bool {
+        self.state.controls.snapshot().may_send()
+    }
+
+    /// Reports [`AudioEvent::InputLevel`] while on, opening the microphone if needed. Nothing is
+    /// sent meanwhile, whatever [`Self::set_transmit`] says.
+    pub fn set_monitor(&self, on: bool) {
+        if on {
+            let _ = self.ctl.send(Ctl::Monitoring);
+        }
+        self.hearing(|c| c.monitor.store(on, Ordering::Relaxed));
+    }
+
+    /// Plays your own microphone on the speakers while monitoring is on, as others would hear
+    /// it. Nothing is sent anywhere for it.
+    pub fn set_hear(&self, on: bool) {
+        self.hearing(|c| c.hear.store(on, Ordering::Relaxed));
+    }
+
+    /// Runs `f`, then opens or closes the speakers for hearing yourself if it changed that.
+    fn hearing(&self, f: impl FnOnce(&AtomicControls)) {
+        let before = self.state.controls.hearing();
+        self.controls(f);
+        if self.state.controls.hearing() != before {
+            self.state.mixer.lock().unwrap().clear_heard();
+            let _ = self.ctl.send(Ctl::Reconcile);
         }
     }
 
-    /// Reports [`AudioEvent::InputLevel`] while on, opening the microphone if needed.
-    pub fn set_monitor(&self, on: bool) {
-        self.controls(|c| c.monitor.store(on, Ordering::Relaxed));
+    /// Takes what the speakers play, and background noise, out of the microphone. Fades in or
+    /// out over the next few frames.
+    pub fn set_cleanup(&self, echo_cancellation: bool, noise_suppression: bool) {
+        self.state.controls.set_cleanup(echo_cancellation, noise_suppression);
     }
 
     /// Whether received voice is played (in a voice channel and not deafened).
@@ -297,7 +355,7 @@ impl Audio {
 /// One direction's stream and its failure bookkeeping.
 #[derive(Default)]
 struct Slot {
-    stream: Option<cpal::Stream>,
+    stream: Option<device::Open>,
     /// Don't try to open before this.
     retry_at: Option<Instant>,
     /// An error was reported and nothing has worked since; stay quiet.
@@ -311,19 +369,19 @@ impl Slot {
         self.stream.take().is_some()
     }
 
-    fn failed(&mut self, error: String, events: &EventSink) {
+    fn failed(&mut self, input: bool, error: String, events: &EventSink) {
         self.stream = None;
         self.retry_at = Some(Instant::now() + RETRY);
         if !self.reported {
             self.reported = true;
             tracing::warn!("audio: {error}");
-            events(AudioEvent::Error(error));
+            events(if input { AudioEvent::MicError(error) } else { AudioEvent::Error(error) });
         } else {
             tracing::debug!("audio: {error}");
         }
     }
 
-    fn opened(&mut self, stream: cpal::Stream) {
+    fn opened(&mut self, stream: device::Open) {
         self.stream = Some(stream);
         self.retry_at = None;
         self.reported = false;
@@ -366,6 +424,10 @@ impl Control {
     fn handle(&mut self, msg: Ctl) {
         match msg {
             Ctl::Reconcile => {}
+            Ctl::Monitoring => {
+                self.input.reported = false;
+                self.input.retry_at = None;
+            }
             Ctl::Cue(length) => {
                 let until = Instant::now() + length + CUE_TAIL;
                 self.cue_until = Some(self.cue_until.map_or(until, |at| at.max(until)));
@@ -389,7 +451,7 @@ impl Control {
                 let slot = if input { &mut self.input } else { &mut self.output };
                 // Only if it's still the stream that failed, not one reopened since.
                 if slot.stream.is_some() {
-                    slot.failed(error, &self.state.events);
+                    slot.failed(input, error, &self.state.events);
                     if input {
                         self.stop_processor();
                     }
@@ -407,8 +469,8 @@ impl Control {
     /// Ends any talk burst once the microphone is closed (its callback no longer runs).
     fn stop_processor(&self) {
         let state = &self.state;
-        if let Ok(mut processor) = state.processor.lock() {
-            processor.stop(&mut |output| state.emit(output));
+        if let Ok(mut microphone) = state.microphone.lock() {
+            microphone.processor.stop(&mut |output| state.emit(output));
         }
     }
 
@@ -418,13 +480,24 @@ impl Control {
             self.close_input();
         } else if self.input.due() {
             let (state, ctl) = (self.state.clone(), self.ctl.clone());
+            let prepare = |channels| {
+                // Made here even if it's switched off, so that switching it on mid-call costs
+                // the callback nothing.
+                let played = self.state.mixer.lock().unwrap().played();
+                let enhancer = Enhancer::new(channels, played);
+                if let Ok(mut microphone) = self.state.microphone.lock() {
+                    microphone.processor.set_enhancer(enhancer);
+                }
+            };
             let opened = device::open_input(
                 self.input_device.as_deref(),
-                move |rate, channels, samples| {
-                    let controls = state.controls.snapshot();
-                    // Uncontended while the stream runs; see `State::processor`.
-                    if let Ok(mut processor) = state.processor.lock() {
-                        processor.push(rate, channels, samples, &controls, &mut |output| state.emit(output));
+                prepare,
+                move |captured, format, samples| {
+                    if let Ok(mut microphone) = state.microphone.lock() {
+                        // Read under the lock, so nothing is sent once `set_transmit` has ended
+                        // the burst.
+                        let controls = state.controls.snapshot();
+                        microphone.captured(captured, format, samples, &controls, &mut |output| state.emit(output));
                     }
                 },
                 move |e| report(&ctl, true, e),
@@ -434,14 +507,19 @@ impl Control {
                     tracing::info!("audio input: {name}");
                     self.input.opened(stream);
                 }
-                Err(e) => self.input.failed(e, &self.state.events),
+                Err(e) => {
+                    self.input.failed(true, e, &self.state.events);
+                    // Whatever was prepared for it.
+                    self.stop_processor();
+                }
             }
         }
 
         if self.cue_until.is_some_and(|at| Instant::now() >= at) {
             self.cue_until = None;
         }
-        if !self.state.playback.load(Ordering::Relaxed) && self.cue_until.is_none() {
+        let wanted = self.state.playback.load(Ordering::Relaxed) || self.state.controls.hearing();
+        if !wanted && self.cue_until.is_none() {
             self.output.close();
             // Unplayed chimes are stale by the time the speakers open again.
             self.state.mixer.lock().unwrap().clear_cues();
@@ -454,7 +532,7 @@ impl Control {
                     tracing::info!("audio output: {name}");
                     self.output.opened(stream);
                 }
-                Err(e) => self.output.failed(e, &self.state.events),
+                Err(e) => self.output.failed(false, e, &self.state.events),
             }
         }
     }
@@ -475,7 +553,12 @@ mod tests {
 
     #[test]
     fn controls_round_trip_through_atomics() {
-        let settings = AudioSettings { mode: TransmitMode::PushToTalk, vad_threshold_db: -37.5, ..Default::default() };
+        let settings = AudioSettings {
+            mode: TransmitMode::PushToTalk,
+            vad_threshold_db: -37.5,
+            noise_suppression: false,
+            ..Default::default()
+        };
         let c = AtomicControls::new(&settings);
         let music = VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 128_000 };
         c.set_codec(music);
@@ -485,7 +568,112 @@ mod tests {
         assert_eq!(snap.threshold_db, -37.5);
         assert_eq!(snap.codec, music);
         assert!(snap.transmit && !snap.monitor && !snap.push_to_talk);
+        assert!(snap.echo_cancellation && !snap.noise_suppression);
+        c.set_cleanup(false, true);
+        assert!(!c.snapshot().echo_cancellation && c.snapshot().noise_suppression);
         assert!(c.wants_input());
+        // Hearing yourself is part of monitoring.
+        c.hear.store(true, Ordering::Relaxed);
+        assert!(!c.hearing());
+        c.monitor.store(true, Ordering::Relaxed);
+        assert!(c.hearing());
+    }
+
+    fn testable() -> (Audio, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let settings = AudioSettings {
+            // Nothing real is opened.
+            input_device: Some("no such microphone".into()),
+            output_device: Some("no such speakers".into()),
+            vad_threshold_db: -60.0,
+            echo_cancellation: false,
+            noise_suppression: false,
+            ..Default::default()
+        };
+        let audio = Audio::start(settings, |_| {}, {
+            let sent = sent.clone();
+            move |datagram| sent.lock().unwrap().push(datagram)
+        });
+        (audio, sent)
+    }
+
+    /// 20 ms of a tone captured `age` ago, handed over like the device's callback does.
+    fn hand_over(audio: &Audio, age: Duration) {
+        let tone: Vec<f32> = (0..960).map(|i| 0.3 * (i as f32 * 0.06).sin()).collect();
+        let state = &audio.state;
+        let captured = (Instant::now(), age);
+        let mut microphone = state.microphone.lock().unwrap();
+        let controls = state.controls.snapshot();
+        microphone.captured(captured, (48_000, 1), &tone, &controls, &mut |output| state.emit(output));
+    }
+
+    /// Packets with sound in them.
+    fn packets(sent: &Mutex<Vec<Vec<u8>>>) -> usize {
+        let sent = std::mem::take(&mut *sent.lock().unwrap());
+        sent.iter()
+            .filter(|d| fireside_proto::voice::decode_outgoing(d).is_some_and(|(_, opus)| !opus.is_empty()))
+            .count()
+    }
+
+    #[test]
+    fn a_test_sends_nothing_whatever_else_says() {
+        let (audio, sent) = testable();
+        audio.set_transmit(true);
+        (0..5).for_each(|_| hand_over(&audio, Duration::ZERO));
+        assert_eq!(packets(&sent), 5);
+        audio.set_monitor(true);
+        assert_eq!(sent.lock().unwrap().len(), 1, "the burst is ended before anything else happens");
+        sent.lock().unwrap().clear();
+        // Something allows it again, in the middle of the test.
+        audio.set_transmit(false);
+        audio.set_transmit(true);
+        assert!(!audio.may_send());
+        (0..10).for_each(|_| hand_over(&audio, Duration::ZERO));
+        assert_eq!(packets(&sent), 0);
+        // Sound from the test, handed over after it: still not.
+        audio.set_monitor(false);
+        assert!(audio.may_send());
+        hand_over(&audio, Duration::from_secs(1));
+        assert_eq!(packets(&sent), 0);
+        (0..3).for_each(|_| hand_over(&audio, Duration::ZERO));
+        assert_eq!(packets(&sent), 4, "with one of silence first");
+    }
+
+    /// A microphone that can't be opened is reported once, and again for each test of it.
+    #[test]
+    fn a_missing_microphone_is_reported_to_every_test() {
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let events: EventSink = Arc::new({
+            let errors = errors.clone();
+            move |event| errors.lock().unwrap().push(event)
+        });
+        let mixer = Mixer::new();
+        let processor = Processor::new(VoiceSettings::default(), -50.0, &mixer);
+        let mut control = Control {
+            state: Arc::new(State {
+                controls: AtomicControls::new(&AudioSettings::default()),
+                playback: AtomicBool::new(false),
+                mixer: Arc::new(Mutex::new(mixer)),
+                microphone: Mutex::new(Microphone::new(processor)),
+                events: events.clone(),
+                outgoing: Arc::new(|_| {}),
+            }),
+            ctl: mpsc::channel().0,
+            input_device: None,
+            output_device: None,
+            input: Slot::default(),
+            output: Slot::default(),
+            cue_until: None,
+        };
+        let missing = AudioEvent::MicError("no microphone".into());
+        control.input.failed(true, "no microphone".into(), &events);
+        control.input.failed(true, "no microphone".into(), &events);
+        assert_eq!(*errors.lock().unwrap(), std::slice::from_ref(&missing));
+        assert!(!control.input.due());
+        control.handle(Ctl::Monitoring);
+        assert!(control.input.due(), "tried again at once");
+        control.input.failed(true, "no microphone".into(), &events);
+        assert_eq!(*errors.lock().unwrap(), [missing.clone(), missing]);
     }
 
     /// No device is touched until something needs one, so this works on headless machines.

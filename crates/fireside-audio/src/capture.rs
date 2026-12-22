@@ -1,5 +1,13 @@
-//! Turns microphone audio into voice datagrams: resample to 48 kHz, cut into 20 ms frames, gate
-//! with voice activity or push-to-talk, encode, and mark the end of each talk burst.
+//! Turns microphone audio into voice datagrams: resample to 48 kHz, cut into 20 ms frames, take
+//! out echo and noise, apply the microphone volume, gate with voice activity or push-to-talk,
+//! encode, and mark the end of each talk burst.
+//!
+//! Which sound may be sent goes by when it was captured (see [`crate::gate`]).
+//!
+//! The order matters. The echo canceller learns how the room turns what's played into echo, so
+//! it gets the microphone before a volume change can move that. The gate comes after both, so
+//! that noise and echo don't open it, and the volume before the gate, so that turning up a quiet
+//! microphone does.
 //!
 //! The microphone arrives mono or stereo. Gating always works on 20 ms frames, whatever the
 //! codec sends: the encoder turns each frame into one packet, or two 10 ms packets at the highest
@@ -9,18 +17,22 @@
 //! dead. [`DeadSide`] spots that, and for a stereo codec the live side is copied to both, so the
 //! mic isn't heard from one ear only.
 
+use std::sync::Arc;
+
 use fireside_proto::{VoiceSettings, voice};
 
 use crate::codec::Encoder;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::enhance::Enhancer;
+use crate::gate::Gate;
+use crate::mixer::Mixer;
 use crate::resample::Resampler;
+use crate::ring::Ring;
 use crate::vad::{Vad, level_db_interleaved};
-use crate::{FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE, TransmitMode};
+use crate::{FRAME_SAMPLES, SAMPLE_RATE, TransmitMode};
 
 /// Frames per input level report (~16 Hz).
 const LEVEL_EVERY: u32 = 3;
-/// Push-to-talk keeps sending this long after release, covering the audio still in the device
-/// buffers when the key came up.
-const PTT_TAIL_MS: u32 = 40;
 
 /// Smoothing of each side's energy per 20 ms frame: about a second's memory, so a passage of
 /// genuinely one-sided stereo doesn't collapse to mono straight away.
@@ -76,13 +88,31 @@ pub struct Controls {
     pub push_to_talk: bool,
     /// Allowed to send at all: in a voice channel and not muted or deafened.
     pub transmit: bool,
-    /// Report input levels for a settings meter.
+    /// Testing the microphone: report input levels for a settings meter, and send nothing.
     pub monitor: bool,
+    /// While monitoring, also play what would be sent on the speakers.
+    pub hear: bool,
+    /// Echo cancellation and noise suppression. Not in browsers, which are asked for them when
+    /// the microphone opens.
+    pub echo_cancellation: bool,
+    pub noise_suppression: bool,
     /// Codec settings of the channel being transmitted to. Applied from the next frame.
     pub codec: VoiceSettings,
     /// Microphone volume as a linear gain (0.0 to 2.0), applied before the meter and voice
     /// activity see the audio.
     pub input_gain: f32,
+}
+
+impl Controls {
+    /// Whether anything may be sent now. Testing the microphone rules it out, whatever else says.
+    pub fn may_send(&self) -> bool {
+        self.transmit && !self.monitor
+    }
+
+    /// Whether sound captured now may be sent. Once it may not, nor may any from before.
+    pub fn may_capture(&self) -> bool {
+        self.may_send() && (self.mode == TransmitMode::VoiceActivity || self.push_to_talk)
+    }
 }
 
 impl Default for Controls {
@@ -93,6 +123,9 @@ impl Default for Controls {
             push_to_talk: false,
             transmit: false,
             monitor: false,
+            hear: false,
+            echo_cancellation: false,
+            noise_suppression: false,
             codec: VoiceSettings::default(),
             input_gain: 1.0,
         }
@@ -105,8 +138,8 @@ pub enum Output {
     Datagram(Vec<u8>),
     /// Started or stopped transmitting.
     Speaking(bool),
-    /// Input level in dBFS, for a meter.
-    Level(f32),
+    /// Input levels in dBFS, for a meter: what would be sent, and what the device delivered.
+    Level { db: f32, raw_db: f32 },
 }
 
 pub struct Processor {
@@ -114,34 +147,66 @@ pub struct Processor {
     resampler: Option<(u32, Resampler)>,
     /// Resampled audio not yet cut into frames, interleaved.
     pending: Vec<f32>,
+    /// Where in the stream `pending` starts, in samples per channel.
+    at: u64,
+    gate: Gate,
     /// The frame being processed, reused.
     frame: Vec<f32>,
     dead_side: DeadSide,
+    #[cfg(not(target_arch = "wasm32"))]
+    enhancer: Option<Enhancer>,
+    /// What the speakers play, for the echo canceller.
+    #[cfg(not(target_arch = "wasm32"))]
+    played: Arc<Ring>,
+    /// To the speakers, for hearing yourself.
+    heard: Arc<Ring>,
+    hearing: bool,
+    /// Scratch for `heard`.
+    stereo: Vec<f32>,
     vad: Vad,
     encoder: Encoder,
+    /// The encoder has been given sound, some of which it still holds.
+    encoder_used: bool,
+    /// The encoder was replaced since the last packet.
+    encoder_new: bool,
     seq: u16,
     in_burst: bool,
-    ptt_tail: u32,
     /// The previous frame, sent first when voice activity opens so the onset isn't clipped.
     preroll: Vec<f32>,
+    /// There's something in `preroll` that may be sent, and nothing that mayn't.
+    preroll_allowed: bool,
     level_peak: f32,
+    raw_peak: f32,
     level_frames: u32,
 }
 
 impl Processor {
-    pub fn new(settings: VoiceSettings, threshold_db: f32) -> Self {
+    /// `mixer` plays on the speakers this microphone can hear.
+    pub fn new(settings: VoiceSettings, threshold_db: f32, mixer: &Mixer) -> Self {
         Self {
             resampler: None,
             pending: Vec::with_capacity(FRAME_SAMPLES * 8),
+            at: 0,
+            gate: Gate::default(),
             frame: Vec::with_capacity(FRAME_SAMPLES * 2),
             dead_side: DeadSide::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            enhancer: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            played: mixer.played(),
+            heard: mixer.heard(),
+            hearing: false,
+            stereo: Vec::with_capacity(FRAME_SAMPLES * 2),
             vad: Vad::new(threshold_db),
             encoder: Encoder::new(settings),
+            encoder_used: false,
+            encoder_new: false,
             seq: 0,
             in_burst: false,
-            ptt_tail: 0,
-            preroll: Vec::new(),
+            preroll: Vec::with_capacity(FRAME_SAMPLES * 2),
+            preroll_allowed: false,
             level_peak: crate::vad::SILENCE_DB,
+            raw_peak: crate::vad::SILENCE_DB,
             level_frames: 0,
         }
     }
@@ -150,11 +215,19 @@ impl Processor {
         self.encoder.update(settings);
     }
 
+    /// Hands over an [`Enhancer`] made for a stream about to start, so that its callback doesn't
+    /// have to make one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_enhancer(&mut self, enhancer: Enhancer) {
+        self.enhancer = Some(enhancer);
+    }
+
     pub fn is_transmitting(&self) -> bool {
         self.in_burst
     }
 
-    /// Feeds samples captured at `rate`: mono, or stereo interleaved when `channels` is 2.
+    /// Feeds samples captured at `rate` under these `controls`: mono, or stereo interleaved when
+    /// `channels` is 2.
     pub fn push(
         &mut self,
         rate: u32,
@@ -163,6 +236,25 @@ impl Processor {
         controls: &Controls,
         out: &mut impl FnMut(Output),
     ) {
+        self.push_captured((rate, channels), samples, 0, controls, out);
+    }
+
+    /// [`Self::push`] when the first `refused` samples (per channel) were captured before sending
+    /// was allowed.
+    pub fn push_captured(
+        &mut self,
+        (rate, channels): (u32, usize),
+        samples: &[f32],
+        refused: usize,
+        controls: &Controls,
+        out: &mut impl FnMut(Output),
+    ) {
+        if !controls.may_capture() {
+            self.close(out);
+        }
+        if samples.is_empty() {
+            return;
+        }
         let channels = channels.clamp(1, 2);
         let resampler = match &mut self.resampler {
             Some((r, resampler)) if *r == rate && resampler.channels() == channels => resampler,
@@ -171,9 +263,18 @@ impl Processor {
                 self.pending.clear();
                 self.preroll.clear();
                 self.dead_side = DeadSide::default();
+                self.gate.close();
                 &mut slot.insert((rate, Resampler::with_channels(rate, SAMPLE_RATE, channels))).1
             }
         };
+        let (before, samples) = samples.split_at((refused * channels).min(samples.len()));
+        resampler.process(before, &mut self.pending);
+        if !controls.may_capture() || samples.is_empty() {
+            self.gate.close();
+        } else if !before.is_empty() || !self.gate.is_open() {
+            // The next few resampled ones are still partly made from what came before.
+            self.gate.open(self.at + (self.pending.len() / channels + resampler.leftover()) as u64);
+        }
         resampler.process(samples, &mut self.pending);
         let len = FRAME_SAMPLES * channels;
         let gain = controls.input_gain.clamp(0.0, 2.0);
@@ -183,42 +284,82 @@ impl Processor {
             frame.clear();
             frame.extend_from_slice(&self.pending[start..start + len]);
             start += len;
-            if gain != 1.0 {
-                for sample in &mut frame {
-                    *sample = (*sample * gain).clamp(-1.0, 1.0);
-                }
+            if controls.monitor {
+                self.raw_peak = self.raw_peak.max(level_db_interleaved(&frame, channels));
             }
-            if channels == 2
-                && let Some(live) = self.dead_side.update(&frame)
+            let live = if channels == 2 { self.dead_side.update(&frame) } else { None };
+            #[cfg(not(target_arch = "wasm32"))]
+            let reach = self.enhance(&mut frame, channels, controls);
+            #[cfg(target_arch = "wasm32")]
+            let reach = 0;
+            if let Some(live) = live
                 && controls.codec.clamped().codec.channels() == 2
             {
                 for side in frame.as_chunks_mut::<2>().0 {
                     side[1 - live] = side[live];
                 }
             }
-            self.frame(&frame, channels, controls, out);
+            if gain != 1.0 {
+                for sample in &mut frame {
+                    *sample = (*sample * gain).clamp(-1.0, 1.0);
+                }
+            }
+            self.frame(&mut frame, channels, reach, controls, out);
+            self.at += FRAME_SAMPLES as u64;
         }
         self.frame = frame;
         self.pending.drain(..start);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn enhance(&mut self, frame: &mut [f32], channels: usize, controls: &Controls) -> u64 {
+        let (echo, noise) = (controls.echo_cancellation, controls.noise_suppression);
+        let enhancer = match &mut self.enhancer {
+            Some(enhancer) if enhancer.channels() == channels => enhancer,
+            slot if echo || noise => slot.insert(Enhancer::new(channels, self.played.clone())),
+            _ => return 0,
+        };
+        enhancer.process(frame, echo, noise)
+    }
+
     /// Ends a talk burst in progress, e.g. because the microphone closed, so receivers' speaking
     /// indicators clear. Also drops partial audio so the next stream starts clean.
     pub fn stop(&mut self, out: &mut impl FnMut(Output)) {
-        self.end(out);
+        self.close(out);
         self.resampler = None;
         self.pending.clear();
         self.preroll.clear();
-    }
-
-    /// Ends a talk burst in progress right away (transmitting was just disallowed).
-    pub fn end(&mut self, out: &mut impl FnMut(Output)) {
-        if self.in_burst {
-            self.end_burst(out);
+        self.at = 0;
+        self.hearing = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.enhancer = None;
         }
     }
 
-    fn frame(&mut self, frame: &[f32], channels: usize, controls: &Controls, out: &mut impl FnMut(Output)) {
+    /// Nothing may be sent any more. Ends a talk burst in progress right away, and lets go of
+    /// all sound on its way: the encoder holds some of the last packet's too, so that's replaced.
+    pub fn close(&mut self, out: &mut impl FnMut(Output)) {
+        if self.in_burst {
+            self.end_burst(out);
+        }
+        self.gate.close();
+        self.preroll_allowed = false;
+        if self.encoder_used {
+            self.encoder = Encoder::new(self.encoder.settings());
+            self.encoder_used = false;
+            self.encoder_new = true;
+        }
+    }
+
+    fn frame(
+        &mut self,
+        frame: &mut [f32],
+        channels: usize,
+        reach: u64,
+        controls: &Controls,
+        out: &mut impl FnMut(Output),
+    ) {
         if controls.codec.clamped() != self.encoder.settings() {
             self.encoder.update(controls.codec);
         }
@@ -227,8 +368,9 @@ impl Processor {
             self.level_peak = self.level_peak.max(level);
             self.level_frames += 1;
             if self.level_frames >= LEVEL_EVERY {
-                out(Output::Level(self.level_peak));
+                out(Output::Level { db: self.level_peak, raw_db: self.raw_peak });
                 self.level_peak = crate::vad::SILENCE_DB;
+                self.raw_peak = crate::vad::SILENCE_DB;
                 self.level_frames = 0;
             }
         }
@@ -236,26 +378,28 @@ impl Processor {
             self.vad.set_threshold(controls.threshold_db);
         }
         let voice = self.vad.update(level);
-        let want = controls.transmit
-            && match controls.mode {
-                TransmitMode::VoiceActivity => voice,
-                TransmitMode::PushToTalk => {
-                    if controls.push_to_talk {
-                        self.ptt_tail = PTT_TAIL_MS / FRAME_MS;
-                        true
-                    } else if self.ptt_tail > 0 {
-                        self.ptt_tail -= 1;
-                        self.in_burst
-                    } else {
-                        false
-                    }
-                }
-            };
-        if want {
+        self.hear(frame, channels, controls, voice);
+        if controls.monitor {
+            // Kept as it is, for hearing yourself.
+            self.preroll.clear();
+            self.preroll.extend_from_slice(frame);
+            self.preroll_allowed = false;
+            return;
+        }
+        let allowed = self.gate.pass(frame, channels, self.at, reach);
+        if allowed && (voice || controls.mode == TransmitMode::PushToTalk) {
             if !self.in_burst {
                 self.in_burst = true;
                 out(Output::Speaking(true));
-                if controls.mode == TransmitMode::VoiceActivity && self.preroll.len() == frame.len() {
+                if std::mem::take(&mut self.encoder_new) {
+                    // Starting with silence brings the listeners' decoders in step with it, or
+                    // something quiet could come out as loud as what they heard last.
+                    self.send(&[0.0; FRAME_SAMPLES], 1, out);
+                }
+                if controls.mode == TransmitMode::VoiceActivity
+                    && self.preroll.len() == frame.len()
+                    && self.preroll_allowed
+                {
                     let preroll = std::mem::take(&mut self.preroll);
                     self.send(&preroll, channels, out);
                     self.preroll = preroll;
@@ -267,9 +411,38 @@ impl Processor {
         }
         self.preroll.clear();
         self.preroll.extend_from_slice(frame);
+        self.preroll_allowed = allowed;
+    }
+
+    /// Sends the frame to the speakers if you're listening to yourself: what others would hear,
+    /// so only while voice activity is open. Push-to-talk has no such gate to test.
+    fn hear(&mut self, frame: &[f32], channels: usize, controls: &Controls, voice: bool) {
+        let hearing = controls.monitor && controls.hear && (voice || controls.mode == TransmitMode::PushToTalk);
+        if hearing {
+            let mono = controls.codec.clamped().codec.channels() == 1;
+            if !self.hearing && self.preroll.len() == frame.len() {
+                let preroll = std::mem::take(&mut self.preroll);
+                self.play(&preroll, channels, mono);
+                self.preroll = preroll;
+            }
+            self.play(frame, channels, mono);
+        }
+        self.hearing = hearing;
+    }
+
+    /// Queues a frame for the speakers, mixed down first if it would be for sending.
+    fn play(&mut self, frame: &[f32], channels: usize, mono: bool) {
+        self.stereo.clear();
+        match channels {
+            2 if mono => self.stereo.extend(frame.as_chunks::<2>().0.iter().flat_map(|[l, r]| [(l + r) * 0.5; 2])),
+            2 => self.stereo.extend_from_slice(frame),
+            _ => self.stereo.extend(frame.iter().flat_map(|&s| [s, s])),
+        }
+        self.heard.push(&self.stereo);
     }
 
     fn send(&mut self, frame: &[f32], channels: usize, out: &mut impl FnMut(Output)) {
+        self.encoder_used = true;
         let seq = &mut self.seq;
         self.encoder.encode(frame, channels, |opus| {
             out(Output::Datagram(voice::encode_outgoing(*seq, opus)));
@@ -281,7 +454,6 @@ impl Processor {
         out(Output::Datagram(voice::encode_outgoing(self.seq, &[])));
         self.seq = self.seq.wrapping_add(1);
         self.in_burst = false;
-        self.ptt_tail = 0;
         out(Output::Speaking(false));
     }
 }
@@ -289,6 +461,10 @@ impl Processor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn processor(settings: VoiceSettings) -> Processor {
+        Processor::new(settings, -40.0, &Mixer::new())
+    }
 
     fn tone(amplitude: f32, frames: usize) -> Vec<f32> {
         (0..frames * FRAME_SAMPLES).map(|i| amplitude * (i as f32 * 0.06).sin()).collect()
@@ -316,14 +492,14 @@ mod tests {
 
     #[test]
     fn silence_sends_nothing() {
-        let mut p = Processor::new(VoiceSettings::default(), -40.0);
+        let mut p = processor(VoiceSettings::default());
         let out = collect(&mut p, SAMPLE_RATE, &tone(0.0, 10), &vad_on());
         assert!(out.is_empty());
     }
 
     #[test]
     fn voice_activity_burst_with_preroll_hangover_and_end_marker() {
-        let mut p = Processor::new(VoiceSettings::default(), -40.0);
+        let mut p = processor(VoiceSettings::default());
         let c = vad_on();
         let mut out = collect(&mut p, SAMPLE_RATE, &tone(0.0, 2), &c);
         out.extend(collect(&mut p, SAMPLE_RATE, &tone(0.3, 10), &c));
@@ -336,25 +512,25 @@ mod tests {
         assert_eq!(d.last().unwrap().1, 0);
         assert!(d[..d.len() - 1].iter().all(|&(_, len)| len > 0));
         // Preroll + 10 voiced frames + at least the hangover.
-        let hangover = (crate::vad::HANGOVER_MS / FRAME_MS) as usize;
+        let hangover = (crate::vad::HANGOVER_MS / crate::FRAME_MS) as usize;
         assert!(d.len() > 10 + hangover, "{} packets", d.len());
     }
 
     #[test]
     fn not_allowed_to_transmit_means_silence_but_level_still_reported() {
-        let mut p = Processor::new(VoiceSettings::default(), -40.0);
+        let mut p = processor(VoiceSettings::default());
         let c = Controls { transmit: false, monitor: true, ..vad_on() };
         let out = collect(&mut p, SAMPLE_RATE, &tone(0.3, 9), &c);
         assert!(datagrams(&out).is_empty());
         let levels: Vec<f32> =
-            out.iter().filter_map(|o| if let Output::Level(l) = o { Some(*l) } else { None }).collect();
+            out.iter().filter_map(|o| if let Output::Level { db, .. } = o { Some(*db) } else { None }).collect();
         assert_eq!(levels.len(), 3);
         assert!(levels.iter().all(|&l| l > -20.0));
     }
 
     #[test]
     fn muting_mid_burst_ends_it() {
-        let mut p = Processor::new(VoiceSettings::default(), -40.0);
+        let mut p = processor(VoiceSettings::default());
         let mut c = vad_on();
         collect(&mut p, SAMPLE_RATE, &tone(0.3, 3), &c);
         assert!(p.is_transmitting());
@@ -367,7 +543,7 @@ mod tests {
 
     #[test]
     fn stopping_the_microphone_ends_the_burst() {
-        let mut p = Processor::new(VoiceSettings::default(), -40.0);
+        let mut p = processor(VoiceSettings::default());
         collect(&mut p, SAMPLE_RATE, &tone(0.3, 3), &vad_on());
         let mut out = Vec::new();
         p.stop(&mut |o| out.push(o));
@@ -380,7 +556,7 @@ mod tests {
 
     #[test]
     fn follows_codec_changes() {
-        let mut p = Processor::new(VoiceSettings::default(), -40.0);
+        let mut p = processor(VoiceSettings::default());
         let music = VoiceSettings { codec: fireside_proto::VoiceCodec::OpusMusic, bitrate: 128_000 };
         let c = Controls { mode: TransmitMode::PushToTalk, push_to_talk: true, codec: music, ..vad_on() };
         collect(&mut p, SAMPLE_RATE, &tone(0.3, 1), &c);
@@ -388,8 +564,8 @@ mod tests {
     }
 
     #[test]
-    fn push_to_talk_sends_only_while_held_plus_tail() {
-        let mut p = Processor::new(VoiceSettings::default(), -40.0);
+    fn push_to_talk_sends_only_while_held() {
+        let mut p = processor(VoiceSettings::default());
         let mut c = Controls { mode: TransmitMode::PushToTalk, ..vad_on() };
         // Loud but not held: nothing.
         assert!(collect(&mut p, SAMPLE_RATE, &tone(0.3, 5), &c).is_empty());
@@ -400,15 +576,18 @@ mod tests {
         c.push_to_talk = false;
         let released = collect(&mut p, SAMPLE_RATE, &tone(0.0, 10), &c);
         let d = datagrams(&released);
-        let tail = (PTT_TAIL_MS / FRAME_MS) as usize;
-        assert_eq!(d.len(), tail + 1);
-        assert_eq!(d.last().unwrap().1, 0);
+        assert_eq!(d.len(), 1, "only the end");
+        assert_eq!(d[0].1, 0);
         assert_eq!(released.last(), Some(&Output::Speaking(false)));
+        // Again: one of silence first, for the new encoder.
+        c.push_to_talk = true;
+        let again = collect(&mut p, SAMPLE_RATE, &tone(0.0, 5), &c);
+        assert_eq!(datagrams(&again).len(), 6);
     }
 
     #[test]
     fn resamples_other_device_rates() {
-        let mut p = Processor::new(VoiceSettings::default(), -40.0);
+        let mut p = processor(VoiceSettings::default());
         let c = Controls { mode: TransmitMode::PushToTalk, push_to_talk: true, ..vad_on() };
         // One second at 44.1 kHz is fifty 20 ms frames at 48 kHz (give or take the last one).
         let samples = vec![0.0; 44_100];
@@ -427,7 +606,7 @@ mod tests {
 
     #[test]
     fn stereo_input_is_sent_as_stereo_packets() {
-        let mut p = Processor::new(music(128), -40.0);
+        let mut p = processor(music(128));
         let c = Controls { mode: TransmitMode::PushToTalk, push_to_talk: true, codec: music(128), ..vad_on() };
         let mut out = Vec::new();
         p.push(SAMPLE_RATE, 2, &stereo(0.3, 0.1, 5), &c, &mut |o| out.push(o));
@@ -444,7 +623,7 @@ mod tests {
 
     #[test]
     fn highest_bitrates_send_two_packets_per_frame() {
-        let mut p = Processor::new(music(510), -40.0);
+        let mut p = processor(music(510));
         let c = Controls { mode: TransmitMode::PushToTalk, push_to_talk: true, codec: music(510), ..vad_on() };
         let mut out = Vec::new();
         p.push(44_100, 2, &stereo(0.3, 0.3, 5), &c, &mut |o| out.push(o));
@@ -457,19 +636,21 @@ mod tests {
 
     #[test]
     fn a_sound_on_one_side_opens_voice_activity() {
-        let mut p = Processor::new(VoiceSettings::default(), -40.0);
+        let mut p = processor(VoiceSettings::default());
+        p.push(SAMPLE_RATE, 2, &stereo(0.0, 0.3, 6), &vad_on(), &mut |_| {});
+        assert!(p.is_transmitting());
         let c = Controls { monitor: true, ..vad_on() };
         let mut out = Vec::new();
         p.push(SAMPLE_RATE, 2, &stereo(0.0, 0.3, 6), &c, &mut |o| out.push(o));
-        assert!(p.is_transmitting());
+        assert!(!p.is_transmitting(), "testing sends nothing");
         let levels: Vec<f32> =
-            out.iter().filter_map(|o| if let Output::Level(l) = o { Some(*l) } else { None }).collect();
+            out.iter().filter_map(|o| if let Output::Level { db, .. } = o { Some(*db) } else { None }).collect();
         assert!(levels.iter().all(|&l| l > -20.0), "{levels:?}");
     }
 
     #[test]
     fn switching_between_mono_and_stereo_devices_starts_clean() {
-        let mut p = Processor::new(VoiceSettings::default(), -40.0);
+        let mut p = processor(VoiceSettings::default());
         let c = Controls { mode: TransmitMode::PushToTalk, push_to_talk: true, ..vad_on() };
         let mut out = Vec::new();
         // Half a frame in stereo, then a mono device: the stereo leftovers are dropped.
@@ -502,7 +683,7 @@ mod tests {
         // Mic on input 1; input 2 digital silence, or a -90 dBFS noise floor.
         for (codec, floor) in [(music(128), 0.0), (music(128), 3e-5), (legacy, 0.0)] {
             let c = Controls { mode: TransmitMode::PushToTalk, push_to_talk: true, codec, ..vad_on() };
-            let mut p = Processor::new(music(128), -40.0);
+            let mut p = processor(music(128));
             let mut seed = 7u32;
             let input: Vec<f32> = tone(0.3, 20)
                 .into_iter()
@@ -522,7 +703,7 @@ mod tests {
     #[test]
     fn true_stereo_is_kept() {
         let c = Controls { mode: TransmitMode::PushToTalk, push_to_talk: true, codec: music(128), ..vad_on() };
-        let mut p = Processor::new(music(128), -40.0);
+        let mut p = processor(music(128));
         let mut out = Vec::new();
         // Right 10 dB below the left: quieter, but plainly carrying signal.
         p.push(SAMPLE_RATE, 2, &stereo(0.3, 0.095, 20), &c, &mut |o| out.push(o));

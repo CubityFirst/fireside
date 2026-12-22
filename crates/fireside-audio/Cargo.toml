@@ -16,6 +16,10 @@ symphonia = { version = "0.5.5", default-features = false, features = ["flac", "
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal = { workspace = true }
+# Cleaning up the microphone (see `enhance`): RNNoise and WebRTC's echo canceller, both ported to
+# pure Rust and BSD-3-Clause. Browsers have their own.
+nnnoiseless = { workspace = true }
+sonora = { workspace = true }
 
 # Browsers: Web Audio and an AudioWorklet in place of cpal.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -39,6 +43,7 @@ web-sys = { version = "0.3", features = [
     "MediaStreamAudioSourceNode",
     "MediaStreamConstraints",
     "MediaStreamTrack",
+    "MediaTrackSettings",
     "MessageEvent",
     "MessagePort",
     "Navigator",

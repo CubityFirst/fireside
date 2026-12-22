@@ -6,13 +6,21 @@ use crate::TransmitMode;
 pub enum AudioEvent {
     /// You started or stopped transmitting.
     LocalSpeaking(bool),
-    /// Microphone level in dBFS, about 16 times a second while monitoring is on.
-    InputLevel(f32),
+    /// Microphone levels in dBFS, about 16 times a second while monitoring is on.
+    InputLevel {
+        /// What would be sent, after cleaning up and volume.
+        db: f32,
+        /// What the device delivered, before either. [`crate::vad::SILENCE_DB`] is digital
+        /// silence, which is also all that some systems give an app without permission.
+        raw_db: f32,
+    },
     /// Answer to [`crate::Audio::list_devices`].
     Devices { inputs: Vec<String>, outputs: Vec<String> },
-    /// A device couldn't be opened or failed while running. Reported once per failure; the
+    /// The speakers couldn't be opened or failed while running. Reported once per failure; the
     /// engine keeps retrying quietly while the device is needed.
     Error(String),
+    /// The same for the microphone.
+    MicError(String),
 }
 
 /// Initial engine settings.
@@ -25,6 +33,10 @@ pub struct AudioSettings {
     /// Microphone and speaker volume as linear gains, 0.0 to 2.0.
     pub input_volume: f32,
     pub output_volume: f32,
+    /// Take what the speakers play out of the microphone.
+    pub echo_cancellation: bool,
+    /// Take background noise out of the microphone.
+    pub noise_suppression: bool,
 }
 
 impl Default for AudioSettings {
@@ -36,6 +48,8 @@ impl Default for AudioSettings {
             output_device: None,
             input_volume: 1.0,
             output_volume: 1.0,
+            echo_cancellation: true,
+            noise_suppression: true,
         }
     }
 }

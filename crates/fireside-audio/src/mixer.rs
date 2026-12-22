@@ -3,15 +3,23 @@
 //! they sit in the centre; Opus Music senders keep their stereo image.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use crate::codec::{Decoder, MAX_PACKET_SAMPLES, OUT_CHANNELS};
 use crate::jitter::{JitterBuffer, Playout};
+use crate::ring::Ring;
 use crate::{FRAME_SAMPLES, LocalUser, Source};
 
 /// Interleaved samples in one 20 ms tick of mixer output.
 pub const TICK_LEN: usize = FRAME_SAMPLES * OUT_CHANNELS;
 /// A sender idle this long (in 20 ms ticks) has its decoder freed.
 const IDLE_TICKS: u32 = 30 * 50;
+/// Ticks the echo canceller can fall behind before what's played is no longer kept for it: more
+/// than any device's buffers, and less than it matters to keep while no microphone is open.
+const PLAYED_TICKS: usize = 25;
+/// Ticks of your own microphone queued before it starts playing, and at most.
+const HEARD_START: usize = 2;
+const HEARD_MOST: usize = 5;
 
 struct Stream {
     jitter: JitterBuffer,
@@ -55,6 +63,11 @@ pub struct Mixer {
     volume: f32,
     /// Chimes and soundboard sounds still to play, interleaved stereo.
     cue: VecDeque<f32>,
+    /// Everything rendered, for the echo canceller.
+    played: Arc<Ring>,
+    /// Your own microphone, while you're listening to it, and whether it's playing yet.
+    heard: Arc<Ring>,
+    hearing: bool,
 }
 
 impl Default for Mixer {
@@ -75,7 +88,27 @@ impl Mixer {
             users: HashMap::new(),
             volume: volume.clamp(0.0, 2.0),
             cue: VecDeque::new(),
+            played: Arc::new(Ring::new(TICK_LEN * PLAYED_TICKS)),
+            heard: Arc::new(Ring::new(TICK_LEN * HEARD_MOST * 2)),
+            hearing: false,
         }
+    }
+
+    /// What this plays, exactly as [`Self::render`] returned it: 48 kHz interleaved stereo.
+    pub fn played(&self) -> Arc<Ring> {
+        self.played.clone()
+    }
+
+    /// Whole ticks of 48 kHz interleaved stereo queued here are played along with everything
+    /// else. For hearing your own microphone.
+    pub fn heard(&self) -> Arc<Ring> {
+        self.heard.clone()
+    }
+
+    /// Drops your own microphone's audio that hasn't played.
+    pub fn clear_heard(&mut self) {
+        self.heard.clear();
+        self.hearing = false;
     }
 
     /// Speaker volume, 0.0 to 2.0.
@@ -191,8 +224,26 @@ impl Mixer {
             }
         }
         self.streams.retain(|_, s| s.idle_ticks < IDLE_TICKS || !s.jitter.is_idle());
+        self.mix_heard(out);
         for s in out.iter_mut() {
             *s = soft_clip(*s);
+        }
+        self.played.push(out);
+    }
+
+    fn mix_heard(&mut self, out: &mut [f32]) {
+        let queued = self.heard.len() / TICK_LEN;
+        self.hearing = if self.hearing { queued > 0 } else { queued >= HEARD_START };
+        if !self.hearing {
+            return;
+        }
+        if queued > HEARD_MOST {
+            self.heard.skip((queued - HEARD_START) * TICK_LEN);
+        }
+        let mut tick = [0.0; TICK_LEN];
+        self.heard.pop(&mut tick);
+        for (o, s) in out.iter_mut().zip(&tick) {
+            *o += s * self.volume;
         }
     }
 }

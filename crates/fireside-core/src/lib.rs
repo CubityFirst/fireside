@@ -166,6 +166,12 @@ pub enum Command {
         input: f32,
         output: f32,
     },
+    /// Takes what the speakers play, and background noise, out of the microphone. Changes a call
+    /// in progress without interrupting it.
+    SetMicCleanup {
+        echo_cancellation: bool,
+        noise_suppression: bool,
+    },
     /// Push-to-talk key pressed (`true`) or released. Only matters in push-to-talk mode.
     PushToTalk(bool),
     /// Local mute and playback volume (0.0 to 2.0) for one person on every server, by UID.
@@ -186,6 +192,9 @@ pub enum Command {
     /// While on, the microphone stays open and [`Event::InputLevel`] reports its level (for a
     /// settings-page meter), even outside voice channels.
     MonitorInputLevel(bool),
+    /// While on and [`Command::MonitorInputLevel`] is too, plays your microphone on your own
+    /// speakers as others would hear it. It isn't sent anywhere.
+    HearMicrophone(bool),
     /// Looks for a newer release on GitHub. Automatic checks (`manual: false`) stay quiet unless
     /// they find something.
     CheckForUpdate {
@@ -298,14 +307,21 @@ pub enum Event {
         inputs: Vec<String>,
         outputs: Vec<String>,
     },
-    /// Microphone level in dBFS (-100 is silence), about 16 times a second while
+    /// Microphone levels in dBFS (-100 is silence), about 16 times a second while
     /// [`Command::MonitorInputLevel`] is on.
-    InputLevel(f32),
+    InputLevel {
+        /// What would be sent, after echo and noise are taken out and the volume applied.
+        db: f32,
+        /// What the device delivered.
+        raw_db: f32,
+    },
     /// You started or stopped transmitting (for a speaking ring around your own avatar).
     LocalSpeaking(bool),
-    /// An audio device couldn't be opened or stopped working. Reported once per failure; the core
+    /// The speakers couldn't be opened or stopped working. Reported once per failure; the core
     /// keeps retrying while the device is needed, and everything else keeps working.
     AudioError(String),
+    /// The same for the microphone.
+    MicError(String),
     /// The voice connection's numbers, every second while [`Command::WatchVoiceStats`] is on.
     /// `None` while you're not in a voice channel.
     VoiceStats(Option<VoiceStats>),
@@ -491,8 +507,6 @@ pub struct CoreConfig {
 pub(crate) struct Shared {
     pub identity: RwLock<Identity>,
     pub profile: Mutex<Profile>,
-    /// `(self_mute, self_deaf)`.
-    pub voice: RwLock<(bool, bool)>,
     /// No keyboard or mouse input for [`fireside_proto::IDLE_AFTER_SECS`]. Every server is told
     /// (with `ClientMsg::SetIdle`) when it changes, and right after connecting while it's set.
     pub idle: std::sync::atomic::AtomicBool,
@@ -526,10 +540,6 @@ impl Shared {
             (p.avatar_hash(), p.card.clone())
         };
         ClientMsg::SetProfile { nickname: self.identity.read().unwrap().nickname.clone(), avatar, profile }
-    }
-
-    pub fn self_voice(&self) -> (bool, bool) {
-        *self.voice.read().unwrap()
     }
 
     /// Tells the UI which identities it could switch to, and shows their pictures.
@@ -677,11 +687,15 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
     #[cfg_attr(web, allow(clippy::arc_with_non_send_sync))]
     let shared = Arc::new(Shared {
         identity: RwLock::new(config.identity),
-        voice: RwLock::new((config.self_mute, config.self_deaf)),
         idle: Default::default(),
         images: Images::new(store::ImageStore::new(config.paths.images()), sink.clone()),
         profile: Mutex::new(profile),
-        audio: voice::Voice::start(&config.audio, sink.clone(), store::ImageStore::sounds(config.paths.sounds())),
+        audio: voice::Voice::start(
+            &config.audio,
+            (config.self_mute, config.self_deaf),
+            sink.clone(),
+            store::ImageStore::sounds(config.paths.sounds()),
+        ),
         dms: dm::Dms::load(config.paths.dms(uid), sink.clone()),
         files: Default::default(),
         paths: config.paths,
@@ -864,10 +878,9 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
             }
             Command::WantImages(hashes) => hashes.into_iter().for_each(|hash| shared.images.reload(hash)),
             Command::SetVoiceState { self_mute, self_deaf } => {
-                *shared.voice.write().unwrap() = (self_mute, self_deaf);
                 // Stop transmitting first: the end-of-burst datagram must reach the server
                 // before the mute, or the server drops it and speaking indicators linger.
-                shared.audio.route((self_mute, self_deaf));
+                shared.audio.set_self_voice(self_mute, self_deaf);
                 broadcast(&connections, ClientMsg::SetVoiceState { self_mute, self_deaf });
             }
             Command::SetAudio { mode, vad_threshold_db, input_device, output_device } => {
@@ -875,6 +888,9 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 shared.audio.audio.set_devices(input_device, output_device);
             }
             Command::SetVolumes { input, output } => shared.audio.audio.set_volumes(input, output),
+            Command::SetMicCleanup { echo_cancellation, noise_suppression } => {
+                shared.audio.audio.set_cleanup(echo_cancellation, noise_suppression);
+            }
             Command::PushToTalk(pressed) => shared.audio.audio.set_push_to_talk(pressed),
             Command::SetLocalUser { uid, muted, volume } => {
                 shared.audio.audio.set_local_user(uid, voice::local_user(store::LocalUser { muted, volume }));
@@ -883,6 +899,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
             Command::PlayMentionCue => shared.audio.audio.play_cue(fireside_audio::Cue::Mention),
             Command::PreviewSound(clip) => shared.audio.preview_sound(clip),
             Command::MonitorInputLevel(on) => shared.audio.audio.set_monitor(on),
+            Command::HearMicrophone(on) => shared.audio.audio.set_hear(on),
             Command::WatchVoiceStats(on) => {
                 if on && !watching_stats {
                     stats_ticker.reset_immediately();

@@ -67,6 +67,7 @@ impl State {
             Event::IdentitySwitched => {
                 // The core already sent the new identity; everything tied to the old one goes.
                 self.improve = None;
+                self.stop_mic_test();
                 self.uid_copied = false;
                 self.nick_input = TextEdit::new(&self.me.nickname);
                 self.profile_form = crate::profile::ProfileForm::new(&self.me.profile);

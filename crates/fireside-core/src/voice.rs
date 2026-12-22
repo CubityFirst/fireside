@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use fireside_audio::{Audio, AudioEvent, AudioSettings, Cue, Source, TransmitMode};
@@ -100,6 +100,8 @@ pub struct AudioConfig {
     /// Microphone and speaker volume, 0.0 to 2.0.
     pub input_volume: f32,
     pub output_volume: f32,
+    pub echo_cancellation: bool,
+    pub noise_suppression: bool,
     /// Per-person mute and volume, by UID.
     pub local_users: BTreeMap<String, LocalUser>,
 }
@@ -114,6 +116,8 @@ impl Default for AudioConfig {
             output_device: None,
             input_volume: 1.0,
             output_volume: 1.0,
+            echo_cancellation: settings.echo_cancellation,
+            noise_suppression: settings.noise_suppression,
             local_users: BTreeMap::new(),
         }
     }
@@ -128,6 +132,8 @@ impl AudioConfig {
             output_device: settings.output_device.clone(),
             input_volume: settings.input_volume,
             output_volume: settings.output_volume,
+            echo_cancellation: settings.echo_cancellation,
+            noise_suppression: settings.noise_suppression,
             local_users: settings.local_users.clone(),
         }
     }
@@ -164,7 +170,7 @@ pub struct VoiceStats {
     pub min_rtt: Duration,
     /// Settings of the channel you're in.
     pub codec: VoiceSettings,
-    /// The microphone may send (in voice, not muted or deafened).
+    /// The microphone may send (in voice, not muted or deafened, and not being tested).
     pub transmit: bool,
     /// Opus payloads sent and received.
     pub voice_sent: Traffic,
@@ -246,20 +252,28 @@ pub(crate) struct Voice {
     /// Connection the microphone currently sends to. Read by the capture thread per packet.
     target: Arc<Mutex<Option<Link>>>,
     sent: Arc<SentCounters>,
-    /// `(self_mute, self_deaf)` as of the last [`Self::route`].
-    self_voice: Mutex<(bool, bool)>,
     sounds: Sounds,
+    /// Things for tests to do at moments that are otherwise hard to hit.
+    #[cfg(test)]
+    meanwhile: Mutex<HashMap<&'static str, Act>>,
 }
 
+#[cfg(test)]
+type Act = Box<dyn FnOnce() + Send>;
+
+/// Everything routing goes by. Its lock is held until the audio engine has been told, so what's
+/// decided last is also what applies last.
 #[derive(Default)]
 struct Conns {
     by_server: HashMap<ServerId, ConnVoice>,
     joins: u64,
+    /// Your own `(self_mute, self_deaf)`. Only here, so nobody can route by an old copy.
+    self_voice: (bool, bool),
 }
 
 impl Voice {
-    /// `sounds` caches soundboard clips.
-    pub fn start(config: &AudioConfig, sink: Sink, sounds: ImageStore) -> Self {
+    /// `self_voice` is the initial `(self_mute, self_deaf)`. `sounds` caches soundboard clips.
+    pub fn start(config: &AudioConfig, self_voice: (bool, bool), sink: Sink, sounds: ImageStore) -> Self {
         let target: Arc<Mutex<Option<Link>>> = Arc::default();
         let sent: Arc<SentCounters> = Arc::default();
         let settings = AudioSettings {
@@ -269,15 +283,18 @@ impl Voice {
             output_device: config.output_device.clone(),
             input_volume: config.input_volume,
             output_volume: config.output_volume,
+            echo_cancellation: config.echo_cancellation,
+            noise_suppression: config.noise_suppression,
         };
         let audio = Audio::start(
             settings,
             move |event| {
                 sink(match event {
                     AudioEvent::LocalSpeaking(on) => Event::LocalSpeaking(on),
-                    AudioEvent::InputLevel(db) => Event::InputLevel(db),
+                    AudioEvent::InputLevel { db, raw_db } => Event::InputLevel { db, raw_db },
                     AudioEvent::Devices { inputs, outputs } => Event::AudioDevices { inputs, outputs },
                     AudioEvent::Error(e) => Event::AudioError(e),
+                    AudioEvent::MicError(e) => Event::MicError(e),
                 })
             },
             {
@@ -298,7 +315,27 @@ impl Voice {
         for (uid, user) in &config.local_users {
             audio.set_local_user(uid.clone(), local_user(*user));
         }
-        Self { audio, conns: Mutex::default(), target, sent, self_voice: Mutex::default(), sounds: Sounds::new(sounds) }
+        Self {
+            audio,
+            conns: Mutex::new(Conns { self_voice, ..Conns::default() }),
+            target,
+            sent,
+            sounds: Sounds::new(sounds),
+            #[cfg(test)]
+            meanwhile: Mutex::default(),
+        }
+    }
+
+    /// Your own `(self_mute, self_deaf)`.
+    pub fn self_voice(&self) -> (bool, bool) {
+        self.conns.lock().unwrap().self_voice
+    }
+
+    /// Mutes or deafens you. Nothing is sent any more once this returns.
+    pub fn set_self_voice(&self, self_mute: bool, self_deaf: bool) {
+        let mut conns = self.conns.lock().unwrap();
+        conns.self_voice = (self_mute, self_deaf);
+        self.route(&conns);
     }
 
     /// A connection was established.
@@ -312,7 +349,6 @@ impl Voice {
         channels: &[Channel],
         users: &[UserInfo],
         sounds: &[Sound],
-        self_voice: (bool, bool),
     ) {
         {
             let mut conns = self.conns.lock().unwrap();
@@ -346,17 +382,17 @@ impl Voice {
         for user in users.iter().filter(|u| u.session != session) {
             self.audio.set_source_uid(Source { server, session: user.session }, user.uid.clone());
         }
-        self.route(self_voice);
+        self.route(&self.conns.lock().unwrap());
     }
 
     /// Watches control messages for anything that affects voice.
-    pub fn message(&self, server: ServerId, msg: &ServerMsg, self_voice: (bool, bool)) {
+    pub fn message(&self, server: ServerId, msg: &ServerMsg) {
         let (changed, chime) = {
             let mut guard = self.conns.lock().unwrap();
             let conns = &mut *guard;
             let Some(c) = conns.by_server.get_mut(&server) else { return };
             // Other people's comings and goings only chime while you can hear the channel.
-            let hearing = c.channel.is_some() && !self_voice.1 && !c.state.server_deaf;
+            let hearing = c.channel.is_some() && !conns.self_voice.1 && !c.state.server_deaf;
             match msg {
                 ServerMsg::UserJoined(user) | ServerMsg::UserUpdated(user) if user.session == c.session => {
                     if user.voice_channel.is_some() && user.voice_channel != c.channel {
@@ -436,8 +472,10 @@ impl Voice {
             },
             None => {}
         }
+        #[cfg(test)]
+        self.meanwhile("before routing a message");
         if changed {
-            self.route(self_voice);
+            self.route(&self.conns.lock().unwrap());
         }
     }
 
@@ -463,7 +501,7 @@ impl Voice {
 
     /// A connection ended. `conn` is its link's id (QUIC's `stable_id` natively), so an old
     /// connection winding down after a reconnect doesn't unregister its replacement.
-    pub fn disconnected(&self, server: ServerId, conn: usize, self_voice: (bool, bool)) {
+    pub fn disconnected(&self, server: ServerId, conn: usize) {
         {
             let mut conns = self.conns.lock().unwrap();
             if conns.by_server.get(&server).is_none_or(|c| link_id(&c.conn) != conn) {
@@ -474,7 +512,7 @@ impl Voice {
             }
         }
         self.audio.remove_server(server);
-        self.route(self_voice);
+        self.route(&self.conns.lock().unwrap());
     }
 
     /// Received voice from a server.
@@ -501,8 +539,6 @@ impl Voice {
         let conns = self.conns.lock().unwrap();
         let (&server, c) = conns.by_server.iter().filter(|(_, c)| c.channel.is_some()).max_by_key(|(_, c)| c.joined)?;
         let link = link_stats(&c.conn);
-        let state = c.state;
-        let (self_mute, self_deaf) = *self.self_voice.lock().unwrap();
         Some(VoiceStats {
             server,
             remote: link.remote,
@@ -510,7 +546,7 @@ impl Voice {
             rtt: link.rtt,
             min_rtt: link.min_rtt,
             codec: c.settings().clamped(),
-            transmit: !(self_mute || self_deaf || state.server_mute || state.server_deaf) && c.may_speak(),
+            transmit: self.audio.may_send(),
             voice_sent: Traffic {
                 packets: self.sent.packets.load(Ordering::Relaxed),
                 bytes: self.sent.bytes.load(Ordering::Relaxed),
@@ -527,10 +563,10 @@ impl Voice {
         })
     }
 
-    /// Re-decides where the microphone goes and what's allowed. `self_voice` is the local
-    /// `(self_mute, self_deaf)`.
-    pub fn route(&self, (self_mute, self_deaf): (bool, bool)) {
-        let conns = self.conns.lock().unwrap();
+    /// Re-decides where the microphone goes and what's allowed. Takes the locked state, so that
+    /// it's current, and still is when the audio engine hears.
+    fn route(&self, conns: &MutexGuard<'_, Conns>) {
+        let (self_mute, self_deaf) = conns.self_voice;
         let target = conns.by_server.values().filter(|c| c.channel.is_some()).max_by_key(|c| c.joined);
         let in_voice = target.is_some();
         let server_deaf = target.is_some_and(|c| c.state.server_deaf);
@@ -542,7 +578,6 @@ impl Voice {
         if let Some(c) = target {
             self.audio.set_codec(c.settings());
         }
-        *self.self_voice.lock().unwrap() = (self_mute, self_deaf);
         let mut current = self.target.lock().unwrap();
         let new = target.map(|c| c.conn.clone());
         if current.as_ref().map(link_id) != new.as_ref().map(link_id) {
@@ -550,9 +585,18 @@ impl Voice {
         }
         *current = new;
         drop(current);
-        drop(conns);
+        #[cfg(test)]
+        self.meanwhile("before telling the engine");
         self.audio.set_transmit(transmit);
         self.audio.set_playback(playback);
+    }
+
+    #[cfg(test)]
+    fn meanwhile(&self, moment: &'static str) {
+        let act = self.meanwhile.lock().unwrap().remove(moment);
+        if let Some(act) = act {
+            act();
+        }
     }
 }
 
@@ -607,10 +651,8 @@ mod tests {
         Role { id, name, color: None, permissions, position, hoist: false, mentionable: false }
     }
 
-    #[test]
-    fn no_speak_in_the_channel_means_no_microphone() {
-        let roles = [role(EVERYONE_ROLE, Permissions::DEFAULT_EVERYONE), role(5, Permissions::NONE)];
-        let mut channel = Channel {
+    fn lounge() -> Channel {
+        Channel {
             id: 1,
             name: "Lounge".into(),
             kind: ChannelKind::Voice,
@@ -620,7 +662,132 @@ mod tests {
             category: None,
             slow_mode_secs: 0,
             overwrites: Vec::new(),
+        }
+    }
+
+    /// A connection to nobody in particular, on this machine.
+    async fn link() -> (Link, [quinn::Endpoint; 2]) {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let made = rcgen::generate_simple_self_signed(vec!["test".to_owned()]).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into());
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key)
+            .unwrap();
+        tls.alpn_protocols = vec![fireside_proto::ALPN.to_vec()];
+        let tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let here = "127.0.0.1:0".parse().unwrap();
+        let server = quinn::Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(tls)), here).unwrap();
+        let client = quinn::Endpoint::client(here).unwrap();
+        let (config, _) = crate::tls::client_config(None).unwrap();
+        let connecting = client.connect_with(config, server.local_addr().unwrap(), "test").unwrap();
+        let accepting = async { server.accept().await.unwrap().await.unwrap() };
+        let (link, _) = tokio::join!(connecting, accepting);
+        (link.unwrap(), [server, client])
+    }
+
+    /// Someone in a voice channel, free to speak. No device is opened: there are none by these
+    /// names.
+    async fn in_voice() -> (Arc<Voice>, UserInfo, [quinn::Endpoint; 2]) {
+        let config = AudioConfig {
+            input_device: Some("no such microphone".into()),
+            output_device: Some("no such speakers".into()),
+            ..AudioConfig::default()
         };
+        let sounds = ImageStore::sounds(std::env::temp_dir().join("fireside-no-sounds"));
+        let voice = Arc::new(Voice::start(&config, (false, false), Arc::new(|_| {}), sounds));
+        let me = UserInfo {
+            session: 7,
+            uid: "me".into(),
+            nickname: "me".into(),
+            avatar: None,
+            roles: Vec::new(),
+            first_seen: 0,
+            voice_channel: Some(1),
+            voice: VoiceState::default(),
+            security_level: 8,
+            profile: Default::default(),
+            public_key: [0; 32],
+            presence: Default::default(),
+            idle: false,
+            entry_sound: None,
+        };
+        let (link, endpoints) = link().await;
+        let roles = [role(EVERYONE_ROLE, Permissions::DEFAULT_EVERYONE)];
+        voice.connected(1, link, 7, &roles, &[lounge()], std::slice::from_ref(&me), &[]);
+        assert!(voice.audio.may_send());
+        (voice, me, endpoints)
+    }
+
+    /// A message that changes nothing about whether you may speak, but has to be routed.
+    fn about_me(me: &UserInfo) -> ServerMsg {
+        ServerMsg::UserUpdated(UserInfo { roles: vec![5], ..me.clone() })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn muting_while_a_message_is_handled_sticks() {
+        for test in [false, true] {
+            let (voice, me, _endpoints) = in_voice().await;
+            let muting = voice.clone();
+            voice.meanwhile.lock().unwrap().insert(
+                "before routing a message",
+                Box::new(move || {
+                    // As the app does it: a microphone test is a mute too.
+                    muting.set_self_voice(true, false);
+                    muting.audio.set_monitor(test);
+                }),
+            );
+            voice.message(1, &about_me(&me));
+            assert!(!voice.audio.may_send(), "test {test}");
+            assert!(!voice.stats().unwrap().transmit);
+            // The test ends, still muted, then not.
+            voice.audio.set_monitor(false);
+            assert!(!voice.audio.may_send());
+            voice.set_self_voice(false, false);
+            assert!(voice.audio.may_send());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_is_decided_last_applies_last() {
+        let (voice, me, _endpoints) = in_voice().await;
+        let (muting, (tx, rx)) = (voice.clone(), std::sync::mpsc::channel());
+        voice.meanwhile.lock().unwrap().insert(
+            "before telling the engine",
+            Box::new(move || {
+                let (done, muted) = std::sync::mpsc::channel();
+                let thread = std::thread::spawn(move || {
+                    muting.set_self_voice(true, false);
+                    let _ = done.send(());
+                });
+                // Time to overtake, if it could.
+                let _ = muted.recv_timeout(Duration::from_millis(200));
+                tx.send(thread).unwrap();
+            }),
+        );
+        voice.message(1, &about_me(&me));
+        rx.recv().unwrap().join().unwrap();
+        assert!(!voice.audio.may_send());
+    }
+
+    /// Whatever routing says, a test keeps the microphone to itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn routing_during_a_test_sends_nothing() {
+        let (voice, me, _endpoints) = in_voice().await;
+        voice.audio.set_monitor(true);
+        voice.message(1, &about_me(&me));
+        assert!(!voice.audio.may_send());
+        voice.set_self_voice(false, false);
+        assert!(!voice.audio.may_send());
+    }
+
+    #[test]
+    fn no_speak_in_the_channel_means_no_microphone() {
+        let roles = [role(EVERYONE_ROLE, Permissions::DEFAULT_EVERYONE), role(5, Permissions::NONE)];
+        let mut channel = lounge();
         assert!(may_speak(&roles, &[], Some(&channel)));
         channel.overwrites =
             vec![Overwrite { role: EVERYONE_ROLE, allow: Permissions::NONE, deny: Permissions::SPEAK }];

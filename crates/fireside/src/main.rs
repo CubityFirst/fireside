@@ -26,6 +26,7 @@ mod icons;
 mod identities;
 mod keybinds;
 mod mentions;
+mod mic_test;
 mod picture;
 mod pictures;
 mod pins;
@@ -97,6 +98,8 @@ const SCENES: &[Scene] = &[
     ("identity-delete", identity_delete),
     ("voice-settings", voice_settings),
     ("mic-test", mic_test),
+    ("mic-test-failed", mic_test_failed),
+    ("mic-test-silent", mic_test_silent),
     ("voice-ptt", voice_ptt),
     ("keybinds", keybinds),
     ("call-stats", call_stats),
@@ -1534,14 +1537,29 @@ fn keybinds(s: &mut State) {
 fn mic_test(s: &mut State) {
     voice_settings(s);
     s.start_mic_test();
-    // A made-up voice: quiet room noise with two bursts of speech.
-    let samples = (0..state::MIC_TEST_SAMPLES).map(|i| {
+    s.toggle_hear_microphone();
+    // A made-up voice: two bursts of speech over a fan, which is mostly taken out.
+    for i in 0..mic_test::SAMPLES {
         let t = i as f32;
         let speech = ((t - 30.0).abs() < 14.0 || (t - 85.0).abs() < 18.0) as u8 as f32;
-        -62.0 + 6.0 * (t * 0.7).sin() + speech * (24.0 + 6.0 * (t * 0.45).sin())
-    });
-    for db in samples {
-        s.apply(fireside_core::Event::InputLevel(db));
+        let voice = -78.0 + 5.0 * (t * 0.7).sin() + speech * (40.0 + 6.0 * (t * 0.45).sin());
+        let fan = -44.0 + 1.5 * (t * 1.9).sin();
+        s.apply(fireside_core::Event::InputLevel { db: voice, raw_db: voice.max(fan) + 1.0 });
+    }
+}
+
+fn mic_test_failed(s: &mut State) {
+    voice_settings(s);
+    s.settings.noise_suppression = false;
+    s.start_mic_test();
+    s.apply(fireside_core::Event::MicError("no default audio input device".into()));
+}
+
+fn mic_test_silent(s: &mut State) {
+    voice_settings(s);
+    s.start_mic_test();
+    for _ in 0..mic_test::SAMPLES / 2 {
+        s.apply(fireside_core::Event::InputLevel { db: -100.0, raw_db: -100.0 });
     }
 }
 

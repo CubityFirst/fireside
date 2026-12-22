@@ -16,7 +16,8 @@ You add servers by invite link, and each server decides who gets in.
 crates/
   fireside-identity   TeamSpeak-style identities: ed25519 keypair, UID, proof-of-work security level
   fireside-proto      wire protocol: control messages, framing, voice datagram layout
-  fireside-audio      capture, playback, Opus, voice activity, jitter buffer, mixing (no UI);
+  fireside-audio      capture, playback, Opus, voice activity, noise suppression, echo
+                      cancellation, jitter buffer, mixing (no UI);
                       Web Audio in browsers
   fireside-video      screen and camera capture, scaling, H.264 encode/decode (no UI)
   fireside-core       client engine: identity + server list on disk, QUIC connections (no UI);
@@ -409,11 +410,11 @@ responsive, which makes it slower than in the app.
 Voice works as in the app, with the same Opus frames, so browsers and apps share channels.
 `fireside-audio` uses Web Audio there instead of `cpal`: an AudioWorklet hands the page the
 microphone 20 ms at a time and plays what the mixer renders, and voice travels as WebTransport
-datagrams. The browser picks the microphone and speaker (with its own echo cancellation, noise
-suppression and gain control), so the device lists are empty, and the first join asks for the
-microphone. Headphones are best: the browser's echo cancellation may not catch the call's own
-audio. Call stats show voice's counters only, as browsers don't give the connection's (ping,
-packets lost, MTU).
+datagrams. The browser picks the microphone and speaker, so the device lists are empty, and the
+first join asks for the microphone. It also cleans the microphone up itself: the noise suppression
+and echo cancellation switches ask it to, and its gain control is always on. Headphones are best:
+the browser's echo cancellation may not catch the call's own audio. Call stats show voice's counters
+only, as browsers don't give the connection's (ping, packets lost, MTU).
 
 Not in the browser yet:
 
@@ -422,6 +423,33 @@ Not in the browser yet:
 - global keybinds: push to talk and the rest only work while the tab has focus
 - updates: the browser loads whatever the site serves, so the Updates page is hidden. Updating
   the server from *Server settings* updates what the site serves too
+
+## Microphone clean-up
+
+*Settings → Voice* has two switches, both on unless you turn them off, as in browsers. They work
+separately, and changing one in a call doesn't interrupt it.
+
+- **Noise suppression** takes background noise out from under your voice:
+  [RNNoise](https://github.com/jneem/nnnoiseless), then WebRTC's suppressor for steady noise that
+  RNNoise lets through. It's made for speech, so turn it off for music or an instrument. Adds about
+  17 ms of delay. Switched on in a call, it listens for two seconds before you hear it work.
+- **Echo cancellation** takes what Fireside plays on your speakers (people, sounds and chimes) out
+  of your microphone: WebRTC's AEC3, ported to Rust in [sonora](https://github.com/dignifiedquire/sonora).
+  It can't know what other apps play. Adds about 9 ms.
+
+Both run on your device before voice activity decides whether you're talking. **Test microphone**, on
+the same page, shows the level before and after them, and **Hear yourself** plays the result. You're
+muted everywhere while it runs, and nothing is sent.
+
+Letting go of push to talk, muting or starting a test stops sending at once, along with whatever is
+still on its way: up to about 50 ms with both switches on, 25 ms with neither. Nothing from before you
+press or unmute is sent either, which with both on takes up to 35 ms off the start (on Linux, up to one
+more of the device's buffers).
+
+Browsers only say roughly how late the microphone's sound is. Fireside goes by that plus 20 ms for the
+sound they queue. If the page's audio stalls, more can be waiting there from before you press, and
+browsers don't say how much: about 40 ms could then get through in Chrome with common buffer sizes, and
+others don't document a limit.
 
 ## Cameras
 
@@ -640,7 +668,7 @@ notarised yet, so the first launch needs right-click → Open.
 ## Roadmap
 
 - [x] Audio: `cpal` capture/playback, Opus encode/decode, jitter buffer, voice activity and push-to-talk
-- [ ] Noise suppression (`nnnoiseless`) and echo cancellation
+- [x] Noise suppression and echo cancellation, and a microphone test that lets you hear yourself
 - [x] Speaking indicators, per-user volume
 - [x] Channel categories and topics, edited from the sidebar (right-click, drag to reorder)
 - [x] Screen sharing on Windows (H.264 over QUIC streams)

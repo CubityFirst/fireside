@@ -41,6 +41,11 @@ impl Resampler {
         self.channels
     }
 
+    /// Frames still to come out that are partly made from what already went in.
+    pub fn leftover(&self) -> usize {
+        if self.passthrough { 0 } else { ((1.0 - self.pos) / self.step).ceil().max(0.0) as usize }
+    }
+
     /// Converts `input` (interleaved, whole frames), appending to `out`.
     pub fn process(&mut self, input: &[f32], out: &mut impl Extend<f32>) {
         if self.passthrough {
@@ -108,6 +113,23 @@ mod tests {
         r.process(&[2.0], &mut out);
         // Upsampling by two: midpoints appear between the originals (after the first sample).
         assert_eq!(out, vec![0.0, 0.5, 1.0, 1.5, 2.0]);
+    }
+
+    #[test]
+    fn knows_how_much_is_left_over() {
+        for rate in [8_000, 16_000, 44_100, 48_000, 96_000] {
+            let mut r = Resampler::new(rate, 48_000);
+            let mut out = Vec::new();
+            for len in [441, 100, 7, 333] {
+                r.process(&vec![1.0; len], &mut out);
+                let leftover = r.leftover();
+                out.clear();
+                r.process(&[0.0; 50], &mut out);
+                assert!(out[leftover..].iter().all(|&s| s == 0.0), "{rate} Hz: more than {leftover}");
+                // Rounding can make it one more than it is.
+                assert!(out[..leftover.max(1) - 1].iter().all(|&s| s > 0.0), "{rate} Hz: less than {leftover}");
+            }
+        }
     }
 
     #[test]

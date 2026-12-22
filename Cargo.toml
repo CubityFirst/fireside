@@ -37,6 +37,9 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "8236dd0da3d4025face24
 # builds need no cmake or system libopus. cpal needs libasound2-dev on Linux.
 cpal = "0.18"
 opus-rs = "0.1.42"
+# Noise suppression and echo cancellation, also pure Rust.
+nnnoiseless = { version = "0.5.2", default-features = false }
+sonora = "0.3"
 
 # Networking and async.
 # Each crate picks its own features: the browser build of fireside-core can't have `net` or a
