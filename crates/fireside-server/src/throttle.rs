@@ -22,7 +22,7 @@ pub enum Costly {
     Image,
     /// What the server remembers about one identity.
     User,
-    /// The whole member list.
+    /// The whole member list, or a page of the ban list.
     Members,
     /// A change to your scheduled messages, answered with the whole list.
     Scheduled,
@@ -46,7 +46,7 @@ impl Costly {
             | ClientMsg::FetchPins { .. } => Self::History,
             ClientMsg::FetchImage { .. } | ClientMsg::FetchSound { .. } => Self::Image,
             ClientMsg::FetchUser { .. } => Self::User,
-            ClientMsg::FetchMembers => Self::Members,
+            ClientMsg::FetchMembers | ClientMsg::FetchBans { .. } => Self::Members,
             ClientMsg::ScheduleText { .. } | ClientMsg::CancelScheduled { .. } => Self::Scheduled,
             ClientMsg::SearchMessages { .. } => Self::Search,
             ClientMsg::StartUpload { .. } | ClientMsg::FetchAttachment { .. } => Self::File,
@@ -70,7 +70,8 @@ impl Costly {
             Self::Image => ((MAX_MEMBERS_LISTED + MAX_EMOJI + MAX_SOUNDS + 1) as f64, 20.0),
             // One for each profile card opened on someone who's offline.
             Self::User => (20.0, 2.0),
-            // One each time the member list is opened.
+            // One each time the member list or the ban list is opened (only a very long ban list
+            // has more pages).
             Self::Members => (5.0, 0.5),
             // Cancelling every scheduled message one after another fits.
             Self::Scheduled => ((MAX_SCHEDULED + 5) as f64, 1.0),

@@ -90,12 +90,6 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
-    /// Deletes everything `uid` has scheduled (they were banned).
-    pub async fn drop_scheduled(&self, uid: &str) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM scheduled_messages WHERE author_uid = ?").bind(uid).execute(&self.pool).await?;
-        Ok(())
-    }
-
     /// When the next waiting message is due, if any is.
     async fn next_scheduled(&self) -> anyhow::Result<Option<i64>> {
         let (at,): (Option<i64>,) = sqlx::query_as("SELECT MIN(send_at) FROM scheduled_messages WHERE failure IS NULL")

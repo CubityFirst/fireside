@@ -4,7 +4,7 @@
 use fireside_core::store::LocalUser;
 use fireside_core::{Command, ServerEvent};
 use fireside_proto::profile::{self, LinkError, MAX_LINKS};
-use fireside_proto::{AdminAction, ClientMsg, KnownUser, ProfileLink, ServerMsg, SessionId, UserProfile};
+use fireside_proto::{ClientMsg, KnownUser, ProfileLink, ServerMsg, SessionId, UserProfile};
 use rune::{Side, TextEdit};
 
 use crate::state::{Page, State, UserTab};
@@ -20,13 +20,6 @@ pub const BANNER_SWATCHES: [[u8; 3]; 8] = [
     [0x5E, 0xA8, 0x3B], // moss
     [0xC9, 0xA2, 0x27], // amber
 ];
-
-/// A moderation action on the card that waits for a second press.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Confirm {
-    Kick,
-    Ban,
-}
 
 /// Someone who isn't connected, known from a chat message they wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +53,6 @@ pub struct ProfileCard {
     pub anchor: String,
     /// Which side of it the card opens on.
     pub side: Side,
-    pub confirm: Option<Confirm>,
     /// The UID was just copied.
     pub copied: bool,
     /// Set for someone who isn't connected: the card shows what the server remembers about
@@ -164,8 +156,7 @@ impl State {
             self.profile_card = None;
             return;
         }
-        self.profile_card =
-            Some(ProfileCard { server, session, uid, anchor, side, confirm: None, copied: false, offline: None });
+        self.profile_card = Some(ProfileCard { server, session, uid, anchor, side, copied: false, offline: None });
     }
 
     /// Opens the card for someone who isn't connected (the author of an old message), and asks
@@ -216,21 +207,6 @@ impl State {
         if let Some(card) = &mut self.profile_card {
             card.copied = true;
         }
-    }
-
-    /// Kick and ban ask once more before acting.
-    pub fn card_moderate(&mut self, session: SessionId, action: Confirm) {
-        let Some(card) = &mut self.profile_card else { return };
-        if card.confirm != Some(action) {
-            card.confirm = Some(action);
-            return;
-        }
-        self.profile_card = None;
-        let reason = String::new();
-        self.admin(match action {
-            Confirm::Kick => AdminAction::Kick { session, reason },
-            Confirm::Ban => AdminAction::Ban { session, reason },
-        });
     }
 
     pub fn toggle_local_mute(&mut self, uid: &str) {

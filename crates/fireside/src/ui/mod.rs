@@ -2,6 +2,7 @@
 
 mod add;
 mod attachments;
+mod bans;
 #[cfg(not(target_arch = "wasm32"))]
 mod call;
 #[cfg(target_arch = "wasm32")]
@@ -129,6 +130,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(card);
     }
     if let Some(dialog) = channel_dialog::overlay(s, cx.window_size().1, &p) {
+        root = root.child(dialog);
+    }
+    if let Some(dialog) = bans::overlay(s, &p) {
         root = root.child(dialog);
     }
     if let Some(dialog) = leave_dialog::overlay(s, &p) {
@@ -333,6 +337,7 @@ fn breadcrumbs(s: &State) -> Vec<(String, Option<Crumb>)> {
                 ServerTab::Integrations => "Webhooks and apps",
                 ServerTab::Roles => "Roles",
                 ServerTab::Members => "Members",
+                ServerTab::Bans => "Bans",
                 ServerTab::Notifications => "Notifications",
                 ServerTab::Local => "This device",
             }));

@@ -97,9 +97,11 @@ impl State {
                     server.text_channel = old.text_channel;
                     server.last_text = old.last_text;
                 }
-                // Nor are the settings it was changing there.
+                // Nor are the settings it was changing there, or who it was about to kick or ban.
                 self.server_form = None;
                 self.close_channel_dialog();
+                self.moderation = None;
+                self.moderation_reason = TextEdit::new("");
                 if matches!(self.page, Page::ServerSettings(_)) {
                     self.close_settings();
                 }
