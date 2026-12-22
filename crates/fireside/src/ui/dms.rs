@@ -15,6 +15,9 @@ use crate::icons;
 use crate::state::State;
 use crate::theme::{self, Palette};
 
+/// The message box.
+pub const COMPOSER: &str = "dms/composer";
+
 pub fn page(s: &State, p: &Palette) -> El {
     row().w_full().h_full().child(sidebar(s, p)).child(chat(s, p))
 }
@@ -213,7 +216,7 @@ fn chat(s: &State, p: &Palette) -> El {
     }
 
     let field = text_input(&s.dms.draft, theme::BODY)
-        .key("dms/composer")
+        .key(COMPOSER)
         .label("Message")
         .placeholder(format!("Message @{}", c.contact.nickname), p.faint)
         .color(p.text)
@@ -233,7 +236,7 @@ fn chat(s: &State, p: &Palette) -> El {
         .center_y()
         .radius(10.0)
         .fill(p.surface)
-        .children(attach.map(|b| col().pl(5.0).child(b)))
+        .children(attach.map(|b| row().pl(5.0).child(b).child(super::voice_messages::record_button(s, &spot, true, p))))
         .child(field);
     if let Some(bar) = reply::dm_bar(s, c, p) {
         composer = col().grow(1.0).shrink().child(bar).child(composer.w_full().corners([0.0, 0.0, 10.0, 10.0]));

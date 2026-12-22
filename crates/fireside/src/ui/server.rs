@@ -495,6 +495,7 @@ pub(super) fn user_panel(s: &State, p: &Palette) -> El {
                             .on_press(|s: &mut State| s.leave_voice()),
                     ),
             )
+            .children(super::voice_messages::still_muted_row(s, p))
             .children(super::call::video_buttons(s, p))
             .children(super::screen_share::sharing_row(s, p))
             .children(super::call::cameras_row(s, p))
@@ -943,7 +944,10 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
         .pr(5.0)
         .radius(10.0)
         .fill(p.surface)
-        .children(attach.map(|b| col().h_full().pt(5.0).pl(5.0).child(b)))
+        .children(attach.zip(spot.as_ref()).map(|(b, spot)| {
+            let record = super::voice_messages::record_button(s, spot, online && may_send, p);
+            row().h_full().pt(5.0).pl(5.0).child(b).child(record)
+        }))
         .child(col().grow(1.0).shrink().child(rune::auto_grow(field, 1, 10)))
         .children(gif_picker::button(s, online && may_send, p).map(|b| col().h_full().pt(5.0).child(b)))
         .child(col().h_full().pt(5.0).child(emoji_picker::button(s, online && may_send, p)))
@@ -1006,7 +1010,7 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
     };
     if let Some(popup) = mentions {
         body = body.child(popup.w((room - 32.0).min(440.0)).anchored(
-            emoji_picker::COMPOSER_BOX,
+            super::voice_messages::lists_above(s),
             Side::Top,
             Align::Start,
             8.0,
@@ -1014,7 +1018,7 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
     }
     if let Some(list) = s.command_list().filter(|_| online && may_send) {
         let popup = integrations::command_list(&list, p);
-        body = body.child(popup.anchored(emoji_picker::COMPOSER_BOX, Side::Top, Align::Start, 8.0));
+        body = body.child(popup.anchored(super::voice_messages::lists_above(s), Side::Top, Align::Start, 8.0));
     }
     // Beside a call they leave its header free, under the title bar.
     let picker_h = if beside_call { window_h - 160.0 } else { f32::INFINITY };

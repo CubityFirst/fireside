@@ -80,6 +80,7 @@ impl State {
                 self.who = None;
                 self.reset_files();
                 self.reset_voice_drafts();
+                self.reset_voice_messages();
                 self.close_mentions();
                 self.reset_integrations();
                 // What the old identity saw on each server, and how far it had read, isn't for the

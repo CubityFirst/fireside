@@ -60,6 +60,7 @@ glyph!(
 glyph!(DOWNLOAD, "download", "M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z");
 glyph!(PLUS, "plus", "M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z");
 glyph!(PLAY, "play", "M8 5v14l11-7z");
+glyph!(PAUSE, "pause", "M6 19h4V5H6v14zm8-14v14h4V5h-4z");
 glyph!(
     MUSIC_NOTE,
     "music-note",

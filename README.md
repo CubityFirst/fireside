@@ -166,6 +166,27 @@ dir = "attachments"    # in the data directory; an absolute path can be on anoth
 
 Include that folder when you back up the server's database.
 
+## Voice messages
+
+Press the microphone in the message box to record, then Stop. You can listen to it before you send
+or discard it, and nothing leaves your device until you press Send.
+
+- **Limits:** 5 minutes (about 1.2 MB), or less if the server's file limit is smaller. At the limit
+  it stops and keeps what it has.
+- **It stays with its chat.** Leaving the chat stops the recording and keeps it there, unsent. It's
+  only in memory, so closing Fireside loses it.
+- **In a call** you're muted while you record and while you listen to your recording. If a recording
+  ends by itself, you stay muted until you press **Talk again**, so nobody hears what you thought
+  you were recording.
+- **In a voice channel's chat** they work the same, beside the call too. Closing the chat there, or
+  covering it with a stream, is leaving it.
+- **They're ordinary files** (Ogg Opus) sent like any other: whoever may attach files may send them,
+  and in direct messages they're end-to-end encrypted, with their length and waveform. A server can
+  still see roughly how large one is, which hints at how long it is.
+- **Older clients and IRC** see a file named like `Voice message 1m05s.ogg`, which older clients can
+  save and play elsewhere.
+- One is fetched when you press play, not before.
+
 ## Running a server
 
 ```sh

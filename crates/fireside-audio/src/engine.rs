@@ -11,12 +11,13 @@ use std::time::{Duration, Instant};
 
 use fireside_proto::{VoiceCodec, VoiceSettings};
 
-use crate::capture::{Controls, Output, Processor};
+use crate::capture::{Controls, Output, Processor, Record};
 use crate::cues::{self, Cue};
 use crate::device;
 use crate::enhance::Enhancer;
 use crate::microphone::Microphone;
 use crate::mixer::Mixer;
+use crate::voice_message::{End, Player, QUIET_AFTER, Recorder, VoiceMessage};
 use crate::{AudioEvent, AudioSettings, LocalUser, SAMPLE_RATE, Source, TransmitMode};
 
 /// How long to wait before reopening a device that failed.
@@ -24,6 +25,8 @@ const RETRY: Duration = Duration::from_secs(3);
 /// Speakers opened just for a chime stay open this much longer than the chime, covering
 /// device latency.
 const CUE_TAIL: Duration = Duration::from_millis(400);
+/// How often to say how far a voice message has played.
+const PLAYING_EVERY: Duration = Duration::from_millis(100);
 
 type EventSink = Arc<dyn Fn(AudioEvent) + Send + Sync>;
 type PacketSink = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
@@ -36,6 +39,8 @@ struct AtomicControls {
     transmit: AtomicBool,
     monitor: AtomicBool,
     hear: AtomicBool,
+    /// A [`Record`] as a number.
+    record: AtomicU8,
     echo_cancellation: AtomicBool,
     noise_suppression: AtomicBool,
     /// 0 voice activity, 1 push-to-talk.
@@ -71,8 +76,20 @@ impl AtomicControls {
         self.codec.store(codec << 32 | settings.bitrate as u64, Ordering::Relaxed);
     }
 
+    fn set_record(&self, record: Record) {
+        self.record.store(record as u8, Ordering::Relaxed);
+    }
+
+    fn record(&self) -> Record {
+        match self.record.load(Ordering::Relaxed) {
+            0 => Record::Off,
+            1 => Record::On,
+            _ => Record::Held,
+        }
+    }
+
     fn wants_input(&self) -> bool {
-        self.transmit.load(Ordering::Relaxed) || self.monitor.load(Ordering::Relaxed)
+        self.snapshot().wants_input()
     }
 
     /// Your own microphone is playing on the speakers.
@@ -93,6 +110,7 @@ impl AtomicControls {
             transmit: self.transmit.load(Ordering::Relaxed),
             monitor: self.monitor.load(Ordering::Relaxed),
             hear: self.hear.load(Ordering::Relaxed),
+            record: self.record(),
             echo_cancellation: self.echo_cancellation.load(Ordering::Relaxed),
             noise_suppression: self.noise_suppression.load(Ordering::Relaxed),
             codec: VoiceSettings {
@@ -122,6 +140,8 @@ impl State {
             Output::Datagram(datagram) => (self.outgoing)(datagram),
             Output::Speaking(on) => (self.events)(AudioEvent::LocalSpeaking(on)),
             Output::Level { db, raw_db } => (self.events)(AudioEvent::InputLevel { db, raw_db }),
+            Output::Recording(progress) => (self.events)(AudioEvent::Recording(progress)),
+            Output::Recorded(recording) => (self.events)(AudioEvent::Recorded(recording)),
         }
     }
 }
@@ -134,8 +154,10 @@ enum Ctl {
         output: Option<String>,
     },
     ListDevices,
-    /// Monitoring started: say so again if the microphone can't be opened.
+    /// Monitoring or recording started: say so again if the microphone can't be opened.
     Monitoring,
+    /// A voice message starts: say so again if the speakers can't be opened.
+    Playing,
     /// Keep the speakers open for a chime this long.
     Cue(Duration),
     StreamFailed {
@@ -146,8 +168,8 @@ enum Ctl {
 
 /// Handle to the audio engine. Dropping it stops the engine and closes the devices.
 ///
-/// Devices open lazily: the microphone only while transmitting is allowed or the level monitor
-/// is on, the speakers only while playback is on. With no devices at all (CI, headless boxes)
+/// Devices open lazily: the microphone only while transmitting is allowed, the level monitor is
+/// on or a voice message is recorded, the speakers only while something plays. With no devices at all (CI, headless boxes)
 /// everything still works; failures arrive as [`AudioEvent::Error`].
 pub struct Audio {
     state: Arc<State>,
@@ -189,6 +211,7 @@ impl Audio {
                         input: Slot::default(),
                         output: Slot::default(),
                         cue_until: None,
+                        message: None,
                     };
                     control.run(ctl_rx)
                 }
@@ -234,7 +257,8 @@ impl Audio {
         self.controls(|c| c.transmit.store(allowed, Ordering::Relaxed));
     }
 
-    /// Whether anything may be sent now: it's allowed, and the microphone isn't being tested.
+    /// Whether anything may be sent now: it's allowed, and the microphone isn't being tested or
+    /// recorded.
     pub fn may_send(&self) -> bool {
         self.state.controls.snapshot().may_send()
     }
@@ -262,6 +286,68 @@ impl Audio {
             self.state.mixer.lock().unwrap().clear_heard();
             let _ = self.ctl.send(Ctl::Reconcile);
         }
+    }
+
+    /// Records a voice message from now on, of at most `max_bytes`, opening the microphone if
+    /// needed: whatever it hears, without voice activity or push-to-talk. Nothing is sent
+    /// meanwhile, whatever [`Self::set_transmit`] says. Reports [`AudioEvent::Recording`] with
+    /// this `run`, and [`AudioEvent::Recorded`] when there's no room for more, still sending
+    /// nothing.
+    pub fn start_recording(&self, run: u64, max_bytes: u64) {
+        let recorder = Recorder::new(run, max_bytes);
+        let _ = self.ctl.send(Ctl::Monitoring);
+        self.controls(|c| c.set_record(Record::Held));
+        self.set_recorder(Some(recorder));
+        self.controls(|c| c.set_record(Record::On));
+    }
+
+    /// Stops recording and answers with [`AudioEvent::Recorded`], unless it came already. Nothing
+    /// is sent until [`Self::end_recording`].
+    pub fn finish_recording(&self) {
+        self.controls(|c| c.set_record(if c.record() == Record::Off { Record::Off } else { Record::Held }));
+        if let Ok(mut microphone) = self.state.microphone.lock() {
+            microphone.processor.finish_recording(&mut |output| self.state.emit(output));
+        }
+    }
+
+    /// Sends nothing until [`Self::end_recording`]: a recording that hasn't been sent is playing.
+    pub fn hold_microphone(&self) {
+        self.controls(|c| c.set_record(Record::Held));
+    }
+
+    /// Drops what's being recorded, if anything is, and lets the microphone go to a call again.
+    /// Nothing captured before this does, nor for a moment after.
+    pub fn end_recording(&self) {
+        if let Ok(mut microphone) = self.state.microphone.lock()
+            && self.state.controls.record() != Record::Off
+        {
+            microphone.quiet_until(Instant::now() + QUIET_AFTER);
+        }
+        self.controls(|c| c.set_record(Record::Off));
+        self.set_recorder(None);
+    }
+
+    fn set_recorder(&self, recorder: Option<Recorder>) {
+        if let Ok(mut microphone) = self.state.microphone.lock() {
+            microphone.processor.record(recorder);
+        }
+    }
+
+    /// Plays a voice message from `from_ms` on, in place of any other, opening the speakers for
+    /// it. Reports [`AudioEvent::MessagePlaying`] and [`AudioEvent::MessageEnded`] with this `run`.
+    pub fn play_message(&self, run: u64, message: Arc<VoiceMessage>, from_ms: u32) {
+        self.set_message(Some(Player::new(run, message, from_ms)));
+        let _ = self.ctl.send(Ctl::Playing);
+    }
+
+    pub fn stop_message(&self) {
+        self.set_message(None);
+        let _ = self.ctl.send(Ctl::Reconcile);
+    }
+
+    fn set_message(&self, player: Option<Player>) {
+        let old = self.state.mixer.lock().unwrap().set_message(player);
+        drop(old);
     }
 
     /// Takes what the speakers play, and background noise, out of the microphone. Fades in or
@@ -401,12 +487,15 @@ struct Control {
     output: Slot,
     /// Keep the speakers open until then for a chime.
     cue_until: Option<Instant>,
+    /// The voice message being played and how far it was, as last reported.
+    message: Option<(u64, u32)>,
 }
 
 impl Control {
     fn run(mut self, rx: Receiver<Ctl>) {
         loop {
-            let wait = [self.input.retry_at, self.output.retry_at, self.cue_until]
+            let playing = self.message.map(|_| Instant::now() + PLAYING_EVERY);
+            let wait = [self.input.retry_at, self.output.retry_at, self.cue_until, playing]
                 .into_iter()
                 .flatten()
                 .min()
@@ -416,9 +505,41 @@ impl Control {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            self.report_message();
             self.reconcile();
         }
         self.close_input();
+    }
+
+    /// Says how far the voice message being played is, or that it ended.
+    fn report_message(&mut self) {
+        let status = self.state.mixer.lock().unwrap().message();
+        let Some((run, ms, end)) = status else {
+            self.message = None;
+            return;
+        };
+        if self.message != Some((run, ms)) {
+            self.message = Some((run, ms));
+            (self.state.events)(AudioEvent::MessagePlaying { run, ms });
+        }
+        let Some(end) = end else { return };
+        self.message = None;
+        let mut mixer = self.state.mixer.lock().unwrap();
+        // Unless another has just taken its place.
+        let ended = if mixer.message().is_some_and(|(now, ..)| now == run) { mixer.set_message(None) } else { None };
+        drop(mixer);
+        if ended.is_some() {
+            if end == End::Finished {
+                self.keep_speakers(Duration::ZERO);
+            }
+            (self.state.events)(AudioEvent::MessageEnded { run, end });
+        }
+    }
+
+    /// Keeps the speakers open for something this long, and until it's been heard.
+    fn keep_speakers(&mut self, length: Duration) {
+        let until = Instant::now() + length + CUE_TAIL;
+        self.cue_until = Some(self.cue_until.map_or(until, |at| at.max(until)));
     }
 
     fn handle(&mut self, msg: Ctl) {
@@ -428,10 +549,11 @@ impl Control {
                 self.input.reported = false;
                 self.input.retry_at = None;
             }
-            Ctl::Cue(length) => {
-                let until = Instant::now() + length + CUE_TAIL;
-                self.cue_until = Some(self.cue_until.map_or(until, |at| at.max(until)));
+            Ctl::Playing => {
+                self.output.reported = false;
+                self.output.retry_at = None;
             }
+            Ctl::Cue(length) => self.keep_speakers(length),
             Ctl::Devices { input, output } => {
                 if input != self.input_device {
                     self.input_device = input;
@@ -518,7 +640,8 @@ impl Control {
         if self.cue_until.is_some_and(|at| Instant::now() >= at) {
             self.cue_until = None;
         }
-        let wanted = self.state.playback.load(Ordering::Relaxed) || self.state.controls.hearing();
+        let wanted =
+            self.state.playback.load(Ordering::Relaxed) || self.state.controls.hearing() || self.message.is_some();
         if !wanted && self.cue_until.is_none() {
             self.output.close();
             // Unplayed chimes are stale by the time the speakers open again.
@@ -590,10 +713,13 @@ mod tests {
             noise_suppression: false,
             ..Default::default()
         };
-        let audio = Audio::start(settings, |_| {}, {
+        let mut audio = Audio::start(settings, |_| {}, {
             let sent = sent.clone();
             move |datagram| sent.lock().unwrap().push(datagram)
         });
+        // The control thread hears nothing. Failing to open that microphone would end the burst, at a
+        // moment that depends on how busy the computer is.
+        audio.ctl = mpsc::channel().0;
         (audio, sent)
     }
 
@@ -639,6 +765,136 @@ mod tests {
         assert_eq!(packets(&sent), 4, "with one of silence first");
     }
 
+    /// Recording in a call: nothing of it is sent, and the call goes on afterwards.
+    #[test]
+    fn a_recording_never_reaches_a_call() {
+        let (audio, sent) = testable();
+        let recorded = |audio: &Audio| {
+            let mut got = None;
+            audio.state.microphone.lock().unwrap().processor.finish_recording(&mut |output| {
+                if let Output::Recorded(recording) = output {
+                    got = Some(recording.ms());
+                }
+            });
+            got
+        };
+        audio.set_transmit(true);
+        (0..5).for_each(|_| hand_over(&audio, Duration::ZERO));
+        assert_eq!(packets(&sent), 5);
+        audio.start_recording(1, u64::MAX);
+        assert_eq!(sent.lock().unwrap().len(), 1, "the burst is ended before anything else happens");
+        sent.lock().unwrap().clear();
+        // Said to the call, and handed over late.
+        hand_over(&audio, Duration::from_secs(1));
+        // Everything that could let it through, while recording.
+        audio.set_transmit(false);
+        audio.set_transmit(true);
+        audio.set_mode(TransmitMode::PushToTalk, -60.0);
+        audio.set_push_to_talk(true);
+        assert!(!audio.may_send());
+        (0..10).for_each(|_| hand_over(&audio, Duration::ZERO));
+        // Asked to stop: still nothing, until it's let go.
+        audio.state.controls.set_record(Record::Held);
+        audio.controls(|_| {});
+        (0..10).for_each(|_| hand_over(&audio, Duration::ZERO));
+        assert_eq!(recorded(&audio), Some(200), "neither the call's sound nor what came after");
+        audio.end_recording();
+        assert!(audio.may_send());
+        // From before that, or right after, when what was playing may still be heard.
+        hand_over(&audio, Duration::from_secs(1));
+        hand_over(&audio, Duration::ZERO);
+        audio.set_push_to_talk(false);
+        audio.set_push_to_talk(true);
+        hand_over(&audio, Duration::ZERO);
+        assert_eq!(packets(&sent), 0);
+        std::thread::sleep(QUIET_AFTER + Duration::from_millis(50));
+        (0..3).for_each(|_| hand_over(&audio, Duration::ZERO));
+        assert_eq!(packets(&sent), 4, "with one of silence first");
+        // Listening to it holds the call's microphone too.
+        audio.hold_microphone();
+        (0..3).for_each(|_| hand_over(&audio, Duration::ZERO));
+        assert_eq!(packets(&sent), 0);
+    }
+
+    /// Recording during a call, in the order the app has it: the microphone isn't closed and opened
+    /// again, and the call hears nothing at any step.
+    #[test]
+    fn recording_in_a_call_keeps_the_microphone_open() {
+        let (mut audio, sent) = testable();
+        // Hears it whenever the microphone may have to be opened or closed, in place of the control
+        // thread.
+        let (ctl, asked) = mpsc::channel();
+        audio.ctl = ctl;
+        let reconciles = || asked.try_iter().filter(|msg| matches!(msg, Ctl::Reconcile)).count();
+        type Step = fn(&Audio);
+        let record: Step = |a| a.start_recording(1, u64::MAX);
+        let (mute, unmute): (Step, Step) = (|a| a.set_transmit(false), |a| a.set_transmit(true));
+        let (finish, hold, release): (Step, Step, Step) =
+            (|a| a.finish_recording(), |a| a.hold_microphone(), |a| a.end_recording());
+        let run = |steps: &[Step]| {
+            for (i, step) in steps.iter().enumerate() {
+                step(&audio);
+                let last = i + 1 == steps.len();
+                assert!(!audio.may_send() || last, "step {i}");
+                hand_over(&audio, Duration::ZERO);
+                assert_eq!(packets(&sent), 0, "step {i}");
+            }
+            (reconciles(), audio.state.controls.wants_input())
+        };
+        for (mode, pressed) in [(TransmitMode::VoiceActivity, false), (TransmitMode::PushToTalk, true)] {
+            audio.set_mode(mode, -60.0);
+            audio.set_push_to_talk(pressed);
+            audio.set_transmit(true);
+            assert_eq!(reconciles(), 1);
+            assert_eq!(run(&[record, mute]), (0, true), "{mode:?}");
+            assert_eq!(run(&[unmute, finish, release]), (0, true), "{mode:?}");
+            // Muting first gives it up: what this is about.
+            assert_eq!(run(&[mute, hold, record]), (2, true));
+            // It's full, or the call has to wait: nothing needs the microphone.
+            assert_eq!(run(&[hold]), (1, false), "{mode:?}");
+            // Another before you talk again.
+            assert_eq!(run(&[record]), (1, true), "{mode:?}");
+            assert_eq!(run(&[finish]), (1, false), "{mode:?}");
+            assert_eq!(run(&[unmute, release]), (1, true), "{mode:?}");
+            // Muted all along, so it's only open for the recording.
+            audio.set_transmit(false);
+            assert_eq!(reconciles(), 1);
+            assert_eq!(run(&[record, mute]), (1, true), "{mode:?}");
+            assert_eq!(run(&[mute, finish, release]), (1, false), "{mode:?}");
+            assert!(!audio.may_send());
+        }
+        // After all that the call goes on.
+        audio.set_transmit(true);
+        std::thread::sleep(QUIET_AFTER + Duration::from_millis(50));
+        (0..3).for_each(|_| hand_over(&audio, Duration::ZERO));
+        assert!(packets(&sent) >= 3);
+    }
+
+    /// A full recording is handed over by itself, and what's said after that goes nowhere.
+    #[test]
+    fn a_full_recording_leaves_the_microphone_held() {
+        let (tx, events) = mpsc::channel();
+        let settings = AudioSettings { input_device: Some("no such microphone".into()), ..Default::default() };
+        let tx = Mutex::new(tx);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let audio = Audio::start(settings, move |event| tx.lock().unwrap().send(event).unwrap(), {
+            let sent = sent.clone();
+            move |datagram| sent.lock().unwrap().push(datagram)
+        });
+        audio.set_transmit(true);
+        audio.start_recording(7, crate::voice_message::LEAST_BYTES);
+        (0..1000).for_each(|_| hand_over(&audio, Duration::ZERO));
+        let recordings: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| if let AudioEvent::Recorded(recording) = event { Some(recording) } else { None })
+            .collect();
+        assert_eq!(recordings.len(), 1);
+        assert!(recordings[0].full && recordings[0].run == 7 && recordings[0].ms() > 1000);
+        audio.finish_recording();
+        assert!(!events.try_iter().any(|event| matches!(event, AudioEvent::Recorded(_))), "it came already");
+        assert_eq!(packets(&sent), 0);
+    }
+
     /// A microphone that can't be opened is reported once, and again for each test of it.
     #[test]
     fn a_missing_microphone_is_reported_to_every_test() {
@@ -664,6 +920,7 @@ mod tests {
             input: Slot::default(),
             output: Slot::default(),
             cue_until: None,
+            message: None,
         };
         let missing = AudioEvent::MicError("no microphone".into());
         control.input.failed(true, "no microphone".into(), &events);

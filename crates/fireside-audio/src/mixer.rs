@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::codec::{Decoder, MAX_PACKET_SAMPLES, OUT_CHANNELS};
 use crate::jitter::{JitterBuffer, Playout};
 use crate::ring::Ring;
+use crate::voice_message::{End, Player};
 use crate::{FRAME_SAMPLES, LocalUser, Source};
 
 /// Interleaved samples in one 20 ms tick of mixer output.
@@ -63,6 +64,8 @@ pub struct Mixer {
     volume: f32,
     /// Chimes and soundboard sounds still to play, interleaved stereo.
     cue: VecDeque<f32>,
+    /// The voice message being played.
+    message: Option<Player>,
     /// Everything rendered, for the echo canceller.
     played: Arc<Ring>,
     /// Your own microphone, while you're listening to it, and whether it's playing yet.
@@ -88,6 +91,7 @@ impl Mixer {
             users: HashMap::new(),
             volume: volume.clamp(0.0, 2.0),
             cue: VecDeque::new(),
+            message: None,
             played: Arc::new(Ring::new(TICK_LEN * PLAYED_TICKS)),
             heard: Arc::new(Ring::new(TICK_LEN * HEARD_MOST * 2)),
             hearing: false,
@@ -146,6 +150,20 @@ impl Mixer {
     fn gain(&self, source: Source) -> f32 {
         let user = self.uids.get(&source).and_then(|uid| self.users.get(uid)).copied().unwrap_or_default();
         if user.muted { 0.0 } else { user.volume.clamp(0.0, 2.0) }
+    }
+
+    /// Plays a voice message, or with `None` stops. Returns the one that was playing, which is
+    /// best dropped after letting go of the mixer.
+    pub fn set_message(&mut self, player: Option<Player>) -> Option<Player> {
+        std::mem::replace(&mut self.message, player)
+    }
+
+    /// The voice message being played: its run, how many ms in it is, and how it ended if it has.
+    pub fn message(&self) -> Option<(u64, u32, Option<End>)> {
+        self.message.as_ref().map(|player| {
+            let (ms, end) = player.status();
+            (player.run, ms, end)
+        })
     }
 
     /// Drops chimes that haven't played (the speakers closed).
@@ -222,6 +240,9 @@ impl Mixer {
                 Some(c) => *o += c * master,
                 None => break,
             }
+        }
+        if let Some(player) = &mut self.message {
+            player.mix(out, master);
         }
         self.streams.retain(|_, s| s.idle_ticks < IDLE_TICKS || !s.jitter.is_idle());
         self.mix_heard(out);
