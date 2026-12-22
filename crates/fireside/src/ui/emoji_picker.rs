@@ -179,13 +179,26 @@ impl State {
         tx.focus_when_shown(SEARCH, false);
     }
 
-    /// The message on screen the picker is reacting to, if it's open for one.
+    /// After something from a server: closes the reaction picker if its message is gone or you may
+    /// no longer add reactions there, so it doesn't come back by itself if that's undone.
+    pub(crate) fn drop_stale_reaction_picker(&mut self) {
+        let Some(target) = self.chat.picker.as_ref().and_then(|p| p.react.as_ref()) else { return };
+        let server = self.servers.iter().find(|s| s.bookmark.id == target.server);
+        if !server.is_some_and(|s| s.can_react(target.channel) && s.message(target.channel, target.message).is_some()) {
+            self.chat.picker = None;
+        }
+    }
+
+    /// The message on screen the picker is reacting to, if it's open for one and you may add
+    /// reactions there.
     pub fn reacting_to(&self) -> Option<MessageId> {
         let target = self.chat.picker.as_ref()?.react.as_ref()?;
         let server = self.current()?;
-        (server.bookmark.id == target.server && server.text_channel == Some(target.channel))
-            .then_some(target.message)
-            .filter(|&m| server.message(target.channel, m).is_some())
+        (server.bookmark.id == target.server
+            && server.text_channel == Some(target.channel)
+            && server.can_react(target.channel))
+        .then_some(target.message)
+        .filter(|&m| server.message(target.channel, m).is_some())
     }
 
     /// Something was picked: a reaction to the message the picker is open for, or otherwise an

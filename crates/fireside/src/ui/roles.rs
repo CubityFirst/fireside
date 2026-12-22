@@ -152,7 +152,7 @@ fn role_editor(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleE
     if !server.supports(fireside_proto::attachment::SINCE) {
         hidden |= Permissions::ATTACH_FILES;
     }
-    out = out.child(permissions(hierarchy, form, editable, hidden, p));
+    out = out.child(permissions(server, hierarchy, form, editable, hidden, p));
     if editable && form.dirty() {
         out = out.child(save_bar(form, p));
     }
@@ -341,7 +341,14 @@ fn perm_state(raw: Permissions, info: &PermissionInfo) -> PermState {
     if raw.has(info.perm) { PermState::On } else { PermState::Off }
 }
 
-fn permissions(hierarchy: &Hierarchy, form: &RoleEditor, editable: bool, hidden: Permissions, p: &Palette) -> El {
+fn permissions(
+    server: &Server,
+    hierarchy: &Hierarchy,
+    form: &RoleEditor,
+    editable: bool,
+    hidden: Permissions,
+    p: &Palette,
+) -> El {
     let raw = form.permissions;
     let row_for = |info: &PermissionInfo, child: bool| {
         perm_row(info, perm_state(raw, info), editable && hierarchy.may_grant(info.perm), child, p)
@@ -369,7 +376,8 @@ fn permissions(hierarchy: &Hierarchy, form: &RoleEditor, editable: bool, hidden:
         .child(separator(p).my(8.0))
         .child(text("General".to_uppercase()).font(theme::SECTION).color(p.faint).py(6.0));
     for base in PERMISSIONS.iter().filter(|i| !i.is_parent && i.parent.is_none() && !hidden.has(i.perm)) {
-        body = body.child(row_for(base, false));
+        let older = server.older_reactions_permission().filter(|o| o.perm == base.perm);
+        body = body.child(row_for(older.unwrap_or(base), false));
     }
     body
 }
@@ -481,5 +489,29 @@ mod tests {
         };
         assert!(shown(fireside_proto::reaction::SINCE));
         assert!(!shown(fireside_proto::reaction::SINCE - 1));
+    }
+
+    /// The permission is described as the server on screen takes it, in roles and in a channel.
+    #[test]
+    fn add_new_reactions_says_what_it_does_on_this_server() {
+        use fireside_proto::reaction::JOIN_SINCE;
+        let text = |scene: fn(&mut crate::state::State), protocol: u32, key: &str| {
+            let mut s = crate::offline_state();
+            scene(&mut s);
+            s.servers[0].protocol = protocol;
+            let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 2400.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            assert!(rt.find(key).is_some(), "{key}");
+            format!("{:?}", rt.accessibility_tree())
+        };
+        let bit = fireside_proto::Permissions::ADD_REACTIONS.0.trailing_zeros();
+        let row = format!("perms/perm-{bit}");
+        type Scene = fn(&mut crate::state::State);
+        for (scene, key) in [(crate::roles as Scene, "roles/perm-add_reactions"), (crate::channel_perms, &row)] {
+            let now = text(scene, JOIN_SINCE, key);
+            assert!(now.contains("Add new reactions") && now.contains("can still join"), "{key}");
+            let older = text(scene, JOIN_SINCE - 1, key);
+            assert!(!older.contains("Add new reactions") && older.contains("older version"), "{key}");
+        }
     }
 }

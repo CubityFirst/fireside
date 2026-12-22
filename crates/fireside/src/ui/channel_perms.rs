@@ -2,7 +2,7 @@
 //! with an override are listed on the left; the selected one's permissions are on the right, each
 //! Deny, Inherit or Allow. Changes apply as they're made.
 
-use fireside_proto::perms::channel_permissions_for;
+use fireside_proto::perms::{channel_permissions_for, permission_info};
 use fireside_proto::{Channel, ChannelKind, EVERYONE_ROLE, Permissions, Role, RoleColor};
 use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, text};
 
@@ -13,16 +13,24 @@ use crate::state::{Server, State};
 use crate::theme::{self, Palette};
 
 /// What a permission means in a channel, which is narrower than its server-wide description.
-fn describe(perm: Permissions) -> (&'static str, &'static str) {
+fn describe(server: &Server, perm: Permissions) -> (&'static str, &'static str) {
     match perm {
         p if p == Permissions::VIEW_CHANNELS => ("View channel", "See this channel and read its messages."),
         p if p == Permissions::SEND_MESSAGES => ("Send messages", "Post in this channel."),
+        p if p == Permissions::ADD_REACTIONS => match server.older_reactions_permission() {
+            Some(older) => (older.label, older.description),
+            None => (
+                "Add new reactions",
+                "React here with an emoji a message doesn't have yet. Without this, people can still join reactions \
+                 already there.",
+            ),
+        },
         p if p == Permissions::BYPASS_SLOW_MODE => {
             ("Bypass slow mode", "Post here without waiting out the channel's slow mode.")
         }
         p if p == Permissions::CONNECT_VOICE => ("Connect", "Join this voice channel."),
         p if p == Permissions::SPEAK => ("Speak", "Be heard in this voice channel."),
-        _ => ("", ""),
+        _ => permission_info(perm).map_or(("", ""), |i| (i.label, i.description)),
     }
 }
 
@@ -213,7 +221,7 @@ fn perm_row(
     state: OverrideState,
     p: &Palette,
 ) -> El {
-    let (label, description) = describe(perm);
+    let (label, description) = describe(server, perm);
     // `@everyone`'s own bits, or the role's: what Inherit means for it.
     let base = role.permissions.expand().has(perm) || role.permissions.has(Permissions::ADMINISTRATOR);
     let inherit = match (role.is_everyone(), base) {

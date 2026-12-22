@@ -106,6 +106,9 @@ pub struct Ctx {
     /// Held across reloading the channel cache and sending everyone their channel lists, so the
     /// lists go out in the order the changes were made.
     pub channel_lock: tokio::sync::Mutex<()>,
+    /// Held across changing a reaction and telling people, so they hear of changes in the order
+    /// they were made, and of the last one taken back before anyone is refused for joining it.
+    pub reaction_lock: tokio::sync::Mutex<()>,
     pub db: Db,
     pub hub: Hub,
     /// Last-post times and flood buckets for text messages, in memory.
@@ -139,6 +142,7 @@ impl Ctx {
             role_lock: Default::default(),
             channels: RwLock::new(Arc::new(channels)),
             channel_lock: Default::default(),
+            reaction_lock: Default::default(),
             db,
             hub: Hub::default(),
             slow_mode,

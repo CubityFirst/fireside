@@ -512,9 +512,14 @@ draw the server's image for it, fetched once by hash like avatars. The server ke
 React to a message from the smiley on its hover toolbar, or **Add reaction** in its right-click
 menu. Each emoji shows once under the message with a count, yours outlined. Press one to add yours
 or take it back, and hover it to see who reacted. Reactions can be any standard emoji or one of the
-server's own, up to 20 different ones a message. Adding one needs the **Add reactions**
-permission, which `@everyone` has by default. A channel can deny it, and since it's separate from
-Send messages, read-only channels still take reactions unless it's denied there too.
+server's own, up to 20 different ones a message.
+
+Anyone who can see a message can join a reaction that's already on it and take theirs back, in
+read-only channels too. Putting an emoji on it that it doesn't have needs the **Add new reactions**
+permission. `@everyone` has it by default, roles can grant it, and channels can allow or deny it.
+That includes one it had until the last person took theirs back. Servers before protocol 35 want the
+permission for joining too, so there the app only offers what they allow, and an app from before
+then doesn't offer joining without it.
 
 Start a message with `name:` (IRC style, Tab completes it) or write `@name` anywhere to ping
 someone: their message row lights up, they hear a chime, and the channel, server and taskbar

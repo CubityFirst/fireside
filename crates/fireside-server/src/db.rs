@@ -26,6 +26,8 @@ pub enum Reacting {
     Added,
     /// They had already reacted with that emoji.
     Already,
+    /// The message doesn't have that emoji, and they may only join ones it has.
+    NotThere,
     /// The message has [`reaction::MAX_KINDS`] other emoji.
     Full,
     NoMessage,
@@ -1433,8 +1435,8 @@ impl Db {
     }
 
     /// Records `uid`'s reaction to message `id` in `channel` under `key` (see [`crate::reactions`]),
-    /// with `name` for one of the server's own, unless the message already has
-    /// [`reaction::MAX_KINDS`] other emoji.
+    /// with `name` for one of the server's own. An emoji the message doesn't have yet is only
+    /// added if `may_start`, and it doesn't have [`reaction::MAX_KINDS`] others.
     pub async fn add_reaction(
         &self,
         channel: ChannelId,
@@ -1442,14 +1444,16 @@ impl Db {
         uid: &str,
         key: &str,
         name: Option<&str>,
+        may_start: bool,
     ) -> anyhow::Result<Reacting> {
-        // One statement, so two people adding new emoji at once can't both slip under the limit.
+        // One statement, so two people adding new emoji at once can't both slip under the limit,
+        // and nobody joins a reaction whose last person has just taken theirs back.
         let added = sqlx::query(
             "INSERT INTO reactions (message_id, uid, emoji, name)
              SELECT ?1, ?2, ?3, ?4
              WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND channel_id = ?5)
                AND (EXISTS (SELECT 1 FROM reactions WHERE message_id = ?1 AND emoji = ?3)
-                    OR (SELECT COUNT(DISTINCT emoji) FROM reactions WHERE message_id = ?1) < ?6)
+                    OR (?7 AND (SELECT COUNT(DISTINCT emoji) FROM reactions WHERE message_id = ?1) < ?6))
              ON CONFLICT DO NOTHING",
         )
         .bind(id)
@@ -1458,6 +1462,7 @@ impl Db {
         .bind(name)
         .bind(channel)
         .bind(reaction::MAX_KINDS as i64)
+        .bind(may_start)
         .execute(&self.pool)
         .await?;
         if added.rows_affected() > 0 {
@@ -1473,7 +1478,11 @@ impl Db {
                 .bind(uid)
                 .fetch_optional(&self.pool)
                 .await?;
-        Ok(if already.is_some() { Reacting::Already } else { Reacting::Full })
+        Ok(match already {
+            Some(_) => Reacting::Already,
+            None if may_start => Reacting::Full,
+            None => Reacting::NotThere,
+        })
     }
 
     /// Takes back `uid`'s reaction under `key` to message `id` in `channel`. The name it was stored
@@ -2301,14 +2310,14 @@ mod tests {
         let m = db.insert_message(general, "alice", "Alice", "hi", Pings::default(), None).await.unwrap();
         let list = [CustomEmoji { id: 7, name: "bird".into(), image: [0; 32] }];
 
-        assert_eq!(db.add_reaction(general, m.id, "bob", "👍", None).await.unwrap(), Reacting::Added);
-        assert_eq!(db.add_reaction(general, m.id, "bob", "👍", None).await.unwrap(), Reacting::Already);
-        assert_eq!(db.add_reaction(other, m.id, "bob", "🔥", None).await.unwrap(), Reacting::NoMessage);
-        assert_eq!(db.add_reaction(general, m.id, "carol", "7", Some("parrot")).await.unwrap(), Reacting::Added);
+        assert_eq!(db.add_reaction(general, m.id, "bob", "👍", None, true).await.unwrap(), Reacting::Added);
+        assert_eq!(db.add_reaction(general, m.id, "bob", "👍", None, true).await.unwrap(), Reacting::Already);
+        assert_eq!(db.add_reaction(other, m.id, "bob", "🔥", None, true).await.unwrap(), Reacting::NoMessage);
+        assert_eq!(db.add_reaction(general, m.id, "carol", "7", Some("parrot"), true).await.unwrap(), Reacting::Added);
         for i in 0..reaction::MAX_LISTED + 2 {
-            db.add_reaction(general, m.id, &format!("u{i:02}"), "👍", None).await.unwrap();
+            db.add_reaction(general, m.id, &format!("u{i:02}"), "👍", None, true).await.unwrap();
         }
-        db.add_reaction(general, m.id, "viewer", "👍", None).await.unwrap();
+        db.add_reaction(general, m.id, "viewer", "👍", None, true).await.unwrap();
 
         let mut history = db.history(general).await.unwrap();
         db.add_reactions(general, &mut history, "viewer", &list).await.unwrap();
@@ -2333,15 +2342,49 @@ mod tests {
 
         // At most MAX_KINDS different emoji, but anyone can join one that's there.
         for i in 1..reaction::MAX_KINDS {
-            db.add_reaction(general, m.id, "bob", &format!("k{i}"), None).await.unwrap();
+            db.add_reaction(general, m.id, "bob", &format!("k{i}"), None, true).await.unwrap();
         }
-        assert_eq!(db.add_reaction(general, m.id, "bob", "🔥", None).await.unwrap(), Reacting::Full);
-        assert_eq!(db.add_reaction(general, m.id, "bob", "👍", None).await.unwrap(), Reacting::Added);
+        assert_eq!(db.add_reaction(general, m.id, "bob", "🔥", None, true).await.unwrap(), Reacting::Full);
+        assert_eq!(db.add_reaction(general, m.id, "bob", "👍", None, true).await.unwrap(), Reacting::Added);
+
+        // Someone who may only join gets one that's there, on this message, and no other.
+        assert_eq!(db.add_reaction(general, m.id, "dave", "👍", None, false).await.unwrap(), Reacting::Added);
+        assert_eq!(db.add_reaction(general, m.id, "dave", "👍", None, false).await.unwrap(), Reacting::Already);
+        assert_eq!(db.add_reaction(general, m.id, "dave", "🔥", None, false).await.unwrap(), Reacting::NotThere);
+        let next = db.insert_message(general, "alice", "Alice", "next", Pings::default(), None).await.unwrap().id;
+        assert_eq!(db.add_reaction(general, next, "dave", "👍", None, false).await.unwrap(), Reacting::NotThere);
+        assert_eq!(db.add_reaction(general, 9999, "dave", "👍", None, false).await.unwrap(), Reacting::NoMessage);
 
         // They go with the message.
         assert!(db.delete_message(general, m.id).await.unwrap());
         let left: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM reactions").fetch_one(&db.pool).await.unwrap();
         assert_eq!(left.0, 0);
+    }
+
+    /// The last person takes their reaction back as someone who may only join goes for it: they
+    /// either got there first and keep it, or find it gone, and nothing is left of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn joining_the_last_reaction_as_it_goes() {
+        let (db, _guard) = open().await;
+        let general = db.channels().await.unwrap().iter().find(|c| c.name == "general").unwrap().id;
+        let m = db.insert_message(general, "alice", "Alice", "hi", Pings::default(), None).await.unwrap().id;
+        for round in 0..60 {
+            db.add_reaction(general, m, "alice", "👍", None, true).await.unwrap();
+            let (leaving, joining) = (db.clone(), db.clone());
+            let leave = tokio::spawn(async move { leaving.remove_reaction(general, m, "alice", "👍").await.unwrap() });
+            let join =
+                tokio::spawn(async move { joining.add_reaction(general, m, "bob", "👍", None, false).await.unwrap() });
+            assert_eq!(leave.await.unwrap(), Some(None));
+            let joined = join.await.unwrap();
+            let left: Vec<(String,)> = sqlx::query_as("SELECT uid FROM reactions").fetch_all(&db.pool).await.unwrap();
+            let left: Vec<&str> = left.iter().map(|(uid,)| uid.as_str()).collect();
+            match joined {
+                Reacting::Added => assert_eq!(left, ["bob"], "round {round}"),
+                Reacting::NotThere => assert!(left.is_empty(), "round {round}: {left:?}"),
+                other => panic!("round {round}: {other:?}"),
+            }
+            db.remove_reaction(general, m, "bob", "👍").await.unwrap();
+        }
     }
 
     #[tokio::test]
