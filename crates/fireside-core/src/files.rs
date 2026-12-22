@@ -120,8 +120,12 @@ pub enum FileCommand {
     Post { job: JobId, server: ServerId, post: Post, files: Vec<OutgoingFile> },
     /// Encrypts and uploads `files`, then sends a direct message with them.
     Dm { job: JobId, peer: String, body: String, reply: Option<dm::MessageId>, files: Vec<OutgoingFile> },
-    /// Stops a job and takes back what it uploaded, also after [`FileEvent::Sent`] if the server
-    /// refused the message. Never answered.
+    /// Stops a job before its message goes out, and takes back what it uploaded. Answered with
+    /// [`FileEvent::Stopped`] if that worked. Otherwise it was too late, or it had failed already:
+    /// its [`FileEvent::Sent`] or [`FileEvent::Failed`] is the answer.
+    Stop(JobId),
+    /// Gives up on a job, and takes back what it uploaded unless its message went out. A channel
+    /// message goes out before the server refuses it, so this is for that too. Never answered.
     Cancel(JobId),
     /// The server posted a job's channel message, so its files are the message's now. Never
     /// answered.
@@ -148,6 +152,8 @@ pub enum FileEvent {
         job: JobId,
         why: String,
     },
+    /// [`FileCommand::Stop`] came in time: nothing went out, and nothing will.
+    Stopped(JobId),
     Fetching {
         key: FileKey,
         received: u64,
@@ -217,6 +223,8 @@ struct Try {
 struct Job {
     /// The number of its latest [`Try`].
     number: u64,
+    /// Its channel message has gone out, so it can't be stopped any more, only refused.
+    sent: bool,
     task: Option<Task>,
     uploads: Vec<(ServerId, AttachmentId)>,
 }
@@ -531,6 +539,33 @@ impl Files {
         Ok(true)
     }
 
+    /// Sends the channel message that names a job's uploads. False if it was stopped first: then
+    /// nothing is sent. As [`Self::begin`], one or the other comes first.
+    fn post(&self, this: Try, server: ServerId, msg: ClientMsg) -> Result<bool, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let tx = inner.links.get(&server).map(|l| l.tx.clone());
+        let Some(job) = inner.current(this) else { return Ok(false) };
+        tx.and_then(|tx| tx.send(msg).ok()).ok_or(LOST)?;
+        job.sent = true;
+        Ok(true)
+    }
+
+    /// Sends the direct message that names a job's uploads with `send`. `None` if it was stopped
+    /// first: then `send` isn't called. The job goes off the record before, with nothing locked
+    /// meanwhile, so from there on nothing can stop it or take back its files.
+    fn hand_over(&self, this: Try, send: impl FnOnce() -> Result<(), String>) -> Option<Result<(), String>> {
+        let job = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.current(this)?;
+            inner.jobs.remove(&this.job)?
+        };
+        let sent = send();
+        if sent.is_err() {
+            self.take_back(&job.uploads);
+        }
+        Some(sent)
+    }
+
     /// Tells servers to forget uploads no message will name.
     fn take_back(&self, uploads: &[(ServerId, AttachmentId)]) {
         let inner = self.inner.lock().unwrap();
@@ -541,33 +576,25 @@ impl Files {
         }
     }
 
-    /// Runs `work` as `job`, which says whether it's settled: nothing it uploaded will have to be
-    /// taken back. One that isn't stays on record with its uploads until it's cancelled or
-    /// posted, through any more tries.
+    /// Runs `work` as `job`. It stays on record with its uploads until it's stopped, cancelled,
+    /// posted or handed over, through any more tries.
     fn start<W>(&self, job: JobId, work: impl FnOnce(Try) -> W)
     where
-        W: Future<Output = bool> + rt::MaybeSend + 'static,
+        W: Future<Output = ()> + rt::MaybeSend + 'static,
     {
         let (this, old) = {
             let mut inner = self.inner.lock().unwrap();
             let number = inner.number();
-            let on_record = inner.jobs.entry(job).or_insert_with(|| Job { number, task: None, uploads: Vec::new() });
-            on_record.number = number;
+            let on_record =
+                inner.jobs.entry(job).or_insert_with(|| Job { number, sent: false, task: None, uploads: Vec::new() });
+            (on_record.number, on_record.sent) = (number, false);
             (Try { job, number }, on_record.task.take())
         };
         if let Some(task) = old {
             task.abort();
         }
-        let (work, files) = (work(this), self.clone());
-        let task = rt::spawn(async move {
-            if work.await {
-                let mut inner = files.inner.lock().unwrap();
-                if inner.current(this).is_some() {
-                    inner.jobs.remove(&job);
-                }
-            }
-        });
-        // Unless it finished already.
+        let task = rt::spawn(work(this));
+        // Unless it's settled already.
         if let Some(job) = self.inner.lock().unwrap().jobs.get_mut(&job) {
             job.task = Some(task);
         }
@@ -582,8 +609,27 @@ impl Files {
         self.take_back(&uploads);
     }
 
+    /// Stops a job whose message hasn't gone out. False if it has, or there's no such job.
+    fn stop(&self, job: JobId) -> bool {
+        let stopped = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.jobs.get(&job).is_some_and(|job| job.sent) {
+                return false;
+            }
+            inner.jobs.remove(&job)
+        };
+        stopped.map(|job| self.end(job)).is_some()
+    }
+
     fn cancel(&self, job: JobId) {
-        let Some(job) = self.inner.lock().unwrap().jobs.remove(&job) else { return };
+        let job = self.inner.lock().unwrap().jobs.remove(&job);
+        if let Some(job) = job {
+            self.end(job);
+        }
+    }
+
+    /// Ends a job that was just taken off the record.
+    fn end(&self, job: Job) {
         if let Some(task) = job.task {
             task.abort();
         }
@@ -657,11 +703,9 @@ fn emit(shared: &Shared, event: FileEvent) {
     (shared.sink)(Event::File(event));
 }
 
-/// Reports how a job went. True if it worked.
-fn finished(shared: &Shared, job: JobId, result: Result<(), String>) -> bool {
-    let worked = result.is_ok();
+/// Reports how a job went.
+fn finished(shared: &Shared, job: JobId, result: Result<(), String>) {
     emit(shared, result.map_or_else(|why| FileEvent::Failed { job, why }, |()| FileEvent::Sent(job)));
-    worked
 }
 
 pub(crate) fn command(shared: &Arc<Shared>, command: FileCommand) {
@@ -672,8 +716,6 @@ pub(crate) fn command(shared: &Arc<Shared>, command: FileCommand) {
             files.start(job, move |this| async move {
                 let result = send_post(&shared, this, server, post, &list).await;
                 finished(&shared, job, result);
-                // The server can still refuse the message.
-                false
             });
         }
         FileCommand::Dm { job, peer, body, reply, files: list } => {
@@ -684,8 +726,13 @@ pub(crate) fn command(shared: &Arc<Shared>, command: FileCommand) {
                     // Another try encrypts them again.
                     shared.files.forget_uploads(this, |_| true);
                 }
-                finished(&shared, job, result)
+                finished(&shared, job, result);
             });
+        }
+        FileCommand::Stop(job) => {
+            if files.stop(job) {
+                emit(shared, FileEvent::Stopped(job));
+            }
         }
         FileCommand::Cancel(job) => files.cancel(job),
         FileCommand::Posted(job) => {
@@ -731,8 +778,11 @@ async fn send_post(
     let Post { channel, body, pings, role_pings, reply_to } = post;
     let attachments = list.iter().map(|f| f.id).collect();
     let msg = ClientMsg::SendText { channel, body, pings, role_pings, reply_to, attachments };
-    let tx = files.inner.lock().unwrap().links.get(&server).map(|l| l.tx.clone());
-    tx.and_then(|tx| tx.send(msg).ok()).ok_or_else(|| LOST.to_owned())
+    if !files.post(this, server, msg)? {
+        // Stopped, so the task is ending here.
+        return std::future::pending().await;
+    }
+    Ok(())
 }
 
 async fn send_dm(
@@ -786,11 +836,18 @@ async fn send_dm(
             size: file.bytes.len() as u64,
         });
     }
-    let identity = shared.identity.read().unwrap();
-    if identity.uid() != uid {
-        return Err("you switched identities".into());
+    let sent = files.hand_over(this, || {
+        let identity = shared.identity.read().unwrap();
+        if identity.uid() != uid {
+            return Err("you switched identities".into());
+        }
+        shared.dms.send_with_files(peer, body, reply, described, servers, &identity)
+    });
+    match sent {
+        Some(sent) => sent,
+        // Stopped, so the task is ending here.
+        None => std::future::pending().await,
     }
-    shared.dms.send_with_files(peer, body, reply, described, servers, &identity)
 }
 
 async fn fetch(shared: &Arc<Shared>, number: u64, source: Source) -> Result<Vec<u8>, String> {
@@ -1053,25 +1110,24 @@ mod tests {
         let files = Files::default();
         let (tx, mut rx) = unbounded_channel();
         files.connected(1, 1, attachment::SINCE, &info(9), tx);
-        for worked in [None, Some(false)] {
+        for over in [false, true] {
             let uploading = files.clone();
             files.start(1, move |this| async move {
                 begin(&uploading, this, ID);
-                match worked {
-                    Some(worked) => worked,
-                    None => std::future::pending().await,
+                if !over {
+                    std::future::pending().await
                 }
             });
             tokio::task::yield_now().await;
             files.cancel(1);
             let sent = [rx.try_recv(), rx.try_recv()];
-            assert_eq!(sent, [Ok(start_of(ID)), Ok(ClientMsg::CancelUpload { id: ID })], "{worked:?}");
+            assert_eq!(sent, [Ok(start_of(ID)), Ok(ClientMsg::CancelUpload { id: ID })], "over: {over}");
         }
         // One that's settled has nothing to take back: its message has the files.
         let uploading = files.clone();
         files.start(1, move |this| async move {
             begin(&uploading, this, ID);
-            true
+            assert_eq!(uploading.hand_over(this, || Ok(())), Some(Ok(())));
         });
         tokio::task::yield_now().await;
         files.cancel(1);
@@ -1119,7 +1175,7 @@ mod tests {
             files.start(n, move |this| async move {
                 let offer = Offer { id: AttachmentId(u128::from(n).to_le_bytes()), ..offer(b"x") };
                 there.wait();
-                uploading.upload(this, 1, offer, |_| {}).await.is_ok()
+                let _ = uploading.upload(this, 1, offer, |_| {}).await;
             });
             ready.wait();
             // Now or a little later, to land on either side of the start.
@@ -1141,6 +1197,116 @@ mod tests {
         assert!(open.is_empty(), "{} left with the server", open.len());
     }
 
+    fn text_of(id: AttachmentId) -> ClientMsg {
+        let (body, attachments) = ("look".into(), vec![id]);
+        ClientMsg::SendText { channel: 1, body, pings: vec![], role_pings: vec![], reply_to: None, attachments }
+    }
+
+    fn drain(rx: &mut UnboundedReceiver<ClientMsg>) -> Vec<ClientMsg> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_channel_message_is_stopped_or_sent_and_never_both() {
+        let (files, mut rx) = slow_server();
+        // Its files are all there when it's stopped, and it hasn't noticed.
+        let this = job(&files, 1);
+        begin(&files, this, ID);
+        assert!(files.stop(1));
+        assert_eq!(files.post(this, 1, text_of(ID)), Ok(false));
+        assert_eq!(drain(&mut rx), [start_of(ID), ClientMsg::CancelUpload { id: ID }]);
+        assert!(!files.stop(1), "only once");
+
+        // Tried again under the same number, the first try still can't post.
+        let again = job(&files, 1);
+        begin(&files, again, ID);
+        assert_eq!(files.post(this, 1, text_of(ID)), Ok(false));
+        assert_eq!(files.post(again, 1, text_of(ID)), Ok(true));
+        assert!(!files.stop(1), "too late");
+        assert_eq!(drain(&mut rx), [start_of(ID), text_of(ID)], "and its files stay");
+
+        // The server refuses it. The next try can be stopped again, or it's given up on.
+        for stop in [true, false] {
+            let next = job(&files, 1);
+            begin(&files, next, ID);
+            assert_eq!(files.post(next, 1, text_of(ID)), Ok(true));
+            if stop {
+                job(&files, 1);
+                assert!(files.stop(1));
+            } else {
+                files.cancel(1);
+            }
+            let sent = [start_of(ID), text_of(ID), ClientMsg::CancelUpload { id: ID }];
+            assert_eq!(drain(&mut rx), sent, "stop: {stop}");
+        }
+        // With the connection gone it's neither: it failed, and can be stopped.
+        let this = job(&files, 1);
+        files.disconnected(1, 1);
+        assert_eq!(files.post(this, 1, text_of(ID)), Err(LOST.into()));
+        assert!(files.stop(1));
+    }
+
+    #[tokio::test]
+    async fn a_direct_message_is_stopped_or_sent_and_never_both() {
+        let (files, mut rx) = slow_server();
+        let this = job(&files, 1);
+        begin(&files, this, ID);
+        assert!(files.stop(1));
+        assert_eq!(files.hand_over(this, || unreachable!("it was stopped")), None);
+        assert_eq!(drain(&mut rx), [start_of(ID), ClientMsg::CancelUpload { id: ID }]);
+
+        // Tried again under the same number, the first try still can't send.
+        let again = job(&files, 1);
+        begin(&files, again, ID);
+        assert_eq!(files.hand_over(this, || unreachable!("it was stopped")), None);
+        // Too late once it's being sent, whatever tries: the message has its files.
+        let sent = files.hand_over(again, || {
+            assert!(!files.stop(1));
+            files.cancel(1);
+            files.stop_all();
+            Ok(())
+        });
+        assert_eq!(sent, Some(Ok(())));
+        assert!(!files.stop(1));
+        assert_eq!(drain(&mut rx), [start_of(ID)]);
+
+        // It couldn't be sent after all, so nothing has them.
+        let this = job(&files, 1);
+        begin(&files, this, ID);
+        assert_eq!(files.hand_over(this, || Err("gone".into())), Some(Err("gone".into())));
+        assert_eq!(drain(&mut rx), [start_of(ID), ClientMsg::CancelUpload { id: ID }]);
+        assert!(files.inner.lock().unwrap().jobs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stopping_and_sending_at_once_settles_on_one() {
+        let (files, mut rx) = slow_server();
+        for n in 0..2000 {
+            let this = job(&files, n);
+            begin(&files, this, ID);
+            let ready = std::sync::Barrier::new(2);
+            let direct = n % 2 == 0;
+            let (stopped, sent) = std::thread::scope(|s| {
+                let stopping = s.spawn(|| {
+                    ready.wait();
+                    files.stop(n)
+                });
+                ready.wait();
+                let sent = if direct {
+                    files.hand_over(this, || Ok(())).is_some()
+                } else {
+                    files.post(this, 1, text_of(ID)).unwrap()
+                };
+                (stopping.join().unwrap(), sent)
+            });
+            assert_ne!(stopped, sent, "try {n}");
+            let mut want = vec![start_of(ID)];
+            want.extend((sent && !direct).then(|| text_of(ID)));
+            want.extend(stopped.then_some(ClientMsg::CancelUpload { id: ID }));
+            assert_eq!(drain(&mut rx), want, "try {n}");
+        }
+    }
+
     #[tokio::test]
     async fn a_refused_post_can_still_be_taken_back() {
         let files = Files::default();
@@ -1152,7 +1318,6 @@ mod tests {
             let uploading = files.clone();
             files.start(1, move |this| async move {
                 ids.iter().for_each(|id| begin(&uploading, this, *id));
-                false
             });
         };
         post(&[ID, AttachmentId([6; 16])]);

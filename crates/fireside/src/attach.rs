@@ -63,6 +63,8 @@ pub struct Draft {
 pub enum Stage {
     /// `sent` of `total` bytes are on the server.
     Sending { sent: u64, total: u64 },
+    /// You asked to stop it, and the core hasn't said yet whether that came in time.
+    Stopping,
     /// The files are there and the server has been asked to post the message.
     Posting,
     /// Nothing was posted, and why.
@@ -558,11 +560,22 @@ impl State {
         }
     }
 
-    /// Stops sending a message and puts it back in its message box, before anything already there
-    /// and answering what it answered. One that doesn't go together with what's there now is kept
-    /// as it was, to try again or discard.
+    /// Asks to stop sending a message, to put it back in its message box. It may be going out
+    /// just now, so nothing is put back until the core says it isn't ([`Self::put_back`]).
     pub fn take_back_job(&mut self, job: JobId) {
-        let Some(mut o) = self.end_job(job) else { return };
+        let sending = |o: &&mut Outgoing| o.job == job && matches!(o.stage, Stage::Sending { .. });
+        let Some(o) = self.attach.outgoing.iter_mut().find(sending) else { return };
+        o.stage = Stage::Stopping;
+        self.command(Command::File(FileCommand::Stop(job)));
+    }
+
+    /// Puts a message that was stopped back in its message box, before anything already there and
+    /// answering what it answered. One that doesn't go together with what's there now is kept as
+    /// it was, to try again or discard.
+    fn put_back(&mut self, job: JobId) {
+        let stopping = |o: &Outgoing| o.job == job && o.stage == Stage::Stopping;
+        let Some(i) = self.attach.outgoing.iter().position(stopping) else { return };
+        let mut o = self.attach.outgoing.remove(i);
         for d in &mut o.files {
             // Servers are still forgetting them under the old ones.
             if let Ok(id) = files::new_id() {
@@ -571,6 +584,9 @@ impl State {
         }
         if let Some(why) = self.cant_go_back(&o) {
             o.stage = Stage::Failed(why);
+            // A new job, so nothing still to come about the stopped one is taken for its.
+            self.attach.last_job += 1;
+            o.job = self.attach.last_job;
             self.attach.outgoing.push(o);
             return;
         }
@@ -621,14 +637,10 @@ impl State {
 
     /// Forgets a message that couldn't be sent.
     pub fn discard_job(&mut self, job: JobId) {
-        self.end_job(job);
-    }
-
-    fn end_job(&mut self, job: JobId) -> Option<Outgoing> {
-        let i = self.attach.outgoing.iter().position(|o| o.job == job)?;
+        let Some(i) = self.attach.outgoing.iter().position(|o| o.job == job) else { return };
         self.command(Command::File(FileCommand::Cancel(job)));
         self.slow_mode.forget_job(job);
-        Some(self.attach.outgoing.remove(i))
+        self.attach.outgoing.remove(i);
     }
 
     pub(crate) fn fail_job(&mut self, job: JobId, why: String) {
@@ -671,7 +683,15 @@ impl State {
                     }
                 }
             }
-            FileEvent::Failed { job, why } => self.fail_job(job, sentence(&why)),
+            FileEvent::Stopped(job) => self.put_back(job),
+            FileEvent::Failed { job, why } => {
+                if self.attach.outgoing.iter().any(|o| o.job == job && o.stage == Stage::Stopping) {
+                    // Nothing went out, which is what stopping it was for.
+                    self.put_back(job);
+                } else {
+                    self.fail_job(job, sentence(&why));
+                }
+            }
             FileEvent::Fetching { key, received, .. } => {
                 if let Some(saving) = self.attach.saving.get_mut(&key) {
                     saving.received = received;
@@ -1279,6 +1299,12 @@ mod tests {
         draw(&mut rt, 0.1);
         let job = rt.state.attach.outgoing[0].job;
         rt.click(&format!("attach/job-{job}/cancel"));
+        // Not before it's certain that it isn't going out.
+        draw(&mut rt, 0.2);
+        assert!(rt.find(&format!("attach/job-{job}")).is_some());
+        assert!(rt.find(&format!("attach/job-{job}/cancel")).is_none());
+        assert_eq!((names(&rt.state, &HERE).len(), rt.state.draft.text.as_str()), (1, "and this"));
+        rt.state.apply(Event::File(FileEvent::Stopped(job)));
         assert_eq!(names(&rt.state, &HERE), ["a.txt", "b.txt"]);
         assert_eq!(rt.state.draft.text, "look\nand this");
         assert!(rt.state.attach.outgoing.is_empty());
@@ -1301,6 +1327,91 @@ mod tests {
         s.attach.outgoing.last().unwrap().job
     }
 
+    /// Stops a message in time.
+    fn stop(s: &mut State, job: JobId) {
+        s.take_back_job(job);
+        s.apply(Event::File(FileEvent::Stopped(job)));
+    }
+
+    #[test]
+    fn a_message_that_went_out_isnt_put_back() {
+        let peer = "Juniper-uid-0000000000000000000".to_owned();
+        for spot in [HERE, Spot::Dm(peer)] {
+            let mut rt = app(if spot == HERE { chat } else { crate::dms });
+            let s = &mut rt.state;
+            let mut asked = commands(s);
+            let job = send_look(s, &spot, 1);
+            asked();
+            s.take_back_job(job);
+            s.take_back_job(job);
+            assert!(matches!(asked()[..], [Command::File(FileCommand::Stop(j))] if j == job), "asked once");
+            // Going out just then.
+            s.apply(Event::File(FileEvent::Sent(job)));
+            s.apply(Event::File(FileEvent::Stopped(job)));
+            assert!(s.attach.drafts(&spot).is_empty() && s.draft.text.is_empty() && s.dms.draft.text.is_empty());
+            assert!(asked().is_empty(), "nothing takes its files back");
+            if spot != HERE {
+                assert!(s.attach.outgoing.is_empty(), "it's in the conversation");
+                continue;
+            }
+            // The server can still refuse it, and then it can be tried again or discarded.
+            assert_eq!(s.attach.outgoing[0].stage, Stage::Posting);
+            apply(s, ServerMsg::Error { message: "no".into() });
+            assert!(matches!(s.attach.outgoing[0].stage, Stage::Failed(_)));
+            s.retry_job(job);
+            s.apply(Event::File(FileEvent::Sent(job)));
+            apply(s, ServerMsg::Error { message: "no".into() });
+            asked();
+            s.discard_job(job);
+            assert!(matches!(asked()[..], [Command::File(FileCommand::Cancel(j))] if j == job));
+            assert!(s.attach.outgoing.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_stopped_message_is_put_back_once() {
+        let failed = |job| FileEvent::Failed { job, why: "the server is full".into() };
+        // It may have failed just before it was stopped.
+        for failed_first in [false, true] {
+            // Back in the box, or kept because the box is full.
+            for full in [false, true] {
+                let mut rt = app(chat);
+                let s = &mut rt.state;
+                let job = send_look(s, &HERE, 1);
+                if full {
+                    s.attach_files(HERE, (0..MAX_PER_MESSAGE).map(|n| bytes(&format!("new-{n}"), 3)).collect());
+                }
+                s.take_back_job(job);
+                if failed_first {
+                    s.apply(Event::File(failed(job)));
+                }
+                s.apply(Event::File(FileEvent::Stopped(job)));
+                if !full {
+                    assert_eq!((names(s, &HERE).len(), s.draft.text.as_str()), (1, "look"));
+                    assert!(s.attach.outgoing.is_empty());
+                    continue;
+                }
+                assert_eq!((names(s, &HERE).len(), s.attach.outgoing.len()), (MAX_PER_MESSAGE, 1));
+                // Tried again, and stopped again: what's still to come about the first try isn't
+                // about this one.
+                let next = s.attach.outgoing[0].job;
+                for stopping in [false, true] {
+                    if stopping {
+                        s.take_back_job(next);
+                    } else {
+                        s.retry_job(next);
+                    }
+                    let stage = s.attach.outgoing[0].stage.clone();
+                    for late in [failed, FileEvent::Stopped, FileEvent::Sent] {
+                        s.apply(Event::File(late(job)));
+                    }
+                    assert_eq!((s.attach.outgoing.len(), &s.attach.outgoing[0].stage), (1, &stage));
+                    assert_eq!(names(s, &HERE).len(), MAX_PER_MESSAGE);
+                }
+            }
+        }
+    }
+
     #[test]
     fn cancelling_loses_neither_message_when_they_dont_fit_together() {
         let mut rt = app(chat);
@@ -1309,13 +1420,14 @@ mod tests {
         let old = s.attach.outgoing[0].files[0].file.id;
         s.attach_files(HERE, (0..5).map(|n| bytes(&format!("new-{n}"), 3)).collect());
         s.draft = TextEdit::new("newer");
-        s.take_back_job(job);
+        stop(s, job);
         assert_eq!((s.attach.drafts(&HERE).len(), s.draft.text.as_str()), (5, "newer"), "as it was");
         let kept = &s.attach.outgoing[0];
         assert_eq!((kept.files.len(), kept.body.as_str()), (6, "look"));
         assert!(matches!(&kept.stage, Stage::Failed(why) if why.contains("more than 10")), "{:?}", kept.stage);
         assert_ne!(kept.files[0].file.id, old, "the server is forgetting that one");
         // It can still go out.
+        let job = kept.job;
         draw(&mut rt, 0.1);
         rt.click(&format!("attach/job-{job}/retry"));
         assert!(matches!(rt.state.attach.outgoing[0].stage, Stage::Sending { .. }));
@@ -1324,12 +1436,13 @@ mod tests {
         let s = &mut rt.state;
         s.attach.drafts.clear();
         s.attach.reading.insert(HERE, 5);
-        s.take_back_job(job);
+        stop(s, job);
         assert_eq!(s.attach.outgoing.len(), 1);
+        let job = s.attach.outgoing[0].job;
         // Once there's room, it goes back.
         s.attach.reading.clear();
         s.retry_job(job);
-        s.take_back_job(job);
+        stop(s, job);
         assert_eq!((s.attach.outgoing.len(), s.attach.drafts(&HERE).len()), (0, 6));
         assert_eq!(s.draft.text, "look\nnewer");
     }
@@ -1348,7 +1461,7 @@ mod tests {
             s.draft = TextEdit::new(body);
             s.send_draft();
             assert!(s.replies.to.is_none() && s.chosen_pings.is_empty());
-            s.take_back_job(s.attach.outgoing[0].job);
+            stop(s, s.attach.outgoing[0].job);
             assert_eq!(s.replies.to, Some(reply(ping)), "{body:?}");
             assert_eq!((s.chosen_pings.clone(), s.draft.text.as_str()), (chosen, body));
             // And it's sent again as that reply.
@@ -1363,7 +1476,7 @@ mod tests {
         let job = send_look(s, &HERE, 1);
         let other = ReplyDraft { message: message + 1, ..reply(false) };
         s.replies.to = Some(other.clone());
-        s.take_back_job(job);
+        stop(s, job);
         assert_eq!(s.replies.to, Some(other));
         let What::Post { reply: kept, .. } = &s.attach.outgoing[0].what else { panic!() };
         assert_eq!(*kept, Some(reply(true)));
@@ -1380,14 +1493,14 @@ mod tests {
             s.send_dm();
             assert!(s.replies.dm.is_none());
             let job = s.attach.outgoing[0].job;
-            s.take_back_job(job);
+            stop(s, job);
             assert_eq!(s.replies.dm, Some((peer.clone(), [7; 16])), "{body:?}");
             assert_eq!(s.attach.drafts.remove(&spot).unwrap().len(), 1);
         }
         s.replies.dm = Some((peer.clone(), [7; 16]));
         let job = send_look(s, &spot, 1);
         s.replies.dm = Some((peer.clone(), [8; 16]));
-        s.take_back_job(job);
+        stop(s, job);
         assert_eq!(s.replies.dm, Some((peer, [8; 16])));
         assert!(matches!(s.attach.outgoing[0].what, What::Dm { reply: Some([7, ..]) }));
     }
@@ -1421,8 +1534,9 @@ mod tests {
         );
         // Its original is further back now. Cancelled, it stays a reply to it.
         let job = s.attach.outgoing[0].job;
-        s.take_back_job(job);
+        stop(s, job);
         assert!(matches!(&s.attach.outgoing[0].stage, Stage::Failed(why) if why.contains("isn't loaded")));
+        let job = s.attach.outgoing[0].job;
         asked();
         s.retry_job(job);
         let sent = asked();

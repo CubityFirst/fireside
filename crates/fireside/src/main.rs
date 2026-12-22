@@ -130,6 +130,7 @@ const SCENES: &[Scene] = &[
     ("dms-search", dms_search),
     ("attachments", attachments),
     ("attachments-compose", attachments_compose),
+    ("attachments-stopping", attachments_stopping),
     ("attachments-drop", attachments_drop),
     ("attachments-viewer", attachments_viewer),
     ("attachments-denied", attachments_denied),
@@ -1587,6 +1588,12 @@ fn attachments_compose(s: &mut State) {
     // One over the limit, refused.
     s.attach_files(spot, vec![bytes("holiday.mov", vec![0; 26 * 1024 * 1024])]);
     s.draft = rune::TextEdit::new("the screenshot from earlier");
+}
+
+/// The same, with the one on its way just cancelled.
+fn attachments_stopping(s: &mut State) {
+    attachments_compose(s);
+    s.take_back_job(s.attach.outgoing[0].job);
 }
 
 /// Files dragged over the chat.

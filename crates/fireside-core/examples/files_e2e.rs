@@ -18,9 +18,12 @@
 //! 5. **refusal:** files whose message the server refuses leave its disk when it's given up on.
 //! 6. **starting again:** a download stopped and started again, over and over, comes whole.
 //! 7. **search:** messages found by a search, and around one that's jumped to, have their files.
+//! 8. **stopping:** a channel and a direct message stopped with all their files there, right before
+//!    they'd go out, don't, and their files leave the disk. Stopped right after, they keep them.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
@@ -34,8 +37,20 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const SECRET: &[u8] = b"the plaintext of a private file";
 const SECRET_NAME: &str = "surprise-party-plan.txt";
 
+/// When to stop a job: right before its message goes out, or right after.
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    Before,
+    After,
+}
+
+type StopAt = Arc<Mutex<Option<(u64, Stop, CoreHandle)>>>;
+
 struct Client {
     name: &'static str,
+    stop_at: StopAt,
+    /// Jobs the core said it stopped.
+    stopped: RefCell<Vec<u64>>,
     core: CoreHandle,
     rx: mpsc::Receiver<Event>,
     uid: String,
@@ -60,10 +75,40 @@ impl Client {
             self_deaf: false,
             audio: Default::default(),
         };
+        let stop_at = StopAt::default();
+        let (stopping, (answered, answer)) = (stop_at.clone(), mpsc::channel());
+        let answer = Mutex::new(answer);
+        // Events come from the very task that sends the message, so it's held here meanwhile.
         let core = fireside_core::start(config, move |e| {
+            let due = stopping.lock().unwrap().take_if(|(job, when, _)| match &e {
+                Event::File(FileEvent::Sending { job: j, sent, total }) => {
+                    *when == Stop::Before && j == job && sent == total
+                }
+                Event::File(FileEvent::Sent(j)) => *when == Stop::After && j == job,
+                _ => false,
+            });
+            if let Some((job, when, core)) = due {
+                core.send(Command::File(FileCommand::Stop(job)));
+                if when == Stop::Before {
+                    let _ = answer.lock().unwrap().recv_timeout(TIMEOUT);
+                }
+            }
+            if matches!(e, Event::File(FileEvent::Stopped(_))) {
+                let _ = answered.send(());
+            }
             let _ = tx.send(e);
         });
-        Ok(Self { name, core, rx, uid, invite: invite.clone(), text: 0, max_bytes: 0 })
+        Ok(Self {
+            name,
+            stop_at,
+            stopped: RefCell::default(),
+            core,
+            rx,
+            uid,
+            invite: invite.clone(),
+            text: 0,
+            max_bytes: 0,
+        })
     }
 
     fn connect(&mut self) -> anyhow::Result<()> {
@@ -91,6 +136,14 @@ impl Client {
             let event = self.rx.recv_timeout(left).with_context(|| format!("[{}] timed out: {what}", self.name))?;
             if let Event::Server { event: ServerEvent::Rejected(r), .. } = &event {
                 bail!("[{}] rejected: {r}", self.name);
+            }
+            match event {
+                Event::File(FileEvent::Stopped(job)) => self.stopped.borrow_mut().push(job),
+                // A message can't be back in its box and sent too.
+                Event::File(FileEvent::Sent(job)) if self.stopped.borrow().contains(&job) => {
+                    bail!("[{}] job {job} was sent after it was stopped", self.name);
+                }
+                _ => {}
             }
             if let Some(found) = pick(event) {
                 println!("[{}] ok: {what}", self.name);
@@ -129,6 +182,7 @@ impl Client {
         self.wait("sending ends", |e| match e {
             Event::File(FileEvent::Sent(j)) if j == job => Some(Ok(())),
             Event::File(FileEvent::Failed { job: j, why }) if j == job => Some(Err(why)),
+            Event::File(FileEvent::Stopped(j)) if j == job => Some(Err("stopped".into())),
             _ => None,
         })
     }
@@ -315,6 +369,59 @@ fn main() -> anyhow::Result<()> {
         }
     }
     println!("PASS 7: searching and jumping bring the files along");
+
+    // 8. Stopped at the last moment, and a moment too late.
+    let before = stored(data);
+    let word = |when| if when == Stop::Before { "stopped" } else { "kept" };
+    let dm_body = "a private one";
+    for (job, when, private) in
+        [(20, Stop::Before, false), (21, Stop::Before, true), (22, Stop::After, false), (23, Stop::After, true)]
+    {
+        *alice.stop_at.lock().unwrap() = Some((job, when, alice.core.clone()));
+        let files = vec![outgoing("a.bin", made_up(5_000))?, outgoing("b.bin", made_up(70_000))?];
+        if private {
+            let (peer, body) = (bob.uid.clone(), format!("{dm_body}, {}", word(when)));
+            alice.file(FileCommand::Dm { job, peer, body, reply: None, files });
+        } else {
+            alice.post(job, word(when), files);
+        }
+        let outcome = alice.outcome(job)?;
+        if when == Stop::Before {
+            ensure!(outcome == Err("stopped".into()), "job {job}: {outcome:?}");
+            let deadline = Instant::now() + TIMEOUT;
+            while stored(data) > before {
+                ensure!(Instant::now() < deadline, "job {job}: still on disk");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            continue;
+        }
+        ensure!(outcome == Ok(()), "job {job}: {outcome:?}");
+        let source = bob.wait("only the message that wasn't stopped arrives", |e| match e {
+            Event::Server { event: ServerEvent::Message(ServerMsg::Text(m)), .. } if !private => {
+                let a = &m.attachments[1];
+                Some((m.body == "kept").then_some(Source::Channel { server: 1, id: a.id, size: a.size }))
+            }
+            Event::Dm(DmEvent::Conversation(c)) if private => {
+                let ours: Vec<_> = c.messages.iter().filter(|m| m.body.starts_with(dm_body)).collect();
+                let file = ours.last()?.attachments[1].clone();
+                Some((ours.len() == 1).then_some(Source::Dm { peer: alice.uid.clone(), file }))
+            }
+            _ => None,
+        })?;
+        let source = source.with_context(|| format!("job {job}: a stopped message arrived"))?;
+        // The stop has been dealt with once this is answered, and changed nothing.
+        let missing = Source::Channel { server: 1, id: unknown, size: 5 };
+        alice.file(FileCommand::Fetch(missing));
+        alice.wait("the late stop does nothing", |e| match e {
+            Event::File(FileEvent::Stopped(_)) => Some(Err(anyhow::anyhow!("job {job} was stopped after it went out"))),
+            Event::File(FileEvent::Fetched { .. }) => Some(Ok(())),
+            _ => None,
+        })??;
+        let got = bob.fetch(source)?.map_err(anyhow::Error::msg)?;
+        ensure!(got[..] == made_up(70_000)[..], "job {job}: it came back different");
+    }
+    ensure!(stored(data) == before + 4, "{} files stored", stored(data) - before);
+    println!("PASS 8: stopping a message at the last moment stops it, and not after that");
     println!("ALL PASSED");
     Ok(())
 }

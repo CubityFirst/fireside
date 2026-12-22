@@ -200,6 +200,7 @@ fn outgoing_row(o: &Outgoing, p: &Palette) -> El {
                     .on_press(move |s: &mut State| s.take_back_job(job)),
             );
         }
+        Stage::Stopping => r = r.child(lines.child(status("Stopping…".into(), p.faint).single_line())),
         Stage::Posting => r = r.child(lines.child(status("Posting…".into(), p.faint).single_line())),
         Stage::Failed(why) => {
             r = r
