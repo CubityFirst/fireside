@@ -11,13 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use fireside_proto::video::{FrameHeader, StreamId, VideoLimits};
+use fireside_proto::video::{FrameHeader, SCREEN_STREAM, StreamId, VideoLimits};
 
 use crate::camera::{self, CameraId};
 use crate::capture::{self, Capture, CapturedFrame, Next, SourceId};
 use crate::codec::{self, Encoder};
 use crate::convert;
 use crate::preview::Preview;
+use crate::share_preview::SharePreview;
 use crate::synthetic::TestPattern;
 use crate::{Resolution, output_size};
 
@@ -98,6 +99,8 @@ struct Control {
     stats: Mutex<ShareStats>,
     /// Self-view: a small copy of each captured frame.
     preview: Mutex<Option<Preview>>,
+    /// The same for a screen share, made from the frames sent.
+    share_preview: Mutex<Option<SharePreview>>,
 }
 
 /// A running share. Dropping it stops capturing and encoding.
@@ -202,6 +205,7 @@ impl Sharer {
             config: Mutex::new(config),
             stats: Mutex::default(),
             preview: Mutex::default(),
+            share_preview: Mutex::default(),
         });
         let thread = std::thread::Builder::new()
             .name("fireside-share".into())
@@ -216,6 +220,11 @@ impl Sharer {
     /// Shows a small copy of every captured frame (your own camera), or stops with `None`.
     pub fn set_preview(&self, preview: Option<Preview>) {
         *self.control.preview.lock().unwrap() = preview;
+    }
+
+    /// Shows a small copy of the frames sent (your own screen share), or stops with `None`.
+    pub fn set_share_preview(&self, preview: Option<SharePreview>) {
+        *self.control.share_preview.lock().unwrap() = preview;
     }
 
     /// A viewer needs a keyframe. Sent with the next frame (at most every 300 ms).
@@ -274,7 +283,12 @@ fn run(
     let mut i420 = Vec::new();
     // The last converted picture, re-encoded as a keyframe if someone asks while the screen is
     // still (capture only delivers frames when something changes).
-    let mut last: Option<(u32, u32, u64)> = None;
+    let mut last: Option<(u32, u32)> = None;
+    // The last picture sent, for the preview: `last`, unless the encoder skipped that one. Then
+    // it's still in `before`, which only screen shares keep: cameras show a self-view instead.
+    let mut sent: Option<(u32, u32, u64)> = None;
+    let mut before = Vec::new();
+    let mut last_sent = false;
     // A capture that arrived while the upload was backed up. Kept (replaced by newer ones) so the
     // final picture still goes out if the screen then stays still.
     let mut held: Option<CapturedFrame> = None;
@@ -322,17 +336,26 @@ fn run(
             control.keyframe.store(true, Ordering::Relaxed);
         }
         let want_key = control.keyframe.load(Ordering::Relaxed);
-        if frame.is_none() && !(want_key && last.is_some()) {
-            continue;
-        }
-        if !sink.ready() {
+        let resend = want_key && last.is_some();
+        if (frame.is_none() && !resend) || !sink.ready() {
             held = frame;
+            // Time to spare: the preview catches up with the last frame sent.
+            if let (Some((w, h, at)), Some(preview)) = (sent, control.share_preview.lock().unwrap().as_mut()) {
+                preview.idle(if last_sent { &i420 } else { &before }, (w, h), at);
+            }
             continue;
         }
         let t0 = Instant::now();
         let captured_us;
         let (ow, oh);
         if let Some(frame) = frame {
+            if std::mem::take(&mut last_sent) {
+                if stream == SCREEN_STREAM {
+                    std::mem::swap(&mut i420, &mut before);
+                } else {
+                    sent = None;
+                }
+            }
             (ow, oh) = output_size(frame.width, frame.height, config.resolution, &config.limits);
             if (ow, oh) == (frame.width, frame.height) {
                 convert::bgra_to_i420(&frame.bgra, ow, oh, frame.stride, &mut i420);
@@ -345,10 +368,9 @@ fn run(
             stats.source_width = frame.width;
             stats.source_height = frame.height;
             source.recycle(frame.bgra);
-            last = Some((ow, oh, captured_us));
+            last = Some((ow, oh));
         } else {
-            let (w, h, _) = last.expect("checked above");
-            (ow, oh) = (w, h);
+            (ow, oh) = last.expect("checked above");
             captured_us = capture::now_us();
         }
 
@@ -381,8 +403,12 @@ fn run(
         let key_due = last_key.is_none_or(|t| t.elapsed() >= MIN_KEYFRAME_INTERVAL);
         let force = fresh || (want_key && key_due);
         let at_ms = started.elapsed().as_millis() as u64;
-        match enc.encode(&i420, force, at_ms) {
+        let encoded = enc.encode(&i420, force, at_ms);
+        let went = matches!(encoded, Ok(Some(_)));
+        match encoded {
             Ok(Some(out)) => {
+                sent = Some((ow, oh, captured_us));
+                last_sent = true;
                 if out.keyframe {
                     last_key = Some(Instant::now());
                     control.keyframe.store(false, Ordering::Relaxed);
@@ -401,13 +427,15 @@ fn run(
                 };
                 sink.send(EncodedFrame { header, data: out.data });
             }
+            // Skipped to stay within the bitrate.
             Ok(None) => {}
             Err(e) => {
                 on_event(SharerEvent::Ended(e));
                 return;
             }
         }
-        window.encode += t0.elapsed();
+        let busy = t0.elapsed();
+        window.encode += busy;
 
         let elapsed = window_start.elapsed();
         if elapsed >= Duration::from_secs(1) {
@@ -425,6 +453,10 @@ fn run(
             stats.height = oh;
         }
         *control.stats.lock().unwrap() = stats;
+        // Last, so it never delays the frame it shows.
+        if went && let Some(preview) = control.share_preview.lock().unwrap().as_mut() {
+            preview.sent(&i420, (ow, oh), captured_us, busy, interval);
+        }
     }
 }
 
@@ -510,6 +542,63 @@ mod tests {
         assert_eq!(camera_size(Resolution::P480, &limits), (854, 480));
         assert_eq!(camera_size(Resolution::P720, &limits), (1280, 720));
         assert_eq!(camera_size(Resolution::P1080, &limits), (1280, 720));
+    }
+
+    #[test]
+    fn your_own_preview_leaves_out_what_the_encoder_skipped() {
+        let (w, h) = (640u32, 360u32);
+        // Noise in one colour (B, G or R), far too much for the bitrate; flat grey without one.
+        let mut seed = 1u32;
+        let mut frame = |at: u64, colour: Option<usize>| {
+            let mut bgra = vec![128u8; (w * h * 4) as usize];
+            for px in bgra.as_chunks_mut::<4>().0 {
+                if let Some(c) = colour {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    px[..3].fill(0);
+                    px[c] = 128 + (seed >> 25) as u8;
+                }
+            }
+            CapturedFrame { width: w, height: h, stride: w as usize * 4, bgra, captured_us: at }
+        };
+        // Attached from the start or only at the end; and a camera, which keeps no spare picture.
+        for (stream, early, want) in [(SCREEN_STREAM, true, &[1, 2][..]), (SCREEN_STREAM, false, &[2]), (1, false, &[])]
+        {
+            let slot = Arc::new(capture::FrameSlot::default());
+            let source = Source::Capture { capture: Capture::new(slot.clone(), Box::new(|| {})), gone: "" };
+            let (tx, rx) = mpsc::channel();
+            let mut config = ShareConfig { fps: 60, ..config() };
+            config.limits.max_bitrate = 100_000;
+            let sink = Collect { tx, ready: Arc::new(AtomicBool::new(true)) };
+            let sharer = Sharer::spawn(stream, source, config, sink, |_| {});
+            let (ptx, pictures) = mpsc::channel();
+            let preview = SharePreview::new(move |p| {
+                let _ = ptx.send(p);
+                None
+            });
+            let mut preview = Some(preview);
+            if early {
+                sharer.set_share_preview(preview.take());
+            }
+            // A still picture, then a green one before the preview is due again.
+            slot.put(frame(1, None));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().header.captured_us, 1);
+            slot.put(frame(2, Some(1)));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().header.captured_us, 2);
+            // Green used up the bitrate, so the red one is skipped, and the screen goes still.
+            slot.put(frame(3, Some(2)));
+            assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "the encoder didn't skip it");
+            if !early {
+                sharer.set_share_preview(preview.take());
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            drop(sharer);
+            let shown: Vec<_> = pictures.try_iter().collect();
+            assert_eq!(shown.iter().map(|p| p.captured_us).collect::<Vec<_>>(), want, "stream {stream}, early {early}");
+            if let Some(last) = shown.last() {
+                let px = &last.rgba[..4];
+                assert!(px[1] > 100 && px[0] < 60, "the green one, not the red one: {px:?}");
+            }
+        }
     }
 
     #[test]

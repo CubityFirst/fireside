@@ -3,12 +3,13 @@
 
 use std::collections::HashMap;
 
-use fireside_core::video::{CaptureSource, FRAME_RATES, Resolution, SharingStatus, SourceId, VideoTarget};
+use fireside_core::video::{CaptureSource, FRAME_RATES, Resolution, RunId, SharingStatus, SourceId, VideoTarget};
 use fireside_core::{Command, Event};
 use fireside_proto::video::{SCREEN_STREAM, StreamId};
 use rune::Pixels;
 
 use crate::state::State;
+use crate::video::output_to;
 
 /// The "share your screen" dialog.
 pub struct Picker {
@@ -29,12 +30,32 @@ impl Picker {
 
 /// Your share.
 pub struct MyShare {
+    pub run: RunId,
     pub server: u64,
     pub stream: StreamId,
     /// What you picked, e.g. "Screen 1" or a window title.
     pub name: String,
+    /// What's being sent, small, straight from this device. Each share gets its own, so an
+    /// earlier one's last pictures never show here.
+    pub preview: Pixels,
     /// Latest numbers; `None` until the first report.
     pub status: Option<SharingStatus>,
+}
+
+impl MyShare {
+    /// A new share of `source`, and the command that starts it.
+    fn start(server: u64, source: CaptureSource, fps: u32, resolution: Resolution) -> (Self, Command) {
+        let target = VideoTarget::Screen { source: source.id, size: (source.width, source.height) };
+        let (run, stream, preview) = (RunId::new(), SCREEN_STREAM, Pixels::new());
+        let output = Some(output_to(&preview));
+        let command = Command::StartVideo { run, server, stream, target, fps, resolution, preview: output };
+        (Self { run, server, stream, name: source.name, preview, status: None }, command)
+    }
+
+    /// Whether the first picture has arrived.
+    pub fn has_picture(&self) -> bool {
+        self.preview.size().0 > 0
+    }
 }
 
 impl State {
@@ -87,10 +108,9 @@ impl State {
         let Some(source) = picker.selected_source().cloned() else { return };
         let server = picker.server;
         let (fps, resolution) = self.share_choices(server);
-        let target = VideoTarget::Screen { source: source.id, size: (source.width, source.height) };
-        let stream = SCREEN_STREAM;
-        self.command(Command::StartVideo { server, stream, target, fps, resolution, preview: None });
-        self.video.sharing = Some(MyShare { server, stream, name: source.name, status: None });
+        let (share, start) = MyShare::start(server, source, fps, resolution);
+        self.command(start);
+        self.video.sharing = Some(share);
         self.video.picker = None;
     }
 
@@ -98,6 +118,24 @@ impl State {
         if let Some(share) = self.video.sharing.take() {
             self.command(Command::StopVideo { stream: share.stream });
         }
+    }
+
+    /// The connection to `server` is gone or being replaced, and your share there with it. Doesn't
+    /// wait for the core to say so: a connection closed on purpose (switching identities) ends
+    /// without a word, and the picture would stay up meanwhile.
+    pub(crate) fn share_disconnected(&mut self, server: u64) {
+        if self.end_share_on(server) {
+            self.error = Some("Your screen share ended: disconnected from the server".into());
+        }
+    }
+
+    /// Stops your share if it's on `server`. Whether it was.
+    pub(crate) fn end_share_on(&mut self, server: u64) -> bool {
+        let there = self.video.sharing.as_ref().is_some_and(|sh| sh.server == server);
+        if there {
+            self.stop_share();
+        }
+        there
     }
 
     pub(crate) fn apply_screen_picker(&mut self, event: Event) {
@@ -113,6 +151,225 @@ impl State {
                 picker.thumbnails.insert(id, Pixels::from_rgba(thumbnail.width, thumbnail.height, thumbnail.rgba));
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use fireside_core::video::Picture;
+    use fireside_core::{IdentitySummary, ServerEvent, store};
+    use fireside_proto::{ServerMsg, UserInfo};
+    use fireside_video::{EncodedFrame, FrameSink, ShareConfig, SharePreview, Sharer};
+
+    use super::*;
+    use crate::state::Server;
+
+    fn me(voice_channel: Option<i64>) -> UserInfo {
+        UserInfo {
+            session: 1,
+            uid: "me".into(),
+            nickname: "ember".into(),
+            avatar: None,
+            roles: vec![],
+            first_seen: 0,
+            voice_channel,
+            voice: Default::default(),
+            security_level: 8,
+            profile: Default::default(),
+            public_key: [0; 32],
+            presence: Default::default(),
+            idle: false,
+            entry_sound: None,
+        }
+    }
+
+    fn source(id: usize, name: &str) -> CaptureSource {
+        CaptureSource { id: SourceId::Window(id), name: name.into(), detail: String::new(), width: 800, height: 600 }
+    }
+
+    fn picture(value: u8) -> Picture {
+        Picture { width: 4, height: 2, rgba: vec![value; 32], captured_us: 1 }
+    }
+
+    /// In voice on server 1, sharing a window whose picture is showing.
+    fn sharing() -> State {
+        let summary = IdentitySummary {
+            uid: "me".into(),
+            nickname: "ember".into(),
+            security_level: 8,
+            avatar: None,
+            profile: Default::default(),
+        };
+        let mut s = State::new(summary, Vec::new(), store::Settings::default(), None, None, None);
+        let mut server =
+            Server::new(store::Bookmark { id: 1, name: "x".into(), address: "x.example".into(), fingerprint: None });
+        server.session = Some(1);
+        server.users = vec![me(Some(3))];
+        s.servers.push(server);
+        s.selected = Some(0);
+        share(&mut s, source(11, "One"));
+        show(&s, 1);
+        s
+    }
+
+    fn share(s: &mut State, source: CaptureSource) {
+        s.open_share_picker();
+        let id = source.id;
+        s.apply(Event::ScreenSources(Ok(vec![source])));
+        s.pick_source(id);
+        s.start_share();
+    }
+
+    /// A picture arrives from the running share.
+    fn show(s: &State, value: u8) {
+        (output_to(&s.video.sharing.as_ref().unwrap().preview).0)(picture(value));
+        assert_eq!(s.video.sharing.as_ref().unwrap().preview.size(), (4, 2));
+    }
+
+    fn server_event(event: ServerEvent) -> Event {
+        Event::Server { server: 1, event }
+    }
+
+    #[test]
+    fn starting_a_share_asks_for_its_own_pictures() {
+        let (share, command) = MyShare::start(1, source(11, "One"), 30, Resolution::P1080);
+        let Command::StartVideo { preview: Some(output), .. } = command else { panic!("no preview asked for") };
+        (output.0)(picture(9));
+        assert_eq!(share.preview.rgba(), vec![9; 32]);
+    }
+
+    #[test]
+    fn another_source_starts_blank_and_ignores_the_last_ones_pictures() {
+        let mut s = sharing();
+        let last = output_to(&s.video.sharing.as_ref().unwrap().preview);
+        share(&mut s, source(12, "Two"));
+        // The first share is still stopping, and sends one more.
+        (last.0)(picture(2));
+        let now = s.video.sharing.as_ref().unwrap();
+        assert_eq!((now.name.as_str(), now.preview.size()), ("Two", (0, 0)));
+        // The same source again is a new share too.
+        show(&s, 3);
+        share(&mut s, source(12, "Two"));
+        assert_eq!(s.video.sharing.as_ref().unwrap().preview.size(), (0, 0));
+    }
+
+    fn failed(run: RunId, stream: StreamId) -> Event {
+        Event::VideoEnded { run, server: 1, stream, reason: Some("it went away".into()) }
+    }
+
+    #[test]
+    fn a_late_failure_of_the_last_share_leaves_the_new_one_alone() {
+        let mut s = sharing();
+        let last = s.video.sharing.as_ref().unwrap().run;
+        share(&mut s, source(12, "Two"));
+        show(&s, 5);
+        s.apply(failed(last, SCREEN_STREAM));
+        let now = s.video.sharing.as_ref().expect("the new share is still there to stop");
+        assert_eq!((now.name.as_str(), now.preview.rgba()), ("Two", vec![5; 32]));
+        assert_eq!(s.error, None);
+        // Its own failure isn't missed.
+        let run = now.run;
+        s.apply(failed(run, SCREEN_STREAM));
+        assert!(s.video.sharing.is_none());
+        assert_eq!(s.error.as_deref(), Some("Your screen share ended: it went away"));
+    }
+
+    #[test]
+    fn a_restarted_camera_ignores_the_failure_of_its_last_run() {
+        let mut s = sharing();
+        let first = RunId::new();
+        s.video.cameras.push(crate::camera::MyCamera {
+            run: first,
+            server: 1,
+            stream: 1,
+            device: fireside_core::video::CameraId("cam".into()),
+            name: "Cam".into(),
+            self_view: Pixels::new(),
+            status: None,
+        });
+        s.set_camera_fps(15);
+        s.apply(failed(first, 1));
+        assert_eq!((s.video.cameras.len(), &s.error), (1, &None));
+        let run = s.video.cameras[0].run;
+        s.apply(failed(run, 1));
+        assert!(s.video.cameras.is_empty());
+        assert_eq!(s.error.as_deref(), Some("Cam turned off: it went away"));
+        assert!(s.video.sharing.is_some(), "a camera failing isn't the share's business");
+    }
+
+    #[test]
+    fn leaving_the_server_ends_the_share_without_an_error() {
+        let mut s = sharing();
+        s.remove_server(1);
+        assert!(s.video.sharing.is_none());
+        assert_eq!(s.error, None);
+    }
+
+    #[test]
+    fn the_picture_goes_with_the_share_however_it_ends() {
+        type End = (&'static str, fn(&mut State));
+        let ends: [End; 7] = [
+            ("stopped", |s| s.stop_share()),
+            ("left voice", |s| s.apply(server_event(ServerEvent::Message(ServerMsg::UserUpdated(me(None)))))),
+            ("moved channel", |s| s.apply(server_event(ServerEvent::Message(ServerMsg::UserUpdated(me(Some(4))))))),
+            ("capture lost", |s| {
+                let run = s.video.sharing.as_ref().unwrap().run;
+                s.apply(failed(run, SCREEN_STREAM))
+            }),
+            ("disconnected", |s| s.apply(server_event(ServerEvent::Disconnected { reason: "lost".into() }))),
+            // Both close the old connection without a `Disconnected`.
+            ("reconnected", |s| s.connect(0)),
+            ("switched identity", |s| s.apply(Event::IdentitySwitched)),
+        ];
+        for (how, end) in ends {
+            let mut s = sharing();
+            end(&mut s);
+            assert!(s.video.sharing.is_none(), "{how}");
+        }
+        // Another server going away has nothing to do with it.
+        let mut s = sharing();
+        s.share_disconnected(2);
+        assert!(s.video.sharing.is_some());
+    }
+
+    /// The upload, with nobody at the other end.
+    struct Nowhere;
+    impl FrameSink for Nowhere {
+        fn ready(&mut self) -> bool {
+            true
+        }
+        fn send(&mut self, _: EncodedFrame) {}
+    }
+
+    #[test]
+    fn a_running_share_moves_with_nobody_watching_and_keeps_its_shape() {
+        for (size, want) in [((1600, 400), (640, 160)), ((400, 800), (180, 360))] {
+            let (share, command) = MyShare::start(1, source(11, "One"), 30, Resolution::P720);
+            let Command::StartVideo { preview: Some(output), .. } = command else { panic!("no preview asked for") };
+            let limits = fireside_proto::video::Limits::default().screen;
+            let config = ShareConfig { fps: 30, resolution: Resolution::P720, limits };
+            let sharer = Sharer::test_pattern(SCREEN_STREAM, size.0, size.1, config, Nowhere, |_| {});
+            sharer.set_share_preview(Some(SharePreview::new(move |p| (output.0)(p))));
+
+            let mut pictures: Vec<Vec<u8>> = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while pictures.len() < 4 {
+                assert!(Instant::now() < deadline, "only {} different pictures", pictures.len());
+                let now = share.preview.rgba();
+                if !now.is_empty() && pictures.last() != Some(&now) {
+                    assert_eq!(share.preview.size(), want);
+                    pictures.push(now);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Nothing more once it has stopped.
+            drop(sharer);
+            let last = share.preview.rgba();
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(share.preview.rgba() == last, "a picture after the share stopped");
         }
     }
 }

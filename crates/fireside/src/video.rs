@@ -278,12 +278,12 @@ impl State {
             Event::Sharing(status) => self.apply_sharing(status),
             // Without a reason it's the echo of your own Stop, already reflected here (and maybe
             // already replaced by a new stream). Otherwise it's news.
-            Event::VideoEnded { server, stream, reason: Some(reason) } => {
-                if self.video.sharing.as_ref().is_some_and(|sh| sh.server == server && sh.stream == stream) {
+            Event::VideoEnded { run, reason: Some(reason), .. } => {
+                if self.video.sharing.as_ref().is_some_and(|sh| sh.run == run) {
                     self.video.sharing = None;
                     self.error = Some(format!("Your screen share ended: {reason}"));
                 }
-                if let Some(i) = self.video.cameras.iter().position(|c| c.server == server && c.stream == stream) {
+                if let Some(i) = self.video.cameras.iter().position(|c| c.run == run) {
                     let camera = self.video.cameras.remove(i);
                     self.error = Some(format!("{} turned off: {reason}", camera.name));
                     // Its preview was let go to turn it on; picking it again retries.
@@ -305,13 +305,9 @@ impl State {
     }
 
     fn apply_sharing(&mut self, status: SharingStatus) {
-        if let Some(share) =
-            self.video.sharing.as_mut().filter(|sh| sh.server == status.server && sh.stream == status.stream)
-        {
+        if let Some(share) = self.video.sharing.as_mut().filter(|sh| sh.run == status.run) {
             share.status = Some(status);
-        } else if let Some(camera) =
-            self.video.cameras.iter_mut().find(|c| c.server == status.server && c.stream == status.stream)
-        {
+        } else if let Some(camera) = self.video.cameras.iter_mut().find(|c| c.run == status.run) {
             camera.status = Some(status);
         }
     }
@@ -346,6 +342,7 @@ impl State {
     /// The server went away (or reconnected): its streams with it.
     pub(crate) fn video_disconnected(&mut self, server: u64) {
         self.video.streams.remove(&server);
+        self.share_disconnected(server);
         if self.video.picker.as_ref().is_some_and(|p| p.server == server) {
             self.video.picker = None;
         }

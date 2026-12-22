@@ -1,4 +1,5 @@
-//! Pixel work between capture and the encoder: area-averaging downscale and BGRA to I420.
+//! Pixel work between capture and the encoder: area-averaging downscale and BGRA to I420 (and
+//! back, small, for the sharer's own preview).
 //!
 //! Both use SIMD code from pure-Rust crates (`fast_image_resize`, `yuvutils-rs`), so builds
 //! still need nothing beyond a C compiler for OpenH264, and a 1440p frame scales and converts in
@@ -8,7 +9,7 @@ use std::cell::RefCell;
 
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use yuvutils_rs::{BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix};
+use yuvutils_rs::{BufferStoreMut, YuvConversionMode, YuvPlanarImage, YuvPlanarImageMut, YuvRange, YuvStandardMatrix};
 
 thread_local! {
     /// The resizer keeps scratch buffers between calls; the sharer scales on one thread.
@@ -60,6 +61,51 @@ pub fn bgra_to_i420(src: &[u8], w: u32, h: u32, stride: usize, out: &mut Vec<u8>
         YuvConversionMode::Balanced,
     )
     .expect("planes sized above");
+}
+
+/// Scales I420 (as [`bgra_to_i420`] makes it) down to `dw` x `dh` and converts it to opaque RGBA
+/// in `out`, using `planes` as scratch space. All sizes must be even. Scaling before converting
+/// touches 1.5 bytes a pixel instead of 4.
+pub fn i420_to_small_rgba(
+    src: &[u8],
+    (w, h): (u32, u32),
+    (dw, dh): (u32, u32),
+    planes: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) {
+    debug_assert!([w, h, dw, dh].iter().all(|v| v.is_multiple_of(2)), "I420 needs even sizes");
+    let luma = |w: u32, h: u32| w as usize * h as usize;
+    let (y, uv) = (luma(w, h), luma(w, h) / 4);
+    let (dy, duv) = (luma(dw, dh), luma(dw, dh) / 4);
+    let small = if (w, h) == (dw, dh) {
+        src
+    } else {
+        planes.resize(dy + 2 * duv, 0);
+        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Box));
+        let mut plane = |from: std::ops::Range<usize>, to: std::ops::Range<usize>, shrink: u32| {
+            let src = ImageRef::new(w / shrink, h / shrink, &src[from], PixelType::U8).expect("a whole plane");
+            let mut dst = Image::from_slice_u8(dw / shrink, dh / shrink, &mut planes[to], PixelType::U8)
+                .expect("planes sized above");
+            RESIZER.with_borrow_mut(|r| r.resize(&src, &mut dst, &options)).expect("same pixel types");
+        };
+        plane(0..y, 0..dy, 1);
+        plane(y..y + uv, dy..dy + duv, 2);
+        plane(y + uv..y + 2 * uv, dy + duv..dy + 2 * duv, 2);
+        planes
+    };
+    out.resize(dy * 4, 0);
+    let image = YuvPlanarImage {
+        y_plane: &small[..dy],
+        y_stride: dw,
+        u_plane: &small[dy..dy + duv],
+        u_stride: dw / 2,
+        v_plane: &small[dy + duv..dy + 2 * duv],
+        v_stride: dw / 2,
+        width: dw,
+        height: dh,
+    };
+    yuvutils_rs::yuv420_to_rgba(&image, out, dw * 4, YuvRange::Limited, YuvStandardMatrix::Bt601)
+        .expect("planes sized above");
 }
 
 /// Swaps BGRA to RGBA in place and makes it opaque.

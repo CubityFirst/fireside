@@ -8,7 +8,7 @@ use rune::{Color, El, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text};
 
 use super::widgets::{Kind, button, icon_button, segment, segments, wide_button};
 use crate::icons;
-use crate::screen_share::Picker;
+use crate::screen_share::{MyShare, Picker};
 use crate::state::{Server, State};
 use crate::theme::{self, Palette};
 use crate::video::noun;
@@ -17,6 +17,8 @@ use crate::video::noun;
 const TILE_W: f32 = 212.0;
 const THUMB_H: f32 = 119.0;
 const TILES_PER_ROW: usize = 3;
+/// Your share's picture in the voice panel.
+const PANEL_PREVIEW_H: f32 = 100.0;
 
 // ---------------------------------------------------------------------------------------------
 // Voice panel
@@ -38,7 +40,8 @@ pub fn share_button(s: &State, wide: bool, p: &Palette) -> El {
     })
 }
 
-/// Your share while it runs: what, how big, how fast, who's watching, and a stop button.
+/// Your share while it runs: a live picture of it (unless the call view already shows one), how
+/// big, how fast, who's watching, and a stop button.
 pub fn sharing_row(s: &State, p: &Palette) -> Option<El> {
     let share = s.video.sharing.as_ref()?;
     let (title, summary, detail) = match &share.status {
@@ -66,27 +69,40 @@ pub fn sharing_row(s: &State, p: &Palette) -> Option<El> {
         }
         None => ("Starting…".to_owned(), share.name.clone(), format!("Sharing {}", share.name)),
     };
-    Some(
-        row()
-            .key("me/sharing")
-            .w_full()
-            .px(6.0)
-            .gap(8.0)
-            .center_y()
-            .help(detail)
-            .child(icon(&icons::SCREEN_SHARE, 18.0).color(p.live))
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .child(text(title).font(theme::LABEL).color(p.live).truncate_fade())
-                    .child(text(summary).font(theme::LABEL).color(p.faint).truncate_fade()),
-            )
-            .child(
-                icon_button("me/stop-share", &icons::STOP_SCREEN_SHARE, "Stop sharing", p.danger, p)
-                    .on_press(|s: &mut State| s.stop_share()),
-            ),
-    )
+    let status = row()
+        .key("me/sharing")
+        .w_full()
+        .px(6.0)
+        .gap(8.0)
+        .center_y()
+        .help(detail)
+        .child(icon(&icons::SCREEN_SHARE, 18.0).color(p.live))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .child(text(title).font(theme::LABEL).color(p.live).truncate_fade())
+                .child(text(summary).font(theme::LABEL).color(p.faint).truncate_fade()),
+        )
+        .child(
+            icon_button("me/stop-share", &icons::STOP_SCREEN_SHARE, "Stop sharing", p.danger, p)
+                .on_press(|s: &mut State| s.stop_share()),
+        );
+    let picture = (!s.call_visible()).then(|| {
+        let frame = el().key("me/share-preview").w_full().h(PANEL_PREVIEW_H).radius(8.0).clip_rounded(8.0);
+        if share.has_picture() {
+            my_share_picture(frame, share)
+        } else {
+            frame.center().fill(p.sidebar).child(icon(&icons::SCREEN_SHARE, 22.0).color(p.faint))
+        }
+    });
+    Some(col().w_full().gap(6.0).children(picture).child(status))
+}
+
+/// Your share's latest picture, whole, in `frame`.
+pub fn my_share_picture(frame: El, share: &MyShare) -> El {
+    let frame = frame.role("img").label("What you're sharing").fill(super::call::stage_fill());
+    frame.pixels_fit(&share.preview, SurfaceFit::Fit)
 }
 
 // ---------------------------------------------------------------------------------------------

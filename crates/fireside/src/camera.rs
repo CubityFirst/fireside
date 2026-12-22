@@ -4,7 +4,7 @@
 //! Each camera you turn on is its own stream ([`StreamId`] 1, 2, ... ; 0 is the screen share), so
 //! you can have several on at once, up to the server's limit.
 
-use fireside_core::video::{CAMERA_FRAME_RATES, CameraDevice, CameraId, Resolution, SharingStatus, VideoTarget};
+use fireside_core::video::{CAMERA_FRAME_RATES, CameraDevice, CameraId, Resolution, RunId, SharingStatus, VideoTarget};
 use fireside_core::{Command, Event};
 use fireside_proto::video::{SCREEN_STREAM, StreamId};
 use rune::Pixels;
@@ -34,6 +34,8 @@ impl CameraPicker {
 
 /// One of your cameras that's on.
 pub struct MyCamera {
+    /// New each time it's (re)started.
+    pub run: RunId,
     pub server: u64,
     pub stream: StreamId,
     pub device: CameraId,
@@ -127,7 +129,8 @@ impl State {
         }
         let Some(stream) = self.free_camera_stream(server) else { return };
         let self_view = Pixels::new();
-        let camera = MyCamera { server, stream, device: device.id, name: device.name, self_view, status: None };
+        let run = RunId::new();
+        let camera = MyCamera { run, server, stream, device: device.id, name: device.name, self_view, status: None };
         self.start_camera(&camera);
         self.video.cameras.push(camera);
         // Your camera on screen, among everyone else's.
@@ -137,6 +140,7 @@ impl State {
     fn start_camera(&self, camera: &MyCamera) {
         let (fps, resolution) = self.camera_choices(camera.server);
         self.command(Command::StartVideo {
+            run: camera.run,
             server: camera.server,
             stream: camera.stream,
             target: VideoTarget::Camera(camera.device.clone()),
@@ -148,8 +152,9 @@ impl State {
 
     /// New settings apply to cameras already on, too.
     fn restart_cameras(&mut self) {
-        for camera in &self.video.cameras {
-            self.start_camera(camera);
+        for i in 0..self.video.cameras.len() {
+            self.video.cameras[i].run = RunId::new();
+            self.start_camera(&self.video.cameras[i]);
         }
     }
 
