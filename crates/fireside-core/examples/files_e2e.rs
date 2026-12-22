@@ -15,6 +15,9 @@
 //! 3. **direct message:** Alice sends Bob a file while he's offline. Neither its contents nor its
 //!    name are anywhere in the server's data directory, and Bob opens it once he's back.
 //! 4. **limit:** a file over the server's limit is refused, and nothing is posted.
+//! 5. **refusal:** files whose message the server refuses leave its disk when it's given up on.
+//! 6. **starting again:** a download stopped and started again, over and over, comes whole.
+//! 7. **search:** messages found by a search, and around one that's jumped to, have their files.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -24,7 +27,7 @@ use anyhow::{Context, bail, ensure};
 use fireside_core::dm::{Conversation, DmCommand, DmEvent};
 use fireside_core::files::{FileCommand, FileEvent, OutgoingFile, Post, Source, new_id};
 use fireside_core::{Command, CoreHandle, Event, ServerEvent, invite, store};
-use fireside_proto::{ChannelId, ChannelKind, ClientMsg, ServerMsg, TextMessage};
+use fireside_proto::{ChannelId, ChannelKind, ClientMsg, SearchQuery, ServerMsg, TextMessage};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// In the file sent privately, and its name: neither may be on the server's disk.
@@ -278,6 +281,40 @@ fn main() -> anyhow::Result<()> {
     let got = bob.fetch(source)?.map_err(anyhow::Error::msg)?;
     ensure!(got[..] == file[..], "it came back different");
     println!("PASS 6: a download survives being started again");
+
+    // 7. Found by a search, and on either side of a message that's jumped to.
+    let mut middle = None;
+    for n in 0..3u64 {
+        alice.post(6 + n, &format!("raid {n}"), vec![outgoing(&format!("map-{n}.png"), made_up(50))?]);
+        let m = bob.message(&format!("raid {n}"))?;
+        if n == 1 {
+            middle = Some((m.channel, m.id));
+        }
+    }
+    let (channel, message) = middle.context("a message in the middle")?;
+    let query = SearchQuery { text: "raid".into(), ..Default::default() };
+    for msg in
+        [ClientMsg::SearchMessages { id: 1, query, before: None }, ClientMsg::FetchHistoryAround { channel, message }]
+    {
+        bob.core.send(Command::Send { server: 1, msg });
+        let found = bob.wait("messages are found", |e| match e {
+            Event::Server {
+                event:
+                    ServerEvent::Message(
+                        ServerMsg::SearchResults { messages, .. } | ServerMsg::HistoryAround { messages, .. },
+                    ),
+                ..
+            } => Some(messages),
+            _ => None,
+        })?;
+        let raid: Vec<&TextMessage> = found.iter().filter(|m| m.body.starts_with("raid")).collect();
+        ensure!(raid.len() == 3, "{} found", raid.len());
+        for m in raid {
+            let named = format!("map-{}.png", &m.body[5..]);
+            ensure!(m.attachments.len() == 1 && m.attachments[0].name == named, "{}: {:?}", m.body, m.attachments);
+        }
+    }
+    println!("PASS 7: searching and jumping bring the files along");
     println!("ALL PASSED");
     Ok(())
 }

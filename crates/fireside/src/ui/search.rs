@@ -1,6 +1,8 @@
 //! Search: the magnifier in the channel header and the panel it opens beside the chat, the search
 //! over the conversation list, and the bar under a channel that shows older messages.
 
+use fireside_proto::TextMessage;
+use fireside_proto::attachment::{self, MAX_PER_MESSAGE};
 use rune::{Align, Color, El, ScrollSpec, Span, Tx, col, el, icon, rich, row, spacer, text};
 
 use super::widgets::{self, Kind, button as push_button, dropdown, icon_button, input, separator, user_picture};
@@ -238,6 +240,20 @@ fn excerpt(e: &Excerpt, p: &Palette) -> El {
     rich(e.text.clone(), spans).font(theme::BODY).color(p.muted).w_full().wrap()
 }
 
+/// What the files on a message are called, which may be all there is to it.
+fn files(m: &TextMessage, p: &Palette) -> Option<El> {
+    let names: Vec<String> =
+        m.attachments.iter().take(MAX_PER_MESSAGE).map(|a| attachment::clean_name(&a.name)).collect();
+    (!names.is_empty()).then(|| {
+        row()
+            .w_full()
+            .gap(5.0)
+            .center_y()
+            .child(icon(&icons::ATTACH, 13.0).color(p.faint))
+            .child(text(names.join(", ")).font(theme::LABEL).color(p.faint).single_line().truncate_fade().shrink())
+    })
+}
+
 /// A message that was found. Pressing it goes there.
 fn result(s: &State, server: &Server, f: &Found, now: &jiff::Zoned, p: &Palette) -> El {
     let m = &f.message;
@@ -278,7 +294,8 @@ fn result(s: &State, server: &Server, f: &Found, now: &jiff::Zoned, p: &Palette)
                     ),
             ),
         )
-        .child(excerpt(&f.excerpt, p))
+        .children((!f.excerpt.text.is_empty() || m.attachments.is_empty()).then(|| excerpt(&f.excerpt, p)))
+        .children(files(m, p))
         .on_press(move |s: &mut State, tx: &mut Tx| {
             // The panel closes with its server, so it's still the one in front.
             if let Some(index) = s.servers.iter().position(|s| s.bookmark.id == id) {

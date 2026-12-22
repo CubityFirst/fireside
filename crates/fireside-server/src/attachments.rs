@@ -730,6 +730,8 @@ pub fn name_attachments(msg: &mut ServerMsg) {
         ServerMsg::Text(m) | ServerMsg::MessageEdited(m) | ServerMsg::PinChanged(m) => std::slice::from_mut(m),
         ServerMsg::History { messages, .. }
         | ServerMsg::HistoryBefore { messages, .. }
+        | ServerMsg::HistoryAround { messages, .. }
+        | ServerMsg::SearchResults { messages, .. }
         | ServerMsg::Pins { messages, .. } => messages.as_mut_slice(),
         _ => return,
     };
@@ -1297,6 +1299,51 @@ mod tests {
         assert_eq!(download(&mut bo, id(1)).await, Some(b"posted".to_vec()));
         assert_eq!(download(&mut bo, id(2)).await, None);
         assert_eq!(on_disk(&s).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn searching_and_jumping_bring_files_only_to_those_who_can_see_them() {
+        let s = server().await;
+        let channel = text_channel(&s).await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut bo = Device::connect(&s.ctx, "bo", false).await;
+        for n in 1..=3 {
+            upload(&mut admin, id(n), UploadTarget::Channel(channel), &format!("map-{n}.png"), b"map").await;
+            admin.send(text(channel, &format!("raid {n}"), &[id(n)])).await;
+        }
+        let middle = s.ctx.db.history(channel).await.unwrap()[1].id;
+        let around = ClientMsg::FetchHistoryAround { channel, message: middle };
+        let search = ClientMsg::SearchMessages {
+            id: 1,
+            query: fireside_proto::SearchQuery { text: "raid".into(), ..Default::default() },
+            before: None,
+        };
+        let messages = |msg: &ServerMsg| match msg {
+            ServerMsg::HistoryAround { messages, .. } | ServerMsg::SearchResults { messages, .. } => messages.clone(),
+            other => panic!("{other:?}"),
+        };
+        // Before the message, the message itself and after it; a search is newest first.
+        for (ask, order) in [(&around, [1, 2, 3]), (&search, [3, 2, 1])] {
+            bo.received();
+            bo.send(ask.clone()).await;
+            let mut answer = bo.received().pop().unwrap();
+            let files: Vec<_> = messages(&answer).into_iter().flat_map(|m| m.attachments).map(|a| a.id).collect();
+            assert_eq!(files, order.map(id));
+            // From before files, but not from before search.
+            const { assert!(fireside_proto::SEARCH_SINCE < attachment::SINCE) };
+            name_attachments(&mut answer);
+            let bodies: Vec<_> = messages(&answer).into_iter().map(|m| m.body).collect();
+            assert_eq!(bodies, order.map(|n| format!("raid {n}\n[attached: map-{n}.png]")));
+        }
+        assert!(download(&mut bo, id(1)).await.is_some());
+
+        admin.send(deny_everyone(channel, Permissions::VIEW_CHANNELS)).await;
+        for ask in [around, search] {
+            bo.received();
+            bo.send(ask).await;
+            assert!(messages(&bo.received().pop().unwrap()).is_empty());
+        }
+        assert_eq!(download(&mut bo, id(1)).await, None, "knowing its id from earlier doesn't help");
     }
 
     #[tokio::test]

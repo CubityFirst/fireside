@@ -1082,6 +1082,7 @@ fn search_results(s: &mut State) {
             None,
         ),
     ];
+    found[0].attachments = vec![demo_attachment(8, "raid-map.png", "image/png", 412_300)];
     found[1].channel =
         s.servers[0].channels.iter().filter(|c| c.kind == fireside_proto::ChannelKind::Text).nth(1).unwrap().id;
     s.search_saw(0, &fireside_proto::ServerMsg::SearchResults { id: 1, messages: found, next: Some(-40) });

@@ -596,6 +596,12 @@ impl State {
                 "you stopped it, and with the files in the message box now it would have more than {MAX_PER_MESSAGE}."
             ));
         }
+        if let (Spot::Channel(_, channel), What::Post { reply: Some(was), .. }) = (&o.spot, &o.what)
+            && self.current().is_none_or(|s| s.message(*channel, was.message).is_none())
+        {
+            // The message box only answers what's loaded, so it would go out as no reply at all.
+            return Some("you stopped it, and the message it replies to isn't loaded here now.".into());
+        }
         let other_reply = match (&o.spot, &o.what) {
             (_, What::Post { reply: Some(was), .. }) => {
                 let now = self.replies.to.as_ref();
@@ -676,9 +682,11 @@ impl State {
         let server = self.servers[index].bookmark.id;
         let messages: &[TextMessage] = match event {
             ServerEvent::Message(ServerMsg::Text(m)) => std::slice::from_ref(m),
-            ServerEvent::Message(ServerMsg::History { messages, .. } | ServerMsg::HistoryBefore { messages, .. }) => {
-                messages
-            }
+            ServerEvent::Message(
+                ServerMsg::History { messages, .. }
+                | ServerMsg::HistoryBefore { messages, .. }
+                | ServerMsg::HistoryAround { messages, .. },
+            ) => messages,
             // Errors don't say what they're about. If it's about something else, the message
             // turning up settles it.
             ServerEvent::Message(ServerMsg::Error { message }) => {
@@ -726,7 +734,10 @@ impl State {
         match event {
             ServerEvent::Connected { .. } => Some(true),
             ServerEvent::Message(
-                ServerMsg::MessageDeleted { .. } | ServerMsg::ChannelsUpdated(_) | ServerMsg::History { .. },
+                ServerMsg::MessageDeleted { .. }
+                | ServerMsg::ChannelsUpdated(_)
+                | ServerMsg::History { .. }
+                | ServerMsg::HistoryAround { .. },
             ) => Some(false),
             _ => None,
         }
@@ -748,7 +759,9 @@ impl State {
         jobs.into_iter().for_each(|job| self.discard_job(job));
     }
 
-    /// Drops the pictures and downloads of messages that are gone.
+    /// Drops the pictures of messages that are gone, or not loaded any more. A file being saved
+    /// goes on unless the whole server went: you may just have moved to another part of the
+    /// history, and if it was deleted its server says so.
     fn forget_files(&mut self, server: u64) {
         let s = self.servers.iter().find(|s| s.bookmark.id == server);
         let a = &mut self.attach;
@@ -767,7 +780,11 @@ impl State {
             }
             kept(key)
         });
-        stop.extend(a.saving.extract_if(|key, _| !kept(key)).map(|(key, _)| key));
+        if s.is_none() {
+            stop.extend(a.saving.extract_if(|key, _| !kept(key)).map(|(key, _)| key));
+        }
+        // One that's still being saved isn't stopped along with its picture.
+        stop.retain(|key| !a.saving.contains_key(key));
         a.saved.retain(kept);
         if a.viewer.as_ref().is_some_and(|v| !kept(&v.source.key())) {
             a.viewer = None;
@@ -1364,6 +1381,105 @@ mod tests {
         s.take_back_job(job);
         assert_eq!(s.replies.dm, Some((peer, [8; 16])));
         assert!(matches!(s.attach.outgoing[0].what, What::Dm { reply: Some([7, ..]) }));
+    }
+
+    /// What the core is asked to do, from here on.
+    fn commands(s: &mut State) -> impl FnMut() -> Vec<Command> + use<> {
+        let (core, mut rx) = fireside_core::CoreHandle::detached();
+        s.core = Some(core);
+        move || std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn files_sent_from_further_back_show_the_latest() {
+        let mut rt = app(chat);
+        let s = &mut rt.state;
+        let message = s.servers[0].messages[&1][0].id;
+        s.servers[0].detached.insert(1, 0);
+        s.attach_files(HERE, vec![bytes("a.txt", 3)]);
+        s.draft = TextEdit::new("look");
+        s.replies.to = Some(ReplyDraft { server: 1, channel: 1, message, ping: true });
+        let mut asked = commands(s);
+        s.send_draft();
+        assert!(!s.detached());
+        let sent = asked();
+        assert!(
+            matches!(&sent[..], [
+                Command::File(FileCommand::Post { post: Post { reply_to: Some(to), .. }, .. }),
+                Command::Send { msg: fireside_proto::ClientMsg::FetchHistory { channel: 1 }, .. },
+            ] if *to == message),
+            "{sent:?}"
+        );
+        // Its original is further back now. Cancelled, it stays a reply to it.
+        let job = s.attach.outgoing[0].job;
+        s.take_back_job(job);
+        assert!(matches!(&s.attach.outgoing[0].stage, Stage::Failed(why) if why.contains("isn't loaded")));
+        asked();
+        s.retry_job(job);
+        let sent = asked();
+        assert!(
+            matches!(&sent[..], [Command::File(FileCommand::Post { post, .. })] if post.reply_to == Some(message)),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn the_core_hears_when_a_message_is_posted_or_given_up_on() {
+        let mut rt = app(chat);
+        let s = &mut rt.state;
+        let mut asked = commands(s);
+        for given_up in [false, true] {
+            let job = send_look(s, &HERE, 1);
+            s.apply(Event::File(FileEvent::Sent(job)));
+            asked();
+            if given_up {
+                apply(s, ServerMsg::Error { message: "no".into() });
+                s.discard_job(job);
+                assert!(matches!(asked()[..], [Command::File(FileCommand::Cancel(j))] if j == job));
+            } else {
+                // Found while looking somewhere in the history.
+                let messages = vec![posted(s, job)];
+                apply(s, ServerMsg::HistoryAround { channel: 1, message: 90, messages, start: true, end: true });
+                assert!(matches!(asked()[..], [Command::File(FileCommand::Posted(j))] if j == job));
+            }
+            assert!(s.attach.outgoing.is_empty());
+        }
+    }
+
+    #[test]
+    fn moving_through_the_history_lets_go_of_pictures_and_not_of_downloads() {
+        let mut rt = app(crate::attachments);
+        let s = &mut rt.state;
+        let key = |n: u8| FileKey { place: Place::Server(1), id: fireside_proto::AttachmentId([n; 16]) };
+        let to = FileHandle::from_path(std::env::temp_dir().join("fireside-never-written"));
+        for n in [1, 3] {
+            s.attach.saving.insert(key(n), Saving { to: to.clone(), received: 0 });
+        }
+        s.attach.pictures.get_mut(&key(1)).unwrap().shown = Shown::Loading;
+        assert!(s.attach.picture(&key(5)).is_some());
+        let mut asked = commands(s);
+        s.servers[0].detached.insert(1, 0);
+        s.show_latest();
+        asked();
+        apply(s, ServerMsg::History { channel: 1, messages: vec![crate::chat_message(95, "Moss", 0, "hi", None)] });
+        assert!(s.attach.pictures.is_empty());
+        assert_eq!(s.attach.saving.len(), 2);
+        let sent = asked();
+        assert!(!sent.iter().any(|c| matches!(c, Command::File(FileCommand::CancelFetch(_)))), "{sent:?}");
+        // The server going takes them along.
+        s.remove_server(1);
+        assert!(s.attach.saving.is_empty());
+    }
+
+    #[test]
+    fn a_server_from_before_files_can_still_be_searched() {
+        let mut rt = app(chat);
+        rt.state.servers[0].protocol = fireside_proto::SEARCH_SINCE;
+        draw(&mut rt, 0.1);
+        assert!(rt.find("chat/search").is_some());
+        assert!(rt.find("attach/button").is_none());
+        rt.state.attach_files(HERE, vec![bytes("a", 1)]);
+        assert!(rt.state.attach.drafts(&HERE).is_empty());
     }
 
     #[test]

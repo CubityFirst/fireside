@@ -1581,7 +1581,9 @@ impl Db {
             sqlx::query_as(sql).bind(channel).bind(id).bind(AROUND + 1).fetch_all(&self.pool).await?;
         let end = after.len() as i64 <= AROUND;
         after.truncate(AROUND as usize);
-        messages.extend(after.into_iter().map(|row| message_from_row(channel, row)));
+        let mut after: Vec<TextMessage> = after.into_iter().map(|row| message_from_row(channel, row)).collect();
+        self.add_attachments(&mut after).await?;
+        messages.extend(after);
         Ok((messages, extra == 0, end))
     }
 }
