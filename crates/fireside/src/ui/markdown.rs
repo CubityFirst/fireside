@@ -2,7 +2,9 @@
 //! stay plain text on the wire.
 //!
 //! Inline: `**bold**`, `*italic*` / `_italic_`, `__underline__`, `~~strikethrough~~`,
-//! `` `code` ``, `||spoilers||`, bare `https://` URLs and `<https://…>` links, `\` escapes.
+//! `` `code` ``, `||spoilers||`, bare `https://` URLs and `<https://…>` links, `\` escapes. Links to
+//! messages (`fireside://…/message/…`, see [`fireside_core::message_link`]) are links too, and no
+//! other `fireside://` address is.
 //! Blocks: ```` ``` ```` fenced code (an optional language tag is dropped), `> ` quotes and
 //! `>>> ` (quotes the rest of the message). No HTML and no images: everything else is text.
 //!
@@ -14,6 +16,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
+use fireside_core::message_link;
 use fireside_proto::mention;
 use rune::{Color, El, Link, Span, TextDecoration, Tx, col, el, rich, row, text};
 
@@ -223,8 +226,10 @@ fn inline(s: &str, style: Style, depth: u8, spoilers: &mut u16, out: &mut Vec<Ru
                 }
                 continue;
             }
-            b'<' if rest.starts_with("<http://") || rest.starts_with("<https://") => {
-                if let Some(end) = rest.find(['>', ' ', '\n']).filter(|&e| rest.as_bytes()[e] == b'>') {
+            b'<' if ["<http://", "<https://", "<fireside://"].iter().any(|s| rest.starts_with(s)) => {
+                if let Some(end) = rest.find(['>', ' ', '\n']).filter(|&e| rest.as_bytes()[e] == b'>')
+                    && (rest[1..].starts_with("http") || message_link::parse(&rest[1..end]).is_some())
+                {
                     let url = &rest[1..end];
                     flush(&mut buf, out);
                     out.push(Run { text: url.to_owned(), style, link: Some(url.to_owned()) });
@@ -237,6 +242,15 @@ fn inline(s: &str, style: Style, depth: u8, spoilers: &mut u16, out: &mut Vec<Ru
             {
                 let len = url_len(rest);
                 if len > rest.find("//").unwrap_or(0) + 2 {
+                    flush(&mut buf, out);
+                    out.push(Run { text: rest[..len].to_owned(), style, link: Some(rest[..len].to_owned()) });
+                    i += len;
+                    continue;
+                }
+            }
+            b'f' if rest.starts_with("fireside://") && !s[..i].ends_with(|c: char| c.is_alphanumeric()) => {
+                let len = url_len(rest);
+                if message_link::parse(&rest[..len]).is_some() {
                     flush(&mut buf, out);
                     out.push(Run { text: rest[..len].to_owned(), style, link: Some(rest[..len].to_owned()) });
                     i += len;
@@ -398,6 +412,76 @@ fn url_len(s: &str) -> usize {
     end
 }
 
+/// A message's words on one line without its markup, for search results: spoilers stay hidden, and
+/// the server's emoji read `:name:`.
+pub fn plain(body: &str) -> String {
+    let mut out = String::new();
+    for block in parse(body) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let runs = match block {
+            Block::Text(runs) | Block::Quote(runs) => runs,
+            Block::Code(code) => {
+                out.push_str(&code);
+                continue;
+            }
+        };
+        let mut hidden = None;
+        for run in runs {
+            if run.style.spoiler.is_some() {
+                if hidden != run.style.spoiler {
+                    out.push_str("[spoiler]");
+                }
+            } else if run.link.as_deref().is_some_and(is_message_link) {
+                out.push_str("[message link]");
+            } else {
+                out.push_str(&custom_emoji::shown(&run.text, &[]).0);
+            }
+            hidden = run.style.spoiler;
+        }
+    }
+    out
+}
+
+/// Whether a run's link is to a message (the parser lets no other `fireside://` address through).
+fn is_message_link(link: &str) -> bool {
+    link.starts_with("fireside://")
+}
+
+/// Text with nothing but links to messages picked out, for where markdown isn't drawn.
+pub fn with_message_links(s: &State, body: &str, p: &Palette) -> El {
+    let mut content = String::new();
+    let mut links = Vec::new();
+    let mut rest = body;
+    while let Some(at) = rest.find("fireside://") {
+        let len = url_len(&rest[at..]);
+        content.push_str(&rest[..at]);
+        let url = &rest[at..at + len];
+        match s.message_link_label(url, None).filter(|_| !content.ends_with(|c: char| c.is_alphanumeric())) {
+            Some(label) => {
+                let start = content.len();
+                content.push_str(&label);
+                links.push((start..content.len(), url.to_owned()));
+            }
+            None => content.push_str(url),
+        }
+        rest = &rest[at + len..];
+    }
+    if links.is_empty() {
+        return text(body.to_owned());
+    }
+    content.push_str(rest);
+    let spans = links.iter().map(|(r, _)| Span::new(r.start, r.end).color(p.link)).collect();
+    let mut t = rich(content, spans);
+    for (range, url) in links {
+        t = t.link(Link::new(range, url.clone()).help(url));
+    }
+    t.on_link(|s: &mut State, link: &str, tx: &mut Tx| {
+        s.open_message_link(link, tx);
+    })
+}
+
 /// Parsed messages by body. The chat view draws every frame; parsing each body once keeps that
 /// cheap. Cleared wholesale when it gets big.
 fn parsed(body: &str) -> Rc<Vec<Block>> {
@@ -535,7 +619,11 @@ fn styled_text(
     for run in runs {
         let st = run.style;
         // The server's emoji read as `:name:` (code and links stay as written).
-        let (run_text, emoji) = if st.code || run.link.is_some() {
+        let (run_text, emoji) = if let Some(label) =
+            run.link.as_deref().filter(|l| is_message_link(l)).and_then(|l| s.message_link_label(l, Some(id.0)))
+        {
+            (Cow::Owned(label), Vec::new())
+        } else if st.code || run.link.is_some() {
             (Cow::Borrowed(run.text.as_str()), Vec::new())
         } else {
             custom_emoji::shown(&run.text, custom)
@@ -633,6 +721,9 @@ fn styled_text(
         match link.strip_prefix("spoiler:").and_then(|n| n.parse().ok()) {
             Some(n) => {
                 s.chat.revealed.insert((id.0, id.1, n));
+            }
+            None if is_message_link(link) => {
+                s.open_message_link(link, tx);
             }
             None => widgets::open_url(tx, link),
         }
@@ -744,6 +835,18 @@ mod tests {
         let runs = inl("(https://en.wikipedia.org/wiki/Rust_(programming_language))");
         assert_eq!(runs[1].text, "https://en.wikipedia.org/wiki/Rust_(programming_language)");
         assert_eq!(runs[2], plain(")"));
+
+        // Links to messages, and no other address of ours: an invite mustn't be a click away.
+        let link = "fireside://a.example:7710/message/3/12";
+        for text in [format!("see {link}."), format!("see <{link}>.")] {
+            let runs = inl(&text);
+            assert_eq!(runs[1].link.as_deref(), Some(link), "{text}");
+            assert_eq!(runs[2], plain("."));
+        }
+        for text in ["fireside://a.example:7710?key=x", "<fireside://a.example/message/3>", "xfireside://a/message/1/2"]
+        {
+            assert_eq!(inl(text), vec![plain(text)]);
+        }
 
         let runs = inl("<https://example.com/x>");
         assert_eq!(runs.len(), 1);

@@ -154,6 +154,7 @@ impl State {
                     self.dms.problems.remove(&uid);
                 }
                 self.dms.conversations.insert(uid.clone(), *c);
+                self.search.dms_changed();
                 if self.page == Page::Dms && self.dms.selected.as_deref() == Some(uid.as_str()) {
                     self.mark_dm_read();
                 }

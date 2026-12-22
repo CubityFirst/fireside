@@ -17,7 +17,7 @@ pub mod emoji;
 pub mod emoji_picker;
 pub mod gif_picker;
 mod leave_dialog;
-mod markdown;
+pub mod markdown;
 mod members;
 mod pins;
 mod profile_card;
@@ -31,6 +31,7 @@ mod screen_share;
 #[cfg(target_arch = "wasm32")]
 #[path = "screen_share_web.rs"]
 mod screen_share;
+mod search;
 mod server;
 mod server_settings;
 mod settings;
@@ -98,7 +99,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(err) = &s.error {
         body = body.child(error_bar(err, &p));
     }
-    body = body.child(page);
+    // The page gets what the error bar leaves, so its bottom stays on screen.
+    body = body.child(col().w_full().grow(1.0).shrink().child(page));
     let mut root = col()
         .w_full()
         .h_full()

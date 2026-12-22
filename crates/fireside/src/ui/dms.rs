@@ -30,8 +30,12 @@ fn sidebar(s: &State, p: &Palette) -> El {
         .center_y()
         .child(text("Direct messages").font(theme::TITLE).color(p.text).single_line());
     let mut list = col().key("dms/list").w_full().py(6.0).px(8.0).gap(1.0);
-    let conversations = s.dms.sorted();
-    if conversations.is_empty() {
+    let found = s.dm_hits();
+    // The conversations make way for what was found in them.
+    let conversations = if found.is_some() { Vec::new() } else { s.dms.sorted() };
+    if let Some(found) = found {
+        list = list.children(super::search::dm_results(s, &found, p));
+    } else if conversations.is_empty() {
         list = list.child(
             text("No conversations yet. Right-click someone on a server and choose Message.")
                 .font(theme::LABEL)
@@ -52,6 +56,7 @@ fn sidebar(s: &State, p: &Palette) -> El {
         .fill(p.sidebar)
         .child(header)
         .child(separator(p))
+        .children(super::search::dm_field(s, p))
         .child(col().w_full().grow(1.0).shrink().scroll(ScrollSpec::default()).child(list))
         .child(user_panel(s, p))
 }
@@ -306,7 +311,7 @@ fn message_row(s: &State, c: &Conversation, m: &DmMessage, now: i64, p: &Palette
             .help(super::timestamp::full(m.sent_at)),
     );
     let mut content = col().grow(1.0).shrink().gap(3.0).child(heading).child(
-        text(m.body.clone())
+        super::markdown::with_message_links(s, &m.body, p)
             .font(theme::BODY)
             .color(if m.queued() { p.muted } else { p.text })
             .w_full()

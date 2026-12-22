@@ -26,21 +26,25 @@ pub enum Costly {
     Members,
     /// A change to your scheduled messages, answered with the whole list.
     Scheduled,
+    /// A search through every message.
+    Search,
 }
 
-const KINDS: usize = 5;
+const KINDS: usize = 6;
 
 impl Costly {
     /// The kind of `msg`, if it's paced.
     pub fn of(msg: &ClientMsg) -> Option<Self> {
         Some(match msg {
-            ClientMsg::FetchHistory { .. } | ClientMsg::FetchHistoryBefore { .. } | ClientMsg::FetchPins { .. } => {
-                Self::History
-            }
+            ClientMsg::FetchHistory { .. }
+            | ClientMsg::FetchHistoryBefore { .. }
+            | ClientMsg::FetchHistoryAround { .. }
+            | ClientMsg::FetchPins { .. } => Self::History,
             ClientMsg::FetchImage { .. } | ClientMsg::FetchSound { .. } => Self::Image,
             ClientMsg::FetchUser { .. } => Self::User,
             ClientMsg::FetchMembers => Self::Members,
             ClientMsg::ScheduleText { .. } | ClientMsg::CancelScheduled { .. } => Self::Scheduled,
+            ClientMsg::SearchMessages { .. } => Self::Search,
             _ => return None,
         })
     }
@@ -64,6 +68,8 @@ impl Costly {
             Self::Members => (5.0, 0.5),
             // Cancelling every scheduled message one after another fits.
             Self::Scheduled => ((MAX_SCHEDULED + 5) as f64, 1.0),
+            // One each time someone presses Enter, changes a filter or asks for more results.
+            Self::Search => (10.0, 1.0),
         }
     }
 }
@@ -77,7 +83,7 @@ pub struct Throttle {
 
 impl Throttle {
     pub fn new(now: Instant) -> Self {
-        let kinds = [Costly::History, Costly::Image, Costly::User, Costly::Members, Costly::Scheduled];
+        let kinds = [Costly::History, Costly::Image, Costly::User, Costly::Members, Costly::Scheduled, Costly::Search];
         let mut tokens = [0.0; KINDS];
         for kind in kinds {
             tokens[kind as usize] = kind.allowance().0;
@@ -101,7 +107,8 @@ impl Throttle {
 mod tests {
     use super::*;
 
-    const ALL: [Costly; KINDS] = [Costly::History, Costly::Image, Costly::User, Costly::Members, Costly::Scheduled];
+    const ALL: [Costly; KINDS] =
+        [Costly::History, Costly::Image, Costly::User, Costly::Members, Costly::Scheduled, Costly::Search];
 
     #[test]
     fn every_kind_has_its_own_slot() {
@@ -116,6 +123,8 @@ mod tests {
             (ClientMsg::FetchHistory { channel: 1 }, Costly::History),
             (ClientMsg::FetchHistoryBefore { channel: 1, before: 9 }, Costly::History),
             (ClientMsg::FetchPins { channel: 1 }, Costly::History),
+            (ClientMsg::FetchHistoryAround { channel: 1, message: 9 }, Costly::History),
+            (ClientMsg::SearchMessages { id: 1, query: Default::default(), before: None }, Costly::Search),
             (ClientMsg::FetchImage { hash: [0; 32] }, Costly::Image),
             (ClientMsg::FetchSound { hash: [0; 32] }, Costly::Image),
             (ClientMsg::FetchUser { uid: "ash".into() }, Costly::User),

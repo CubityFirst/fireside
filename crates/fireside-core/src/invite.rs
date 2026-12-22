@@ -32,6 +32,14 @@ pub fn parse(input: &str) -> Result<Invite, String> {
     if url.scheme() != "fireside" {
         return Err(format!("unsupported link type '{}://'", url.scheme()));
     }
+    if crate::message_link::parse(input).is_some() {
+        return Err("that's a link to a message, not an invite; ask whoever sent it for an invite link".into());
+    }
+    server(&url)
+}
+
+/// The server a `fireside://` URL names, whatever its path.
+pub(crate) fn server(url: &url::Url) -> Result<Invite, String> {
     let host = url.host_str().filter(|h| !h.is_empty()).ok_or("the address has no host")?;
     // Non-special URL schemes don't parse IPv4 hosts, so check for IP literals by hand.
     let is_ip = host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok();

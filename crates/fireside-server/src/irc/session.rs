@@ -1102,6 +1102,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::Challenge { .. }
             // IRC pages history with CHATHISTORY instead.
             | ServerMsg::HistoryBefore { .. }
+            | ServerMsg::HistoryAround { .. }
+            // Only the app searches.
+            | ServerMsg::SearchResults { .. }
+            | ServerMsg::SearchFailed { .. }
             // Only the app's Server settings asks for this.
             | ServerMsg::ServerUpdate(_) => {}
         }

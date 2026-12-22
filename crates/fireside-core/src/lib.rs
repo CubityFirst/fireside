@@ -18,6 +18,7 @@ mod idle;
 mod images;
 pub mod invite;
 pub mod link_images;
+pub mod message_link;
 mod rt;
 mod sounds;
 pub mod store;

@@ -19,6 +19,7 @@ mod link;
 mod outbox;
 mod reactions;
 mod scheduled;
+mod search;
 mod slow_mode;
 mod throttle;
 mod tls;

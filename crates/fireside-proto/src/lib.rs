@@ -70,6 +70,7 @@ pub mod profile;
 pub mod reaction;
 pub mod reply;
 pub mod scheduled;
+pub mod search;
 pub mod slow_mode;
 pub mod sound;
 pub mod video;
@@ -77,7 +78,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 28;
+pub const PROTOCOL_VERSION: u32 = 29;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -156,6 +157,7 @@ pub use profile::{KnownUser, ProfileLink, UserProfile};
 pub use reaction::Reaction;
 pub use reply::{Original, Reply};
 pub use scheduled::{ScheduleFailure, ScheduledId, ScheduledText};
+pub use search::{SEARCH_SINCE, SearchQuery};
 pub use slow_mode::{MAX_SLOW_MODE_SECS, TextLimit};
 pub use sound::{Sound, SoundId};
 
@@ -787,6 +789,24 @@ pub enum ClientMsg {
         emoji: String,
         add: bool,
     },
+    /// Search the messages of the text channels you can see (see [`search`]). Answered with
+    /// [`ServerMsg::SearchResults`] or [`ServerMsg::SearchFailed`], carrying the same `id`. For
+    /// the next page, ask again with `before` as the last page's [`ServerMsg::SearchResults`]
+    /// `next`. Since [`SEARCH_SINCE`].
+    SearchMessages {
+        /// Any number, to tell which answer goes with which search.
+        id: u32,
+        query: SearchQuery,
+        /// Only messages with a lower id than this.
+        #[serde(default)]
+        before: Option<MessageId>,
+    },
+    /// Ask for the messages on either side of one in a text channel, to open it wherever it is in
+    /// the history. Answered with [`ServerMsg::HistoryAround`]. Since [`SEARCH_SINCE`].
+    FetchHistoryAround {
+        channel: ChannelId,
+        message: MessageId,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -1251,6 +1271,31 @@ pub enum ServerMsg {
         uid: String,
         added: bool,
     },
+    /// Answer to [`ClientMsg::SearchMessages`]: up to [`search::SEARCH_PAGE`] matching messages,
+    /// newest first. Their reactions are left out.
+    SearchResults {
+        id: u32,
+        messages: Vec<TextMessage>,
+        /// There may be more: ask again with this as `before`.
+        #[serde(default)]
+        next: Option<MessageId>,
+    },
+    /// Answer to [`ClientMsg::SearchMessages`] that couldn't be searched for, and why.
+    SearchFailed {
+        id: u32,
+        reason: String,
+    },
+    /// Answer to [`ClientMsg::FetchHistoryAround`]: `message` and those just before and after it,
+    /// oldest first. If it isn't there (it was deleted, was never in that channel, or you can't see
+    /// the channel) it isn't among them, and there may be none at all. `start` and `end` mean
+    /// there are none older and none newer.
+    HistoryAround {
+        channel: ChannelId,
+        message: MessageId,
+        messages: Vec<TextMessage>,
+        start: bool,
+        end: bool,
+    },
 }
 
 /// What a browser's `Hello` signs instead of TLS keying material: the server's nonce, bound to
@@ -1488,6 +1533,25 @@ mod tests {
         let buf = frames(&[Old { codec: VoiceCodec::OpusMusic }]).await;
         let new: New = read_frame(&mut buf.as_slice()).await.unwrap();
         assert_eq!(new, New { codec: VoiceCodec::OpusMusic, bitrate: 0, dtx: None });
+    }
+
+    #[tokio::test]
+    async fn searches_leave_room_to_grow() {
+        // A search from a peer that leaves out the filters, and one with a filter to come.
+        #[derive(Serialize)]
+        struct Query {
+            text: String,
+            has_image: bool,
+        }
+        #[derive(Serialize)]
+        enum Newer {
+            SearchMessages { id: u32, query: Query },
+        }
+        let query = Query { text: "raid".into(), has_image: true };
+        let buf = frames(&[Newer::SearchMessages { id: 4, query }]).await;
+        let msg: ClientMsg = read_frame(&mut buf.as_slice()).await.unwrap();
+        let query = SearchQuery { text: "raid".into(), ..Default::default() };
+        assert_eq!(msg, ClientMsg::SearchMessages { id: 4, query, before: None });
     }
 
     #[tokio::test]

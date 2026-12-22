@@ -1,15 +1,20 @@
 //! Replies in the app: which message the composer answers, jumping to the message a reply
 //! answers, and paging back through a channel's history until it's loaded. Drawing is in
 //! `ui/reply.rs`.
+//!
+//! A jump to a message further back than what's loaded asks for just the messages around it (from
+//! servers with [`SEARCH_SINCE`]; older ones are paged back through). Unless they join onto what's
+//! loaded, they take its place, and the channel is *detached* from its newest messages (see
+//! [`Server::detached`]) until you page forward to them or go back to them.
 
 use std::collections::HashSet;
 
 use fireside_core::Command;
 use fireside_core::dm::MessageId as DmId;
-use fireside_proto::{ChannelId, ClientMsg, MessageId, Original, ServerMsg};
+use fireside_proto::{ChannelId, ClientMsg, MessageId, Original, SEARCH_SINCE, ServerMsg, TextMessage};
 use rune::{Key, KeyEvent, Tx};
 
-use crate::state::{Page, State};
+use crate::state::{Page, Server, State};
 
 /// The protocol version servers store replies from. Older ones don't offer Reply.
 pub const SINCE: u32 = 17;
@@ -38,8 +43,12 @@ pub struct Replies {
     pub dm: Option<(String, DmId)>,
     /// The direct message under the pointer, which shows its Reply button.
     pub dm_hovered: Option<DmId>,
-    /// Paging back through a channel's history to reach this message: (server, channel, id).
+    /// Loading a channel's history to reach this message: (server, channel, id).
     jump: Option<(u64, ChannelId, MessageId)>,
+    /// The page after this message, the newest one loaded in a detached channel, is on its way.
+    newer: Option<(u64, ChannelId, MessageId)>,
+    /// Going back to the newest messages of this channel, once they arrive.
+    latest: Option<(u64, ChannelId)>,
     /// Channels with an older page on its way, by (server, channel).
     loading: HashSet<(u64, ChannelId)>,
     /// Channels whose oldest message is loaded.
@@ -134,7 +143,17 @@ impl State {
             self.reveal_pending(tx);
             return;
         }
-        match loaded.and_then(|list| list.first()).map(|m| m.id) {
+        let (oldest, newest) = (loaded.and_then(|l| l.first()), loaded.and_then(|l| l.last()));
+        if server.supports(SEARCH_SINCE) {
+            // What's loaded has no gaps, so one that belongs among it is gone.
+            if oldest.is_some_and(|o| o.id < message) && newest.is_some_and(|n| n.id > message) {
+                return self.jump_failed(id);
+            }
+            self.replies.jump = Some((id, channel, message));
+            self.command(Command::Send { server: id, msg: ClientMsg::FetchHistoryAround { channel, message } });
+            return;
+        }
+        match oldest.map(|m| m.id) {
             // Ids only grow, so it's further back.
             Some(oldest) if message < oldest && !self.replies.start.contains(&(id, channel)) => {
                 self.replies.jump = Some((id, channel, message));
@@ -154,6 +173,58 @@ impl State {
         if self.replies.loading.insert((server, channel)) {
             self.command(Command::Send { server, msg: ClientMsg::FetchHistoryBefore { channel, before } });
         }
+    }
+
+    /// "Show older" at the top of a detached channel.
+    pub fn show_older(&mut self) {
+        let Some(server) = self.current() else { return };
+        let Some(channel) = server.text_channel else { return };
+        let Some(oldest) = server.messages.get(&channel).and_then(|l| l.first()).map(|m| m.id) else { return };
+        self.request_older(server.bookmark.id, channel, oldest);
+    }
+
+    /// "Show newer" at the end of a detached channel.
+    pub fn show_newer(&mut self) {
+        let Some(server) = self.current() else { return };
+        let Some(channel) = server.text_channel.filter(|c| server.detached.contains_key(c)) else { return };
+        let Some(message) = server.messages.get(&channel).and_then(|l| l.last()).map(|m| m.id) else { return };
+        let id = server.bookmark.id;
+        if self.replies.newer == Some((id, channel, message)) {
+            return;
+        }
+        // Whatever arrives from here on may be missing from the page.
+        if let Some(server) = self.current_mut() {
+            server.detached.insert(channel, 0);
+        }
+        self.replies.newer = Some((id, channel, message));
+        self.command(Command::Send { server: id, msg: ClientMsg::FetchHistoryAround { channel, message } });
+    }
+
+    /// Whether the channel on screen shows older messages, detached from its newest.
+    pub fn detached(&self) -> bool {
+        self.current().is_some_and(|s| s.text_channel.is_some_and(|c| s.detached.contains_key(&c)))
+    }
+
+    /// Whether the oldest message of the channel on screen is loaded.
+    pub fn at_start(&self) -> bool {
+        let here = self.current().and_then(|s| Some((s.bookmark.id, s.text_channel?)));
+        here.is_some_and(|key| self.replies.start.contains(&key))
+    }
+
+    /// "Jump to latest", and what sending a message from further back does.
+    pub fn show_latest(&mut self) {
+        let Some(server) = self.current_mut() else { return };
+        let Some(channel) = server.text_channel else { return };
+        if server.detached.remove(&channel).is_none() {
+            return;
+        }
+        server.messages.remove(&channel);
+        let id = server.bookmark.id;
+        self.replies.jump = None;
+        self.replies.newer = None;
+        self.replies.latest = Some((id, channel));
+        self.request_history();
+        self.mark_read();
     }
 
     fn flash_row(&mut self, area: &'static str, key: String) {
@@ -216,9 +287,10 @@ impl State {
     pub(crate) fn replies_reset(&mut self, server: u64) {
         self.replies.loading.retain(|(s, _)| *s != server);
         self.replies.start.retain(|(s, _)| *s != server);
-        if self.replies.jump.is_some_and(|(s, ..)| s == server) {
-            self.replies.jump = None;
+        for wait in [&mut self.replies.jump, &mut self.replies.newer] {
+            wait.take_if(|(s, ..)| *s == server);
         }
+        self.replies.latest.take_if(|(s, _)| *s == server);
     }
 
     /// Before the server at `index` applies `msg`: older pages, and replies whose original was
@@ -226,9 +298,18 @@ impl State {
     pub(crate) fn replies_saw(&mut self, index: usize, msg: &ServerMsg) {
         let id = self.servers[index].bookmark.id;
         match msg {
-            ServerMsg::History { channel, .. } => {
+            ServerMsg::History { channel, messages } => {
                 self.replies.loading.remove(&(id, *channel));
                 self.replies.start.remove(&(id, *channel));
+                self.servers[index].detached.remove(channel);
+                if self.replies.latest.take_if(|l| *l == (id, *channel)).is_some()
+                    && let Some(newest) = messages.last()
+                {
+                    self.replies.reveal = Some((CHAT_SCROLL, row_key(newest.id)));
+                }
+            }
+            ServerMsg::HistoryAround { channel, message, messages, start, end } => {
+                self.around_page(index, *channel, *message, messages, *start, *end)
             }
             ServerMsg::HistoryBefore { channel, before, messages, start } => {
                 self.older_page(index, *channel, *before, messages, *start)
@@ -259,7 +340,7 @@ impl State {
         index: usize,
         channel: ChannelId,
         before: MessageId,
-        messages: &[fireside_proto::TextMessage],
+        messages: &[TextMessage],
         start: bool,
     ) {
         let id = self.servers[index].bookmark.id;
@@ -275,14 +356,17 @@ impl State {
         }
         list.splice(0..0, messages.iter().filter(|m| m.id < before).cloned());
         let oldest = list.first().map(|m| m.id);
-        let Some((_, _, target)) = self.replies.jump.filter(|&(s, c, _)| (s, c) == key) else { return };
-        if list.iter().any(|m| m.id == target) {
+        let target = self.replies.jump.filter(|&(s, c, _)| (s, c) == key).map(|(.., target)| target);
+        let found = target.is_some_and(|t| list.iter().any(|m| m.id == t));
+        if self.servers[index].detached.contains_key(&channel) && self.on_screen(index, channel) {
+            // Stay where you were, with the older ones above.
+            self.replies.reveal = Some((CHAT_SCROLL, row_key(before)));
+        }
+        let Some(target) = target else { return };
+        if found {
             self.replies.jump = None;
             // Only scroll if you're still looking at that channel.
-            let on_screen = self.page == Page::Server
-                && self.selected == Some(index)
-                && self.servers[index].text_channel == Some(channel);
-            if on_screen {
+            if self.on_screen(index, channel) {
                 self.flash_row(CHAT_SCROLL, row_key(target));
             }
         } else if start || oldest.is_none_or(|o| o <= target) {
@@ -292,13 +376,108 @@ impl State {
             self.request_older(id, channel, oldest);
         }
     }
+
+    fn on_screen(&self, index: usize, channel: ChannelId) -> bool {
+        self.page == Page::Server && self.selected == Some(index) && self.servers[index].text_channel == Some(channel)
+    }
+
+    /// The messages around one we asked for: a jump's target, or the newest of a detached channel.
+    fn around_page(
+        &mut self,
+        index: usize,
+        channel: ChannelId,
+        message: MessageId,
+        messages: &[TextMessage],
+        start: bool,
+        end: bool,
+    ) {
+        let id = self.servers[index].bookmark.id;
+        let asked = Some((id, channel, message));
+        let jump = self.replies.jump == asked;
+        let newer = self.replies.newer == asked;
+        if jump {
+            self.replies.jump = None;
+        }
+        if newer {
+            self.replies.newer = None;
+        }
+        let server = &mut self.servers[index];
+        if jump && !messages.iter().any(|m| m.id == message) {
+            // What was on screen stays.
+            return self.jump_failed(id);
+        }
+        // Not asked for any more, or for a channel that has gone since.
+        let wanted = jump || (newer && server.detached.contains_key(&channel));
+        if !wanted || server.channel(channel).is_none() {
+            return;
+        }
+        let was_oldest = server.messages.get(&channel).and_then(|l| l.first()).map(|m| m.id);
+        server.take_page(channel, messages, end);
+        let oldest = server.messages.get(&channel).and_then(|l| l.first()).map(|m| m.id);
+        if oldest != was_oldest {
+            if start {
+                self.replies.start.insert((id, channel));
+            } else {
+                self.replies.start.remove(&(id, channel));
+            }
+        }
+        if !self.on_screen(index, channel) {
+            return;
+        }
+        if jump {
+            self.flash_row(CHAT_SCROLL, row_key(message));
+        } else {
+            self.replies.reveal = Some((CHAT_SCROLL, row_key(message)));
+        }
+        // Caught up: what arrived meanwhile is in front of you now.
+        self.mark_read();
+    }
+}
+
+impl Server {
+    /// Adds a page of a channel's history: onto what's loaded if the two overlap, or in its place.
+    /// Either way what's loaded has no gaps. `end` means the page has the channel's newest message.
+    fn take_page(&mut self, channel: ChannelId, page: &[TextMessage], end: bool) {
+        let list = self.messages.entry(channel).or_default();
+        let overlap = match (list.first(), list.last(), page.first(), page.last()) {
+            (Some(first), Some(last), Some(from), Some(to)) => from.id <= last.id && to.id >= first.id,
+            _ => false,
+        };
+        // A newer message than this has arrived that isn't loaded.
+        let missed = self.detached.get(&channel).copied();
+        if overlap {
+            let (first, last) = (list[0].id, list[list.len() - 1].id);
+            list.splice(0..0, page.iter().filter(|m| m.id < first).cloned());
+            list.extend(page.iter().filter(|m| m.id > last).cloned());
+        } else if !page.is_empty() {
+            *list = page.to_vec();
+        }
+        let newest = list.last().map_or(0, |m| m.id);
+        if (overlap && missed.is_none()) || (end && missed.unwrap_or(0) <= newest) {
+            self.detached.remove(&channel);
+        } else {
+            self.detached.insert(channel, missed.unwrap_or(0));
+        }
+    }
+
+    /// Adds a message that was just sent to what's loaded of its channel, in its place: two sent
+    /// at once can arrive the other way round, and one can arrive both by itself and in a page.
+    pub(crate) fn take_message(&mut self, message: TextMessage) {
+        if let Some(missed) = self.detached.get_mut(&message.channel) {
+            *missed = message.id.max(*missed);
+        } else if let Some(list) = self.messages.get_mut(&message.channel)
+            && let Err(at) = list.binary_search_by_key(&message.id, |m| m.id)
+        {
+            list.insert(at, message);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use fireside_core::ServerEvent;
     use fireside_core::store::{Bookmark, Settings};
-    use fireside_proto::{Reply, TextMessage};
+    use fireside_proto::Reply;
 
     use super::*;
     use crate::state::Server;
@@ -414,5 +593,174 @@ mod tests {
         assert_eq!(s.current_reply(), None, "no bar without the original");
         assert_eq!(s.take_reply(), (None, None));
         assert_eq!(s.replies.to, None, "and it doesn't come back when the original loads");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Jumping far back, and the way forward again
+
+    /// Channel 1 on screen with messages 100 to 110, on a server that sends pages around a
+    /// message. Also what the app asks it for.
+    fn far(around: bool) -> (State, impl FnMut() -> Vec<ClientMsg>) {
+        let mut s = state();
+        let server = &mut s.servers[0];
+        server.protocol = if around { fireside_proto::PROTOCOL_VERSION } else { SEARCH_SINCE - 1 };
+        server.status = crate::state::Status::Online;
+        server.channels = vec![fireside_proto::Channel {
+            id: 1,
+            name: "general".into(),
+            kind: fireside_proto::ChannelKind::Text,
+            position: 0,
+            voice: Default::default(),
+            topic: String::new(),
+            category: None,
+            slow_mode_secs: 0,
+            overwrites: Vec::new(),
+        }];
+        let mut someone = crate::offline_state();
+        crate::members(&mut someone);
+        let me = fireside_proto::UserInfo { uid: "me".into(), ..someone.servers[0].users[0].clone() };
+        server.session = Some(me.session);
+        server.users = vec![me];
+        apply(&mut s, ServerMsg::History { channel: 1, messages: page(100..=110) });
+        let (core, mut rx) = fireside_core::CoreHandle::detached();
+        s.core = Some(core);
+        let sent = move || {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|c| match c {
+                    Command::Send { msg, .. } => Some(msg),
+                    _ => None,
+                })
+                .collect()
+        };
+        (s, sent)
+    }
+
+    fn page(ids: std::ops::RangeInclusive<MessageId>) -> Vec<TextMessage> {
+        ids.map(|id| message(id, None)).collect()
+    }
+
+    fn around(s: &mut State, message: MessageId, ids: std::ops::RangeInclusive<MessageId>, start: bool, end: bool) {
+        apply(s, ServerMsg::HistoryAround { channel: 1, message, messages: page(ids), start, end });
+    }
+
+    fn jump(s: &mut State, message: MessageId) {
+        s.jump_to(1, message, &mut Tx::default());
+    }
+
+    #[test]
+    fn a_far_jump_shows_its_page_until_you_page_back_to_the_latest() {
+        let (mut s, mut sent) = far(true);
+        jump(&mut s, 20);
+        assert_eq!(sent(), [ClientMsg::FetchHistoryAround { channel: 1, message: 20 }]);
+        around(&mut s, 20, 15..=25, false, false);
+        assert_eq!(ids(&s), (15..=25).collect::<Vec<_>>());
+        assert!(s.detached());
+        assert_eq!(s.replies.flash.as_ref().map(|(k, _)| k.as_str()), Some("msg-20"));
+
+        // One sent now doesn't join on: there's a gap before it. It's unread instead.
+        apply(&mut s, ServerMsg::Text(message(111, None)));
+        assert_eq!(s.servers[0].messages[&1].last().unwrap().id, 25);
+        assert!(s.servers[0].unread.contains(&1));
+        s.mark_read();
+        assert!(s.servers[0].unread.contains(&1), "still not seen");
+
+        s.show_newer();
+        s.show_newer();
+        assert_eq!(sent(), [ClientMsg::FetchHistoryAround { channel: 1, message: 25 }], "asked for once");
+        around(&mut s, 25, 20..=30, false, false);
+        assert_eq!(ids(&s), (15..=30).collect::<Vec<_>>());
+        assert!(s.detached());
+        // The last page, but another message arrives before it does.
+        s.show_newer();
+        apply(&mut s, ServerMsg::Text(message(112, None)));
+        around(&mut s, 30, 25..=111, false, true);
+        assert!(s.detached(), "112 is still missing");
+        s.show_newer();
+        around(&mut s, 111, 100..=112, false, true);
+        assert!(!s.detached());
+        assert!(!s.servers[0].unread.contains(&1));
+        assert_eq!(ids(&s), (15..=112).collect::<Vec<_>>());
+        apply(&mut s, ServerMsg::Text(message(113, None)));
+        assert_eq!(s.servers[0].messages[&1].last().unwrap().id, 113, "live again");
+    }
+
+    #[test]
+    fn a_near_jump_joins_onto_whats_loaded() {
+        let (mut s, mut sent) = far(true);
+        jump(&mut s, 95);
+        around(&mut s, 95, 90..=101, true, false);
+        assert_eq!(ids(&s), (90..=110).collect::<Vec<_>>());
+        assert!(!s.detached());
+        assert!(s.at_start());
+        sent();
+        // It's loaded now; and one that would have been among them is gone.
+        jump(&mut s, 92);
+        s.servers[0].messages.get_mut(&1).unwrap().retain(|m| m.id != 93);
+        s.servers[0].notice = None;
+        jump(&mut s, 93);
+        assert_eq!(sent(), []);
+        assert!(s.servers[0].notice.is_some());
+    }
+
+    #[test]
+    fn a_jump_to_nothing_leaves_the_view_alone() {
+        let (mut s, _) = far(true);
+        jump(&mut s, 20);
+        around(&mut s, 20, 15..=19, false, false);
+        assert_eq!(ids(&s), (100..=110).collect::<Vec<_>>());
+        assert!(!s.detached());
+        assert!(s.servers[0].notice.is_some());
+        // Pages nobody is waiting for any more.
+        around(&mut s, 20, 15..=25, false, false);
+        around(&mut s, 7, 5..=9, true, false);
+        assert_eq!(ids(&s), (100..=110).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn going_back_to_the_latest_fetches_it() {
+        let (mut s, mut sent) = far(true);
+        jump(&mut s, 20);
+        around(&mut s, 20, 15..=25, false, false);
+        sent();
+        s.show_latest();
+        assert_eq!(sent(), [ClientMsg::FetchHistory { channel: 1 }]);
+        assert!(!s.detached());
+        // Arriving before the page does; it's in the page.
+        apply(&mut s, ServerMsg::Text(message(111, None)));
+        apply(&mut s, ServerMsg::History { channel: 1, messages: page(100..=111) });
+        assert_eq!(ids(&s), (100..=111).collect::<Vec<_>>());
+        assert_eq!(s.replies.reveal, Some((CHAT_SCROLL, "msg-111".to_owned())));
+
+        // So does sending something, and leaving the channel.
+        jump(&mut s, 20);
+        around(&mut s, 20, 15..=25, false, false);
+        sent();
+        s.draft = rune::TextEdit::new("hello");
+        s.submit_draft(None);
+        let sent_now = sent();
+        assert!(matches!(sent_now[0], ClientMsg::SendText { .. }), "{sent_now:?}");
+        assert_eq!(sent_now[1], ClientMsg::FetchHistory { channel: 1 });
+        apply(&mut s, ServerMsg::History { channel: 1, messages: page(100..=112) });
+        jump(&mut s, 20);
+        around(&mut s, 20, 15..=25, false, false);
+        sent();
+        s.select_text_channel(1);
+        assert_eq!(sent(), [ClientMsg::FetchHistory { channel: 1 }]);
+    }
+
+    #[test]
+    fn older_servers_are_paged_back_through() {
+        let (mut s, mut sent) = far(false);
+        jump(&mut s, 20);
+        assert_eq!(sent(), [ClientMsg::FetchHistoryBefore { channel: 1, before: 100 }]);
+    }
+
+    #[test]
+    fn messages_that_cross_end_up_in_order() {
+        let (mut s, _) = far(true);
+        for id in [112, 111, 112] {
+            apply(&mut s, ServerMsg::Text(message(id, None)));
+        }
+        assert_eq!(ids(&s), (100..=112).collect::<Vec<_>>());
     }
 }
