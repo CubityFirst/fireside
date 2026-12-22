@@ -1870,6 +1870,7 @@ impl State {
                 if !files {
                     self.slow_mode_sent(&body);
                 }
+                let reply = self.current_reply().cloned();
                 let (reply_to, answered) = self.take_reply();
                 let mut uids = pings.uids;
                 // Pinging the person you answer, if the reply's "@ ON".
@@ -1881,7 +1882,7 @@ impl State {
                 let role_pings = pings.roles;
                 if files {
                     let post = Post { channel, body, pings: uids, role_pings, reply_to };
-                    self.post_with_files(server_id, post);
+                    self.post_with_files(server_id, post, reply);
                 } else {
                     let attachments = Vec::new();
                     self.send(ClientMsg::SendText { channel, body, pings: uids, role_pings, reply_to, attachments });

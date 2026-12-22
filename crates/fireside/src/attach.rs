@@ -16,13 +16,15 @@ use fireside_core::dm::{DmMessage, MessageId as DmId};
 use fireside_core::files::{self, FileCommand, FileEvent, FileKey, JobId, OutgoingFile, Place, Post, Source};
 use fireside_core::{Command, ServerEvent};
 use fireside_proto::attachment::{
-    self, MAX_FILE_BYTES, MAX_PER_MESSAGE, UNKNOWN_TYPE, clean_media_type, clean_name, is_picture, size_label,
+    self, MAX_FILE_BYTES, MAX_NAME, MAX_PER_MESSAGE, UNKNOWN_TYPE, clean_media_type, clean_name, is_picture, size_label,
 };
 use fireside_proto::image::{ImageFormat, sniff};
-use fireside_proto::{ChannelId, MessageId, Permissions, RoleId, ServerMsg, TextMessage};
+use fireside_proto::{ChannelId, Permissions, RoleId, ServerMsg, TextMessage};
 use rune::{ClipboardContent, FileDialogOptions, FileHandle, SurfaceFit, TextEdit, Tx};
 
+use crate::compose::Target;
 use crate::files::{Incoming, Read};
+use crate::replies::ReplyDraft;
 use crate::state::{Page, State, Status};
 use crate::ui::embeds;
 
@@ -68,8 +70,16 @@ pub enum Stage {
 }
 
 enum What {
-    Post { pings: Vec<String>, role_pings: Vec<RoleId>, reply_to: Option<MessageId> },
-    Dm { reply: Option<DmId> },
+    Post {
+        pings: Vec<String>,
+        role_pings: Vec<RoleId>,
+        reply: Option<ReplyDraft>,
+        /// The `@` picks its text was written with, for writing on.
+        chosen: Vec<(String, Target)>,
+    },
+    Dm {
+        reply: Option<DmId>,
+    },
 }
 
 /// A message with files on its way out.
@@ -123,6 +133,8 @@ pub struct Attach {
     problems: HashMap<Spot, String>,
     pub outgoing: Vec<Outgoing>,
     last_job: JobId,
+    /// Goes up with every identity: what was asked for or being read for an older one is dropped.
+    identity: u64,
     pictures: HashMap<FileKey, Picture>,
     clock: u64,
     /// Counts view passes.
@@ -268,11 +280,18 @@ fn unique_name(name: String, taken: &[Draft]) -> String {
         return name;
     }
     let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => name.split_at(i),
+        // As `clean_name` has it, too long isn't an extension.
+        Some(i) if i > 0 && name.len() - i <= 16 => name.split_at(i),
         _ => (name.as_str(), ""),
     };
-    // There are at most a handful.
-    (2..).map(|n| clean_name(&format!("{stem}-{n}{ext}"))).find(|n| free(n)).unwrap_or(name)
+    let numbered = |n: usize| {
+        let end = format!("-{n}{ext}");
+        // The number has to fit, or every try would come out the same.
+        let stem = &stem[..stem.floor_char_boundary(MAX_NAME.saturating_sub(end.len()))];
+        format!("{stem}{end}")
+    };
+    // More tries than there are names taken, so one is free.
+    (2..=taken.len() + 2).map(numbered).find(|n| free(n)).unwrap_or(name)
 }
 
 impl State {
@@ -330,7 +349,9 @@ impl State {
         }
         // Nothing here should turn up in Recent files because it was sent privately.
         let options = FileDialogOptions { title: "Attach files".into(), add_to_recent: false, ..Default::default() };
+        let identity = self.attach.identity;
         tx.pick_files(options, move |s: &mut State, result, _| match result {
+            _ if s.attach.identity != identity => {}
             Ok(Some(handles)) => s.attach_files(spot, handles.into_iter().map(Incoming::Handle).collect()),
             Ok(None) => {}
             Err(e) => {
@@ -391,10 +412,15 @@ impl State {
             return;
         }
         *self.attach.reading.entry(spot.clone()).or_default() += incoming.len();
-        self.read_incoming(incoming, max, move |s, read| s.attach_read(spot, max, read));
+        let identity = self.attach.identity;
+        self.read_incoming(incoming, max, move |s, read| s.attach_read(identity, spot, max, read));
     }
 
-    fn attach_read(&mut self, spot: Spot, max: u64, read: Vec<Result<Read, String>>) {
+    /// Files read for the message box of `identity`, which may not be in use any more.
+    fn attach_read(&mut self, identity: u64, spot: Spot, max: u64, read: Vec<Result<Read, String>>) {
+        if self.attach.identity != identity {
+            return;
+        }
         if let Some(n) = self.attach.reading.get_mut(&spot) {
             *n = n.saturating_sub(read.len());
             if *n == 0 {
@@ -473,10 +499,12 @@ impl State {
     // -----------------------------------------------------------------------------------------
     // Sending
 
-    /// Uploads the files in a channel's message box and posts a message with them.
-    pub fn post_with_files(&mut self, server: u64, post: Post) {
-        let Post { channel, body, pings, role_pings, reply_to } = post;
-        self.start_job(Spot::Channel(server, channel), body, What::Post { pings, role_pings, reply_to });
+    /// Uploads the files in a channel's message box and posts a message with them. `reply` is what
+    /// the message box was answering.
+    pub fn post_with_files(&mut self, server: u64, post: Post, reply: Option<ReplyDraft>) {
+        let Post { channel, body, pings, role_pings, .. } = post;
+        let chosen = self.chosen_pings.clone();
+        self.start_job(Spot::Channel(server, channel), body, What::Post { pings, role_pings, reply, chosen });
     }
 
     /// Encrypts and uploads the files in a conversation's message box, and sends a message with
@@ -499,7 +527,7 @@ impl State {
         let files = o.files.iter().map(|d| d.file.clone()).collect();
         let body = o.body.clone();
         let command = match (&o.spot, &o.what) {
-            (Spot::Channel(server, channel), What::Post { pings, role_pings, reply_to }) => FileCommand::Post {
+            (Spot::Channel(server, channel), What::Post { pings, role_pings, reply, .. }) => FileCommand::Post {
                 job,
                 server: *server,
                 post: Post {
@@ -507,7 +535,7 @@ impl State {
                     body,
                     pings: pings.clone(),
                     role_pings: role_pings.clone(),
-                    reply_to: *reply_to,
+                    reply_to: reply.as_ref().map(|r| r.message),
                 },
                 files,
             },
@@ -526,18 +554,59 @@ impl State {
         }
     }
 
-    /// Stops sending a message and puts it back in its message box, before anything already there.
+    /// Stops sending a message and puts it back in its message box, before anything already there
+    /// and answering what it answered. One that doesn't go together with what's there now is kept
+    /// as it was, to try again or discard.
     pub fn take_back_job(&mut self, job: JobId) {
-        let Some(o) = self.end_job(job) else { return };
-        let drafts = self.attach.drafts.entry(o.spot.clone()).or_default();
-        drafts.splice(0..0, o.files);
-        drafts.truncate(MAX_PER_MESSAGE);
-        if o.body.is_empty() || self.spot_on_screen() != Some(o.spot.clone()) {
+        let Some(mut o) = self.end_job(job) else { return };
+        for d in &mut o.files {
+            // Servers are still forgetting them under the old ones.
+            if let Ok(id) = files::new_id() {
+                d.file.id = id;
+            }
+        }
+        if let Some(why) = self.cant_go_back(&o) {
+            o.stage = Stage::Failed(why);
+            self.attach.outgoing.push(o);
             return;
         }
         let field = if matches!(o.spot, Spot::Dm(_)) { &mut self.dms.draft } else { &mut self.draft };
-        let text = if field.text.trim().is_empty() { o.body } else { format!("{}\n{}", o.body, field.text) };
-        *field = TextEdit::new(&text);
+        if !o.body.is_empty() {
+            let text = if field.text.trim().is_empty() { o.body } else { format!("{}\n{}", o.body, field.text) };
+            *field = TextEdit::new(&text);
+        }
+        match (&o.spot, o.what) {
+            (_, What::Post { reply, chosen, .. }) => {
+                self.replies.to = reply.or(self.replies.to.take());
+                self.chosen_pings.extend(chosen);
+            }
+            (Spot::Dm(peer), What::Dm { reply: Some(id) }) => self.replies.dm = Some((peer.clone(), id)),
+            _ => {}
+        }
+        self.attach.drafts.entry(o.spot).or_default().splice(0..0, o.files);
+    }
+
+    /// Why a message can't go back in its message box without losing something of one of them.
+    fn cant_go_back(&self, o: &Outgoing) -> Option<String> {
+        if self.spot_on_screen().as_ref() != Some(&o.spot) {
+            return Some("you stopped it.".into());
+        }
+        if o.files.len() + self.attach.drafts(&o.spot).len() + self.attach.reading(&o.spot) > MAX_PER_MESSAGE {
+            return Some(format!(
+                "you stopped it, and with the files in the message box now it would have more than {MAX_PER_MESSAGE}."
+            ));
+        }
+        let other_reply = match (&o.spot, &o.what) {
+            (_, What::Post { reply: Some(was), .. }) => {
+                let now = self.replies.to.as_ref();
+                now.is_some_and(|now| (now.server, now.channel) == (was.server, was.channel) && now != was)
+            }
+            (Spot::Dm(peer), What::Dm { reply: Some(was) }) => {
+                self.replies.dm.as_ref().is_some_and(|(to, now)| to == peer && now != was)
+            }
+            _ => false,
+        };
+        other_reply.then(|| "you stopped it, and the message box has another reply in it now.".into())
     }
 
     /// Forgets a message that couldn't be sent.
@@ -623,6 +692,7 @@ impl State {
         for m in messages.iter().filter(|m| m.author_uid == self.me.uid) {
             if let Some(job) = self.attach.job_of(server, m) {
                 self.attach.outgoing.retain(|o| o.job != job);
+                self.command(Command::File(FileCommand::Posted(job)));
             }
         }
     }
@@ -714,7 +784,8 @@ impl State {
     /// Drops everything, for another identity: files and conversations were the old one's.
     pub(crate) fn reset_files(&mut self) {
         // The core stopped every transfer. Job numbers go on, so its last events mean nothing.
-        self.attach = Attach { last_job: self.attach.last_job, ..Default::default() };
+        let Attach { last_job, identity, .. } = self.attach;
+        self.attach = Attach { last_job, identity: identity + 1, ..Default::default() };
     }
 
     // -----------------------------------------------------------------------------------------
@@ -782,7 +853,9 @@ impl State {
             add_to_recent: false,
             ..Default::default()
         };
+        let identity = self.attach.identity;
         tx.pick_save_file(options, move |s: &mut State, result, _| match result {
+            _ if s.attach.identity != identity => {}
             Ok(Some(to)) => {
                 let key = source.key();
                 s.attach.saved.remove(&key);
@@ -808,8 +881,9 @@ impl State {
         if let Some(saving) = self.attach.saving.remove(&key) {
             match &result {
                 Ok(bytes) => {
-                    let done = key.clone();
+                    let (done, identity) = (key.clone(), self.attach.identity);
                     self.write_download(saving.to, bytes.to_vec(), move |s, written| match written {
+                        Ok(_) if s.attach.identity != identity => {}
                         Ok(_) => {
                             s.attach.saved.insert(done);
                         }
@@ -1186,6 +1260,173 @@ mod tests {
         rt.state.submit_draft(Some(crate::state::unix_now() + 3600));
         assert!(rt.state.servers[0].notice.as_ref().unwrap().contains("can't be scheduled"));
         assert_eq!(rt.state.attach.drafts(&HERE).len(), 2);
+    }
+
+    /// Sends "look" with `n` files in a channel or conversation, and returns its job.
+    fn send_look(s: &mut State, spot: &Spot, n: usize) -> JobId {
+        s.attach_files(spot.clone(), (0..n).map(|n| bytes(&format!("old-{n}"), 3)).collect());
+        if matches!(spot, Spot::Dm(_)) {
+            s.dms.draft = TextEdit::new("look");
+            s.send_dm();
+        } else {
+            s.draft = TextEdit::new("look");
+            s.send_draft();
+        }
+        s.attach.outgoing.last().unwrap().job
+    }
+
+    #[test]
+    fn cancelling_loses_neither_message_when_they_dont_fit_together() {
+        let mut rt = app(chat);
+        let s = &mut rt.state;
+        let job = send_look(s, &HERE, 6);
+        let old = s.attach.outgoing[0].files[0].file.id;
+        s.attach_files(HERE, (0..5).map(|n| bytes(&format!("new-{n}"), 3)).collect());
+        s.draft = TextEdit::new("newer");
+        s.take_back_job(job);
+        assert_eq!((s.attach.drafts(&HERE).len(), s.draft.text.as_str()), (5, "newer"), "as it was");
+        let kept = &s.attach.outgoing[0];
+        assert_eq!((kept.files.len(), kept.body.as_str()), (6, "look"));
+        assert!(matches!(&kept.stage, Stage::Failed(why) if why.contains("more than 10")), "{:?}", kept.stage);
+        assert_ne!(kept.files[0].file.id, old, "the server is forgetting that one");
+        // It can still go out.
+        draw(&mut rt, 0.1);
+        rt.click(&format!("attach/job-{job}/retry"));
+        assert!(matches!(rt.state.attach.outgoing[0].stage, Stage::Sending { .. }));
+
+        // Files still being read count too.
+        let s = &mut rt.state;
+        s.attach.drafts.clear();
+        s.attach.reading.insert(HERE, 5);
+        s.take_back_job(job);
+        assert_eq!(s.attach.outgoing.len(), 1);
+        // Once there's room, it goes back.
+        s.attach.reading.clear();
+        s.retry_job(job);
+        s.take_back_job(job);
+        assert_eq!((s.attach.outgoing.len(), s.attach.drafts(&HERE).len()), (0, 6));
+        assert_eq!(s.draft.text, "look\nnewer");
+    }
+
+    #[test]
+    fn cancelling_brings_back_the_reply_and_its_pings() {
+        let mut rt = app(chat);
+        let s = &mut rt.state;
+        let message = s.servers[0].messages[&1][0].id;
+        let reply = |ping| ReplyDraft { server: 1, channel: 1, message, ping };
+        for (ping, body) in [(true, "look"), (false, "look"), (false, "")] {
+            let chosen = vec![("Alex".to_owned(), Target::Person("alex2".into()))];
+            s.replies.to = Some(reply(ping));
+            s.chosen_pings = chosen.clone();
+            s.attach_files(HERE, vec![bytes("a.txt", 3)]);
+            s.draft = TextEdit::new(body);
+            s.send_draft();
+            assert!(s.replies.to.is_none() && s.chosen_pings.is_empty());
+            s.take_back_job(s.attach.outgoing[0].job);
+            assert_eq!(s.replies.to, Some(reply(ping)), "{body:?}");
+            assert_eq!((s.chosen_pings.clone(), s.draft.text.as_str()), (chosen, body));
+            // And it's sent again as that reply.
+            s.send_draft();
+            let What::Post { pings, reply: sent, .. } = &s.attach.outgoing[0].what else { panic!() };
+            assert_eq!((sent.as_ref(), pings.len()), (Some(&reply(ping)), usize::from(ping)));
+            s.discard_job(s.attach.outgoing[0].job);
+        }
+
+        // The message box answers something else now: both replies are kept.
+        s.replies.to = Some(reply(true));
+        let job = send_look(s, &HERE, 1);
+        let other = ReplyDraft { message: message + 1, ..reply(false) };
+        s.replies.to = Some(other.clone());
+        s.take_back_job(job);
+        assert_eq!(s.replies.to, Some(other));
+        let What::Post { reply: kept, .. } = &s.attach.outgoing[0].what else { panic!() };
+        assert_eq!(*kept, Some(reply(true)));
+
+        // Direct messages too, with nothing but a file.
+        let mut rt = app(crate::dms);
+        let s = &mut rt.state;
+        let peer = "Juniper-uid-0000000000000000000".to_owned();
+        let spot = Spot::Dm(peer.clone());
+        for body in ["", "look"] {
+            s.replies.dm = Some((peer.clone(), [7; 16]));
+            s.attach_files(spot.clone(), vec![bytes("a", 1)]);
+            s.dms.draft = TextEdit::new(body);
+            s.send_dm();
+            assert!(s.replies.dm.is_none());
+            let job = s.attach.outgoing[0].job;
+            s.take_back_job(job);
+            assert_eq!(s.replies.dm, Some((peer.clone(), [7; 16])), "{body:?}");
+            assert_eq!(s.attach.drafts.remove(&spot).unwrap().len(), 1);
+        }
+        s.replies.dm = Some((peer.clone(), [7; 16]));
+        let job = send_look(s, &spot, 1);
+        s.replies.dm = Some((peer.clone(), [8; 16]));
+        s.take_back_job(job);
+        assert_eq!(s.replies.dm, Some((peer, [8; 16])));
+        assert!(matches!(s.attach.outgoing[0].what, What::Dm { reply: Some([7, ..]) }));
+    }
+
+    #[test]
+    fn long_names_get_numbers_too() {
+        let extension = format!("{}.{}", "a".repeat(5), "x".repeat(MAX_NAME - 6));
+        for name in [
+            format!("{}.png", "a".repeat(MAX_NAME - 4)),
+            "a".repeat(MAX_NAME),
+            format!("{}.png", "\u{e9}".repeat((MAX_NAME - 4) / 2)),
+            extension,
+        ] {
+            let mut s = crate::offline_state();
+            chat(&mut s);
+            s.attach_files(HERE, (0..MAX_PER_MESSAGE).map(|_| bytes(&name, 1)).collect());
+            let got = names(&s, &HERE);
+            assert_eq!(got.iter().collect::<HashSet<_>>().len(), MAX_PER_MESSAGE, "{got:?}");
+            for n in &got {
+                assert!(n.len() <= MAX_NAME && clean_name(n) == *n, "{n}");
+                assert_eq!(n.ends_with(".png"), name.ends_with(".png"), "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn files_asked_for_as_someone_else_dont_turn_up() {
+        let dir = Scratch::new("identity");
+        let to = dir.0.join("maps.zip");
+        let mut rt = app(crate::attachments);
+        let switch = |rt: &mut Runtime<State>| {
+            let (status, info) = (rt.state.servers[0].status.clone(), rt.state.servers[0].info.clone());
+            let channels = rt.state.servers[0].channels.clone();
+            rt.state.apply(Event::IdentitySwitched);
+            // The new identity gets into the same channel.
+            let server = &mut rt.state.servers[0];
+            (server.status, server.info, server.channels) = (status, info, channels);
+            assert!(rt.state.attach_limit(&HERE).is_ok());
+        };
+        // The dialog was open during the switch.
+        rt.click("attach/button");
+        draw(&mut rt, 0.1);
+        switch(&mut rt);
+        rt.resolve_file_dialog_handles(Some(vec![FileHandle::from_bytes("mine.txt", vec![1])])).unwrap();
+        draw(&mut rt, 0.2);
+        assert!(names(&rt.state, &HERE).is_empty());
+
+        // Or the file was being read, while the new one has files of its own on the way.
+        let before = rt.state.attach.identity;
+        switch(&mut rt);
+        rt.state.attach.reading.insert(HERE, 2);
+        let read = || vec![Ok(Read { name: "mine.txt".into(), mime: None, bytes: vec![1] })];
+        rt.state.attach_read(before, HERE, 100, read());
+        assert_eq!((names(&rt.state, &HERE).len(), rt.state.attach.reading(&HERE)), (0, 2));
+        rt.state.attach_read(before + 1, HERE, 100, read());
+        assert_eq!((names(&rt.state, &HERE).len(), rt.state.attach.reading(&HERE)), (1, 1));
+
+        // Nor is a file saved that the other one was choosing a place for.
+        let mut rt = app(crate::attachments);
+        rt.click("msg-2/file-1/save");
+        draw(&mut rt, 0.1);
+        switch(&mut rt);
+        rt.resolve_file_dialog(Some(to)).unwrap();
+        draw(&mut rt, 0.2);
+        assert!(rt.state.attach.saving.is_empty());
     }
 
     #[test]

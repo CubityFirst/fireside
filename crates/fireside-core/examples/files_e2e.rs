@@ -246,6 +246,38 @@ fn main() -> anyhow::Result<()> {
     println!("refused with: {}", refused.unwrap_err());
     ensure!(stored(data) == 1);
     println!("PASS 4: the size limit holds");
+
+    // 5. The files get there and the message is refused: they go when it's given up on.
+    let long = "x".repeat(fireside_proto::MAX_TEXT_LEN + 1);
+    alice.post(4, &long, vec![outgoing("a.bin", made_up(100_000))?, outgoing("b.bin", made_up(9))?]);
+    alice.outcome(4)?.map_err(anyhow::Error::msg)?;
+    alice.wait("the message is refused", |e| {
+        matches!(e, Event::Server { event: ServerEvent::Message(ServerMsg::Error { .. }), .. }).then_some(())
+    })?;
+    ensure!(stored(data) == 3, "{} files stored", stored(data));
+    alice.file(FileCommand::Cancel(4));
+    let deadline = Instant::now() + TIMEOUT;
+    while stored(data) > 1 {
+        ensure!(Instant::now() < deadline, "still on disk: {:?}", walk(&data.join("attachments")));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("PASS 5: a refused message's files are taken back");
+
+    // 6. A download stopped and started again while pieces of it are on their way.
+    let file = made_up(3_000_001);
+    alice.post(5, "again", vec![outgoing("big.bin", file.clone())?]);
+    alice.outcome(5)?.map_err(anyhow::Error::msg)?;
+    alice.file(FileCommand::Posted(5));
+    let a = bob.message("again")?.attachments[0].clone();
+    let source = Source::Channel { server: 1, id: a.id, size: a.size };
+    for n in 0..20 {
+        bob.file(FileCommand::Fetch(source.clone()));
+        std::thread::sleep(Duration::from_millis(n % 5));
+        bob.file(FileCommand::CancelFetch(source.key()));
+    }
+    let got = bob.fetch(source)?.map_err(anyhow::Error::msg)?;
+    ensure!(got[..] == file[..], "it came back different");
+    println!("PASS 6: a download survives being started again");
     println!("ALL PASSED");
     Ok(())
 }

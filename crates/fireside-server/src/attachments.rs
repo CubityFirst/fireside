@@ -2,7 +2,8 @@
 //! cleaning up. See [`fireside_proto::attachment`] for how clients use this.
 //!
 //! - **On disk** each file has a random name of the server's own, never one a client chose. The
-//!   database holds the rest.
+//!   database holds the rest. Until it's all there its name starts with [`UNFINISHED`]. Nothing
+//!   else in the folder is touched, in case it's shared with something else.
 //! - **Who may fetch one** is decided on every chunk: for a channel's file whoever can see the
 //!   channel at that moment, for a direct message's its two people, and before a message has
 //!   claimed it only the uploader. Anyone else hears what they'd hear about a file that doesn't
@@ -35,6 +36,8 @@ use tokio::sync::Notify;
 use crate::Ctx;
 use crate::db::{Db, now};
 
+/// What the names of files still being uploaded start with.
+const UNFINISHED: &str = "fireside-upload-";
 /// How long an uploaded file waits for a message to claim it.
 const UNCLAIMED_SECS: i64 = 60 * 60;
 /// How often expired and unclaimed files are looked for.
@@ -80,7 +83,8 @@ impl Config {
 pub struct Store {
     dir: PathBuf,
     reserved: Arc<Mutex<HashMap<String, u64>>>,
-    /// Held from counting what's stored to reserving room for more.
+    /// Held from counting what's stored to reserving room for more, and while an upload goes from
+    /// reserved to stored, so it's always counted as one or the other.
     gate: tokio::sync::Mutex<()>,
     /// Wakes [`run`] when something with files may have been deleted.
     swept: Notify,
@@ -152,8 +156,8 @@ impl Store {
         Ok(Ok(Reservation { reserved: self.reserved.clone(), uid: uid.to_owned(), bytes }))
     }
 
-    /// Deletes files on disk no row names: uploads cut off when the server stopped. Run before
-    /// anyone can connect. Leaves alone anything not named the way this module names files.
+    /// Clears up uploads cut off when the server stopped. Run before anyone can connect. Touches
+    /// only files with the names those have.
     async fn drop_strays(&self, db: &Db) -> anyhow::Result<()> {
         let mut entries = match fs::read_dir(&self.dir).await {
             Ok(entries) => entries,
@@ -163,8 +167,12 @@ impl Store {
         let mut dropped = 0;
         while let Some(entry) = entries.next_entry().await? {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-            let ours = name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
-            if ours && !db.attachment_file_known(&name).await? {
+            let random = |file: &&str| file.len() == 32 && file.bytes().all(|b| b.is_ascii_hexdigit());
+            let Some(file) = name.strip_prefix(UNFINISHED).filter(random) else { continue };
+            if db.attachment_file_known(file).await? {
+                // On record, but the server stopped before it got its name.
+                fs::rename(entry.path(), self.dir.join(file)).await?;
+            } else {
                 fs::remove_file(entry.path()).await?;
                 dropped += 1;
             }
@@ -238,6 +246,7 @@ struct Upload {
 /// A file on disk that isn't in the database yet, deleted when dropped unless kept.
 struct Partial {
     path: PathBuf,
+    /// Its name once it's in the database.
     file: String,
     keep: bool,
 }
@@ -316,7 +325,7 @@ impl Uploads {
         let mut random = [0u8; 16];
         getrandom::fill(&mut random)?;
         let file = hex::encode(random);
-        let path = ctx.attachments.dir.join(&file);
+        let path = ctx.attachments.dir.join(format!("{UNFINISHED}{file}"));
         let created = async {
             fs::create_dir_all(&ctx.attachments.dir).await?;
             fs::File::options().write(true).create_new(true).open(&path).await
@@ -396,12 +405,22 @@ impl Uploads {
             size: upload.size,
             claimed: false,
         };
+        let _gate = ctx.attachments.gate.lock().await;
         // `false`: another connection got there first with the same id.
         if !ctx.db.add_attachment(id, &stored, &upload.name, &upload.media_type).await? {
             return Ok(Err("that file has already been sent".into()));
         }
+        // Straight away, so nothing can come between: if the server stops here, `drop_strays`
+        // does it.
+        if let Err(e) = std::fs::rename(&upload.partial.path, ctx.attachments.dir.join(&stored.file)) {
+            tracing::error!("naming {}: {e}", upload.partial.path.display());
+            ctx.db.drop_unclaimed(id, &me.uid).await?;
+            return Ok(Err("the server couldn't save the file".into()));
+        }
         upload.partial.keep = true;
-        Ok(Ok(upload.size))
+        // Gives its room back, now that it's counted as stored.
+        drop(upload);
+        Ok(Ok(stored.size))
     }
 
     /// Handles [`fireside_proto::ClientMsg::CancelUpload`].
@@ -1122,16 +1141,46 @@ mod tests {
 
         // The server stops with an upload under way: what's on disk of it isn't on record.
         let dir = s.ctx.attachments.dir.clone();
-        std::fs::write(dir.join("ab".repeat(16)), b"half").unwrap();
-        std::fs::write(dir.join("notes.txt"), b"the admin's own").unwrap();
+        let kept = on_disk(&s).pop().unwrap();
+        std::fs::write(dir.join(format!("{UNFINISHED}{}", "ab".repeat(16))), b"half").unwrap();
+        // Or it was on record, and hadn't got its name yet.
+        std::fs::rename(dir.join(&kept), dir.join(format!("{UNFINISHED}{kept}"))).unwrap();
+        // The folder is shared with something else, whose files can look a lot like ours.
+        let others = ["notes.txt".into(), "cd".repeat(16), format!("{UNFINISHED}notes"), "fireside-upload-".into()];
+        others.iter().for_each(|name| std::fs::write(dir.join(name), b"the admin's own").unwrap());
         s.restart().await;
         super::start(&s.ctx).await;
+        sweep(&s.ctx).await.unwrap();
         let mut left = on_disk(&s);
         left.sort();
-        assert_eq!(left.len(), 2, "{left:?}");
-        assert!(left.contains(&"notes.txt".to_owned()));
+        let mut expected = Vec::from(others);
+        expected.push(kept);
+        expected.sort();
+        assert_eq!(left, expected);
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         assert_eq!(download(&mut ash, id(1)).await, Some(b"file".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_finishes_while_room_is_counted_is_counted() {
+        let s = server().await;
+        let channel = text_channel(&s).await;
+        let store = &s.ctx.attachments;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        let data = bytes(10_000);
+        ash.send(start(id(1), UploadTarget::Channel(channel), "a", 10_000)).await;
+        let reserved = || store.reserved.lock().unwrap().values().sum::<u64>();
+        // As `reserve` counts, with the upload finishing in the middle.
+        let gate = store.gate.lock().await;
+        let (stored, _) = s.ctx.db.attachment_bytes("ash").await.unwrap();
+        let mut last = std::pin::pin!(ash.send(ClientMsg::UploadChunk { id: id(1), data }));
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut last).await.is_ok();
+        assert_eq!(stored + reserved(), 10_000, "finished meanwhile: {early}");
+        drop(gate);
+        if !early {
+            last.await;
+        }
+        assert_eq!((s.ctx.db.attachment_bytes("ash").await.unwrap().1, reserved()), (10_000, 0), "counted once");
     }
 
     #[tokio::test]
