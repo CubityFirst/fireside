@@ -8,7 +8,7 @@ use fireside_core::store::{self, Paths};
 use fireside_core::{Command, Event, Identity, IdentitySummary, Uid};
 use rune::{FileDialogOptions, PopupItem, PopupMenu, TextEdit, Tx};
 
-use crate::state::State;
+use crate::state::{Page, Server, State};
 
 /// How long a copied export key stays on the clipboard.
 const CLEAR_COPIED_KEY: Duration = Duration::from_secs(120);
@@ -75,17 +75,32 @@ impl State {
                 // The core sends the new identity's conversations next.
                 self.dms = Default::default();
                 self.search.close_dms();
+                self.close_search();
+                self.close_pins();
+                self.who = None;
                 self.reset_files();
                 self.reset_voice_drafts();
                 self.close_mentions();
                 self.reset_integrations();
-                // What one identity has read says nothing about the next. Without the messages,
-                // looking at them until it's connected can't count as reading them either.
+                // What the old identity saw on each server, and how far it had read, isn't for the
+                // new one, which may never get in. Only what's about this device stays, and which
+                // channel was open, to come back to it if the new one can see it too.
                 for server in &mut self.servers {
-                    server.reads = Default::default();
-                    server.here_live.clear();
-                    server.messages.clear();
-                    server.detached.clear();
+                    let fresh = Server::new(server.bookmark.clone());
+                    let old = std::mem::replace(server, fresh);
+                    // Its channels aren't known until the new one is in.
+                    server.open_voice = old.text_channel.filter(|id| old.is_voice(*id));
+                    server.pending_key = old.pending_key;
+                    server.collapsed = old.collapsed;
+                    server.offline_collapsed = old.offline_collapsed;
+                    server.text_channel = old.text_channel;
+                    server.last_text = old.last_text;
+                }
+                // Nor are the settings it was changing there.
+                self.server_form = None;
+                self.close_channel_dialog();
+                if matches!(self.page, Page::ServerSettings(_)) {
+                    self.close_settings();
                 }
                 self.sync_taskbar();
                 self.identities.notice =

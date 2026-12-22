@@ -22,6 +22,7 @@ mod leave_dialog;
 pub mod markdown;
 mod members;
 mod mentions;
+mod notifications;
 mod owner;
 mod pins;
 mod profile_card;
@@ -83,6 +84,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(stage) = call::theater(s, insets.trailing, &p) {
         return stage;
     }
+    crate::notify::wake(s, cx);
     let page = match s.page {
         Page::Server if s.current().is_some() => {
             slow_mode::wake(s, cx);
@@ -330,6 +332,7 @@ fn breadcrumbs(s: &State) -> Vec<(String, Option<Crumb>)> {
                 ServerTab::Integrations => "Webhooks and apps",
                 ServerTab::Roles => "Roles",
                 ServerTab::Members => "Members",
+                ServerTab::Notifications => "Notifications",
                 ServerTab::Local => "This device",
             }));
             crumbs

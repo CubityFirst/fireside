@@ -1278,10 +1278,12 @@ mod tests {
         assert!(why(s).contains("files are gone"));
         s.retry_job(job);
         sent(s);
+        let session = s.servers[0].session;
         s.apply(Event::Server { server: 1, event: ServerEvent::Disconnected { reason: "lost".into() } });
         assert!(why(s).contains("connection was lost"));
         assert_eq!(s.attach.outgoing[0].files[0].file.id, id, "so it can't be posted twice with new ones");
-        // It had been posted after all: the history says so.
+        // It had been posted after all: the history says so once you're back.
+        s.servers[0].session = session;
         let message = posted(s, job);
         apply(s, ServerMsg::History { channel: 1, messages: vec![message] });
         assert!(s.attach.outgoing.is_empty());
@@ -1685,12 +1687,11 @@ mod tests {
         let to = dir.0.join("maps.zip");
         let mut rt = app(crate::attachments);
         let switch = |rt: &mut Runtime<State>| {
-            let (status, info) = (rt.state.servers[0].status.clone(), rt.state.servers[0].info.clone());
-            let channels = rt.state.servers[0].channels.clone();
+            let bookmark = rt.state.servers[0].bookmark.clone();
+            let server = std::mem::replace(&mut rt.state.servers[0], crate::state::Server::new(bookmark));
             rt.state.apply(Event::IdentitySwitched);
             // The new identity gets into the same channel.
-            let server = &mut rt.state.servers[0];
-            (server.status, server.info, server.channels) = (status, info, channels);
+            rt.state.servers[0] = server;
             assert!(rt.state.attach_limit(&HERE).is_ok());
         };
         // The dialog was open during the switch.

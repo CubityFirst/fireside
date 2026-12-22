@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use fireside_core::store::{self, Paths};
 use fireside_core::{Command, CoreConfig, CoreHandle, Event, Identity, IdentitySummary, ServerEvent};
-use fireside_proto::{ClientMsg, MessageId, PROTOCOL_VERSION, ServerInfo, ServerMsg, read_frame, write_frame};
+use fireside_proto::{
+    ClientMsg, MessageId, PROTOCOL_VERSION, RejectReason, ServerInfo, ServerMsg, read_frame, write_frame,
+};
 
 struct Harness {
     core: CoreHandle,
@@ -148,7 +150,8 @@ async fn talk(conn: quinn::Connection) {
     }
 }
 
-/// A server that welcomes everyone, and tells what each connection sent once it has ended.
+/// A server that welcomes everyone, and tells what each connection sent once it has ended. Someone
+/// whose name starts with "slow" waits a second for it, and "refused" at the end is.
 fn listen(runtime: &tokio::runtime::Runtime) -> (String, mpsc::Receiver<Session>) {
     let cert = rcgen::generate_simple_self_signed(vec![fireside_proto::TLS_SERVER_NAME.to_owned()]).unwrap();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
@@ -177,7 +180,18 @@ fn listen(runtime: &tokio::runtime::Runtime) -> (String, mpsc::Receiver<Session>
             tokio::spawn(async move {
                 let conn = incoming.await.unwrap();
                 let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-                let Ok(ClientMsg::Hello { public_key, .. }) = read_frame(&mut recv).await else { panic!("no hello") };
+                let Ok(ClientMsg::Hello { public_key, nickname, .. }) = read_frame(&mut recv).await else {
+                    panic!("no hello")
+                };
+                if nickname.starts_with("slow") {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                if nickname.ends_with("refused") {
+                    let refusal = ServerMsg::Rejected(RejectReason::Banned { reason: "spam".into() });
+                    let _ = write_frame(&mut send, &refusal).await;
+                    conn.closed().await;
+                    return;
+                }
                 let info = ServerInfo {
                     name: "Test".into(),
                     motd: String::new(),
@@ -197,7 +211,7 @@ fn listen(runtime: &tokio::runtime::Runtime) -> (String, mpsc::Receiver<Session>
                     users: Vec::new(),
                     categories: Vec::new(),
                 };
-                write_frame(&mut send, &welcome).await.unwrap();
+                let _ = write_frame(&mut send, &welcome).await;
                 let mut read = Vec::new();
                 while let Ok(msg) = read_frame::<_, ClientMsg>(&mut recv).await {
                     if let ClientMsg::MarkRead { channels } = msg {
@@ -315,4 +329,40 @@ fn what_was_sent_before_a_switch_arrives_as_the_old_identity() {
     let new = sessions.recv_timeout(Duration::from_secs(10)).expect("the new connection ends");
     assert_eq!(h.active_on_disk().public_key(), new.public_key);
     assert_eq!((h.active_on_disk().uid().to_string(), new.read), (beta.uid, Vec::new()));
+}
+
+#[test]
+fn an_answer_that_comes_after_a_switch_isnt_the_new_identitys() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (address, _sessions) = listen(&runtime);
+    let start = |name: &str| {
+        let h = Harness::start(&name.replace(' ', "-"), Identity::generate(name).unwrap());
+        h.core.send(Command::CreateIdentity { nickname: "beta".into() });
+        let beta = h.added();
+        let address = address.clone();
+        h.core.send(Command::Connect { server: 1, address, fingerprint: None, privilege_key: None });
+        (h, beta)
+    };
+    let late = ["slow", "slow refused"].map(start);
+    let (refused, _) = start("refused");
+    // Being refused on a first connection is reported, and that it ended.
+    let events = |e| match e {
+        Event::Server { event: ServerEvent::FingerprintLearned(_) | ServerEvent::Connecting, .. } => None,
+        Event::Server { event, .. } => Some(event),
+        _ => None,
+    };
+    assert!(matches!(refused.wait(events), ServerEvent::Rejected(RejectReason::Banned { .. })));
+    assert!(matches!(refused.wait(events), ServerEvent::Disconnected { reason } if reason.contains("spam")));
+
+    // By now the others have asked to be let in.
+    std::thread::sleep(Duration::from_millis(400));
+    for (h, beta) in &late {
+        h.core.send(Command::SwitchIdentity { uid: beta.uid.clone() });
+        h.wait(|e| matches!(e, Event::IdentitySwitched).then_some(()));
+    }
+    std::thread::sleep(Duration::from_millis(1_500));
+    for (h, _) in &late {
+        let heard: Vec<ServerEvent> = std::iter::from_fn(|| h.events.try_recv().ok()).filter_map(events).collect();
+        assert!(heard.is_empty(), "{heard:?}");
+    }
 }

@@ -409,6 +409,7 @@ mod tests {
         // history isn't loaded).
         s.set_show_link_images(true);
         s.servers[0].messages.insert(1, Vec::new());
+        s.servers[0].session = Some(1);
         let text = |m| fireside_core::Event::Server { server: 1, event: ServerEvent::Message(ServerMsg::Text(m)) };
         s.apply(text(message(3, "https://a.test/new.png")));
         assert!(s.embeds.images.contains_key("https://a.test/new.png"));

@@ -148,23 +148,13 @@ pub(super) async fn serve(
     conn.export_keying_material(&mut keying, AUTH_EXPORTER_LABEL, b"")
         .map_err(|_| anyhow!("TLS keying material export failed"))?;
     write_frame(&mut send, &super::hello(shared, uid, &keying, params.privilege_key)?).await?;
-    let welcome = match super::read_reply(&mut recv, shared, server, stage).await? {
+    let welcome = match super::read_reply(&mut recv, shared, server, uid, stage).await? {
         Reply::Welcomed(welcome) => *welcome,
         Reply::Ended(reason) => return Ok(reason),
     };
     let (my_session, version) = (welcome.session, welcome.version);
-    shared.audio.connected(
-        server,
-        conn.clone(),
-        my_session,
-        &welcome.roles,
-        &welcome.channels,
-        &welcome.users,
-        &welcome.info.sounds,
-    );
-    // Unregisters from voice routing however this function exits, aborts included.
-    let voice = super::VoiceGuard { shared: shared.clone(), server, conn: conn.stable_id() };
-    let (internal_tx, internal_rx) = welcome.start(&mut send, shared, server, conn.stable_id(), uid).await?;
+    let (voice, (internal_tx, internal_rx)) =
+        welcome.start(&mut send, shared, server, conn.clone(), uid, stage).await?;
     let dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: conn.stable_id() };
     // Screen sharing: registered for this connection's life, frames on their own task.
     let video = shared.video.connected(server, conn.clone(), my_session, internal_tx.clone());
