@@ -29,6 +29,7 @@ mod throttle;
 mod tls;
 mod update;
 mod video;
+mod voice_chat;
 mod web;
 
 use std::io::IsTerminal;

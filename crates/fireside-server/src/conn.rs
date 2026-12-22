@@ -14,8 +14,9 @@ use fireside_proto::{
     MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS, MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PINS, MAX_PRUNE_DAYS,
     MAX_ROLE_NAME_CHARS, MAX_ROLES, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member,
     MessageId, Overwrite, PROTOCOL_VERSION, Permissions, Presence, READS_SINCE, RejectReason, Reply, Role, RoleId,
-    ServerMsg, SessionId, TextMessage, UserInfo, UserProfile, VoiceState, attachment, clean_color, clean_name,
-    clean_nickname, clean_topic, emoji, image, mention, profile, reaction, read_frame, sound, voice, write_frame,
+    ServerMsg, SessionId, TextMessage, UserInfo, UserProfile, VOICE_CHAT_SINCE, VoiceState, attachment, clean_color,
+    clean_name, clean_nickname, clean_topic, emoji, image, mention, profile, reaction, read_frame, sound, voice,
+    write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -31,7 +32,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Messages waiting on an image upload, per connection. Older ones are dropped.
 const MAX_AWAITING: usize = 4;
 /// Typing notices are passed on at most this often per connection.
-const TYPING_MIN_GAP: Duration = Duration::from_secs(1);
+pub(crate) const TYPING_MIN_GAP: Duration = Duration::from_secs(1);
 /// Ids of recently posted messages remembered per session (see [`Client::take_sent_texts`]).
 const MAX_SENT_TEXTS: usize = 32;
 
@@ -566,8 +567,8 @@ impl Client {
             ClientMsg::LeaveVoice => self.update_me(|u| u.voice_channel = None),
             ClientMsg::SendText { channel, body, pings, role_pings, reply_to, attachments } => {
                 // A channel you can't see is as good as missing.
-                let Some((c, perms)) = self.channel_access(channel).filter(|(c, _)| c.kind == ChannelKind::Text) else {
-                    self.error("not a text channel");
+                let Some((c, perms)) = self.channel_access(channel) else {
+                    self.error("no such channel");
                     return Ok(());
                 };
                 if !self.need_in(&c, perms, Permissions::SEND_MESSAGES) {
@@ -788,8 +789,8 @@ impl Client {
             ClientMsg::ScheduleText { channel, body, pings, role_pings, send_at } => {
                 use fireside_proto::scheduled::{MAX_SCHEDULED, check_time};
                 // As SendText; checked again when it's posted.
-                let Some((c, perms)) = self.channel_access(channel).filter(|(c, _)| c.kind == ChannelKind::Text) else {
-                    self.error("not a text channel");
+                let Some((c, perms)) = self.channel_access(channel) else {
+                    self.error("no such channel");
                     return Ok(());
                 };
                 if !self.need_in(&c, perms, Permissions::SEND_MESSAGES) {
@@ -951,9 +952,8 @@ impl Client {
                 if self.last_typing.is_some_and(|at| now.duration_since(at) < TYPING_MIN_GAP) {
                     return Ok(());
                 }
-                let may_post = self
-                    .channel_access(channel)
-                    .is_some_and(|(c, perms)| c.kind == ChannelKind::Text && perms.has(Permissions::SEND_MESSAGES));
+                let may_post =
+                    self.channel_access(channel).is_some_and(|(_, perms)| perms.has(Permissions::SEND_MESSAGES));
                 if may_post {
                     self.last_typing = Some(now);
                     // Not to those who can't see us (an invisible session stays out of sight) or
@@ -1119,9 +1119,12 @@ impl Client {
                     self.error("the topic is too long or has more than one line");
                     return Ok(());
                 };
+                // It has no slow mode setting for voice channels, and sends what it last knew.
+                let keeps_slow_mode = current.kind == ChannelKind::Voice && self.version < VOICE_CHAT_SINCE;
+                let slow_mode_secs = if keeps_slow_mode { current.slow_mode_secs } else { slow_mode_secs };
                 let edits = name != current.name
                     || voice.clamped() != current.voice
-                    || (current.kind == ChannelKind::Text && slow_mode_secs != current.slow_mode_secs);
+                    || slow_mode_secs != current.slow_mode_secs;
                 let retopics = topic != current.topic;
                 check!(!edits || self.need(&rank, Permissions::EDIT_CHANNELS));
                 check!(!retopics || self.need(&rank, Permissions::SET_TOPICS));
@@ -1143,6 +1146,7 @@ impl Client {
                     self.error("no such channel");
                     return Ok(());
                 };
+                // A voice channel's chat doesn't stand in for one: IRC and older apps don't have it.
                 if target.kind == ChannelKind::Text
                     && channels.iter().filter(|c| c.kind == ChannelKind::Text).count() == 1
                 {
@@ -1714,7 +1718,7 @@ impl Client {
         }
         let _guard = ctx.reaction_lock.lock().await;
         // Only now, so what changed while waiting (a permission, the channel, the emoji) counts.
-        let Some((c, perms)) = self.channel_access(channel).filter(|(c, _)| c.kind == ChannelKind::Text) else {
+        let Some((c, perms)) = self.channel_access(channel) else {
             self.error("no such message");
             return Ok(());
         };
@@ -2246,6 +2250,9 @@ fn for_version(mut msg: ServerMsg, version: u32, ctx: &Ctx) -> Option<ServerMsg>
     if version < attachment::SINCE {
         crate::attachments::name_attachments(&mut msg);
     }
+    if version < VOICE_CHAT_SINCE {
+        msg = crate::voice_chat::for_older_client(msg, &ctx.channels())?;
+    }
     // These would only be skipped as unknown.
     let unknown = version < reaction::SINCE && matches!(msg, ServerMsg::Reacted { .. })
         || version < READS_SINCE && matches!(msg, ServerMsg::ReadState(_))
@@ -2421,6 +2428,12 @@ pub(crate) mod tests {
             Self { client: Client::new(session, uid.into(), tx, ctx.clone()), rx }
         }
 
+        /// The same on protocol `version`.
+        pub(crate) fn speaking(mut self, version: u32) -> Self {
+            self.client.version = version;
+            self
+        }
+
         pub(crate) fn session(&self) -> SessionId {
             self.client.session
         }
@@ -2434,9 +2447,11 @@ pub(crate) mod tests {
             self.client.handle(msg, &mut VecDeque::new()).await.unwrap();
         }
 
-        /// Everything queued for this device so far.
+        /// Everything queued for this device so far, as it's written to its connection.
         pub(crate) fn received(&mut self) -> Vec<ServerMsg> {
-            std::iter::from_fn(|| self.rx.try_recv().ok()).collect()
+            let Client { version, ctx, .. } = &self.client;
+            let queued = std::iter::from_fn(|| self.rx.try_recv().ok());
+            queued.filter_map(|msg| for_version(msg, *version, ctx)).collect()
         }
     }
 
@@ -2490,7 +2505,11 @@ pub(crate) mod tests {
         pc.send(ClientMsg::FetchReadState).await;
         let state = pc.received().into_iter().find(|m| matches!(m, ServerMsg::ReadState(_))).unwrap();
         assert_eq!(for_version(state.clone(), READS_SINCE - 1, &s.ctx), None);
-        assert_eq!(for_version(state.clone(), READS_SINCE, &s.ctx), Some(state));
+        assert_eq!(for_version(state.clone(), PROTOCOL_VERSION, &s.ctx), Some(state));
+        let lounge = channel_named(&s.ctx, "Lounge").await;
+        let typing = ServerMsg::Typing { channel: lounge, session: 1 };
+        assert_eq!(for_version(typing.clone(), VOICE_CHAT_SINCE - 1, &s.ctx), None);
+        assert_eq!(for_version(typing.clone(), VOICE_CHAT_SINCE, &s.ctx), Some(typing));
         let other = ServerMsg::Error { message: "no".into() };
         assert_eq!(for_version(other.clone(), READS_SINCE - 1, &s.ctx), Some(other));
     }
@@ -3187,7 +3206,7 @@ pub(crate) mod tests {
         };
         ash.send(edit).await;
         let got = ash.received();
-        assert_eq!(errors(&got), ["not a text channel", "no such message"]);
+        assert_eq!(errors(&got), ["no such channel", "no such message"]);
         assert!(!got.iter().any(|m| matches!(m, ServerMsg::History { .. } | ServerMsg::HistoryBefore { .. })));
         assert!(modr.received().is_empty());
         assert_eq!(s.ctx.db.history(staff).await.unwrap().len(), 1);

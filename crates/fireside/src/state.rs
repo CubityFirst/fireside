@@ -29,6 +29,7 @@ use crate::identities::Identities;
 use crate::keybinds::{self, Action, key_label};
 use crate::mic_test::MicTest;
 use crate::pictures::Pictures;
+use crate::voice_chat;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -107,6 +108,8 @@ pub struct Server {
     /// [`crate::pins`]).
     pub pins: HashMap<ChannelId, Vec<TextMessage>>,
     pub text_channel: Option<ChannelId>,
+    /// While that's a voice channel's: the text channel that was open before.
+    pub last_text: Option<ChannelId>,
     /// Channels showing older messages, with a gap between those loaded and the newest (see
     /// [`crate::replies`]). New messages aren't added to these; each has the id of the latest that
     /// arrived since the last page was asked for (0 for none).
@@ -218,6 +221,7 @@ impl Server {
             messages: HashMap::new(),
             pins: HashMap::new(),
             text_channel: None,
+            last_text: None,
             detached: HashMap::new(),
             speaking: HashSet::new(),
             notice: None,
@@ -559,13 +563,11 @@ impl Server {
     }
 
     fn fix_text_channel(&mut self) {
-        let keep =
-            self.text_channel.filter(|id| self.channels.iter().any(|c| c.id == *id && c.kind == ChannelKind::Text));
-        // Otherwise the first text channel in sidebar order.
-        let first = || {
-            self.sections().iter().flat_map(|s| s.channels.iter()).find(|c| c.kind == ChannelKind::Text).map(|c| c.id)
-        };
-        self.text_channel = keep.or_else(first);
+        let there = |id: &ChannelId| self.channel(*id).is_some_and(|c| self.has_chat(c));
+        self.text_channel = self.text_channel.filter(there).or_else(|| self.landing_channel());
+        if let Some(open) = self.text_channel {
+            self.leave_for(open);
+        }
     }
 }
 
@@ -968,6 +970,8 @@ pub struct State {
     /// `(name, target)` for each person or role picked in the `@` list or the "who did you mean"
     /// list while writing this draft. Settles names that could mean more than one thing.
     pub chosen_pings: Vec<(String, Target)>,
+    /// Drafts for voice channels' chats, which each have their own.
+    pub(crate) voice_drafts: voice_chat::Drafts,
     /// Asking which person or role a name in the draft meant, before sending it.
     pub who: Option<WhoPicker>,
     /// The messages being answered, and jumps to the messages replies answer.
@@ -1197,6 +1201,7 @@ impl State {
             mention_pick: None,
             mention_dismissed: None,
             chosen_pings: Vec::new(),
+            voice_drafts: Default::default(),
             who: None,
             schedule: Default::default(),
             pins: Default::default(),
@@ -1267,8 +1272,11 @@ impl State {
 
     pub fn select(&mut self, index: usize) {
         if self.selected != Some(index) {
-            // Picks name people and roles on the server they were made on.
-            self.chosen_pings.clear();
+            // Picks name people and roles on the server they were made on, where a voice channel's
+            // draft stays.
+            if !self.voice_drafts.in_use() {
+                self.chosen_pings.clear();
+            }
             self.who = None;
             // Back after looking elsewhere: only what's new since then is marked.
             if let Some(server) = self.servers.get_mut(index) {
@@ -1278,6 +1286,7 @@ impl State {
         self.leave_voice_page();
         self.selected = Some(index);
         self.page = Page::Server;
+        self.settle_draft();
         self.request_history();
         self.restore_refused();
         self.mark_read();
@@ -1510,6 +1519,8 @@ impl State {
                 self.selected = Some(i.min(self.servers.len() - 1));
             }
         }
+        self.settle_draft();
+        self.voice_drafts.forget(id);
         self.mark_read();
         self.sync_taskbar();
     }
@@ -1549,8 +1560,12 @@ impl State {
         });
     }
 
+    /// Shows a channel's messages, a voice channel's included (see [`crate::voice_chat`]): beside
+    /// the call if that's the one on screen, otherwise in its place.
     pub fn select_text_channel(&mut self, channel: ChannelId) {
+        let beside = self.call_visible() && self.current().is_some_and(|s| s.my_voice_channel() == Some(channel));
         let Some(server) = self.current_mut() else { return };
+        server.leave_for(channel);
         server.text_channel = Some(channel);
         server.reads.line.take_if(|l| l.channel != channel);
         // A channel opens on its newest messages, whatever was last looked at there.
@@ -1559,9 +1574,14 @@ impl State {
         }
         self.stop_editing();
         self.close_pins();
-        if self.call_visible() {
+        if beside {
+            // They have the chat's place while they're open.
+            self.close_search();
+            self.close_mentions();
+        } else if self.call_visible() {
             self.close_call();
         }
+        self.settle_draft();
         self.request_history();
         self.restore_refused();
         self.mark_read();
@@ -1574,16 +1594,18 @@ impl State {
     fn text_channel_lost(&mut self, index: usize, name: &str, had_files: bool) {
         let had_draft = had_files || !self.draft.text.trim().is_empty();
         self.draft.clear();
+        self.replies.to = None;
         self.mention_pick = None;
         self.mention_dismissed = None;
         self.tab_cycle = None;
         self.chosen_pings.clear();
         self.who = None;
-        let mut notice = format!("#{name} was removed, or you can no longer see it.");
+        let mut notice = format!("{name} was removed, or you can no longer see it.");
         if had_draft {
             notice.push_str(" The message you were writing there was cleared.");
         }
         self.servers[index].notice = Some(notice);
+        self.settle_draft();
         // A refused message saved for the new channel can come back now the box is empty.
         self.restore_refused();
     }
@@ -3302,6 +3324,9 @@ impl State {
 
     fn apply_server(&mut self, index: usize, event: ServerEvent) {
         let id = self.servers[index].bookmark.id;
+        let call_chat = (self.selected == Some(index) && self.call_chat_open())
+            .then(|| self.servers[index].my_voice_channel())
+            .flatten();
         // For the taskbar. Taken first: what follows may already change it.
         let mentions = self.servers[index].ping_total();
         match &event {
@@ -3353,7 +3378,7 @@ impl State {
         let mut channels_changed = false;
         // The channel in front of you, where mentions don't need to wait for you.
         let watching =
-            (self.selected == Some(index) && self.page == Page::Server && self.window_focused && !self.call_visible())
+            (self.selected == Some(index) && self.page == Page::Server && self.window_focused && self.chat_visible())
                 .then(|| self.servers[index].text_channel)
                 .flatten()
                 .filter(|c| !self.servers[index].detached.contains_key(c));
@@ -3362,7 +3387,7 @@ impl State {
         let composing = (self.selected == Some(index))
             .then(|| self.servers[index].text_channel)
             .flatten()
-            .and_then(|id| Some((id, self.servers[index].channel(id)?.name.clone())));
+            .and_then(|id| Some((id, voice_chat::name(self.servers[index].channel(id)?))));
         {
             let s = &mut self.servers[index];
             match event {
@@ -3378,7 +3403,7 @@ impl State {
                     s.session = Some(session);
                     s.info = Some(info);
                     s.number_old_emoji();
-                    s.reads.connected(&channels);
+                    s.reads.connected(&channels, s.supports(fireside_proto::VOICE_CHAT_SINCE));
                     connected = true;
                     s.users = users;
                     s.roles = roles;
@@ -3621,10 +3646,20 @@ impl State {
                 }
             }
         }
+        let cleared = (connected || channels_changed) && self.forget_lost_drafts(index);
         if let Some((id, name)) = composing
             && self.servers[index].text_channel != Some(id)
         {
             self.text_channel_lost(index, &name, had_files);
+        }
+        if cleared {
+            self.servers[index].say_draft_cleared();
+        }
+        // Moved to another call with the chat beside it: that call's chat now.
+        if let Some(now) = self.servers[index].my_voice_channel()
+            && call_chat.is_some_and(|before| before != now)
+        {
+            self.select_text_channel(now);
         }
         if save {
             self.save_bookmarks();
@@ -3657,6 +3692,9 @@ impl State {
             self.request_pins();
             // The channel on screen may have changed under you.
             self.mark_read();
+        }
+        if self.selected == Some(index) {
+            self.settle_draft();
         }
         if roles_changed || answered || save_over.is_some() {
             self.refresh_role_form(index, answered, save_over);

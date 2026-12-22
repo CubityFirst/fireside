@@ -9,20 +9,20 @@ use fireside_proto::{SessionId, UserInfo};
 use rune::{Color, Cx, El, Pixels, SharedWindowSpec, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 
 use super::screen_share::{bitrate, live_badge, my_share_picture};
+use super::server::BESIDE;
 use super::widgets::{Kind, button, icon_button, segment, segments, user_picture, wide_button};
 use crate::icons;
 use crate::state::{Server, State};
 use crate::theme::{self, Palette, palette};
 use crate::video::{FeedKey, POPOUT_KEY, noun};
 
-/// Width of the server rail and the channel sidebar, beside the call view.
-const BESIDE: f32 = 72.0 + 248.0;
 /// Title bar and the call view's header, above the tiles.
 const ABOVE: f32 = super::TITLEBAR_HEIGHT + 48.0;
 const GAP: f32 = 10.0;
 /// Tiles in the strip under a stream shown large.
 const STRIP_W: f32 = 192.0;
 const STRIP_H: f32 = 108.0;
+const STRIP_MIN_W: f32 = 96.0;
 /// Background behind video.
 pub(super) fn stage_fill() -> Color {
     rune::oklch(0.12, 0.0, 0.0)
@@ -214,15 +214,27 @@ fn name_overlay(label: &str, glyph: Option<&'static rune::Icon>, p: &Palette) ->
     if let Some(glyph) = glyph {
         pill = pill.child(icon(glyph, 14.0).color(p.text));
     }
-    pill = pill.child(text(label.to_owned()).font(theme::LABEL).color(p.text).single_line().shrink());
+    pill = pill.child(text(label.to_owned()).font(theme::LABEL).color(p.text).single_line().truncate_fade().shrink());
     col().absolute(0.0, 0.0).w_full().h_full().padding(8.0).child(spacer()).child(row().w_full().child(pill.shrink()))
 }
 
 // ---------------------------------------------------------------------------------------------
 // The call view
 
-/// The call view in `server`'s main area, while it's open there.
-pub fn view(s: &State, server: &Server, window: (f32, f32), p: &Palette) -> Option<El> {
+/// In the call's header: leaves the call view, not the call.
+fn back_button(server: &Server, p: &Palette) -> El {
+    let help = server
+        .behind_call()
+        .map_or("Close the call view".to_owned(), |c| format!("Back to {}", crate::voice_chat::name(c)));
+    icon_button("call/back", &icons::HASH, &help, p.muted, p).on_press(|s: &mut State, tx: &mut Tx| {
+        tx.instant();
+        s.back_from_call()
+    })
+}
+
+/// The call view in `server`'s main area, while it's open there. `beside` is what shares it (its
+/// chat), and how wide that is.
+pub fn view(s: &State, server: &Server, window: (f32, f32), beside: Option<(El, f32)>, p: &Palette) -> Option<El> {
     if !s.call_visible() || s.current().is_none_or(|c| c.bookmark.id != server.bookmark.id) {
         return None;
     }
@@ -241,7 +253,9 @@ pub fn view(s: &State, server: &Server, window: (f32, f32), p: &Palette) -> Opti
             text(channel.map_or("Voice", |c| c.name.as_str()).to_owned())
                 .font(theme::TITLE)
                 .color(p.text)
-                .single_line(),
+                .single_line()
+                .truncate_fade()
+                .shrink(),
         )
         .child(
             text(match people {
@@ -251,32 +265,49 @@ pub fn view(s: &State, server: &Server, window: (f32, f32), p: &Palette) -> Opti
             .font(theme::LABEL)
             .color(p.faint)
             .single_line()
+            .truncate_fade()
             .grow(1.0)
             .shrink(),
         )
         .child(camera_button(s, false, p).key("call/camera"))
         .child(super::screen_share::share_button(s, false, p).key("call/share-screen"))
-        .child(icon_button("call/chat", &icons::CHAT, "Back to the chat", p.muted, p).on_press(
-            |s: &mut State, tx: &mut Tx| {
-                tx.instant();
-                s.close_call()
-            },
-        ));
+        .children(super::voice_chat::call_button(s, server, p))
+        .child(back_button(server, p));
 
     let tiles = tiles(s, server);
-    let (w, h) = ((window.0 - BESIDE - 2.0 * 16.0).max(200.0), (window.1 - ABOVE - 2.0 * 16.0).max(150.0));
+    let (w, h) = (
+        (window.0 - BESIDE - beside.as_ref().map_or(0.0, |(_, w)| *w) - 2.0 * 16.0).max(200.0),
+        (window.1 - ABOVE - 2.0 * 16.0).max(150.0),
+    );
     let body = match s.video.focus_on(server.bookmark.id) {
         Some(focus) => {
             let key = focus.key;
-            let strip: Vec<El> = tiles
-                .iter()
+            let strip: Vec<Tile> = tiles
+                .into_iter()
                 .filter(|t| !matches!(t, Tile::Person(_)))
                 .filter(|t| !matches!(t, Tile::Stream { session, stream } if (server.bookmark.id, *session, *stream) == key))
-                .map(|&t| tile_el(s, server, t, (STRIP_W, STRIP_H), p))
                 .collect();
-            let mut body = col().w_full().grow(1.0).shrink().gap(GAP).child(stage(s, key, false, false, 0.0, p));
+            // Smaller where the chat leaves less room for them. Past that, the strip scrolls.
+            let n = strip.len().max(1) as f32;
+            let tw = ((w + 8.0 - GAP * (n - 1.0)) / n).clamp(STRIP_MIN_W, STRIP_W);
+            let strip: Vec<El> =
+                strip.into_iter().map(|t| tile_el(s, server, t, (tw, tw * STRIP_H / STRIP_W), p)).collect();
+            let mut body = col().grow(1.0).shrink().gap(GAP).child(stage(s, key, false, false, 0.0, p));
             if !strip.is_empty() {
-                body = body.child(row().key("call/strip").w_full().h(STRIP_H).gap(GAP).px(12.0).children(strip));
+                body = body.child(
+                    row()
+                        .key("call/strip")
+                        .w_full()
+                        // With room for the outline around whoever's talking.
+                        .h(tw * STRIP_H / STRIP_W + 4.0)
+                        .py(2.0)
+                        .scroll_x()
+                        .scroll_x_wheel(true)
+                        .scroll_edge_fade(24.0)
+                        .gap(GAP)
+                        .px(12.0)
+                        .children(strip),
+                );
             }
             body.pb(12.0)
         }
@@ -289,10 +320,14 @@ pub fn view(s: &State, server: &Server, window: (f32, f32), p: &Palette) -> Opti
                     row().gap(GAP).children(cells)
                 })
                 .collect();
-            col().key("call/grid").w_full().grow(1.0).shrink().center().gap(GAP).padding(16.0).children(rows)
+            col().key("call/grid").grow(1.0).shrink().center().gap(GAP).padding(16.0).children(rows)
         }
     };
-    Some(col().key("call").grow(1.0).shrink().h_full().fill(p.bg).child(header).child(body))
+    let mut below = row().w_full().grow(1.0).shrink().child(body.h_full());
+    if let Some((beside, _)) = beside {
+        below = below.child(beside);
+    }
+    Some(col().key("call").grow(1.0).shrink().h_full().fill(p.bg).child(header).child(below))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -392,8 +427,8 @@ fn stage(s: &State, key: FeedKey, full: bool, popout: bool, trailing: f32, p: &P
         .gap(10.0)
         .center_y()
         .child(badge)
-        .child(text(format!("{nick}'s {what}")).font(theme::TITLE).color(p.text).single_line().shrink())
-        .child(text(stats).font(theme::LABEL).color(p.faint).single_line().grow(1.0).shrink());
+        .child(text(format!("{nick}'s {what}")).font(theme::TITLE).color(p.text).single_line().truncate_fade().shrink())
+        .child(text(stats).font(theme::LABEL).color(p.faint).single_line().truncate_fade().grow(1.0).shrink());
     if !popout {
         header = header.child(
             icon_button("stage/pop-out", &icons::POP_OUT, "Open in a new window", p.muted, p).on_press(open_popout),
@@ -419,9 +454,10 @@ fn stage(s: &State, key: FeedKey, full: bool, popout: bool, trailing: f32, p: &P
             .key("stage/video")
             .role("img")
             .label(format!("{nick}'s {what}"))
+            // Out of the layout: its own height would push the page past the bottom of a short window.
+            .absolute(0.0, 0.0)
             .w_full()
-            .grow(1.0)
-            .shrink()
+            .h_full()
             .pixels_fit(&feed.pixels, SurfaceFit::Fit),
         None => el()
             .w_full()
@@ -436,7 +472,7 @@ fn stage(s: &State, key: FeedKey, full: bool, popout: bool, trailing: f32, p: &P
             .shrink()
             .px(if full { 0.0 } else { 12.0 })
             .pb(if full { 0.0 } else { 12.0 })
-            .child(picture),
+            .child(col().w_full().h_full().child(picture)),
     );
     if full {
         stage = stage.on_escape(leave_full);

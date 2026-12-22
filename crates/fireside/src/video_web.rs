@@ -10,6 +10,10 @@ impl State {
         false
     }
 
+    pub fn chat_visible(&self) -> bool {
+        true
+    }
+
     pub fn close_call(&mut self) {}
 
     pub fn sync_feeds(&mut self) {}

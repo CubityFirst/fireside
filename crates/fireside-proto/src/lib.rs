@@ -80,11 +80,16 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 41;
+pub const PROTOCOL_VERSION: u32 = VOICE_CHAT_SINCE;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
 pub const MIN_PROTOCOL_VERSION: u32 = 22;
+/// First version where voice channels have a text chat. Everything here about a text channel's
+/// messages goes for a voice channel's too, with the same permissions: whoever can see the channel
+/// can read its chat, in the call or not, and `SEND_MESSAGES` lets them write. Older clients aren't
+/// told about these chats, and older servers refuse to do anything with them.
+pub const VOICE_CHAT_SINCE: u32 = 43;
 /// First version with statuses: [`Presence`], [`ClientMsg::SetPresence`] and
 /// [`ClientMsg::SetIdle`]. Older servers get neither message.
 pub const PRESENCE_VERSION: u32 = 20;
@@ -278,8 +283,8 @@ pub struct Channel {
     /// The category it's listed under. `None` sits above every category. `position` orders
     /// channels within their category.
     pub category: Option<CategoryId>,
-    /// Text channels: seconds each identity must wait between messages (see [`slow_mode`]).
-    /// `0` is off. Always `0` for voice channels.
+    /// Seconds each identity must wait between messages (see [`slow_mode`]). `0` is off. Always `0`
+    /// for voice channels before [`VOICE_CHAT_SINCE`].
     pub slow_mode_secs: u32,
     /// Per-role permission overrides, at most one per role (see [`perms`]). Servers only send a
     /// channel to people who can see it. Since [`perms::CHANNEL_PERMISSIONS_SINCE`].
@@ -913,8 +918,8 @@ pub enum AdminAction {
         name: String,
         voice: VoiceSettings,
         topic: String,
-        /// Slow mode interval for a text channel, clamped to [`MAX_SLOW_MODE_SECS`]. Ignored for
-        /// voice channels.
+        /// Slow mode interval, clamped to [`MAX_SLOW_MODE_SECS`]. Ignored for voice channels before
+        /// [`VOICE_CHAT_SINCE`].
         slow_mode_secs: u32,
     },
     /// Needs `DELETE_CHANNELS`.

@@ -9,9 +9,10 @@ use super::widgets::{Kind, button, dropdown, field, input, picture, segment, seg
 use crate::channel_admin::DialogKind;
 use crate::state::{PruneOptions, State};
 use crate::theme::{self, Palette};
+use crate::voice_chat;
 
 /// The dialog over everything else, or `None` when it's closed (or its server isn't shown).
-pub fn overlay(s: &State, p: &Palette) -> Option<El> {
+pub fn overlay(s: &State, window_h: f32, p: &Palette) -> Option<El> {
     let (server, kind) = s.channel_dialog.open?;
     let current = s.current().filter(|sv| sv.bookmark.id == server)?;
     let d = &s.channel_dialog;
@@ -57,10 +58,7 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
         DialogKind::DeleteMessage(..) => ("Delete message?".to_owned(), "Delete", true),
         DialogKind::Prune => ("Prune members".to_owned(), prune_action.as_str(), true),
         DialogKind::ChannelPermissions(_) => {
-            let name = channel.map_or(String::new(), |c| match c.kind {
-                ChannelKind::Text => format!("#{}", c.name),
-                ChannelKind::Voice => c.name.clone(),
-            });
+            let name = channel.map_or(String::new(), voice_chat::name);
             (format!("Permissions for {name}"), "Done", false)
         }
         DialogKind::TransferOwnership => ("Transfer ownership?".to_owned(), "Transfer ownership", true),
@@ -71,6 +69,9 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
         DialogKind::DeleteChannel(_) => {
             let what = match channel.map(|c| c.kind) {
                 Some(ChannelKind::Text) => "Its messages are deleted for everyone. This can't be undone.",
+                Some(_) if channel.is_some_and(|c| current.has_chat(c)) => {
+                    "Anyone in it is moved out of voice, and its chat is deleted for everyone. This can't be undone."
+                }
                 _ => "Anyone in it is moved out of voice. This can't be undone.",
             };
             body = body.child(text(what).font(theme::BODY).color(p.muted).w_full().wrap());
@@ -125,7 +126,11 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
         }
         DialogKind::TransferOwnership => body = body.child(super::owner::transfer(s, new_owner?, p)),
         DialogKind::Prune => body = body.child(prune_fields(d.prune, prune_count, p)),
-        DialogKind::ChannelPermissions(_) => body = body.child(super::channel_perms::body(s, current, channel?, p)),
+        DialogKind::ChannelPermissions(_) => {
+            // Under the title, over the button, and clear of the window's edges.
+            let room = (window_h - 200.0).max(160.0);
+            body = body.child(super::channel_perms::body(s, current, channel?, room, p));
+        }
         DialogKind::NewCategory | DialogKind::RenameCategory(_) => {
             body = body.child(name_field(&d.name, "Category name", true, p));
         }
@@ -168,7 +173,12 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                         p,
                     ));
                 }
-                _ => body = body.child(voice_fields(d.voice, edit_channels, p)),
+                _ => {
+                    body = body.child(voice_fields(d.voice, edit_channels, p));
+                    if channel.is_some_and(|c| current.has_chat(c)) {
+                        body = body.child(slow_mode_field(d.slow_mode_secs, edit_channels, p));
+                    }
+                }
             }
         }
     }

@@ -469,12 +469,19 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
         None,
         false,
     ),
-    info(P::SEND_MESSAGES, "send_messages", "Send messages", "Post in text channels.", None, false),
+    info(
+        P::SEND_MESSAGES,
+        "send_messages",
+        "Send messages",
+        "Post in text channels and in the chats of voice channels.",
+        None,
+        false,
+    ),
     info(
         P::ATTACH_FILES,
         "attach_files",
         "Attach files",
-        "Send pictures and other files in text channels.",
+        "Send pictures and other files along with messages.",
         None,
         false,
     ),
@@ -521,7 +528,16 @@ pub fn channel_permissions_for(kind: crate::ChannelKind) -> &'static [Permission
         crate::ChannelKind::Text => {
             &[P::VIEW_CHANNELS, P::SEND_MESSAGES, P::ATTACH_FILES, P::ADD_REACTIONS, P::BYPASS_SLOW_MODE]
         }
-        crate::ChannelKind::Voice => &[P::VIEW_CHANNELS, P::CONNECT_VOICE, P::SPEAK],
+        // The call, then its chat (see [`crate::VOICE_CHAT_SINCE`]).
+        crate::ChannelKind::Voice => &[
+            P::VIEW_CHANNELS,
+            P::CONNECT_VOICE,
+            P::SPEAK,
+            P::SEND_MESSAGES,
+            P::ATTACH_FILES,
+            P::ADD_REACTIONS,
+            P::BYPASS_SLOW_MODE,
+        ],
     }
 }
 

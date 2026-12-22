@@ -283,7 +283,7 @@ They sign in with SASL PLAIN (username: their UID) or send the password as the s
 Over IRC:
 
 - every text channel is a `#channel` and everyone is in all of them, as in Fireside; voice channels
-  aren't shown, but WHOIS says who's in voice
+  and their chats aren't shown, but WHOIS says who's in voice
 - nicknames are made IRC-safe and unique (`Ash Ketchum` becomes `Ash_Ketchum`, and a second one
   `Ash_Ketchum|KPLu`); `/nick` and `/setname` change your Fireside nickname
 - people with the Administrator permission show as `@`; setting topics, KICK (from the whole
@@ -327,9 +327,10 @@ Over IRC:
 In a voice channel, press the screen button in the voice panel, pick a screen or window, a frame
 rate (15, 30 or 60 fps) and a resolution (720p, 1080p, 1440p or the source size, always keeping
 the aspect ratio), then **Go live**. Others in the channel see a **LIVE** badge next to your name
-and click it to watch. The stream replaces the chat; it can go full screen or into its own
-window. The voice panel shows what you're sending: a small live picture, resolution, frame rate,
-bitrate and viewers. In the call view your share's tile shows the picture instead.
+and click it to watch. The stream replaces the chat, or sits beside the call's own; it can go full
+screen or into its own window. The voice panel shows what you're sending: a small live picture,
+resolution, frame rate, bitrate and viewers. In the call view your share's tile shows the picture
+instead.
 
 - **Capture:** Windows.Graphics.Capture on Windows 10 1903 and later. macOS and Linux build, but
   sharing from them isn't supported yet (watching works everywhere).
@@ -494,7 +495,8 @@ say) and each is its own stream. Cameras and a screen share can run at the same 
 
 Everyone in the channel then sees the **call view**: a tile for each camera, each screen share,
 and each person with no camera on. Click your voice channel (or the camera icon next to someone
-in it) to open it, and the chat button to go back. Click a tile to show it large, with the others
+in it) to open it, and the `#` button to go back; the chat button opens the voice channel's own chat
+beside it. Click a tile to show it large, with the others
 in a strip underneath; it can go full screen or into its own window, like a screen share. Your
 own cameras show mirrored, straight from the camera.
 
@@ -595,7 +597,7 @@ server and `@here` whoever is online, but only from someone with the Mention @ev
 permission; from anyone else they're plain text. The server checks every ping against the
 message text, so a client can't ping people it doesn't name.
 
-The server remembers how far each identity has read every text channel, so coming back shows what
+The server remembers how far each identity has read every channel, so coming back shows what
 you missed, and reading on one device clears it on the others. A channel with unread messages opens
 with a line where they begin, and **Jump to first unread** goes there however far back it is. The
 `@` in the channel header lists the messages that mention you, read or not, in the channels you can
@@ -612,7 +614,22 @@ ranked below you. Server settings → Members lists everyone who has joined, onl
 their roles, and can prune people who haven't been seen in a while. Every server starts with
 an Admin role, which the first privilege key grants.
 
-While someone types in a text channel, everyone else viewing it sees "Juniper is typing…" above
+Every voice channel has a text chat too. During a call, the chat button at the top of the call view
+opens it beside the people and streams. The speech bubble on the channel's row opens it without
+joining, and has a dot while there's something new. It works as in a text channel: replies, files,
+reactions, pins, search, links to messages, slow mode, scheduled messages and what you haven't read
+all go for it.
+
+- **Who can use it:** whoever has View channel can read all of it, whether or not they were in the
+  call when it was written. Send messages in that channel lets them write. Being in the call,
+  Connect to voice, and being muted or deafened make no difference. Right-click the channel →
+  **Permissions…** to change who can do what.
+- **Drafts:** what you've typed there, and the message it replies to, stays with that voice channel
+  when you close its chat.
+- **Older versions:** apps and servers from before version 43 of the protocol don't have these
+  chats, and older apps aren't told about them.
+
+While someone types in a channel, everyone else viewing it sees "Juniper is typing…" above
 the message box, until their message arrives or eight seconds after their last keystroke.
 
 Working on several branches at once (for example one git worktree per agent)?
@@ -629,6 +646,7 @@ cargo run -p fireside-core --example probe -- "fireside://localhost:7710?fp=…"
 cargo run -p fireside-core --example dm_e2e -- "fireside://localhost:7710?fp=…" ./dm-test
 cargo run -p fireside-core --example typing -- "fireside://localhost:7710?fp=…" ./typing-test
 cargo run -p fireside-core --example catch_up -- target/debug/fireside-server ./catch-up-test
+cargo run -p fireside-core --example voice_chat -- target/debug/fireside-server ./voice-chat-test
 ```
 
 For video, `PROBE_SHARE=pattern` shares a generated test picture, `PROBE_CAMERAS=2` sends two
@@ -653,7 +671,8 @@ in messages and the picker), `server-emoji` (managing them), `reactions` and `re
 (reactions under messages, and picking one), the GIF picker (`gifs`,
 `gifs-search`, `gifs-empty`, `gifs-error`, `gifs-privacy`, `gifs-sent`) and screen sharing with
 generated pictures (`share-picker`, `watching`, `watching-full`), cameras and the call view
-(`call`, `call-focus`, `camera-picker`), the soundboard (`soundboard`, `server-soundboard`),
+(`call`, `call-focus`, `camera-picker`), voice channels' chats (`voice-chat`, `voice-chat-watching`,
+`voice-chat-unread`), the soundboard (`soundboard`, `server-soundboard`),
 direct messages (`dms`,
 `dms-queued`, `dms-empty`) and typing indicators (`typing`, `typing-three`); see `SCENES` in
 `crates/fireside/src/main.rs` for the rest.
@@ -713,6 +732,7 @@ notarised yet, so the first launch needs right-click → Open.
 - [x] Files on channel and direct messages: attach, paste or drop them, up to the server's size limit
 - [x] Catching up: unread messages and mentions kept per identity across devices, with a jump to
   the first unread one, a list of mentions and Mark all as read
+- [x] Text chat in voice channels, beside the call or without joining it
 - [x] Pinned messages: the pin in a channel's header lists them; people with the Pin messages
   permission pin from a message's hover bar or right-click menu
 - [ ] Per-channel permission overrides

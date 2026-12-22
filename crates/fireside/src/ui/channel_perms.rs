@@ -13,7 +13,19 @@ use crate::state::{Server, State};
 use crate::theme::{self, Palette};
 
 /// What a permission means in a channel, which is narrower than its server-wide description.
-fn describe(server: &Server, perm: Permissions) -> (&'static str, &'static str) {
+fn describe(server: &Server, channel: &Channel, perm: Permissions) -> (&'static str, &'static str) {
+    if channel.kind == ChannelKind::Voice {
+        match perm {
+            p if p == Permissions::VIEW_CHANNELS && server.has_chat(channel) => {
+                return ("View channel", "See this channel and who's in the call, and read all of its chat.");
+            }
+            p if p == Permissions::VIEW_CHANNELS => return ("View channel", "See this channel and who's in the call."),
+            p if p == Permissions::SEND_MESSAGES => {
+                return ("Send messages", "Write in this channel's chat, in the call or not.");
+            }
+            _ => {}
+        }
+    }
     match perm {
         p if p == Permissions::VIEW_CHANNELS => ("View channel", "See this channel and read its messages."),
         p if p == Permissions::SEND_MESSAGES => ("Send messages", "Post in this channel."),
@@ -34,8 +46,8 @@ fn describe(server: &Server, perm: Permissions) -> (&'static str, &'static str) 
     }
 }
 
-/// The dialog's body.
-pub fn body(s: &State, server: &Server, channel: &Channel, p: &Palette) -> El {
+/// The dialog's body, scrolling once it's `max_h` high.
+pub fn body(s: &State, server: &Server, channel: &Channel, max_h: f32, p: &Palette) -> El {
     let selected = server.role(s.channel_dialog.override_role).map_or(EVERYONE_ROLE, |r| r.id);
     let intro = "Change what roles can do here. Inherit follows the role's server-wide permissions. A role's \
         Allow beats Deny on @everyone, and Allow on any of someone's roles beats Deny on another. Administrators \
@@ -43,6 +55,9 @@ pub fn body(s: &State, server: &Server, channel: &Channel, p: &Palette) -> El {
     col()
         .key("perms")
         .w_full()
+        .max_h(max_h)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(12.0)
         .gap(16.0)
         .child(text(intro).font(theme::LABEL).color(p.muted).w_full().wrap())
         .child(private_switch(server, channel, p))
@@ -189,14 +204,33 @@ fn role_overrides(server: &Server, channel: &Channel, selected: fireside_proto::
                 .pb(6.0),
         );
     }
+    let chat = server.has_chat(channel);
+    if channel.kind == ChannelKind::Voice && chat {
+        body = body.child(
+            text(
+                "Everyone who can view this channel can read its chat at any time, including what was said in calls \
+                 they weren't in. Connect and Speak are only about the call.",
+            )
+            .font(theme::LABEL)
+            .color(p.muted)
+            .w_full()
+            .wrap()
+            .pb(4.0),
+        );
+    }
     for &perm in channel_permissions_for(channel.kind) {
+        // Without a chat, the rest have nothing to act on in a voice channel.
+        let about_call = [Permissions::VIEW_CHANNELS, Permissions::CONNECT_VOICE, Permissions::SPEAK].contains(&perm);
+        if !chat && !about_call {
+            continue;
+        }
         // Nothing to allow or deny on a server from before it.
         if server.unsupported_permissions().has(perm) {
             continue;
         }
         body = body.child(perm_row(server, channel, role, perm, OverrideState::of(o, perm), p));
     }
-    if channel.kind == ChannelKind::Text && channel.slow_mode_secs == 0 {
+    if chat && channel.slow_mode_secs == 0 {
         body = body.child(
             text("Slow mode is off here, so Bypass slow mode does nothing until it's turned on.")
                 .font(theme::LABEL)
@@ -218,7 +252,7 @@ fn perm_row(
     state: OverrideState,
     p: &Palette,
 ) -> El {
-    let (label, description) = describe(server, perm);
+    let (label, description) = describe(server, channel, perm);
     // `@everyone`'s own bits, or the role's: what Inherit means for it.
     let base = role.permissions.expand().has(perm) || role.permissions.has(Permissions::ADMINISTRATOR);
     let inherit = match (role.is_everyone(), base) {

@@ -12,7 +12,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use fireside_proto::reads::{MAX_COUNT, MENTIONS_PAGE};
-use fireside_proto::{ChannelId, ChannelKind, ChannelRead, MAX_CHANNELS, MassMention, MessageId, RoleId, ServerMsg};
+use fireside_proto::{ChannelId, ChannelRead, MAX_CHANNELS, MassMention, MessageId, RoleId, ServerMsg};
 use fireside_proto::{SessionId, TextMessage, UserInfo};
 
 use crate::Ctx;
@@ -285,15 +285,15 @@ impl Db {
     }
 }
 
-/// The text channels `user` can see.
-fn text_channels(ctx: &Ctx, user: &UserInfo) -> Vec<ChannelId> {
-    ctx.visible_channels(user).iter().filter(|c| c.kind == ChannelKind::Text).map(|c| c.id).collect()
+/// The channels `user` can see.
+fn visible(ctx: &Ctx, user: &UserInfo) -> Vec<ChannelId> {
+    ctx.visible_channels(user).iter().map(|c| c.id).collect()
 }
 
 /// The read state of whichever of `channels` (or all of them) `user` can see, before and after
 /// reading it.
 async fn state(ctx: &Ctx, user: &UserInfo, channels: Option<&[ChannelId]>) -> anyhow::Result<Vec<ChannelRead>> {
-    let mut seen = text_channels(ctx, user);
+    let mut seen = visible(ctx, user);
     seen.retain(|c| channels.is_none_or(|only| only.contains(c)));
     let mut reads = ctx.db.read_state(&user.uid, &user.roles, &seen).await?;
     let now = ctx.hub.user(user.session);
@@ -320,7 +320,7 @@ pub async fn mark(ctx: &Ctx, session: SessionId, mut channels: Vec<(ChannelId, M
     let _guard = ctx.reads.of(&me.uid).await;
     let access = settled(ctx).await;
     let Some(me) = ctx.hub.user(session) else { return Ok(()) };
-    let seen = text_channels(ctx, &me);
+    let seen = visible(ctx, &me);
     // A channel they can't see is passed over like one that doesn't exist.
     channels.retain(|(channel, _)| seen.contains(channel));
     let moved = ctx.db.mark_read(&me.uid, &channels).await?;
@@ -387,7 +387,7 @@ pub async fn mentions(
     let Some(me) = ctx.hub.user(session) else { return Ok(()) };
     // Those they could see all along. Each time round there are fewer, so access that keeps
     // changing can't keep this going.
-    let mut allowed = text_channels(ctx, &me);
+    let mut allowed = visible(ctx, &me);
     loop {
         let Some(me) = ctx.hub.user(session) else { return Ok(()) };
         let channels: Vec<(ChannelId, MessageId)> = if unread_only {
@@ -406,7 +406,7 @@ pub async fn mentions(
         // Checked again: access may have gone while reading, and `next` may come from any of them.
         let Some((tx, _, me)) = ctx.hub.handle(session) else { return Ok(()) };
         // Looked up once: a channel that fails here has to be gone from `allowed` too.
-        let visible = text_channels(ctx, &me);
+        let visible = visible(ctx, &me);
         if channels.iter().all(|(channel, _)| visible.contains(channel)) {
             let _ = tx.send(ServerMsg::Mentions { id, messages, next });
             return Ok(());
@@ -434,7 +434,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use fireside_proto::{AdminAction, ClientMsg, EVERYONE_ROLE, Permissions};
+    use fireside_proto::{AdminAction, ChannelKind, ClientMsg, EVERYONE_ROLE, Permissions};
 
     use super::*;
     use crate::conn::tests::{Device, Server, server};
@@ -817,15 +817,13 @@ pub(crate) mod tests {
     async fn marking_everything_read_takes_only_what_was_there() {
         let s = server().await;
         let (here, there) = (general(&s.ctx), channel(&s, "raids").await);
-        let voice = s.ctx.channels().iter().find(|c| c.kind == ChannelKind::Voice).map(|c| c.id);
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         let a = post(&s.ctx, here, "misty", Pings::default()).await;
         let b = post(&s.ctx, there, "misty", to("ash")).await;
         // Sent as the button was pressed: not among what the client knew about.
         let late = post(&s.ctx, there, "misty", Pings::default()).await;
         ash.received();
-        let mut channels = vec![(here, a), (there, b), (there, a), (999, b)];
-        channels.extend(voice.map(|v| (v, b)));
+        let channels = vec![(here, a), (there, b), (there, a), (999, b)];
         ash.send(ClientMsg::MarkRead { channels }).await;
         let mut reads = heard(&mut ash).unwrap();
         reads.sort_by_key(|r| r.channel);

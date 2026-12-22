@@ -6,7 +6,7 @@ use rune::El;
 use crate::state::{Server, State};
 use crate::theme::Palette;
 
-pub fn view(_s: &State, _server: &Server, _window: (f32, f32), _p: &Palette) -> Option<El> {
+pub fn view(_s: &State, _server: &Server, _window: (f32, f32), _beside: Option<(El, f32)>, _p: &Palette) -> Option<El> {
     None
 }
 

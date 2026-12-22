@@ -12,7 +12,7 @@ use std::sync::Arc;
 use fireside_core::Command;
 use fireside_core::gifs::{Gif, GifPage, Request};
 use fireside_proto::gifs::GifSearch;
-use fireside_proto::{ClientMsg, ServerMsg};
+use fireside_proto::{ChannelId, ClientMsg, ServerMsg};
 use rune::{Align, El, ImageCache, ScrollSpec, Side, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, spacer, text};
 
 use super::{embeds, widgets};
@@ -55,8 +55,10 @@ pub struct GifUi {
 }
 
 pub struct GifPicker {
-    /// Bookmark id of the server it was opened for.
+    /// Bookmark id of the server it was opened for, and the channel a GIF goes to. It closes once
+    /// the message box writes elsewhere.
     pub server: u64,
+    pub channel: ChannelId,
     pub search: TextEdit,
     /// The (trimmed) text of the newest request, so typing asks again only when it changes.
     pub asked: Option<String>,
@@ -126,19 +128,16 @@ impl State {
     }
 
     pub fn toggle_gif_picker(&mut self, tx: &mut Tx) {
-        let Some(server) = self.current().map(|s| s.bookmark.id) else { return };
-        // Left open on another server: start over here.
-        match &self.gifs.picker {
-            Some(p) if p.server == server => return self.close_gif_picker(tx),
-            Some(_) => self.forget_gif_picker(),
-            None => {}
+        let Some((server, channel)) = self.writing_in() else { return };
+        if self.gifs.picker.is_some() {
+            return self.close_gif_picker(tx);
         }
         if self.gif_offer().is_none() {
             return;
         }
         self.chat.picker = None;
         self.gifs.picker =
-            Some(GifPicker { server, search: TextEdit::new(""), asked: None, seq: 0, results: Results::Idle });
+            Some(GifPicker { server, channel, search: TextEdit::new(""), asked: None, seq: 0, results: Results::Idle });
         tx.focus_when_shown(SEARCH, false);
         self.gif_poll();
     }
@@ -148,7 +147,7 @@ impl State {
         tx.focus(super::emoji_picker::COMPOSER, false);
     }
 
-    fn forget_gif_picker(&mut self) {
+    pub(crate) fn forget_gif_picker(&mut self) {
         self.gifs.picker = None;
         self.gifs.placeholders.clear();
         let loading: Vec<String> =
@@ -300,17 +299,17 @@ impl State {
         self.gifs.previews.insert(url.to_owned(), preview);
     }
 
-    /// Sends the `index`th GIF shown to the current text channel and closes the picker.
+    /// Sends the `index`th GIF shown to the channel the picker was opened in and closes it. Not if
+    /// that isn't the one on screen any more, or you may no longer write there.
     pub fn send_gif(&mut self, index: usize, tx: &mut Tx) {
-        let Some(GifPicker { server, results: Results::Shown(shown), .. }) = &self.gifs.picker else { return };
-        let Some(gif) = shown.gifs.get(index).cloned() else { return };
-        let (server, query) = (*server, shown.query.clone());
-        let Some(current) = self.current() else { return };
-        let (true, Status::Online, Some(channel)) =
-            (current.bookmark.id == server, &current.status, current.text_channel)
-        else {
+        let Some(GifPicker { server, channel, results: Results::Shown(shown), .. }) = &self.gifs.picker else {
             return;
         };
+        let Some(gif) = shown.gifs.get(index).cloned() else { return };
+        let (server, channel, query) = (*server, *channel, shown.query.clone());
+        if !self.writes_to(server, channel) || self.current().is_none_or(|s| s.status != Status::Online) {
+            return;
+        }
         // Slow mode: nothing goes out until the countdown ends, and the picker stays open.
         if self.slow_mode_wait(crate::slow_mode::now_ms()).is_some() {
             return;
@@ -341,7 +340,7 @@ impl State {
 /// The GIF button, on servers that offer GIF search.
 pub fn button(s: &State, enabled: bool, p: &Palette) -> Option<El> {
     s.gif_offer()?;
-    let open = s.gifs.picker.as_ref().is_some_and(|p| Some(p.server) == s.current().map(|c| c.bookmark.id));
+    let open = s.gifs.picker.as_ref().is_some_and(|p| s.writes_to(p.server, p.channel));
     let badge =
         el().px(5.0).py(1.0).radius(4.0).border(1.5, if open { p.text } else { p.muted }).child(
             text("GIF").font(TextStyle::new(11.0, 800.0)).color(if open { p.text } else { p.muted }).single_line(),
@@ -362,9 +361,9 @@ pub fn button(s: &State, enabled: bool, p: &Palette) -> Option<El> {
 }
 
 /// The open picker, and a transparent layer behind it that closes it on an outside press.
-pub fn picker(s: &State, p: &Palette) -> Vec<El> {
+pub fn picker(s: &State, p: &Palette, max_h: f32) -> Vec<El> {
     let Some(picker) = &s.gifs.picker else { return Vec::new() };
-    if s.current().map(|c| c.bookmark.id) != Some(picker.server) {
+    if !s.writes_to(picker.server, picker.channel) {
         return Vec::new();
     }
     let allowed = s.gifs_allowed();
@@ -393,7 +392,7 @@ pub fn picker(s: &State, p: &Palette) -> Vec<El> {
     let panel = col()
         .key("gif-picker")
         .w(WIDTH)
-        .h(HEIGHT)
+        .h(HEIGHT.min(max_h))
         .radius(12.0)
         .fill(p.sidebar)
         .border(1.0, p.separator)

@@ -75,7 +75,8 @@ pub fn assign_nicks<'a>(users: impl IntoIterator<Item = (SessionId, &'a str, &'a
     out
 }
 
-/// `#name` for every text channel. Lowercase, spaces become `-`, and a name that clashes with an
+/// `#name` for every text channel. A voice channel has none, so its chat is left out of everything
+/// IRC sees. Lowercase, spaces become `-`, and a name that clashes with an
 /// earlier channel's gets `-<id>`. Channels are taken in id order so a new or renamed channel
 /// never renames an older one.
 pub fn channel_names(channels: &[Channel]) -> HashMap<ChannelId, String> {

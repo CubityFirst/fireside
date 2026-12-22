@@ -12,6 +12,7 @@ use crate::pins::BUTTON;
 use crate::schedule;
 use crate::state::{Server, State};
 use crate::theme::{self, Palette};
+use crate::voice_chat;
 
 const WIDTH: f32 = 440.0;
 const LIST_MAX_H: f32 = 480.0;
@@ -29,11 +30,11 @@ pub fn button(s: &State, server: &Server, p: &Palette) -> Option<El> {
     Some(b)
 }
 
-/// The open panel, hanging from the header's pin, and a transparent layer behind it that closes
-/// it on an outside press.
-pub fn panel(s: &State, server: &Server, p: &Palette) -> Vec<El> {
+/// The open panel, hanging from the header's pin in a chat `room` wide, and a transparent layer
+/// behind it that closes it on an outside press.
+pub fn panel(s: &State, server: &Server, room: f32, p: &Palette) -> Vec<El> {
     let Some(channel) = s.pins_panel() else { return Vec::new() };
-    let name = server.channel(channel).map_or(String::new(), |c| c.name.clone());
+    let name = server.channel(channel).map_or(String::new(), voice_chat::name);
     let pins = server.pins.get(&channel);
     let can_pin = server.can_pin(channel);
 
@@ -51,7 +52,7 @@ pub fn panel(s: &State, server: &Server, p: &Palette) -> Vec<El> {
                 })),
         );
     if !name.is_empty() {
-        heading = heading.child(text(format!("in #{name}")).font(theme::LABEL).color(p.faint).single_line());
+        heading = heading.child(text(format!("in {name}")).font(theme::LABEL).color(p.faint).single_line());
     }
 
     let body = match pins {
@@ -79,8 +80,8 @@ pub fn panel(s: &State, server: &Server, p: &Palette) -> Vec<El> {
     let panel = col()
         .key("chat/pins")
         .role("dialog")
-        .label(format!("Pinned messages in #{name}"))
-        .w(WIDTH)
+        .label(format!("Pinned messages in {name}"))
+        .w(WIDTH.min(room - 16.0))
         .radius(12.0)
         .fill(p.sidebar)
         .border(1.0, p.separator)

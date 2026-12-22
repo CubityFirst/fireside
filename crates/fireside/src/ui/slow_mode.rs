@@ -1,7 +1,7 @@
 //! Slow mode in the chat: the clock in the channel header and the countdown by the composer.
 
 use fireside_proto::slow_mode::{countdown, describe, label};
-use fireside_proto::{Channel, ChannelKind, TextLimit};
+use fireside_proto::{Channel, TextLimit};
 use rune::{Cx, El, icon, row, text};
 
 use crate::icons;
@@ -11,7 +11,7 @@ use crate::theme::{self, Palette};
 
 /// A clock and the interval, next to the channel name, with the details on hover.
 pub fn header_badge(c: &Channel, p: &Palette) -> Option<El> {
-    if c.kind != ChannelKind::Text || c.slow_mode_secs == 0 {
+    if c.slow_mode_secs == 0 {
         return None;
     }
     let help = format!("Slow mode is on: one message every {}. Some roles are exempt.", describe(c.slow_mode_secs));

@@ -17,12 +17,13 @@ use fireside_core::Command;
 use fireside_core::dm::{Conversation, DmMessage, MessageId as DmId};
 use fireside_core::message_link::{self, MessageLink};
 use fireside_proto::search::{self, SEARCH_SINCE, SearchQuery};
-use fireside_proto::{Channel, ChannelId, ChannelKind, ClientMsg, MessageId, ServerMsg, TextMessage};
+use fireside_proto::{Channel, ChannelId, ClientMsg, MessageId, ServerMsg, TextMessage};
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use rune::{PopupItem, PopupMenu, TextEdit, Tx};
 
 use crate::state::{Page, Server, State, Status};
+use crate::voice_chat;
 
 /// The search field in the panel, and the one over the conversation list.
 pub const INPUT: &str = "search/input";
@@ -362,7 +363,10 @@ impl State {
     /// Ctrl+F (Cmd+F): search what's on screen. False if there's nothing to search there.
     pub fn find_key(&mut self, tx: &mut Tx) -> bool {
         match self.page {
-            Page::Server if self.current().is_some_and(Server::can_search) && !self.call_visible() => {
+            Page::Server
+                if self.current().is_some_and(Server::can_search)
+                    && (!self.call_visible() || self.call_chat_open()) =>
+            {
                 self.open_search(tx);
                 true
             }
@@ -427,16 +431,16 @@ impl State {
         self.command(Command::Send { server, msg });
     }
 
-    /// The channel filter's menu: every text channel you can see.
+    /// The channel filter's menu: every channel you can see that has a chat.
     pub fn search_channel_menu(&mut self, tx: &mut Tx) {
         let Some(server) = self.current() else { return };
-        let mut channels: Vec<_> = server.channels.iter().filter(|c| c.kind == ChannelKind::Text).collect();
+        let mut channels: Vec<_> = server.channels.iter().filter(|c| server.has_chat(c)).collect();
         channels.sort_by_key(|c| (c.name.to_lowercase(), c.id));
         let picked = self.search.channel;
         let mut menu =
             PopupMenu::new().item(PopupItem::new("any", "Every channel").checked(picked.is_none())).separator();
         for c in channels {
-            menu = menu.item(PopupItem::new(c.id.to_string(), format!("#{}", c.name)).checked(picked == Some(c.id)));
+            menu = menu.item(PopupItem::new(c.id.to_string(), voice_chat::label(c)).checked(picked == Some(c.id)));
         }
         tx.popup_menu(menu, CHANNEL_MENU.to_owned(), |s: &mut State, pick, _| {
             let Some(pick) = pick else { return };
@@ -554,7 +558,7 @@ impl State {
     /// Shows a message in its channel on the server at `index`, highlighted.
     pub fn open_message(&mut self, index: usize, channel: ChannelId, message: MessageId, tx: &mut Tx) {
         let Some(server) = self.servers.get(index) else { return };
-        let there = server.channel(channel).is_some_and(|c| c.kind == ChannelKind::Text);
+        let there = server.channel(channel).is_some_and(|c| server.has_chat(c));
         if self.selected != Some(index) || self.page != Page::Server {
             self.select(index);
         }
@@ -626,7 +630,7 @@ impl State {
             return Some(format!("message on {}", link.address));
         };
         let server = &self.servers[index];
-        let channel = server.channel(link.channel).map(|c| format!("#{}", c.name));
+        let channel = server.channel(link.channel).map(voice_chat::label);
         let server = (here != Some(server.bookmark.id)).then(|| server.bookmark.name.clone());
         let place: Vec<String> = server.into_iter().chain(channel).collect();
         Some(if place.is_empty() { "message".into() } else { format!("{} \u{203a} message", place.join(" ")) })

@@ -7,7 +7,7 @@
 //! for the same [`Client`](crate::conn::Client) handler, so permissions, limits and storage are
 //! shared. What maps:
 //!
-//! - text channels are `#channels` (voice channels aren't shown); topics are TOPIC
+//! - text channels are `#channels` (voice channels and their chats aren't shown); topics are TOPIC
 //! - everyone connected is in every channel, as Fireside has no per-channel membership; PART only
 //!   hides a channel for that IRC connection
 //! - nicknames are made IRC-safe and unique ([`names`]); the real one is the "real name"

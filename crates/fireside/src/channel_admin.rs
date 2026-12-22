@@ -254,10 +254,14 @@ impl State {
             && server.hierarchy().top > 0
             && server.supports(fireside_proto::perms::CHANNEL_PERMISSIONS_SINCE);
         let mut menu = PopupMenu::new();
-        if c.kind == ChannelKind::Text {
+        if c.kind == ChannelKind::Voice && server.has_chat(c) {
+            menu = menu.item(PopupItem::new("chat", "Open chat"));
+        }
+        if server.has_chat(c) {
             menu = menu.item(PopupItem::new("read", "Mark as read").enabled(server.reads.is_unread(channel)));
         }
         if c.kind == ChannelKind::Voice {
+            menu = menu.separator();
             let here = server.my_voice_channel() == Some(channel);
             let allowed = here || server.can_in(channel, Permissions::CONNECT_VOICE);
             menu = if here {
@@ -292,6 +296,7 @@ impl State {
                     s.mark_all_read(index, Some(channel));
                 }
             }
+            Some("chat") => s.select_text_channel(channel),
             Some("voice") => s.toggle_voice(channel),
             #[cfg(not(target_arch = "wasm32"))]
             Some("call") => s.open_call(),

@@ -1165,8 +1165,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         self.lusers();
         self.motd();
         self.notice(
-            "This is a Fireside server. Its text channels are all here; voice, images and direct messages need \
-             the Fireside app.",
+            "This is a Fireside server. Its text channels are all here; voice channels and their chats, images \
+             and direct messages need the Fireside app.",
         );
         if let Some(wanted) = self.wanted_nick.clone()
             && fold(&wanted) != fold(&me)
@@ -3862,6 +3862,54 @@ mod tests {
         s.ctx.hub.update_identity("misty", |u| u.presence = Presence::Online);
         until(&mut ash, "misty!fs@misty JOIN #general").await;
         assert!(ash.ask("NAMES #general").await.iter().any(|l| l.contains("misty")));
+    }
+
+    #[tokio::test]
+    async fn the_chats_of_voice_channels_are_left_out() {
+        let s = server().await;
+        let lounge = s.ctx.channels().iter().find(|c| c.name == "Lounge").unwrap().id;
+        let mut app = Device::connect(&s.ctx, "misty", false).await;
+        let mut phone = Device::connect(&s.ctx, "ash", false).await;
+        let (mut c, welcome) = Client::connect(&s.ctx, "ash", CAPS).await;
+        assert!(welcome.iter().any(|l| l.contains("voice channels and their chats")), "{welcome:#?}");
+        c.sync().await;
+
+        // Even what names them, and what their app reads there.
+        let say = |body: &str, pings: &[&str]| ClientMsg::SendText {
+            channel: lounge,
+            body: body.into(),
+            pings: pings.iter().map(|p| (*p).to_owned()).collect(),
+            role_pings: Vec::new(),
+            reply_to: None,
+            attachments: Vec::new(),
+        };
+        app.send(ClientMsg::Typing { channel: lounge }).await;
+        app.send(say("ash, over here", &["ash"])).await;
+        let id = s.ctx.db.history(lounge).await.unwrap()[0].id;
+        app.send(ClientMsg::EditMessage {
+            channel: lounge,
+            message: id,
+            body: "ash, here".into(),
+            pings: Vec::new(),
+            role_pings: Vec::new(),
+        })
+        .await;
+        app.send(ClientMsg::React { channel: lounge, message: id, emoji: "👍".into(), add: true }).await;
+        phone.send(ClientMsg::MarkRead { channels: vec![(lounge, id)] }).await;
+        app.send(ClientMsg::DeleteMessage { channel: lounge, message: id }).await;
+        app.send(say("still here", &[])).await;
+        assert_eq!(c.sync().await, Vec::<String>::new());
+
+        // Nor do they get in by asking.
+        for line in
+            ["LIST", "CHATHISTORY TARGETS timestamp=2000-01-01T00:00:00.000Z timestamp=2999-01-01T00:00:00.000Z 50"]
+        {
+            let got = c.ask(line).await;
+            assert!(!got.iter().any(|l| l.to_lowercase().contains("lounge")), "{got:#?}");
+        }
+        c.ask("JOIN #lounge").await;
+        c.ask("PRIVMSG #lounge :hello").await;
+        assert_eq!(s.ctx.db.history(lounge).await.unwrap().len(), 1);
     }
 }
 

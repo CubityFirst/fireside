@@ -169,7 +169,12 @@ impl State {
     /// Opens the picker to react to a message in the server on screen, beside the control keyed
     /// `anchor`. The same control again closes it.
     pub fn open_reaction_picker(&mut self, channel: ChannelId, message: MessageId, anchor: String, tx: &mut Tx) {
-        let Some(server) = self.current().map(|s| s.bookmark.id) else { return };
+        // Its menu may have been open while you were moved to another channel, or the message or
+        // your permission went.
+        let here = self.current().filter(|s| {
+            s.text_channel == Some(channel) && s.can_react(channel) && s.message(channel, message).is_some()
+        });
+        let Some(server) = here.map(|s| s.bookmark.id) else { return };
         let target = ReactTo { server, channel, message, anchor };
         if self.chat.picker.as_ref().and_then(|p| p.react.as_ref()) == Some(&target) {
             self.close_emoji_picker(tx);
@@ -475,7 +480,7 @@ fn cell(s: &State, choice: &Choice, section: Section, p: &Palette) -> El {
 }
 
 /// The open picker, and a transparent layer behind it that closes it on an outside press.
-pub fn picker(s: &State, p: &Palette) -> Vec<El> {
+pub fn picker(s: &State, p: &Palette, max_h: f32) -> Vec<El> {
     let Some(picker) = &s.chat.picker else { return Vec::new() };
     // Beside the composer's button, or the control on the message it reacts to (while that
     // message is on screen).
@@ -599,7 +604,7 @@ pub fn picker(s: &State, p: &Palette) -> Vec<El> {
     let panel = col()
         .key("emoji-picker")
         .w(380.0)
-        .h(420.0)
+        .h(max_h.min(420.0))
         .radius(12.0)
         .fill(p.sidebar)
         .border(1.0, p.separator)
