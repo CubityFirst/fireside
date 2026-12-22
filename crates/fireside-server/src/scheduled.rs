@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fireside_proto::{
-    ChannelId, ChannelKind, Permissions, RoleId, ScheduleFailure, ScheduledId, ScheduledText, ServerMsg,
-    effective_permissions, mention,
+    ChannelId, Permissions, RoleId, ScheduleFailure, ScheduledId, ScheduledText, ServerMsg, effective_permissions,
+    mention,
 };
 
 use crate::Ctx;
@@ -201,7 +201,7 @@ async fn post(ctx: &Ctx, uid: &str, s: ScheduledText) -> anyhow::Result<()> {
         return Ok(());
     }
     let channels = ctx.channels();
-    let Some(channel) = channels.iter().find(|c| c.id == s.channel && c.kind == ChannelKind::Text) else {
+    let Some(channel) = channels.iter().find(|c| c.id == s.channel) else {
         return ctx.db.fail_scheduled(s.id, ScheduleFailure::ChannelGone).await;
     };
     let roles = ctx.roles();
@@ -244,7 +244,7 @@ async fn post(ctx: &Ctx, uid: &str, s: ScheduledText) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use fireside_proto::{ClientMsg, EVERYONE_ROLE, Role};
+    use fireside_proto::{ChannelKind, ClientMsg, EVERYONE_ROLE, Role};
 
     use super::*;
     use crate::conn::tests::{Device, server};
@@ -325,11 +325,10 @@ mod tests {
         let t = server().await;
         let ctx = &t.ctx;
         let channel = general(ctx).await;
-        let voice = ctx.db.channels().await.unwrap().iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id;
         let mut alice = Device::connect(ctx, "alice", false).await;
         let soon = now() + 600;
         alice.send(schedule(channel, "   ", soon)).await;
-        alice.send(schedule(voice, "hi", soon)).await;
+        alice.send(schedule(9999, "hi", soon)).await;
         alice.send(schedule(channel, "hi", now() - 3600)).await;
         alice.send(schedule(channel, "hi", now() + 31 * 86_400)).await;
         let got = alice.received();

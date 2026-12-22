@@ -25,7 +25,7 @@ use std::time::Duration;
 use fireside_identity::Uid;
 use fireside_proto::attachment::{self, CHUNK, MAX_FILE_BYTES, MAX_PER_MESSAGE};
 use fireside_proto::{
-    Attachment, AttachmentId, AttachmentLimits, ChannelId, ChannelKind, MessageId, Permissions, ServerMsg, TextMessage,
+    Attachment, AttachmentId, AttachmentLimits, ChannelId, MessageId, Permissions, ServerMsg, TextMessage,
     UploadTarget, UserInfo,
 };
 use serde::{Deserialize, Serialize};
@@ -436,10 +436,9 @@ impl Uploads {
 async fn may_upload(ctx: &Ctx, me: &UserInfo, target: &UploadTarget) -> anyhow::Result<Result<(), String>> {
     match target {
         UploadTarget::Channel(channel) => {
-            let text = ctx.channels().iter().any(|c| c.id == *channel && c.kind == ChannelKind::Text);
-            let perms = ctx.channel_permissions(me, *channel).filter(|p| text && p.has(Permissions::VIEW_CHANNELS));
+            let perms = ctx.channel_permissions(me, *channel).filter(|p| p.has(Permissions::VIEW_CHANNELS));
             Ok(match perms {
-                None => Err("not a text channel".into()),
+                None => Err("no such channel".into()),
                 Some(p) if p.has(Permissions::SEND_MESSAGES | Permissions::ATTACH_FILES) => Ok(()),
                 Some(_) => Err("you don't have permission to attach files in this channel".into()),
             })
@@ -748,7 +747,7 @@ pub fn names(files: &[Attachment]) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use fireside_identity::Identity;
-    use fireside_proto::{AdminAction, ClientMsg, DmRejectReason, SealedDm};
+    use fireside_proto::{AdminAction, ChannelKind, ClientMsg, DmRejectReason, SealedDm};
 
     use super::*;
     use crate::conn::tests::{Device, Server, server};
@@ -922,7 +921,7 @@ mod tests {
         assert_eq!(download(&mut admin, id(1)).await, Some(b"secret".to_vec()));
         assert_eq!(
             refusal(upload(&mut bo, id(2), UploadTarget::Channel(channel), "b.png", b"x").await),
-            "not a text channel"
+            "no such channel"
         );
 
         // May look and write, but not attach.
@@ -1018,11 +1017,8 @@ mod tests {
             ash.send(ClientMsg::FetchAttachment { id: id(2), offset }).await;
             assert_eq!(ash.received(), [ServerMsg::AttachmentUnavailable { id: id(2) }], "{offset}");
         }
-        // Not a text channel, or no channel at all.
-        let voice = s.ctx.channels().iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id;
-        for channel in [voice, 9999] {
-            refusal(upload(&mut ash, id(3), UploadTarget::Channel(channel), "a", b"x").await);
-        }
+        // No such channel.
+        refusal(upload(&mut ash, id(3), UploadTarget::Channel(9999), "a", b"x").await);
     }
 
     #[tokio::test]

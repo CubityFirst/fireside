@@ -23,17 +23,32 @@ use crate::compose::{self, Target};
 use crate::icons;
 use crate::state::{Pick, Server, ServerTab, State, Status, UserTab, WhoPicker};
 use crate::theme::{self, Palette};
+use crate::voice_chat;
+
+/// Width of the server rail and the channel sidebar, left of the chat or the call.
+pub(super) const BESIDE: f32 = 72.0 + 248.0;
 
 pub fn page(s: &State, window: (f32, f32), p: &Palette) -> El {
     let Some(server) = s.current() else { return el() };
-    // The call view takes the chat's place, and the member list's room.
-    let call = super::call::view(s, server, window, p);
+    // The call view takes the chat's place, and the member list's room. It shares with its own chat,
+    // or with what was opened from there.
+    let beside = s.call_chat_open().then(|| {
+        let w = super::voice_chat::pane_width(window.0);
+        if s.search_open() {
+            (super::search::panel(s, server, p), super::search::WIDTH)
+        } else if s.mentions_open() {
+            (super::mentions::panel(s, server, p), super::search::WIDTH)
+        } else {
+            (row().w(w).h_full().child(chat(s, server, (w, window.1), p)), w)
+        }
+    });
+    let call = super::call::view(s, server, window, beside, p);
     let in_call = call.is_some();
     let main = match call {
         Some(call) => call,
         // Nothing to read here: say why rather than showing an empty chat.
         None if server.status == Status::Online && server.text_channel.is_none() => no_channels(server, p),
-        None => chat(s, server, window.0, p),
+        None => chat(s, server, (chat_room(s, server, window.0), window.1), p),
     };
     let mut page = row().w_full().h_full().child(sidebar(s, server, p)).child(main);
     if s.search_open() && !in_call {
@@ -185,6 +200,7 @@ fn channel_row(
                 .font(if unread { theme::BODY_STRONG } else { theme::BODY })
                 .color(if selected || active || unread { p.text } else { p.muted })
                 .single_line()
+                .truncate_fade()
                 .grow(1.0)
                 .shrink(),
         );
@@ -369,10 +385,12 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
                 (false, true) => "Press to join",
                 (false, false) => "You don't have permission to join",
             };
-            channel_row(format!("channel-{id}"), &icons::SPEAKER, &c.name, here, false, private, false, 0, p)
+            let open = server.text_channel == Some(id);
+            channel_row(format!("channel-{id}"), &icons::SPEAKER, &c.name, here, open, private, false, 0, p)
                 .label(format!("{} voice channel", c.name))
                 .help(format!("{} kbps. {action}", c.voice.bitrate / 1000))
                 .on_press(move |s: &mut State| s.toggle_voice(id))
+                .children(super::voice_chat::row_button(server, c, p))
         }
     };
     row_el = row_el.on_secondary_press(move |s: &mut State, at, tx: &mut Tx| s.channel_menu(id, at, tx));
@@ -577,8 +595,8 @@ fn no_channels(server: &Server, p: &Palette) -> El {
     } else {
         (
             "No text channels to show",
-            "You can't see any text channels in this server at the moment. The voice channels you can join \
-             are in the list on the left.",
+            "You can't see any text channels in this server at the moment. The voice channels are in the list on \
+             the left.",
         )
     };
     let card = col()
@@ -627,11 +645,13 @@ fn chat_room(s: &State, server: &Server, window: f32) -> f32 {
     } else {
         0.0
     };
-    // The rail and the sidebar are on its left.
-    window - 72.0 - 248.0 - beside
+    window - BESIDE - beside
 }
 
-fn chat(s: &State, server: &Server, window: f32, p: &Palette) -> El {
+/// The open channel's messages and message box: in the main area, or beside the call they belong
+/// to. `room` is how wide that is, and how high the window is.
+fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -> El {
+    let beside_call = s.call_chat_open();
     let channel = server.text_channel.and_then(|id| server.channel(id));
     // The channel's topic, or the server's message of the day when it has none.
     let motd = match channel.map(|c| c.topic.clone()).filter(|t| !t.is_empty()) {
@@ -639,18 +659,24 @@ fn chat(s: &State, server: &Server, window: f32, p: &Palette) -> El {
         None => server.info.as_ref().map(|i| i.motd.clone()).unwrap_or_default(),
     };
 
-    let room = chat_room(s, server, window);
+    let voice = channel.filter(|c| c.kind == ChannelKind::Voice);
     let tight = room < TIGHT_HEADER;
     let mut header = row().key("chat/header").h(48.0).w_full().px(16.0).gap(10.0).center_y();
     if let Some(c) = channel {
+        // Beside the call its name is above both already.
+        let (glyph, title) = match voice {
+            Some(_) if beside_call => (&icons::CHAT, "Chat"),
+            Some(c) => (&icons::SPEAKER, c.name.as_str()),
+            None => (&icons::HASH, c.name.as_str()),
+        };
         header = header
-            .child(icon(&icons::HASH, 20.0).color(p.faint))
-            .child(text(c.name.clone()).font(theme::TITLE).color(p.text).single_line().truncate_fade().shrink());
+            .child(icon(glyph, 20.0).color(p.faint))
+            .child(text(title.to_owned()).font(theme::TITLE).color(p.text).single_line().truncate_fade().shrink());
         if let Some(badge) = super::slow_mode::header_badge(c, p) {
             header = header.child(badge);
         }
     }
-    if !motd.is_empty() && !tight {
+    if !motd.is_empty() && !tight && voice.is_none() {
         header = header
             .child(el().w(1.0).h(20.0).fill(p.separator))
             .child(text(motd).font(theme::LABEL).color(p.faint).single_line().truncate_fade().grow(1.0).shrink());
@@ -660,11 +686,19 @@ fn chat(s: &State, server: &Server, window: f32, p: &Palette) -> El {
     let mut buttons = row()
         .gap(if tight { 2.0 } else { 10.0 })
         .center_y()
+        .children(voice.filter(|_| !beside_call).and_then(|c| super::voice_chat::join_button(server, c, p)))
         .children(super::search::button(s, server, p))
         .children(super::mentions::button(s, server, p))
         .children(super::pins::button(s, server, p));
     // Shows or hides the member list (only there while online), remembered across restarts.
-    if server.status == Status::Online {
+    if beside_call {
+        buttons = buttons.child(icon_button("chat/close", &icons::CLOSE, "Close the chat", p.muted, p).on_press(
+            |s: &mut State, tx: &mut Tx| {
+                tx.instant();
+                s.close_call_chat()
+            },
+        ));
+    } else if server.status == Status::Online {
         // Search and mentions take the list's place while they're open.
         let shown = s.settings.show_members && !s.search_open() && !s.mentions_open();
         let help = if shown { "Hide member list" } else { "Show member list" };
@@ -728,7 +762,10 @@ fn chat(s: &State, server: &Server, window: f32, p: &Palette) -> El {
                     };
                     let mut name = text(author.map_or(m.author_nickname.clone(), |u| u.nickname.clone()))
                         .font(theme::TITLE)
-                        .color(author.and_then(|u| server.user_color(u)).unwrap_or(p.text));
+                        .color(author.and_then(|u| server.user_color(u)).unwrap_or(p.text))
+                        .single_line()
+                        .truncate_fade()
+                        .shrink();
                     // Authors open their card; offline ones show what the server remembers.
                     let session = author.map(|u| u.session);
                     let (pic_key, name_key) = (format!("msg-{}/avatar", m.id), format!("msg-{}/author", m.id));
@@ -739,7 +776,7 @@ fn chat(s: &State, server: &Server, window: f32, p: &Palette) -> El {
                         .color(p.faint)
                         .single_line()
                         .help(super::timestamp::full(m.sent_at));
-                    let heading = row().gap(8.0).center_y().child(name).child(sent);
+                    let heading = row().w_full().gap(8.0).center_y().child(name).child(sent);
                     (pic, col().grow(1.0).shrink().gap(3.0).child(heading))
                 };
                 // Markdown, or big emoji when that's all the message is.
@@ -843,8 +880,11 @@ fn chat(s: &State, server: &Server, window: f32, p: &Palette) -> El {
 
     let placeholder = match channel {
         None => "Not connected".to_owned(),
+        // One line beside the call, which is above it with the name.
+        Some(_) if beside_call && online && !may_send => "You can't write here".to_owned(),
+        Some(_) if beside_call => "Write a message".to_owned(),
         Some(_) if online && !may_send => "You don't have permission to send messages in this channel".to_owned(),
-        Some(c) => format!("Message #{}", c.name),
+        Some(c) => format!("Message {}", voice_chat::name(c)),
     };
     let field = text_input(&s.draft, theme::BODY)
         .key(emoji_picker::COMPOSER)
@@ -890,13 +930,17 @@ fn chat(s: &State, server: &Server, window: f32, p: &Palette) -> El {
     }
 
     let mut body = col().key("chat").grow(1.0).shrink().h_full().fill(p.bg).child(header).child(separator(p));
+    if voice.is_some() {
+        body = body.child(super::voice_chat::audience(p));
+    }
     if let Some(notice) = &server.notice {
         body = body.child(text(notice.clone()).font(theme::LABEL).color(p.warn).px(16.0).py(6.0));
     }
     let composer = composer.key(emoji_picker::COMPOSER_BOX);
     let mut composer_row = row().key("chat/compose").w_full().px(16.0).pb(16.0).gap(8.0).child(composer);
-    if let Some(badge) = super::slow_mode::composer_badge(s, server, p) {
-        composer_row = composer_row.child(badge);
+    let mut cooldown = super::slow_mode::composer_badge(s, server, p);
+    if !beside_call {
+        composer_row = composer_row.children(cooldown.take());
     }
     body = body
         .children(super::mentions::bar(s, p))
@@ -914,9 +958,11 @@ fn chat(s: &State, server: &Server, window: f32, p: &Palette) -> El {
         .child(crate::typing::indicator(server, p))
         .children(super::schedule::list(s, server, p))
         .children(spot.as_ref().and_then(|spot| attachments::tray(s, spot, p)))
+        // No room next to the message box there.
+        .children(cooldown.map(|badge| row().w_full().px(16.0).pb(8.0).child(badge)))
         .child(composer_row);
     if let (Some(spot), Some(c)) = (&spot, channel) {
-        body = attachments::drop_target(body).children(attachments::drop_hint(s, spot, &format!("#{}", c.name), p));
+        body = attachments::drop_target(body).children(attachments::drop_hint(s, spot, &voice_chat::name(c), p));
     }
     if let Some(popup) = emoji_picker::autocomplete(s, p) {
         body = body.child(popup);
@@ -930,12 +976,19 @@ fn chat(s: &State, server: &Server, window: f32, p: &Palette) -> El {
         s.suggestions().map(|list| suggestion_list(s, server, &list, p))
     };
     if let Some(popup) = mentions {
-        body = body.child(popup.w(440.0).anchored(emoji_picker::COMPOSER_BOX, Side::Top, Align::Start, 8.0));
+        body = body.child(popup.w((room - 32.0).min(440.0)).anchored(
+            emoji_picker::COMPOSER_BOX,
+            Side::Top,
+            Align::Start,
+            8.0,
+        ));
     }
-    body.children(emoji_picker::picker(s, p))
-        .children(gif_picker::picker(s, p))
+    // Beside a call they leave its header free, under the title bar.
+    let picker_h = if beside_call { window_h - 160.0 } else { f32::INFINITY };
+    body.children(emoji_picker::picker(s, p, picker_h))
+        .children(gif_picker::picker(s, p, picker_h))
         .children(super::schedule::menu(s, p))
-        .children(super::pins::panel(s, server, p))
+        .children(super::pins::panel(s, server, room, p))
 }
 
 /// Height of one row in the `@` and "who did you mean" lists.

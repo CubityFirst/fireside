@@ -31,8 +31,10 @@ pub struct ScheduleUi {
 }
 
 pub struct SendLater {
-    /// The server it was opened on; it closes if you switch.
+    /// The server it was opened on, and the channel the message is for. It closes once the message
+    /// box writes elsewhere.
     pub server: u64,
+    pub channel: ChannelId,
     pub custom: TextEdit,
 }
 
@@ -350,15 +352,15 @@ impl Server {
 
 impl State {
     pub fn toggle_send_later(&mut self, tx: &mut Tx) {
-        let Some(server) = self.current().map(|s| s.bookmark.id) else { return };
-        if self.schedule.menu.as_ref().is_some_and(|m| m.server == server) {
+        let Some((server, channel)) = self.writing_in() else { return };
+        if self.schedule.menu.is_some() {
             return self.close_send_later(tx);
         }
         self.chat.picker = None;
         if self.gifs.picker.is_some() {
             self.close_gif_picker(tx);
         }
-        self.schedule.menu = Some(SendLater { server, custom: TextEdit::new("") });
+        self.schedule.menu = Some(SendLater { server, channel, custom: TextEdit::new("") });
         tx.focus_when_shown(CUSTOM_FIELD, false);
     }
 
@@ -367,15 +369,19 @@ impl State {
         tx.focus(COMPOSER, false);
     }
 
-    /// The menu, if it's open on the server you're looking at.
+    /// The menu, if it's open for the channel you're looking at.
     pub fn send_later_menu(&self) -> Option<&SendLater> {
-        self.schedule.menu.as_ref().filter(|m| Some(m.server) == self.current().map(|s| s.bookmark.id))
+        self.schedule.menu.as_ref().filter(|m| self.writes_to(m.server, m.channel))
     }
 
-    /// Schedules the draft for `at` (Unix seconds) and closes the menu.
+    /// Schedules the draft for `at` (Unix seconds) and closes the menu. Only in the channel the
+    /// menu was opened in, and while you may write there.
     pub fn schedule_draft(&mut self, at: i64, tx: &mut Tx) {
+        let here = self.send_later_menu().is_some() && self.can_schedule();
         self.schedule.menu = None;
-        self.submit_draft(Some(at));
+        if here {
+            self.submit_draft(Some(at));
+        }
         tx.focus(COMPOSER, false);
     }
 

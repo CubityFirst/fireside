@@ -18,7 +18,9 @@
 use std::collections::HashMap;
 
 use fireside_core::Command;
-use fireside_proto::{Channel, ChannelId, ChannelKind, ChannelRead, ClientMsg, MessageId, READS_SINCE, ServerMsg};
+use fireside_proto::{
+    Channel, ChannelId, ChannelKind, ChannelRead, ClientMsg, MessageId, READS_SINCE, ServerMsg, VOICE_CHAT_SINCE,
+};
 use rune::{Tx, WakeKey};
 
 use crate::slow_mode::now_ms;
@@ -226,11 +228,13 @@ impl Reads {
 
     /// The channels you can see are now these. The others' counts go, and new ones have to be
     /// asked for.
-    pub(crate) fn set_channels(&mut self, channels: &[Channel]) {
-        self.channels.retain(|id, _| channels.iter().any(|c| c.id == *id));
-        self.line.take_if(|l| !channels.iter().any(|c| c.id == l.channel));
-        let known = |c: &Channel| self.channels.get(&c.id).is_some_and(|c| c.fresh);
-        self.refresh |= channels.iter().any(|c| c.kind == ChannelKind::Text && !known(c));
+    /// `voice_chats`: whether voice channels have chats there. If not, what was counted in them on
+    /// another connection is in a place nobody can open.
+    pub(crate) fn set_channels(&mut self, channels: &[Channel], voice_chats: bool) {
+        let mut chats = channels.iter().filter(|c| c.kind == ChannelKind::Text || voice_chats);
+        self.channels.retain(|id, _| chats.clone().any(|c| c.id == *id));
+        self.line.take_if(|l| !chats.clone().any(|c| c.id == l.channel));
+        self.refresh |= chats.any(|c| self.channels.get(&c.id).is_none_or(|known| !known.fresh));
     }
 
     /// What mentions you may have changed.
@@ -238,15 +242,16 @@ impl Reads {
         self.refresh = true;
     }
 
-    /// Connected: the counts from before stand until the server sends its own.
-    pub(crate) fn connected(&mut self, channels: &[Channel]) {
+    /// Connected: the counts from before stand until the server sends its own. `voice_chats` as in
+    /// [`Self::set_channels`].
+    pub(crate) fn connected(&mut self, channels: &[Channel], voice_chats: bool) {
         for c in self.channels.values_mut() {
             c.newest = c.latest();
             c.fold();
             c.fresh = false;
             c.told = 0;
         }
-        self.set_channels(channels);
+        self.set_channels(channels, voice_chats);
         self.refresh = true;
         self.sent_at = 0;
         self.due = None;
@@ -280,7 +285,7 @@ impl State {
     }
 
     fn read_on_screen(&mut self, line: bool, at_once: bool) {
-        if self.page != Page::Server || !self.window_focused || self.call_visible() {
+        if self.page != Page::Server || !self.window_focused || !self.chat_visible() {
             return;
         }
         let Some(index) = self.selected.filter(|i| *i < self.servers.len()) else { return };
@@ -390,7 +395,10 @@ impl State {
                 let mention = server.mentions_me(m);
                 server.reads.edited(m.channel, m.id, mention);
             }
-            ServerMsg::ChannelsUpdated(channels) => server.reads.set_channels(channels),
+            ServerMsg::ChannelsUpdated(channels) => {
+                let voice_chats = server.supports(VOICE_CHAT_SINCE);
+                server.reads.set_channels(channels, voice_chats);
+            }
             _ => {}
         }
     }
@@ -481,10 +489,15 @@ pub(crate) mod tests {
     }
 
     fn reconnect(s: &mut State) {
+        reconnect_on(s, fireside_proto::PROTOCOL_VERSION);
+    }
+
+    /// The connection goes, and comes back with the server on protocol `version`.
+    pub(crate) fn reconnect_on(s: &mut State, version: u32) {
         let sv = &s.servers[0];
         let id = sv.bookmark.id;
         let back = ServerEvent::Connected {
-            version: fireside_proto::PROTOCOL_VERSION,
+            version,
             session: sv.session.unwrap(),
             info: sv.info.clone().unwrap(),
             roles: sv.roles.clone(),

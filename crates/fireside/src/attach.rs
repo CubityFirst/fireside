@@ -773,7 +773,7 @@ impl State {
         // While it's offline its channels aren't gone, only out of reach.
         let gone = |spot: &Spot| {
             matches!(spot, Spot::Channel(id, channel)
-                if *id == server && s.is_none_or(|s| s.status == Status::Online && s.channel(*channel).is_none()))
+                if *id == server && s.is_none_or(|s| s.lost_chat(*channel)))
         };
         let jobs: Vec<JobId> = self.attach.outgoing.iter().filter(|o| gone(&o.spot)).map(|o| o.job).collect();
         let a = &mut self.attach;

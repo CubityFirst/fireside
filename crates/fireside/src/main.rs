@@ -50,6 +50,7 @@ mod video;
 #[cfg(target_arch = "wasm32")]
 #[path = "video_web.rs"]
 mod video;
+mod voice_chat;
 mod welcome;
 
 use std::collections::HashMap;
@@ -234,6 +235,18 @@ const SCENES: &[Scene] = &[
     ("channel-readonly", channel_readonly),
     ("no-channels", no_channels),
     ("no-text-channels", no_text_channels),
+    ("voice-chat", voice_chat::scenes::beside_call),
+    ("voice-chat-unread", voice_chat::scenes::unread),
+    ("voice-chat-watching", voice_chat::scenes::watching),
+    ("voice-chat-watching-cameras", voice_chat::scenes::watching_cameras),
+    ("voice-chat-read-only", voice_chat::scenes::read_only),
+    ("voice-chat-long", voice_chat::scenes::long_names),
+    ("voice-chat-slow", voice_chat::scenes::slow_mode),
+    ("voice-chat-search", voice_chat::scenes::search),
+    ("voice-chat-pins", voice_chat::scenes::pins),
+    ("voice-chat-gifs", voice_chat::scenes::gifs),
+    ("voice-chat-alone", voice_chat::scenes::outside_call),
+    ("voice-chat-empty", voice_chat::scenes::empty),
     ("welcome", welcome),
     ("welcome-error", welcome_error),
 ];
@@ -1274,7 +1287,7 @@ fn send_later(s: &mut State) {
     s.select_text_channel(1);
     s.chat.picker = None;
     s.draft = rune::TextEdit::new("Raid starts in 15, grab your gear");
-    s.schedule.menu = Some(schedule::SendLater { server: 1, custom: rune::TextEdit::new("fri 7:45pm") });
+    s.schedule.menu = Some(schedule::SendLater { server: 1, channel: 1, custom: rune::TextEdit::new("fri 7:45pm") });
 }
 
 /// Three messages waiting in `#general`, one of which couldn't be posted, with the list open.
@@ -2569,19 +2582,25 @@ fn server_soundboard_settings(s: &mut State) {
 
 /// A server offering GIF search with the picker open, showing `gifs` for `query`.
 fn gif_picker_with(s: &mut State, query: &str, results: ui::gif_picker::Results) {
-    use ui::gif_picker::GifPicker;
     demo(s);
     s.select_text_channel(1);
+    open_gif_picker(s, query, results);
+}
+
+fn open_gif_picker(s: &mut State, query: &str, results: ui::gif_picker::Results) {
+    use ui::gif_picker::GifPicker;
     s.settings.show_link_images = true;
     if s.image_cache.is_none() {
         s.image_cache = Some(ImageCache::new(std::sync::Arc::new(|| {})));
     }
     let id = s.servers[0].bookmark.id;
+    let channel = s.servers[0].text_channel.expect("a channel is open");
     let offer =
         fireside_proto::gifs::GifSearch { app_key: fireside_proto::gifs::AppKey("0".repeat(64)), content_filter: None };
     s.gifs.offers.insert(id, offer);
     s.gifs.picker = Some(GifPicker {
         server: id,
+        channel,
         search: rune::TextEdit::new(query),
         asked: Some(query.to_owned()),
         seq: 1,
@@ -2756,6 +2775,7 @@ fn auto_check_enabled() -> bool {
 use {
     demo as share_picker, demo as watching, demo as watching_full, demo as call_grid, demo as call_focus,
     demo as camera_picker, demo as share_chat, demo as share_call, demo as share_call_camera,
+    demo as watching_in_a_full_call,
 };
 
 /// The generated test picture at `w` x `h`, `t_ms` into its animation, scaled into a
@@ -2960,13 +2980,19 @@ fn call_focus(s: &mut State) {
 #[cfg(not(target_arch = "wasm32"))]
 /// You alone in Lounge, sharing a `w` x `h` source that nobody watches.
 fn sharing_alone(s: &mut State, w: u32, h: u32) {
-    use fireside_core::video::{RunId, ShareStats, SharingStatus};
     demo(s);
     screen_share_limits(s);
     for u in s.servers[0].users.iter_mut().filter(|u| u.session != 1) {
         u.voice_channel = None;
     }
     set_streams(s, vec![stream(1, 0, fireside_proto::video::ShareSource::Screen, vec![])]);
+    share_screen(s, w, h);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Your share of a `w` x `h` source, with its picture.
+fn share_screen(s: &mut State, w: u32, h: u32) {
+    use fireside_core::video::{RunId, ShareStats, SharingStatus};
     let (pw, ph, rgba) = test_picture(w, h, 4_200, 640, 360);
     let preview = rune::Pixels::from_rgba(pw, ph, rgba);
     let run = RunId::new();
@@ -2981,6 +3007,16 @@ fn sharing_alone(s: &mut State, w: u32, h: u32) {
         accepted: None,
         viewers: 0,
     }));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Juniper's screen large, with everyone's cameras and your own share in the strip below.
+fn watching_in_a_full_call(s: &mut State) {
+    call_grid(s);
+    share_screen(s, 1920, 1080);
+    s.focus_stream(2, 0);
+    s.sync_feeds();
+    fill_feeds(s);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

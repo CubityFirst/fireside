@@ -76,6 +76,7 @@ impl State {
                 self.dms = Default::default();
                 self.search.close_dms();
                 self.reset_files();
+                self.reset_voice_drafts();
                 self.close_mentions();
                 // What one identity has read says nothing about the next. Without the messages,
                 // looking at them until it's connected can't count as reading them either.

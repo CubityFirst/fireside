@@ -56,7 +56,8 @@ impl State {
 
     /// Opens the editor on one of your messages in the server on screen, in place of its text.
     pub fn start_editing(&mut self, channel: ChannelId, message: MessageId, tx: &mut Tx) {
-        let Some(server) = self.current() else { return };
+        // Its menu may have been open while you were moved to another channel.
+        let Some(server) = self.current().filter(|s| s.text_channel == Some(channel)) else { return };
         let Some(m) = server.message(channel, message).filter(|m| server.can_edit(m)) else { return };
         // The server's emoji as `:name:`, as they were typed.
         let text = fireside_proto::emoji::untag(&m.body, crate::ui::custom_emoji::of(self, server.bookmark.id));

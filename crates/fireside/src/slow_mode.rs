@@ -225,6 +225,11 @@ impl State {
         }
     }
 
+    /// Forgets the refused messages waiting to go back in the message boxes of `channels`.
+    pub(crate) fn forget_refused(&mut self, channels: &[Key]) {
+        self.slow_mode.refused_texts.retain(|key, _| !channels.contains(key));
+    }
+
     /// The channel dialog's slow mode menu.
     pub fn slow_mode_menu(&mut self, tx: &mut Tx) {
         let current = self.channel_dialog.slow_mode_secs;

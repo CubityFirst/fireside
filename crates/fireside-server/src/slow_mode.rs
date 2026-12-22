@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use fireside_proto::slow_mode::MAX_SLOW_MODE_SECS;
-use fireside_proto::{Channel, ChannelId, ChannelKind, TextLimit};
+use fireside_proto::{Channel, ChannelId, TextLimit};
 
 /// Messages an identity can send in a burst, across all channels.
 const FLOOD_BURST: f64 = 10.0;
@@ -90,10 +90,10 @@ impl Bucket {
 
 #[derive(Default)]
 struct Inner {
-    /// Slow mode interval of every text channel, in seconds (`0` is off). A channel missing here
-    /// isn't a text channel, so nothing is recorded for it.
+    /// Slow mode interval of every channel, in seconds (`0` is off). Nothing is recorded for one
+    /// missing here.
     intervals: HashMap<ChannelId, u32>,
-    /// When each identity last posted in each text channel, Unix milliseconds. `i64::MIN` means
+    /// When each identity last posted in each channel, Unix milliseconds. `i64::MIN` means
     /// "looked it up: never".
     last: HashMap<String, HashMap<ChannelId, i64>>,
     buckets: HashMap<String, Bucket>,
@@ -112,11 +112,7 @@ impl SlowMode {
     /// change.
     pub fn set_channels(&self, channels: &[Channel]) {
         let mut inner = self.inner.lock().unwrap();
-        inner.intervals = channels
-            .iter()
-            .filter(|c| c.kind == ChannelKind::Text)
-            .map(|c| (c.id, fireside_proto::slow_mode::clamp(c.slow_mode_secs)))
-            .collect();
+        inner.intervals = channels.iter().map(|c| (c.id, fireside_proto::slow_mode::clamp(c.slow_mode_secs))).collect();
         // Forget deleted channels.
         let Inner { intervals, last, .. } = &mut *inner;
         for per_channel in last.values_mut() {
@@ -144,7 +140,7 @@ impl SlowMode {
     pub fn try_send(&self, uid: &str, channel: ChannelId, exempt: bool, now_ms: i64) -> Verdict {
         let mut inner = self.inner.lock().unwrap();
         let Some(&interval) = inner.intervals.get(&channel) else {
-            // Not a text channel: the caller refuses it. Nothing to remember.
+            // No such channel: the caller refuses it. Nothing to remember.
             return Verdict::Send;
         };
         let interval_ms = interval as i64 * 1000;
@@ -213,7 +209,7 @@ impl Inner {
 mod tests {
     use std::time::Duration;
 
-    use fireside_proto::VoiceSettings;
+    use fireside_proto::{ChannelKind, VoiceSettings};
 
     use super::*;
 
@@ -325,10 +321,10 @@ mod tests {
     }
 
     #[test]
-    fn unknown_and_voice_channels_leave_no_trace() {
+    fn unknown_channels_leave_no_trace() {
         let s = slow();
         // The caller refuses these after checking the database; memory mustn't grow meanwhile.
-        for id in [3, 99, -1, i64::MAX] {
+        for id in [99, -1, i64::MAX] {
             assert_eq!(s.try_send("mallory", id, false, T), Verdict::Send);
             s.seed("mallory", id, Some(T));
         }

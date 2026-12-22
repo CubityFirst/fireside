@@ -254,11 +254,7 @@ fn channel_from_row((id, name, kind, position, codec, bitrate, topic, category, 
         .clamped(),
         topic,
         category,
-        slow_mode_secs: if kind == ChannelKind::Text {
-            fireside_proto::slow_mode::clamp(slow_mode.clamp(0, u32::MAX as i64) as u32)
-        } else {
-            0
-        },
+        slow_mode_secs: fireside_proto::slow_mode::clamp(slow_mode.clamp(0, u32::MAX as i64) as u32),
         overwrites: Vec::new(),
     }
 }
@@ -444,11 +440,8 @@ impl Db {
         slow_mode_secs: u32,
     ) -> anyhow::Result<bool> {
         let voice = voice.clamped();
-        // Slow mode only means something for text channels.
         let done = sqlx::query(
-            "UPDATE channels SET name = ?, codec = ?, bitrate = ?, topic = ?,
-                 slow_mode_secs = CASE kind WHEN 'text' THEN ? ELSE 0 END
-             WHERE id = ?",
+            "UPDATE channels SET name = ?, codec = ?, bitrate = ?, topic = ?, slow_mode_secs = ? WHERE id = ?",
         )
         .bind(name)
         .bind(codec_to_sql(voice.codec))
@@ -2461,19 +2454,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn slow_mode_is_stored_clamped_and_text_only() {
+    async fn slow_mode_is_stored_and_clamped() {
         let (db, _guard) = open().await;
         let channels = db.channels().await.unwrap();
         let general = channels.iter().find(|c| c.name == "general").unwrap();
-        let lounge = channels.iter().find(|c| c.name == "Lounge").unwrap();
         assert_eq!(general.slow_mode_secs, 0);
         db.update_channel(general.id, "general", general.voice, "", 30).await.unwrap();
         assert_eq!(db.channel(general.id).await.unwrap().unwrap().slow_mode_secs, 30);
         db.update_channel(general.id, "general", general.voice, "", u32::MAX).await.unwrap();
         let max = fireside_proto::MAX_SLOW_MODE_SECS;
         assert_eq!(db.channel(general.id).await.unwrap().unwrap().slow_mode_secs, max);
-        db.update_channel(lounge.id, "Lounge", lounge.voice, "", 30).await.unwrap();
-        assert_eq!(db.channel(lounge.id).await.unwrap().unwrap().slow_mode_secs, 0);
     }
 
     #[tokio::test]

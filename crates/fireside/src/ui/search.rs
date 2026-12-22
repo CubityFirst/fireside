@@ -11,6 +11,7 @@ use crate::schedule;
 use crate::search::{CHANNEL_MENU, DM_INPUT, DmHit, DmHits, Excerpt, Found, INPUT};
 use crate::state::{Server, State};
 use crate::theme::{self, Palette};
+use crate::voice_chat;
 
 pub const WIDTH: f32 = 340.0;
 const PAD: f32 = 12.0;
@@ -82,7 +83,7 @@ fn form(s: &State, server: &Server, p: &Palette) -> El {
         .on_press(|s: &mut State, tx: &mut Tx| s.submit_search(tx));
 
     let channel = match ui.channel.and_then(|id| server.channel(id)) {
-        Some(c) => format!("#{}", c.name),
+        Some(c) => voice_chat::label(c),
         None => "Every channel".into(),
     };
     let channel = dropdown(CHANNEL_MENU, &channel, p)
@@ -264,7 +265,7 @@ pub fn card(s: &State, server: &Server, f: &Found, key: &str, mark: Option<El>, 
         None => widgets::picture(s, None, &m.author_nickname, &m.author_uid, 24.0, false, p),
     };
     let name = author.map_or(&m.author_nickname, |u| &u.nickname);
-    let place = server.channel(channel).map_or(String::new(), |c| format!("#{} \u{b7} ", c.name));
+    let place = server.channel(channel).map_or(String::new(), |c| format!("{} \u{b7} ", voice_chat::label(c)));
     let when = schedule::describe_capitalized(&schedule::local(m.sent_at), now);
     col()
         .key(format!("{key}-{message}"))

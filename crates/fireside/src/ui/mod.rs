@@ -42,6 +42,7 @@ mod settings_privacy;
 mod slow_mode;
 pub mod soundboard;
 mod timestamp;
+mod voice_chat;
 mod welcome;
 mod widgets;
 
@@ -123,7 +124,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(card) = profile_card::overlay(s, &p) {
         root = root.child(card);
     }
-    if let Some(dialog) = channel_dialog::overlay(s, &p) {
+    if let Some(dialog) = channel_dialog::overlay(s, cx.window_size().1, &p) {
         root = root.child(dialog);
     }
     if let Some(dialog) = leave_dialog::overlay(s, &p) {
@@ -293,7 +294,7 @@ fn breadcrumbs(s: &State) -> Vec<(String, Option<Crumb>)> {
         let (Some(index), Some(server)) = (s.selected, s.current()) else { return Vec::new() };
         let mut crumbs = vec![(server.bookmark.name.clone(), Some(Crumb::Server(index, None)))];
         if let Some(channel) = server.text_channel.and_then(|id| server.channel(id)) {
-            crumbs.push((format!("#{}", channel.name), Some(Crumb::Server(index, Some(channel.id)))));
+            crumbs.push((crate::voice_chat::name(channel), Some(Crumb::Server(index, Some(channel.id)))));
         }
         crumbs
     };

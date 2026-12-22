@@ -92,7 +92,8 @@ impl State {
 
     /// Reply on a channel message's hover bar or menu.
     pub fn reply_to(&mut self, channel: ChannelId, message: MessageId, tx: &mut Tx) {
-        let Some(server) = self.current() else { return };
+        // Its menu may have been open while you were moved to another channel.
+        let Some(server) = self.current().filter(|s| s.text_channel == Some(channel)) else { return };
         let Some(m) = server.message(channel, message) else { return };
         // Pinging yourself would do nothing.
         let ping = !server.is_my_uid(&m.author_uid);
@@ -349,9 +350,9 @@ impl State {
                         reply.original = None;
                     }
                 }
-                if self.replies.to.as_ref().is_some_and(|r| r.server == id && r.message == *message) {
-                    self.replies.to = None;
-                }
+                let gone = |r: &mut ReplyDraft| r.server == id && r.message == *message;
+                self.replies.to.take_if(gone);
+                self.voice_drafts.replies().for_each(|r| _ = r.take_if(gone));
             }
             ServerMsg::MessageEdited(edited) => {
                 let mut original = Original::of(&edited.author_uid, &edited.author_nickname, &edited.body);

@@ -42,6 +42,8 @@ pub struct VideoState {
     pub call_open: Option<u64>,
     /// The focused stream fills the main window, which is full screen.
     pub theater: bool,
+    /// Whether the chat was in sight after the last update.
+    chat_shown: bool,
 
     /// The "share your screen" dialog.
     pub picker: Option<Picker>,
@@ -69,6 +71,7 @@ impl Default for VideoState {
             focus: None,
             call_open: None,
             theater: false,
+            chat_shown: false,
             picker: None,
             sharing: None,
             fps: 30,
@@ -147,6 +150,12 @@ impl State {
             && (self.video.call_open == Some(server.bookmark.id) || self.video.focus_on(server.bookmark.id).is_some())
     }
 
+    /// Whether the chat is in the main window right now: in the call's place, or beside it.
+    pub fn chat_visible(&self) -> bool {
+        !self.call_visible()
+            || self.call_chat_open() && !self.video.theater && !self.search_open() && !self.mentions_open()
+    }
+
     /// Opens the call view for the voice channel you're in.
     pub fn open_call(&mut self) {
         let Some(index) = self.servers.iter().position(|s| s.my_voice_channel().is_some()) else { return };
@@ -212,6 +221,12 @@ impl State {
     /// nothing changed, so it runs after every update.
     pub fn sync_feeds(&mut self) {
         self.check_focus();
+        // Back in sight, as when full screen ends.
+        let shown = self.chat_visible();
+        if shown && !std::mem::replace(&mut self.video.chat_shown, shown) {
+            self.mark_read();
+        }
+        self.video.chat_shown = shown;
         let mut want: HashSet<FeedKey> = HashSet::new();
         if let Some(server) = self.voice_server()
             && let Some(channel) = server.my_voice_channel()

@@ -13,7 +13,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fireside_proto::search::{SEARCH_PAGE, Term};
-use fireside_proto::{ChannelId, ChannelKind, MessageId, SearchQuery, ServerMsg, SessionId, TextMessage};
+use fireside_proto::{ChannelId, MessageId, SearchQuery, ServerMsg, SessionId, TextMessage};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use sqlx::{QueryBuilder, Sqlite};
 
@@ -152,7 +152,7 @@ async fn run(
     let channels: Vec<ChannelId> = ctx
         .visible_channels(&me)
         .iter()
-        .filter(|c| c.kind == ChannelKind::Text && query.channel.is_none_or(|only| only == c.id))
+        .filter(|c| query.channel.is_none_or(|only| only == c.id))
         .map(|c| c.id)
         .collect();
     let Some(found) = ctx.db.search(terms, query, &channels, before, TIME_LIMIT).await? else { return Ok(None) };
@@ -170,7 +170,7 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use fireside_proto::search::{MAX_SEARCH_LEN, terms};
-    use fireside_proto::{ClientMsg, EVERYONE_ROLE, Overwrite, Permissions};
+    use fireside_proto::{ChannelKind, ClientMsg, EVERYONE_ROLE, Overwrite, Permissions};
 
     use super::*;
     use crate::conn::tests::{Device, Server, server};
