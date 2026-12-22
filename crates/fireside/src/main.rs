@@ -149,6 +149,10 @@ const SCENES: &[Scene] = &[
     ("reaction-picker", reaction_picker),
     ("server-emoji", server_emoji_settings),
     ("soundboard", soundboard),
+    ("soundboard-long", soundboard_long),
+    ("soundboard-full", soundboard_full),
+    ("soundboard-empty", soundboard_empty),
+    ("soundboard-empty-member", soundboard_empty_member),
     ("server-soundboard", server_soundboard_settings),
     ("gifs", gifs_trending),
     ("gifs-search", gifs_search),
@@ -2178,6 +2182,45 @@ fn demo_sounds(s: &mut State) {
 fn soundboard(s: &mut State) {
     demo(s);
     demo_sounds(s);
+    s.open_soundboard();
+}
+
+/// The soundboard dialog with names as long as they get, one of them your entry sound.
+fn soundboard_long(s: &mut State) {
+    demo(s);
+    demo_sounds(s);
+    if let Some(info) = &mut s.servers[0].info {
+        info.sounds[0].name = "the long goodbye of the air horn".into();
+        info.sounds[1].name = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW".into();
+    }
+    s.open_soundboard();
+}
+
+/// The soundboard dialog at its tallest: every sound a server can have, and a moderator has muted you.
+fn soundboard_full(s: &mut State) {
+    soundboard_long(s);
+    if let Some(info) = &mut s.servers[0].info {
+        for id in info.sounds.len() as u32 + 1..=fireside_proto::sound::MAX_SOUNDS as u32 {
+            info.sounds.push(fireside_proto::Sound { id, name: format!("sound {id}"), clip: [id as u8; 32] });
+        }
+    }
+    if let Some(me) = s.servers[0].users.iter_mut().find(|u| u.session == 1) {
+        me.voice.server_mute = true;
+    }
+}
+
+/// The soundboard dialog before anyone has added a sound, for someone who can add some.
+fn soundboard_empty(s: &mut State) {
+    demo(s);
+    s.open_soundboard();
+}
+
+/// The same, for someone who can't.
+fn soundboard_empty_member(s: &mut State) {
+    demo(s);
+    if let Some(me) = s.servers[0].users.iter_mut().find(|u| u.session == 1) {
+        me.roles = vec![MEMBER];
+    }
     s.open_soundboard();
 }
 
