@@ -547,10 +547,14 @@ impl State {
         self.command(Command::File(command));
     }
 
-    /// Tries a message whose files didn't make it again.
+    /// Tries a message whose files didn't make it again. As when it was first sent, a channel that
+    /// shows older messages goes back to its latest, where this one will be.
     pub fn retry_job(&mut self, job: JobId) {
-        if self.attach.outgoing.iter().any(|o| o.job == job && matches!(o.stage, Stage::Failed(_))) {
-            self.run_job(job);
+        let failed = |o: &&Outgoing| o.job == job && matches!(o.stage, Stage::Failed(_));
+        let Some(spot) = self.attach.outgoing.iter().find(failed).map(|o| o.spot.clone()) else { return };
+        self.run_job(job);
+        if matches!(spot, Spot::Channel(..)) && self.spot_on_screen() == Some(spot) {
+            self.show_latest();
         }
     }
 
@@ -894,18 +898,23 @@ impl State {
         }
     }
 
+    /// How writing a file went that `identity` saved, which may not be in use any more.
+    fn saved(&mut self, identity: u64, key: FileKey, written: Result<String, String>) {
+        match written {
+            _ if self.attach.identity != identity => {}
+            Ok(_) => {
+                self.attach.saved.insert(key);
+            }
+            Err(e) => self.error = Some(format!("Couldn't save the file: {e}")),
+        }
+    }
+
     fn fetched(&mut self, key: FileKey, result: Result<Arc<[u8]>, String>) {
         if let Some(saving) = self.attach.saving.remove(&key) {
             match &result {
                 Ok(bytes) => {
                     let (done, identity) = (key.clone(), self.attach.identity);
-                    self.write_download(saving.to, bytes.to_vec(), move |s, written| match written {
-                        Ok(_) if s.attach.identity != identity => {}
-                        Ok(_) => {
-                            s.attach.saved.insert(done);
-                        }
-                        Err(e) => s.error = Some(format!("Couldn't save the file: {e}")),
-                    });
+                    self.write_download(saving.to, bytes.to_vec(), move |s, written| s.saved(identity, done, written));
                 }
                 Err(why) => self.error = Some(format!("Couldn't download the file: {why}.")),
             }
@@ -1424,6 +1433,48 @@ mod tests {
     }
 
     #[test]
+    fn trying_again_shows_the_latest_of_that_channel_only() {
+        // Each failed message, and whether trying it again leaves the older messages on screen.
+        for (spot, page, stays) in [
+            (HERE, Page::Server, false),
+            (HERE, Page::Dms, true),
+            (Spot::Channel(1, 2), Page::Server, true),
+            (Spot::Channel(2, 1), Page::Server, true),
+            (Spot::Dm("bo".into()), Page::Server, true),
+        ] {
+            let mut rt = app(chat);
+            let s = &mut rt.state;
+            let what = match spot {
+                Spot::Channel(..) => {
+                    What::Post { pings: vec![], role_pings: vec![], reply: None, chosen: Default::default() }
+                }
+                Spot::Dm(_) => What::Dm { reply: None },
+            };
+            let stage = Stage::Failed("no".into());
+            s.attach.outgoing.push(Outgoing {
+                job: 9,
+                spot: spot.clone(),
+                files: vec![],
+                body: "look".into(),
+                stage,
+                what,
+            });
+            s.servers[0].detached.insert(1, 0);
+            s.page = page;
+            let mut asked = commands(s);
+            s.retry_job(9);
+            assert_eq!(s.servers[0].detached.contains_key(&1), stays, "{spot:?}");
+            let sent = asked();
+            assert!(matches!(sent[0], Command::File(FileCommand::Post { .. } | FileCommand::Dm { .. })), "{sent:?}");
+            assert_eq!(sent.len() == 1, stays, "{sent:?}");
+            // Once it's on its way there's nothing to try again.
+            s.servers[0].detached.insert(1, 0);
+            s.retry_job(9);
+            assert!(asked().is_empty() && s.servers[0].detached.contains_key(&1));
+        }
+    }
+
+    #[test]
     fn the_core_hears_when_a_message_is_posted_or_given_up_on() {
         let mut rt = app(chat);
         let s = &mut rt.state;
@@ -1554,6 +1605,17 @@ mod tests {
         rt.resolve_file_dialog(Some(to)).unwrap();
         draw(&mut rt, 0.2);
         assert!(rt.state.attach.saving.is_empty());
+
+        // Nor does one hear how the other's file was written, whichever way it went.
+        let before = rt.state.attach.identity;
+        switch(&mut rt);
+        let key = FileKey { place: Place::Server(1), id: fireside_proto::AttachmentId([3; 16]) };
+        for (identity, theirs) in [(before, false), (before + 1, true)] {
+            rt.state.saved(identity, key.clone(), Err("the disk is full".into()));
+            assert_eq!(rt.state.error.take().is_some(), theirs);
+            rt.state.saved(identity, key.clone(), Ok("maps.zip".into()));
+            assert_eq!(rt.state.attach.is_saved(&key), theirs);
+        }
     }
 
     #[test]

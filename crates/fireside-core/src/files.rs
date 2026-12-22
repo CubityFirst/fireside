@@ -205,8 +205,18 @@ impl Transfer {
     }
 }
 
+/// One try at a job. A job that's stopped can be tried again while its last try is still busy
+/// encrypting, and hasn't noticed.
+#[derive(Debug, Clone, Copy)]
+struct Try {
+    job: JobId,
+    number: u64,
+}
+
 /// A job that's running or not settled yet, and what it has uploaded or is uploading.
 struct Job {
+    /// The number of its latest [`Try`].
+    number: u64,
     task: Option<Task>,
     uploads: Vec<(ServerId, AttachmentId)>,
 }
@@ -226,6 +236,11 @@ impl Inner {
     fn number(&mut self) -> u64 {
         self.last += 1;
         self.last
+    }
+
+    /// The job of a try that hasn't been stopped or replaced.
+    fn current(&mut self, this: Try) -> Option<&mut Job> {
+        self.jobs.get_mut(&this.job).filter(|job| job.number == this.number)
     }
 }
 
@@ -395,13 +410,22 @@ impl Files {
     }
 
     /// Uploads one file, calling `progress` with how much of it is there.
-    async fn upload(&self, server: ServerId, offer: Offer<'_>, progress: impl Fn(u64)) -> Result<(), String> {
+    async fn upload(
+        &self,
+        this: Try,
+        server: ServerId,
+        offer: Offer<'_>,
+        progress: impl Fn(u64),
+    ) -> Result<(), String> {
         let Offer { id, target, name, media_type, bytes } = offer;
         let number = self.inner.lock().unwrap().number();
         let mut line = self.line(server, id, Way::Up, number)?;
         let size = bytes.len() as u64;
         let (name, media_type) = (name.to_owned(), media_type.to_owned());
-        line.send(ClientMsg::StartUpload { id, target, name, media_type, size })?;
+        if !self.begin(this, &line, ClientMsg::StartUpload { id, target, name, media_type, size })? {
+            // Stopped, so the task is ending here.
+            return std::future::pending().await;
+        }
         let mut chunks = bytes.chunks(CHUNK);
         let mut sent = 0u64;
         let mut there = None;
@@ -432,7 +456,7 @@ impl Files {
     /// Returns why the last of those didn't.
     async fn leave(
         &self,
-        job: JobId,
+        this: Try,
         servers: &mut Vec<ServerId>,
         peer: &str,
         id: AttachmentId,
@@ -441,17 +465,16 @@ impl Files {
     ) -> Option<String> {
         let progress = &progress;
         let uploads = servers.iter().map(|&server| {
-            self.note(job, server, id);
             let target = UploadTarget::Dm(peer.to_owned());
             let offer = Offer { id, target, name: "", media_type: "", bytes: blob };
-            async move { (server, self.upload(server, offer, |n| progress(server, n)).await) }
+            async move { (server, self.upload(this, server, offer, |n| progress(server, n)).await) }
         });
         let mut problem = None;
         for (server, result) in join_all(uploads).await {
             if let Err(why) = result {
                 tracing::info!(server, "couldn't leave a file for a direct message: {why}");
                 servers.retain(|s| *s != server);
-                self.forget_uploads(job, |s| s == server);
+                self.forget_uploads(this, |s| s == server);
                 problem = Some(why);
             }
         }
@@ -494,13 +517,18 @@ impl Files {
         }
     }
 
-    /// Notes that `job` is about to upload `id` to `server`, for taking it back.
-    fn note(&self, job: JobId, server: ServerId, id: AttachmentId) {
-        if let Some(job) = self.inner.lock().unwrap().jobs.get_mut(&job)
-            && !job.uploads.contains(&(server, id))
-        {
+    /// Sends `start`, the first message of the upload on `line`, and puts the upload on record for
+    /// taking it back. Both happen at once, so stopping the job either comes first and nothing is
+    /// sent, or takes the upload back after its start. False if it came first.
+    fn begin(&self, this: Try, line: &Line, start: ClientMsg) -> Result<bool, String> {
+        let (server, id, _) = line.key;
+        let mut inner = self.inner.lock().unwrap();
+        let Some(job) = inner.current(this) else { return Ok(false) };
+        line.send(start)?;
+        if !job.uploads.contains(&(server, id)) {
             job.uploads.push((server, id));
         }
+        Ok(true)
     }
 
     /// Tells servers to forget uploads no message will name.
@@ -516,19 +544,27 @@ impl Files {
     /// Runs `work` as `job`, which says whether it's settled: nothing it uploaded will have to be
     /// taken back. One that isn't stays on record with its uploads until it's cancelled or
     /// posted, through any more tries.
-    fn start(&self, job: JobId, work: impl Future<Output = bool> + rt::MaybeSend + 'static) {
-        let old = {
+    fn start<W>(&self, job: JobId, work: impl FnOnce(Try) -> W)
+    where
+        W: Future<Output = bool> + rt::MaybeSend + 'static,
+    {
+        let (this, old) = {
             let mut inner = self.inner.lock().unwrap();
-            let job = inner.jobs.entry(job).or_insert_with(|| Job { task: None, uploads: Vec::new() });
-            job.task.take()
+            let number = inner.number();
+            let on_record = inner.jobs.entry(job).or_insert_with(|| Job { number, task: None, uploads: Vec::new() });
+            on_record.number = number;
+            (Try { job, number }, on_record.task.take())
         };
         if let Some(task) = old {
             task.abort();
         }
-        let files = self.clone();
+        let (work, files) = (work(this), self.clone());
         let task = rt::spawn(async move {
             if work.await {
-                files.inner.lock().unwrap().jobs.remove(&job);
+                let mut inner = files.inner.lock().unwrap();
+                if inner.current(this).is_some() {
+                    inner.jobs.remove(&job);
+                }
             }
         });
         // Unless it finished already.
@@ -537,9 +573,9 @@ impl Files {
         }
     }
 
-    /// Takes back what a job uploaded to the servers `gone` picks.
-    fn forget_uploads(&self, job: JobId, gone: impl Fn(ServerId) -> bool) {
-        let uploads: Vec<_> = match self.inner.lock().unwrap().jobs.get_mut(&job) {
+    /// Takes back what a job uploaded to the servers `gone` picks, unless this try at it is over.
+    fn forget_uploads(&self, this: Try, gone: impl Fn(ServerId) -> bool) {
+        let uploads: Vec<_> = match self.inner.lock().unwrap().current(this) {
             Some(job) => job.uploads.extract_if(.., |(server, _)| gone(*server)).collect(),
             None => return,
         };
@@ -633,8 +669,8 @@ pub(crate) fn command(shared: &Arc<Shared>, command: FileCommand) {
     match command {
         FileCommand::Post { job, server, post, files: list } => {
             let shared = shared.clone();
-            files.start(job, async move {
-                let result = send_post(&shared, job, server, post, &list).await;
+            files.start(job, move |this| async move {
+                let result = send_post(&shared, this, server, post, &list).await;
                 finished(&shared, job, result);
                 // The server can still refuse the message.
                 false
@@ -642,11 +678,11 @@ pub(crate) fn command(shared: &Arc<Shared>, command: FileCommand) {
         }
         FileCommand::Dm { job, peer, body, reply, files: list } => {
             let shared = shared.clone();
-            files.start(job, async move {
-                let result = send_dm(&shared, job, &peer, body, reply, list).await;
+            files.start(job, move |this| async move {
+                let result = send_dm(&shared, this, &peer, body, reply, list).await;
                 if result.is_err() {
                     // Another try encrypts them again.
-                    shared.files.forget_uploads(job, |_| true);
+                    shared.files.forget_uploads(this, |_| true);
                 }
                 finished(&shared, job, result)
             });
@@ -670,16 +706,15 @@ pub(crate) fn command(shared: &Arc<Shared>, command: FileCommand) {
 
 async fn send_post(
     shared: &Arc<Shared>,
-    job: JobId,
+    this: Try,
     server: ServerId,
     post: Post,
     list: &[OutgoingFile],
 ) -> Result<(), String> {
-    let files = &shared.files;
+    let (files, job) = (&shared.files, this.job);
     let total: u64 = list.iter().map(|f| f.bytes.len() as u64).sum();
     let mut before = 0;
     for file in list {
-        files.note(job, server, file.id);
         let offer = Offer {
             id: file.id,
             target: UploadTarget::Channel(post.channel),
@@ -688,7 +723,7 @@ async fn send_post(
             bytes: &file.bytes,
         };
         files
-            .upload(server, offer, |n| emit(shared, FileEvent::Sending { job, sent: before + n, total }))
+            .upload(this, server, offer, |n| emit(shared, FileEvent::Sending { job, sent: before + n, total }))
             .await
             .map_err(|why| format!("{}: {why}", file.name))?;
         before += file.bytes.len() as u64;
@@ -702,13 +737,13 @@ async fn send_post(
 
 async fn send_dm(
     shared: &Arc<Shared>,
-    job: JobId,
+    this: Try,
     peer: &str,
     body: String,
     reply: Option<dm::MessageId>,
     list: Vec<OutgoingFile>,
 ) -> Result<(), String> {
-    let files = &shared.files;
+    let (files, job) = (&shared.files, this.job);
     let uid = shared.identity.read().unwrap().uid();
     let largest = list.iter().map(|f| f.bytes.len() as u64).max().unwrap_or(0);
     let takers = files.takers(&shared.dms.targets(peer));
@@ -737,7 +772,7 @@ async fn send_dm(
         let id = new_id()?;
         let (key, blob) = file::seal(&id.0, &file.bytes, padded_size(file.bytes.len() as u64) as usize)
             .map_err(|e| format!("{}: {e}", file.name))?;
-        let problem = files.leave(job, &mut servers, peer, id, &blob, |server, n| report(server, before + n)).await;
+        let problem = files.leave(this, &mut servers, peer, id, &blob, |server, n| report(server, before + n)).await;
         sent.lock().unwrap().retain(|server, _| servers.contains(server));
         if let (true, Some(why)) = (servers.is_empty(), problem) {
             return Err(format!("{}: {why}", file.name));
@@ -847,6 +882,27 @@ mod tests {
         Offer { id: ID, target: UploadTarget::Channel(1), name: "a.png", media_type: "image/png", bytes }
     }
 
+    /// Puts a job on record that never gets anywhere by itself.
+    fn job(files: &Files, job: JobId) -> Try {
+        let mut this = None;
+        files.start(job, |t| {
+            this = Some(t);
+            std::future::pending()
+        });
+        this.unwrap()
+    }
+
+    /// Starts uploading a file and leaves it at that.
+    fn begin(files: &Files, this: Try, id: AttachmentId) {
+        let line = files.line(1, id, Way::Up, this.number).unwrap();
+        assert_eq!(files.begin(this, &line, start_of(id)), Ok(true));
+    }
+
+    fn start_of(id: AttachmentId) -> ClientMsg {
+        let (name, media_type) = ("a.png".into(), "image/png".into());
+        ClientMsg::StartUpload { id, target: UploadTarget::Channel(1), name, media_type, size: 1 }
+    }
+
     fn chunk(file: &[u8], offset: u64) -> ServerMsg {
         let at = offset as usize;
         let data = file[at..file.len().min(at + CHUNK)].to_vec();
@@ -872,7 +928,7 @@ mod tests {
                 other => panic!("{other:?}"),
             });
             let last = Mutex::new(0);
-            files.upload(1, offer(&file), |n| *last.lock().unwrap() = n).await.unwrap();
+            files.upload(job(&files, 1), 1, offer(&file), |n| *last.lock().unwrap() = n).await.unwrap();
             assert_eq!(*got.lock().unwrap(), file);
             assert_eq!(*last.lock().unwrap(), len as u64);
         }
@@ -886,7 +942,7 @@ mod tests {
         let file = bytes(CHUNK * (WINDOW + 3));
         let going = tokio::spawn({
             let files = files.clone();
-            async move { files.upload(1, offer(&file), |_| {}).await }
+            async move { files.upload(job(&files, 1), 1, offer(&file), |_| {}).await }
         });
         assert!(matches!(rx.recv().await, Some(ClientMsg::StartUpload { .. })));
         files.observe(1, ServerMsg::UploadProgress { id: ID, received: 0 });
@@ -915,15 +971,15 @@ mod tests {
                 vec![]
             }
         });
-        files.upload(1, offer(&bytes(CHUNK * 2)), |_| {}).await.unwrap();
+        files.upload(job(&files, 1), 1, offer(&bytes(CHUNK * 2)), |_| {}).await.unwrap();
         assert_eq!(sent.load(Ordering::Relaxed), 0, "nothing sent twice");
 
         let files = server(|_| vec![ServerMsg::UploadRefused { id: ID, reason: "no room".into() }]);
-        assert_eq!(files.upload(1, offer(b"x"), |_| {}).await, Err("no room".into()));
+        assert_eq!(files.upload(job(&files, 1), 1, offer(b"x"), |_| {}).await, Err("no room".into()));
         // A server that makes no sense doesn't keep it going round.
         let files = server(|_| vec![ServerMsg::UploadProgress { id: ID, received: 0 }]);
-        assert!(files.upload(1, offer(&bytes(CHUNK * 9)), |_| {}).await.is_err());
-        assert!(files.upload(7, offer(b"x"), |_| {}).await.is_err(), "not connected there");
+        assert!(files.upload(job(&files, 1), 1, offer(&bytes(CHUNK * 9)), |_| {}).await.is_err());
+        assert!(files.upload(job(&files, 1), 7, offer(b"x"), |_| {}).await.is_err(), "not connected there");
     }
 
     #[tokio::test]
@@ -982,7 +1038,7 @@ mod tests {
         files.connected(3, 1, attachment::SINCE, &ServerInfo { attachments: None, ..info(9) }, tx);
         assert_eq!(files.takers(&[1, 2, 3, 4]), [(2, 9)]);
         assert_eq!(files.holders(&[1, 2, 3, 4]), [2, 3], "one that stopped taking files may still have some");
-        assert!(files.upload(1, offer(b"x"), |_| {}).await.is_err());
+        assert!(files.upload(job(&files, 1), 1, offer(b"x"), |_| {}).await.is_err());
         assert!(rx.try_recv().is_err(), "an older server hears nothing it wouldn't understand");
         // The limit follows the server's settings.
         assert!(files.observe(3, ServerMsg::ServerUpdated(info(20))).is_some(), "the UI wants this too");
@@ -999,8 +1055,8 @@ mod tests {
         files.connected(1, 1, attachment::SINCE, &info(9), tx);
         for worked in [None, Some(false)] {
             let uploading = files.clone();
-            files.start(1, async move {
-                uploading.note(1, 1, ID);
+            files.start(1, move |this| async move {
+                begin(&uploading, this, ID);
                 match worked {
                     Some(worked) => worked,
                     None => std::future::pending().await,
@@ -1008,17 +1064,81 @@ mod tests {
             });
             tokio::task::yield_now().await;
             files.cancel(1);
-            assert_eq!(rx.recv().await, Some(ClientMsg::CancelUpload { id: ID }), "{worked:?}");
+            let sent = [rx.try_recv(), rx.try_recv()];
+            assert_eq!(sent, [Ok(start_of(ID)), Ok(ClientMsg::CancelUpload { id: ID })], "{worked:?}");
         }
         // One that's settled has nothing to take back: its message has the files.
         let uploading = files.clone();
-        files.start(1, async move {
-            uploading.note(1, 1, ID);
+        files.start(1, move |this| async move {
+            begin(&uploading, this, ID);
             true
         });
         tokio::task::yield_now().await;
         files.cancel(1);
+        assert_eq!(rx.try_recv(), Ok(start_of(ID)));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn nothing_starts_once_its_stopped() {
+        for (direct, again) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (files, mut rx) = slow_server();
+            let uploading = files.clone();
+            files.start(1, move |this| async move {
+                let (_, blob) = file::seal(&ID.0, b"private", 256).unwrap();
+                // Stopped meanwhile, and maybe tried again, with no `await` for this try to end at.
+                uploading.cancel(1);
+                if again {
+                    let next = job(&uploading, 1);
+                    begin(&uploading, next, AttachmentId([6; 16]));
+                }
+                if direct {
+                    uploading.leave(this, &mut vec![1], "bo", ID, &blob, |_, _| {}).await;
+                } else {
+                    let _ = uploading.upload(this, 1, offer(&blob), |_| {}).await;
+                }
+                unreachable!("it goes no further");
+            });
+            settle().await;
+            let case = format!("direct {direct}, again {again}");
+            assert_eq!(rx.try_recv().ok(), again.then(|| start_of(AttachmentId([6; 16]))), "{case}");
+            assert!(rx.try_recv().is_err(), "{case}");
+            let inner = files.inner.lock().unwrap();
+            assert_eq!(inner.jobs.len(), again as usize, "the next try stays on record: {case}");
+            assert!(!inner.transfers.contains_key(&(1, ID, Way::Up)), "{case}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_an_upload_as_it_starts_takes_it_back() {
+        let (files, mut rx) = slow_server();
+        const TRIES: u64 = 3000;
+        for n in 0..TRIES {
+            let (uploading, ready) = (files.clone(), Arc::new(std::sync::Barrier::new(2)));
+            let there = ready.clone();
+            files.start(n, move |this| async move {
+                let offer = Offer { id: AttachmentId(u128::from(n).to_le_bytes()), ..offer(b"x") };
+                there.wait();
+                uploading.upload(this, 1, offer, |_| {}).await.is_ok()
+            });
+            ready.wait();
+            // Now or a little later, to land on either side of the start.
+            (0..n % 64 * 8).for_each(|_| std::hint::spin_loop());
+            files.cancel(n);
+        }
+        // Every try is over once it has let go of its transfer.
+        while !files.inner.lock().unwrap().transfers.is_empty() || Arc::strong_count(&files.inner) > 1 {
+            rt::sleep(Duration::from_millis(1)).await;
+        }
+        let mut open = std::collections::HashSet::new();
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                ClientMsg::StartUpload { id, .. } => assert!(open.insert(id)),
+                ClientMsg::CancelUpload { id } => assert!(open.remove(&id), "taken back before it started"),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(open.is_empty(), "{} left with the server", open.len());
     }
 
     #[tokio::test]
@@ -1030,8 +1150,8 @@ mod tests {
         // Posting ends with the message on its way, not with it posted.
         let post = |ids: &'static [AttachmentId]| {
             let uploading = files.clone();
-            files.start(1, async move {
-                ids.iter().for_each(|id| uploading.note(1, 1, *id));
+            files.start(1, move |this| async move {
+                ids.iter().for_each(|id| begin(&uploading, this, *id));
                 false
             });
         };
@@ -1041,6 +1161,7 @@ mod tests {
         post(&[ID]);
         tokio::task::yield_now().await;
         files.cancel(1);
+        assert_eq!([(); 3].map(|()| rx.try_recv()), [ID, other, ID].map(|id| Ok(start_of(id))));
         let cancelled = [rx.try_recv(), rx.try_recv()];
         assert_eq!(cancelled, [ID, other].map(|id| Ok(ClientMsg::CancelUpload { id })));
         assert!(rx.try_recv().is_err(), "each once");
@@ -1072,11 +1193,11 @@ mod tests {
                 }
             });
         }
-        files.inner.lock().unwrap().jobs.insert(1, Job { task: None, uploads: Vec::new() });
+        let this = job(&files, 1);
         let mut servers = vec![1, 2];
-        assert_eq!(files.leave(1, &mut servers, "bo", ID, b"sealed", |_, _| {}).await, None);
+        assert_eq!(files.leave(this, &mut servers, "bo", ID, b"sealed", |_, _| {}).await, None);
         assert_eq!(servers, [1, 2]);
-        assert_eq!(files.leave(1, &mut servers, "bo", second, b"sealed", |_, _| {}).await, Some("no room".into()));
+        assert_eq!(files.leave(this, &mut servers, "bo", second, b"sealed", |_, _| {}).await, Some("no room".into()));
         assert_eq!(servers, [2], "the message still goes through the other");
         tokio::task::yield_now().await;
         assert_eq!(*count.lock().unwrap(), [(1, ID), (1, second)], "and nothing is taken from there");
