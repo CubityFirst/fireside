@@ -974,6 +974,7 @@ dependencies = [
  "hickory-resolver",
  "js-sys",
  "quinn",
+ "rcgen",
  "rustls",
  "serde",
  "serde_json",

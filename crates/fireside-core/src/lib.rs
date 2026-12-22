@@ -440,6 +440,9 @@ pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 #[derive(Clone)]
 pub struct CoreHandle {
     tx: mpsc::UnboundedSender<Command>,
+    /// Disconnected once the core has ended.
+    #[cfg(not(web))]
+    ended: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl CoreHandle {
@@ -448,11 +451,27 @@ impl CoreHandle {
         let _ = self.tx.send(command);
     }
 
+    /// Ends the core, if this is its only handle, and waits a moment for every server to have heard
+    /// what was sent before. Not for long: servers that are out of reach don't hold it up, and those
+    /// that don't answer do for about a second.
+    #[cfg(not(web))]
+    pub fn finish(self) {
+        drop(self.tx);
+        let _ = self.ended.lock().unwrap().recv_timeout(Duration::from_millis(1500));
+    }
+
     /// A handle with no core behind it: its commands queue up in the receiver. For tests of
     /// what the app asks for.
     pub fn detached() -> (Self, mpsc::UnboundedReceiver<Command>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (Self { tx }, rx)
+        #[cfg(not(web))]
+        let ended = Arc::new(Mutex::new(std::sync::mpsc::channel().1));
+        let core = Self {
+            tx,
+            #[cfg(not(web))]
+            ended,
+        };
+        (core, rx)
     }
 }
 
@@ -616,6 +635,7 @@ pub fn start(config: CoreConfig, sink: impl Fn(Event) + Send + Sync + 'static) -
 pub fn start(config: CoreConfig, sink: impl Fn(Event) + Send + Sync + 'static) -> CoreHandle {
     let (tx, rx) = mpsc::unbounded_channel();
     let sink: Sink = Arc::new(sink);
+    let (running, ended) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("fireside-core".into())
         .spawn(move || {
@@ -626,9 +646,11 @@ pub fn start(config: CoreConfig, sink: impl Fn(Event) + Send + Sync + 'static) -
                 .build()
                 .expect("tokio runtime");
             runtime.block_on(run(config, sink, rx));
+            // Before the runtime goes, which waits for work that can't be stopped.
+            drop(running);
         })
         .expect("spawn core thread");
-    CoreHandle { tx }
+    CoreHandle { tx, ended: Arc::new(Mutex::new(ended)) }
 }
 
 async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Command>) {
@@ -978,6 +1000,9 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
     if let Some(progress) = improving.lock().unwrap().as_ref() {
         progress.stop.store(true, Ordering::Relaxed);
     }
+    #[cfg(not(web))]
+    futures_util::future::join_all(connections.into_values().map(conn::Handle::finish)).await;
+    #[cfg(web)]
     for (_, c) in connections {
         c.close();
     }

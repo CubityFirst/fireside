@@ -264,6 +264,9 @@ pub struct Pings {
     pub people: Vec<String>,
     pub mass: Option<MassMention>,
     pub roles: Vec<RoleId>,
+    /// Who an `@here` reaches (see [`crate::reads::here`]). Kept for a new message; an edit
+    /// doesn't reach anyone again.
+    pub here: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -764,7 +767,8 @@ impl Db {
         let t = now();
         let mut tx = self.pool.begin().await?;
         let inserted = sqlx::query(
-            "INSERT OR IGNORE INTO users (uid, public_key, nickname, first_seen, last_seen, security_level, joined_via)
+            "INSERT OR IGNORE INTO users
+                 (uid, public_key, nickname, first_seen, last_seen, security_level, joined_via)
              VALUES (?, ?, ?, ?, ?, ?, 'invite')",
         )
         .bind(uid)
@@ -784,6 +788,8 @@ impl Db {
                 .bind(uid)
                 .execute(&mut *tx)
                 .await?;
+        } else {
+            crate::reads::start(&mut tx, uid).await?;
         }
         let (ban, first_seen): (Option<String>, i64) =
             sqlx::query_as("SELECT ban_reason, first_seen FROM users WHERE uid = ?")
@@ -1193,15 +1199,18 @@ impl Db {
         files: &[AttachmentId],
     ) -> anyhow::Result<Option<TextMessage>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let Pings { people: pings, mass, roles: role_pings } = pings;
+        let Pings { people: pings, mass, roles: role_pings, here } = pings;
         // `sent_ms` is unique and increasing per channel (see migration 0008); `sent_at` is its
-        // second.
+        // second. It's also after everyone's read markers for the channel: an IRC client may mark
+        // it read up to this very millisecond, or the clock may have been set back since, and
+        // nobody has read what hasn't been sent.
         let (id, sent_at): (i64, i64) = sqlx::query_as(
             "INSERT INTO messages
                  (channel_id, author_uid, author_nickname, body, sent_at, sent_ms, pings, mass_mention, role_pings,
                   reply_to)
              SELECT ?1, ?2, ?3, ?4, t / 1000, t, ?6, ?7, ?8, ?9 FROM (
-                 SELECT MAX(?5, COALESCE((SELECT MAX(sent_ms) FROM messages WHERE channel_id = ?1), 0) + 1) AS t
+                 SELECT MAX(?5, COALESCE((SELECT MAX(sent_ms) FROM messages WHERE channel_id = ?1), 0) + 1,
+                     COALESCE((SELECT MAX(read_ms) FROM read_markers WHERE target = 'c:' || ?1), 0) + 1) AS t
              )
              RETURNING id, sent_at",
         )
@@ -1218,6 +1227,16 @@ impl Db {
         .await?;
         if !crate::attachments::claim_for_message(&mut tx, files, uid, channel, id).await? {
             return Ok(None);
+        }
+        if mass == Some(MassMention::Here) && !here.is_empty() {
+            sqlx::query(
+                "INSERT INTO here_pings (message_id, uid)
+                 SELECT ?, uid FROM users WHERE uid IN (SELECT value FROM json_each(?))",
+            )
+            .bind(id)
+            .bind(serde_json::to_string(&here)?)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         let mut message = TextMessage {
@@ -1274,7 +1293,7 @@ impl Db {
         body: &str,
         pings: Pings,
     ) -> anyhow::Result<Option<TextMessage>> {
-        let Pings { people, mass, roles } = pings;
+        let Pings { people, mass, roles, here: _ } = pings;
         let edited = sqlx::query(
             "UPDATE messages SET body = ?, pings = ?, mass_mention = ?, role_pings = ?, edited_at = ?
              WHERE id = ? AND channel_id = ? AND author_uid = ?",
@@ -2163,7 +2182,7 @@ mod tests {
                 "alice",
                 "Alice",
                 "@here @Bob @Carol @Admin",
-                Pings { people: pings.clone(), mass: Some(MassMention::Here), roles: vec![1] },
+                Pings { people: pings.clone(), mass: Some(MassMention::Here), roles: vec![1], here: vec![] },
                 None,
             )
             .await
@@ -2255,7 +2274,7 @@ mod tests {
         let other = channels.iter().find(|c| c.name != "general").unwrap().id;
         let sent = db.insert_message(general, "alice", "Alice", "helo @Bob", Pings::default(), None).await.unwrap();
         assert_eq!(sent.edited_at, None);
-        let pings = Pings { people: vec!["bob-uid".into()], mass: None, roles: vec![] };
+        let pings = Pings { people: vec!["bob-uid".into()], mass: None, roles: vec![], here: vec![] };
         assert!(db.edit_message(general, sent.id, "bob", "mine now", Pings::default()).await.unwrap().is_none());
         assert!(db.edit_message(other, sent.id, "alice", "elsewhere", Pings::default()).await.unwrap().is_none());
         let edited = db.edit_message(general, sent.id, "alice", "hello @Bob", pings).await.unwrap().unwrap();

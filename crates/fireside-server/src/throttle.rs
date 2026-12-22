@@ -30,9 +30,11 @@ pub enum Costly {
     Search,
     /// Starting to send a file, or a piece of one you're fetching.
     File,
+    /// What you've read, marking more as read, or a page of your mentions.
+    Reads,
 }
 
-const KINDS: usize = 7;
+const KINDS: usize = 8;
 
 impl Costly {
     /// The kind of `msg`, if it's paced.
@@ -48,6 +50,7 @@ impl Costly {
             ClientMsg::ScheduleText { .. } | ClientMsg::CancelScheduled { .. } => Self::Scheduled,
             ClientMsg::SearchMessages { .. } => Self::Search,
             ClientMsg::StartUpload { .. } | ClientMsg::FetchAttachment { .. } => Self::File,
+            ClientMsg::FetchReadState | ClientMsg::MarkRead { .. } | ClientMsg::FetchMentions { .. } => Self::Reads,
             _ => return None,
         })
     }
@@ -76,6 +79,10 @@ impl Costly {
             // Pieces are asked for a few at a time as they arrive, so this is only a cap on the
             // speed of a download: the first 16 MB as fast as they go, then 16 MB a second.
             Self::File => (256.0, 256.0),
+            // The app asks once when it connects and when its channels or roles change, marks
+            // what's read as channels are opened and every couple of seconds while messages come
+            // in, and pages through mentions one press at a time.
+            Self::Reads => (60.0, 5.0),
         }
     }
 }
@@ -97,6 +104,7 @@ impl Throttle {
             Costly::Scheduled,
             Costly::Search,
             Costly::File,
+            Costly::Reads,
         ];
         let mut tokens = [0.0; KINDS];
         for kind in kinds {
@@ -131,6 +139,7 @@ mod tests {
         Costly::Scheduled,
         Costly::Search,
         Costly::File,
+        Costly::Reads,
     ];
 
     #[test]

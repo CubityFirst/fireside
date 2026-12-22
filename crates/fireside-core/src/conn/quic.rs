@@ -3,7 +3,6 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
@@ -11,7 +10,8 @@ use fireside_proto::{AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, ClientMsg, DEFAULT_
 use hickory_resolver::proto::rr::{RData, rdata::SRV};
 use tokio::sync::mpsc;
 
-use super::{End, Params, Reply};
+use super::{AbortOnDrop, End, Params, Reply, Stage};
+use crate::rt;
 use crate::{Event, ServerEvent, Shared};
 
 /// Per-address QUIC handshake budget.
@@ -91,7 +91,7 @@ pub(super) async fn serve(
     shared: &Arc<Shared>,
     mut rx: mpsc::UnboundedReceiver<ClientMsg>,
     uid: fireside_identity::Uid,
-    closed: &AtomicBool,
+    stage: &Stage,
 ) -> anyhow::Result<String> {
     let server = params.server;
     let sink = &shared.sink;
@@ -148,7 +148,7 @@ pub(super) async fn serve(
     conn.export_keying_material(&mut keying, AUTH_EXPORTER_LABEL, b"")
         .map_err(|_| anyhow!("TLS keying material export failed"))?;
     write_frame(&mut send, &super::hello(shared, uid, &keying, params.privilege_key)?).await?;
-    let welcome = match super::read_reply(&mut recv, shared, server, closed).await? {
+    let welcome = match super::read_reply(&mut recv, shared, server, stage).await? {
         Reply::Welcomed(welcome) => *welcome,
         Reply::Ended(reason) => return Ok(reason),
     };
@@ -164,14 +164,16 @@ pub(super) async fn serve(
         shared.self_voice(),
     );
     // Unregisters from voice routing however this function exits, aborts included.
-    let _voice = super::VoiceGuard { shared: shared.clone(), server, conn: conn.stable_id() };
+    let voice = super::VoiceGuard { shared: shared.clone(), server, conn: conn.stable_id() };
     let (internal_tx, internal_rx) = welcome.start(&mut send, shared, server, conn.stable_id(), uid).await?;
-    let _dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: conn.stable_id() };
+    let dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: conn.stable_id() };
     // Screen sharing: registered for this connection's life, frames on their own task.
-    let _video = shared.video.connected(server, conn.clone(), my_session, internal_tx.clone());
-    let video_rx = tokio::spawn(crate::video::receive(conn.clone(), shared.video.clone(), server));
+    let video = shared.video.connected(server, conn.clone(), my_session, internal_tx.clone());
+    // Both receivers are aborted however this function exits, as [`super::run`]'s reader is: what
+    // comes over a connection that's gone mustn't reach the one that replaces it.
+    let video_rx = AbortOnDrop(rt::spawn(crate::video::receive(conn.clone(), shared.video.clone(), server)));
     // Voice packets: played by the audio engine, and they drive the speaking indicators.
-    let voice_rx = tokio::spawn(super::receive_voice(
+    let voice_rx = AbortOnDrop(rt::spawn(super::receive_voice(
         {
             let conn = conn.clone();
             move || {
@@ -181,13 +183,17 @@ pub(super) async fn serve(
         },
         shared.clone(),
         server,
-    ));
+    )));
 
     let end = super::run(&mut send, recv, shared, server, version, uid, &mut rx, (internal_tx, internal_rx)).await;
-    voice_rx.abort();
-    video_rx.abort();
+    drop((voice_rx, video_rx));
     let reason = match end? {
         End::Closed => {
+            drop((voice, dms, video));
+            // Closing throws away whatever is still on its way, like what was sent just before an
+            // identity switch. So say that was all, and let the server read it and hang up.
+            let _ = send.finish();
+            let _ = crate::rt::timeout(super::LAST_WORDS, conn.closed()).await;
             conn.close(0u32.into(), b"bye");
             "disconnected".to_owned()
         }

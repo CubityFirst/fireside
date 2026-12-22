@@ -12,7 +12,7 @@ use crate::search::{CHANNEL_MENU, DM_INPUT, DmHit, DmHits, Excerpt, Found, INPUT
 use crate::state::{Server, State};
 use crate::theme::{self, Palette};
 
-const WIDTH: f32 = 340.0;
+pub const WIDTH: f32 = 340.0;
 const PAD: f32 = 12.0;
 
 /// The magnifier at the right of the channel header, lit while the panel is open. `None` on a
@@ -183,7 +183,7 @@ fn person(server: &Server, uid: String, name: String, p: &Palette) -> El {
         .on_press(move |s: &mut State, _: &mut Tx| s.set_search_author(Some((uid.clone(), name.clone()))))
 }
 
-fn note(message: &str, color: Color) -> El {
+pub fn note(message: &str, color: Color) -> El {
     text(message.to_owned()).font(theme::LABEL).color(color).w_full().wrap()
 }
 
@@ -222,7 +222,7 @@ fn results(s: &State, server: &Server, p: &Palette) -> Vec<El> {
         return out;
     }
     let now = schedule::now();
-    out.extend(results.found.iter().map(|f| result(s, server, f, &now, p)));
+    out.extend(results.found.iter().map(|f| card(s, server, f, "search/result", None, &now, p)));
     if results.next.is_some() {
         let label = if ui.loading_more() { "Loading\u{2026}" } else { "Show more" };
         out.push(
@@ -254,8 +254,8 @@ fn files(m: &TextMessage, p: &Palette) -> Option<El> {
     })
 }
 
-/// A message that was found. Pressing it goes there.
-fn result(s: &State, server: &Server, f: &Found, now: &jiff::Zoned, p: &Palette) -> El {
+/// A message in a list of them, with `mark` in its corner. Pressing it goes there.
+pub fn card(s: &State, server: &Server, f: &Found, key: &str, mark: Option<El>, now: &jiff::Zoned, p: &Palette) -> El {
     let m = &f.message;
     let (id, channel, message) = (server.bookmark.id, m.channel, m.id);
     let author = server.user_by_uid(&m.author_uid);
@@ -267,7 +267,7 @@ fn result(s: &State, server: &Server, f: &Found, now: &jiff::Zoned, p: &Palette)
     let place = server.channel(channel).map_or(String::new(), |c| format!("#{} \u{b7} ", c.name));
     let when = schedule::describe_capitalized(&schedule::local(m.sent_at), now);
     col()
-        .key(format!("search/result-{message}"))
+        .key(format!("{key}-{message}"))
         .role("button")
         .label(format!("Go to {name}'s message"))
         .w_full()
@@ -278,21 +278,31 @@ fn result(s: &State, server: &Server, f: &Found, now: &jiff::Zoned, p: &Palette)
         .hover_fill(p.hover)
         .border(1.0, p.separator)
         .child(
-            row().w_full().gap(8.0).center_y().child(pic).child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .child(
-                        text(name.clone())
-                            .font(theme::TITLE)
-                            .color(author.and_then(|u| server.user_color(u)).unwrap_or(p.text))
-                            .single_line()
-                            .truncate_fade(),
-                    )
-                    .child(
-                        text(format!("{place}{when}")).font(theme::LABEL).color(p.faint).single_line().truncate_fade(),
-                    ),
-            ),
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(pic)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .child(
+                            text(name.clone())
+                                .font(theme::TITLE)
+                                .color(author.and_then(|u| server.user_color(u)).unwrap_or(p.text))
+                                .single_line()
+                                .truncate_fade(),
+                        )
+                        .child(
+                            text(format!("{place}{when}"))
+                                .font(theme::LABEL)
+                                .color(p.faint)
+                                .single_line()
+                                .truncate_fade(),
+                        ),
+                )
+                .children(mark),
         )
         .children((!f.excerpt.text.is_empty() || m.attachments.is_empty()).then(|| excerpt(&f.excerpt, p)))
         .children(files(m, p))

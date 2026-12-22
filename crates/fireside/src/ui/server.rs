@@ -33,12 +33,14 @@ pub fn page(s: &State, window: (f32, f32), p: &Palette) -> El {
         Some(call) => call,
         // Nothing to read here: say why rather than showing an empty chat.
         None if server.status == Status::Online && server.text_channel.is_none() => no_channels(server, p),
-        None => chat(s, server, p),
+        None => chat(s, server, window.0, p),
     };
     let mut page = row().w_full().h_full().child(sidebar(s, server, p)).child(main);
     if s.search_open() && !in_call {
         // In the member list's place.
         page = page.child(super::search::panel(s, server, p));
+    } else if s.mentions_open() && !in_call {
+        page = page.child(super::mentions::panel(s, server, p));
     } else if server.status == Status::Online && !in_call && s.settings.show_members {
         page = page.child(members(s, server, p));
     }
@@ -233,6 +235,8 @@ fn channel_list(s: &State, mut list: El, server: &Server, p: &Palette) -> El {
         for c in &section.channels {
             let is_dragged = Some(c.id) == dragged_channel;
             let shown = !collapsed || server.text_channel == Some(c.id) || server.my_voice_channel() == Some(c.id);
+            // One with something new shows even in a folded category.
+            let shown = shown || server.reads.is_unread(c.id);
             if shown {
                 if !is_dragged && channel_line(index) {
                     block = block.child(drop_line(p));
@@ -336,9 +340,10 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
     let private = Server::is_private(c);
     let mut row_el = match c.kind {
         ChannelKind::Text => {
-            let pings = server.pings.get(&id).copied().unwrap_or(0);
+            let pings = server.reads.mentions(id);
+            let unread = server.reads.is_unread(id);
             let label = match pings {
-                0 if server.unread.contains(&id) => format!("{} text channel, unread", c.name),
+                0 if unread => format!("{} text channel, unread", c.name),
                 0 => format!("{} text channel", c.name),
                 1 => format!("{} text channel, 1 unread mention", c.name),
                 n => format!("{} text channel, {n} unread mentions", c.name),
@@ -350,7 +355,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
                 false,
                 server.text_channel == Some(id),
                 private,
-                server.unread.contains(&id),
+                unread,
                 pings,
                 p,
             )
@@ -610,7 +615,23 @@ pub(super) fn chips<'a>(server: &'a Server, people: &'a [&'a str], m: &TextMessa
     }
 }
 
-fn chat(s: &State, server: &Server, p: &Palette) -> El {
+/// With less room than this the chat's header leaves out the topic and packs its buttons.
+const TIGHT_HEADER: f32 = 480.0;
+
+/// How wide the chat is in a window `window` wide.
+fn chat_room(s: &State, server: &Server, window: f32) -> f32 {
+    let beside = if s.search_open() || s.mentions_open() {
+        super::search::WIDTH
+    } else if server.status == Status::Online && s.settings.show_members {
+        MEMBERS_WIDTH
+    } else {
+        0.0
+    };
+    // The rail and the sidebar are on its left.
+    window - 72.0 - 248.0 - beside
+}
+
+fn chat(s: &State, server: &Server, window: f32, p: &Palette) -> El {
     let channel = server.text_channel.and_then(|id| server.channel(id));
     // The channel's topic, or the server's message of the day when it has none.
     let motd = match channel.map(|c| c.topic.clone()).filter(|t| !t.is_empty()) {
@@ -618,41 +639,51 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         None => server.info.as_ref().map(|i| i.motd.clone()).unwrap_or_default(),
     };
 
+    let room = chat_room(s, server, window);
+    let tight = room < TIGHT_HEADER;
     let mut header = row().key("chat/header").h(48.0).w_full().px(16.0).gap(10.0).center_y();
     if let Some(c) = channel {
         header = header
             .child(icon(&icons::HASH, 20.0).color(p.faint))
-            .child(text(c.name.clone()).font(theme::TITLE).color(p.text).single_line());
+            .child(text(c.name.clone()).font(theme::TITLE).color(p.text).single_line().truncate_fade().shrink());
         if let Some(badge) = super::slow_mode::header_badge(c, p) {
             header = header.child(badge);
         }
     }
-    if !motd.is_empty() {
+    if !motd.is_empty() && !tight {
         header = header
             .child(el().w(1.0).h(20.0).fill(p.separator))
-            .child(text(motd).font(theme::LABEL).color(p.faint).single_line().grow(1.0).shrink());
+            .child(text(motd).font(theme::LABEL).color(p.faint).single_line().truncate_fade().grow(1.0).shrink());
     } else {
         header = header.child(spacer());
     }
-    header = header.children(super::search::button(s, server, p)).children(super::pins::button(s, server, p));
+    let mut buttons = row()
+        .gap(if tight { 2.0 } else { 10.0 })
+        .center_y()
+        .children(super::search::button(s, server, p))
+        .children(super::mentions::button(s, server, p))
+        .children(super::pins::button(s, server, p));
     // Shows or hides the member list (only there while online), remembered across restarts.
     if server.status == Status::Online {
-        // Search takes the list's place while it's open.
-        let shown = s.settings.show_members && !s.search_open();
+        // Search and mentions take the list's place while they're open.
+        let shown = s.settings.show_members && !s.search_open() && !s.mentions_open();
         let help = if shown { "Hide member list" } else { "Show member list" };
-        header = header.child(
+        buttons = buttons.child(
             icon_button("chat/members-toggle", &icons::PEOPLE, help, if shown { p.text } else { p.muted }, p).on_press(
                 |s: &mut State, tx: &mut Tx| {
                     tx.instant();
-                    let searching = s.search_open();
+                    let covered = s.search_open() || s.mentions_open();
                     s.close_search();
-                    if !searching || !s.settings.show_members {
+                    s.close_mentions();
+                    if !covered || !s.settings.show_members {
                         s.toggle_members()
                     }
                 },
             ),
         );
     }
+
+    header = header.child(buttons);
 
     // No bottom padding: the typing indicator's row sits under the last message.
     let mut messages = col().w_full().gap(12.0).px(8.0).pt(12.0).children(super::search::show_older(s, p));
@@ -669,8 +700,10 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
             let mut prev: Option<&TextMessage> = None;
             // The picker reacting to a message keeps its controls up while the pointer is in it.
             let reacting_to = s.reacting_to();
+            let line_above = super::mentions::line_above(s, list);
             for m in list {
-                let continues = prev.is_some_and(|before| continues_group(before, m));
+                let new = line_above == Some(m.id);
+                let continues = !new && prev.is_some_and(|before| continues_group(before, m));
                 prev = Some(m);
                 let (pic, mut content) = if continues {
                     // Line the text up under the first message's, past the avatar's column; the
@@ -790,6 +823,9 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                     if let Some(done) = group.take() {
                         messages = messages.child(done);
                     }
+                    if new {
+                        messages = messages.child(super::mentions::line(p));
+                    }
                     group = Some(col().key(format!("msg-group-{}", m.id)).w_full().gap(2.0));
                 }
                 group = group.map(|g| g.child(msg));
@@ -863,6 +899,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
         composer_row = composer_row.child(badge);
     }
     body = body
+        .children(super::mentions::bar(s, p))
         .child(
             col()
                 .key("chat/messages")
@@ -1234,10 +1271,19 @@ fn edit_box(s: &State, p: &Palette) -> El {
 // ---------------------------------------------------------------------------------------------
 // Members
 
+const MEMBERS_WIDTH: f32 = 232.0;
+
 /// One row per person, however many devices they're on (see [`Server::people`]).
 fn members(s: &State, server: &Server, p: &Palette) -> El {
-    let mut list =
-        col().key("members").w(232.0).h_full().fill(p.sidebar).px(8.0).py(8.0).gap(1.0).scroll(ScrollSpec::default());
+    let mut list = col()
+        .key("members")
+        .w(MEMBERS_WIDTH)
+        .h_full()
+        .fill(p.sidebar)
+        .px(8.0)
+        .py(8.0)
+        .gap(1.0)
+        .scroll(ScrollSpec::default());
     // Discord-style: a section per hoisted role, highest first, then everyone else.
     let mut sections: Vec<(Option<RoleId>, String, Vec<&UserInfo>)> = server
         .sorted_roles()

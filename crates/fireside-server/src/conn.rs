@@ -13,9 +13,9 @@ use fireside_proto::{
     ClientMsg, EVERYONE_NAME, Hierarchy, ImageHash, JoinMethod, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS,
     MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS, MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PINS, MAX_PRUNE_DAYS,
     MAX_ROLE_NAME_CHARS, MAX_ROLES, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member,
-    MessageId, Overwrite, PROTOCOL_VERSION, Permissions, Presence, RejectReason, Reply, Role, RoleId, ServerMsg,
-    SessionId, TextMessage, UserInfo, UserProfile, VoiceState, attachment, clean_color, clean_name, clean_nickname,
-    clean_topic, emoji, image, mention, profile, reaction, read_frame, sound, voice, write_frame,
+    MessageId, Overwrite, PROTOCOL_VERSION, Permissions, Presence, READS_SINCE, RejectReason, Reply, Role, RoleId,
+    ServerMsg, SessionId, TextMessage, UserInfo, UserProfile, VoiceState, attachment, clean_color, clean_name,
+    clean_nickname, clean_topic, emoji, image, mention, profile, reaction, read_frame, sound, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -245,23 +245,14 @@ where
         let (link, ctx) = (link.clone(), ctx.clone());
         async move {
             loop {
-                let mut msg = tokio::select! {
+                let msg = tokio::select! {
                     msg = rx.recv() => match msg {
                         Some(msg) => msg,
                         None => break,
                     },
                     () = link.closed() => break,
                 };
-                if version < emoji::TOKENS_SINCE {
-                    untag_emoji(&mut msg, &ctx);
-                }
-                if version < attachment::SINCE {
-                    crate::attachments::name_attachments(&mut msg);
-                }
-                // It would only be skipped as unknown.
-                if version < reaction::SINCE && matches!(msg, ServerMsg::Reacted { .. }) {
-                    continue;
-                }
+                let Some(msg) = for_version(msg, version, &ctx) else { continue };
                 if write_frame(&mut send, &msg).await.is_err() {
                     break;
                 }
@@ -604,11 +595,13 @@ impl Client {
                     {
                         people.push(uid);
                     }
+                    // Without the permission `@everyone` stays plain text, as on Discord.
+                    let mass = mention::mass(body).filter(|_| everyone);
                     let pings = Pings {
                         people,
-                        // Without the permission `@everyone` stays plain text, as on Discord.
-                        mass: mention::mass(body).filter(|_| everyone),
+                        mass,
                         roles: checked_role_pings(body, role_pings, &roles, everyone),
+                        here: crate::reads::here(&ctx, channel, &self.uid, mass),
                     };
                     // The server's emoji go in by id, so renaming one doesn't lose it from here.
                     let body = emoji::tag(body, &ctx.config().custom_emoji());
@@ -929,6 +922,11 @@ impl Client {
                 self.send(ServerMsg::HistoryAround { channel, message, messages, start, end });
             }
             ClientMsg::React { channel, message, emoji, add } => self.react(channel, message, &emoji, add).await?,
+            ClientMsg::FetchReadState => crate::reads::answer(&ctx, self.session).await?,
+            ClientMsg::MarkRead { channels } => crate::reads::mark(&ctx, self.session, channels).await?,
+            ClientMsg::FetchMentions { id, before, unread_only } => {
+                crate::reads::mentions(&ctx, self.session, id, before, unread_only).await?
+            }
             ClientMsg::SendDm { to, sealed, attachments } => {
                 let sender = (self.uid.as_str(), self.public_key);
                 crate::dm::send(&ctx, sender, &self.tx, to, sealed, &attachments).await?;
@@ -1710,6 +1708,7 @@ impl Client {
             // Without the permission `@everyone` stays plain text, as on Discord.
             mass: mention::mass(body).filter(|_| everyone),
             roles: checked_role_pings(body, roles, &all_roles, everyone),
+            here: Vec::new(),
         })
     }
 
@@ -2136,6 +2135,20 @@ pub(crate) fn close_soon(link: Option<Link>, why: &'static [u8]) {
     });
 }
 
+/// `msg` as a client on protocol `version` can read it, or `None` if it has no use for it.
+fn for_version(mut msg: ServerMsg, version: u32, ctx: &Ctx) -> Option<ServerMsg> {
+    if version < emoji::TOKENS_SINCE {
+        untag_emoji(&mut msg, ctx);
+    }
+    if version < attachment::SINCE {
+        crate::attachments::name_attachments(&mut msg);
+    }
+    // These would only be skipped as unknown.
+    let unknown = version < reaction::SINCE && matches!(msg, ServerMsg::Reacted { .. })
+        || version < READS_SINCE && matches!(msg, ServerMsg::ReadState(_));
+    (!unknown).then_some(msg)
+}
+
 /// For a client before [`emoji::TOKENS_SINCE`]: the server's emoji in messages as `:name:`,
 /// which it reads by name.
 fn untag_emoji(msg: &mut ServerMsg, ctx: &Ctx) {
@@ -2363,6 +2376,19 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn read_state_is_kept_from_older_clients() {
+        let s = server().await;
+        // Sent unasked, too, when another device or IRC moves the marker.
+        let mut pc = Device::connect(&s.ctx, "ash", false).await;
+        pc.send(ClientMsg::FetchReadState).await;
+        let state = pc.received().into_iter().find(|m| matches!(m, ServerMsg::ReadState(_))).unwrap();
+        assert_eq!(for_version(state.clone(), READS_SINCE - 1, &s.ctx), None);
+        assert_eq!(for_version(state.clone(), READS_SINCE, &s.ctx), Some(state));
+        let other = ServerMsg::Error { message: "no".into() };
+        assert_eq!(for_version(other.clone(), READS_SINCE - 1, &s.ctx), Some(other));
     }
 
     #[tokio::test]

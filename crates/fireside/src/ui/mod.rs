@@ -20,6 +20,7 @@ pub mod gif_picker;
 mod leave_dialog;
 pub mod markdown;
 mod members;
+mod mentions;
 mod pins;
 mod profile_card;
 mod profile_edit;
@@ -376,6 +377,7 @@ fn rail(s: &State, p: &Palette) -> El {
         let radius = if selected { 16.0 } else { 24.0 };
         let pings = server.ping_total();
         let help = match pings {
+            0 if server.reads.any_unread() => format!("{} · unread messages", server.bookmark.name),
             0 => server.bookmark.name.clone(),
             1 => format!("{} · 1 unread mention", server.bookmark.name),
             n => format!("{} · {n} unread mentions", server.bookmark.name),
@@ -399,8 +401,13 @@ fn rail(s: &State, p: &Palette) -> El {
                     p.text
                 })),
         };
-        // Selection pill on the left edge, like Discord.
-        let pill = el().w(4.0).h(if selected { 36.0 } else { 0.0 }).radius(2.0).fill(p.text);
+        // Selection pill on the left edge, like Discord; a short one for unread messages.
+        let height = match (selected, server.reads.any_unread()) {
+            (true, _) => 36.0,
+            (false, true) => 8.0,
+            (false, false) => 0.0,
+        };
+        let pill = el().w(4.0).h(height).radius(2.0).fill(p.text);
         // Unread mentions take the status dot's corner, like Discord's red count.
         let corner = if pings > 0 {
             el().h(22.0)

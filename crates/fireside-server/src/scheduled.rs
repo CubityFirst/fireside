@@ -219,10 +219,12 @@ async fn post(ctx: &Ctx, uid: &str, s: ScheduledText) -> anyhow::Result<()> {
         return ctx.db.postpone_scheduled(s.id, now() + wait).await;
     }
     let everyone = perms.has(Permissions::MENTION_EVERYONE);
+    let mass = mention::mass(&s.body).filter(|_| everyone);
     let pings = Pings {
         people: crate::conn::checked_pings(ctx, &s.body, s.pings).await?,
-        mass: mention::mass(&s.body).filter(|_| everyone),
+        mass,
         roles: crate::conn::checked_role_pings(&s.body, s.role_pings, &roles, everyone),
+        here: crate::reads::here(ctx, s.channel, uid, mass),
     };
     let nickname = match ctx.hub.user_by_uid(uid) {
         Some(user) => user.nickname,

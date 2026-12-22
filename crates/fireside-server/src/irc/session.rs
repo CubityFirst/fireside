@@ -1111,6 +1111,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::UploadRefused { .. }
             | ServerMsg::AttachmentChunk { .. }
             | ServerMsg::AttachmentUnavailable { .. }
+            // IRC has MARKREAD instead, and no list of mentions.
+            | ServerMsg::ReadState(_)
+            | ServerMsg::Mentions { .. }
             // Only the app's Server settings asks for this.
             | ServerMsg::ServerUpdate(_) => {}
         }
@@ -1289,8 +1292,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         // draft/read-marker: before the end of NAMES.
         if self.has("draft/read-marker") {
             let marker = self.ctx.db.read_marker(&self.uid, &Target::Channel(id).key()).await?;
-            self.saw_marker(Target::Channel(id), marker);
-            self.push_marker(&name, marker);
+            // Checked after reading: access may have gone meanwhile.
+            if self.sees(id) {
+                self.saw_marker(Target::Channel(id), marker);
+                self.push_marker(&name, marker);
+            }
         }
         self.names(id);
         if replay {
@@ -2506,10 +2512,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         self.push(line);
     }
 
-    /// A channel (by its id) or a connected person (by their UID), and the name shown here.
+    /// A channel they can see (by its id) or a connected person (by their UID), and the name shown
+    /// here.
     fn target(&self, name: &str) -> Option<(Target, String)> {
         if name.starts_with('#') {
-            let id = self.channel_by_name(name)?;
+            let id = self.channel_by_name(name).filter(|id| self.sees(*id))?;
             Some((Target::Channel(id), self.chan_names[&id].clone()))
         } else {
             let uid = self.uid_by_nick(name)?;
@@ -2520,7 +2527,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
 
     /// MARKREAD: gets or moves forward this identity's read marker for a target. Markers are kept
     /// per identity, so every IRC connection of it shares them, and the others hear when one
-    /// moves. The Fireside app has no server-side read state, so they don't reach it.
+    /// moves. A channel's is what the app has read too (see [`crate::reads`]), so its devices also
+    /// hear.
     async fn markread(&mut self, msg: &Message) {
         let Some(name) = msg.param(0).filter(|t| !t.is_empty()).map(str::to_owned) else {
             self.fail("MARKREAD", "NEED_MORE_PARAMS", &[], "Missing parameters");
@@ -2530,6 +2538,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         let Some(value) = msg.param(1) else {
             match target {
                 Some((target, shown)) => match self.ctx.db.read_marker(&self.uid, &target.key()).await {
+                    // Checked again: access may have gone while reading.
+                    Ok(_) if matches!(target, Target::Channel(id) if !self.sees(id)) => {
+                        self.fail("MARKREAD", "INVALID_PARAMS", &[&name], "Invalid parameters");
+                    }
                     Ok(ms) => {
                         self.saw_marker(target, ms);
                         self.push_marker(&shown, ms);
@@ -2555,14 +2567,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         };
         // Nothing can have been read after now.
         let ms = ms.min(crate::db::now_ms());
-        match self.ctx.db.set_read_marker(&self.uid, &target.key(), ms).await {
-            Ok((stored, moved)) => {
-                self.saw_marker(target.clone(), Some(stored));
-                self.push_marker(&shown, Some(stored));
-                if moved {
-                    self.ctx.irc.notify(&self.uid, self.session, &Note::ReadMarker { target, ms: stored });
+        let stored = match &target {
+            Target::Channel(id) => match crate::reads::mark_over_irc(&self.ctx, self.session, *id, ms).await {
+                // Access may also have gone since it was stored.
+                Ok(stored) => Ok(stored.filter(|_| self.sees(*id))),
+                Err(e) => Err(e),
+            },
+            Target::User(_) => match self.ctx.db.set_read_marker(&self.uid, &target.key(), ms).await {
+                Ok((stored, moved)) => {
+                    if moved {
+                        let note = Note::ReadMarker { target: target.clone(), ms: stored };
+                        self.ctx.irc.notify(&self.uid, self.session, &note);
+                    }
+                    Ok(Some(stored))
                 }
+                Err(e) => Err(e),
+            },
+        };
+        match stored {
+            Ok(Some(stored)) => {
+                self.saw_marker(target, Some(stored));
+                self.push_marker(&shown, Some(stored));
             }
+            Ok(None) => self.fail("MARKREAD", "INVALID_PARAMS", &[&name], "Invalid parameters"),
             Err(e) => {
                 tracing::warn!(uid = %self.uid, "MARKREAD failed: {e:#}");
                 self.fail("MARKREAD", "INTERNAL_ERROR", &[&name], "The read timestamp could not be set");
@@ -2574,6 +2601,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     fn note(&mut self, note: Note) {
         match note {
             Note::ReadMarker { target, ms } => {
+                if matches!(target, Target::Channel(id) if !self.sees(id)) {
+                    return;
+                }
                 if !self.has("draft/read-marker") || !self.saw_marker(target.clone(), Some(ms)) {
                     return;
                 }
@@ -3409,6 +3439,84 @@ mod tests {
         let future = phone.ask("MARKREAD #general timestamp=2999-01-01T00:00:00.000Z").await;
         let now = text::parse_server_time(future[0].rsplit('=').next().unwrap()).unwrap();
         assert!(now <= crate::db::now_ms() && now > crate::db::now_ms() - 60_000, "{future:#?}");
+    }
+
+    /// Reading on IRC is reading in the app, and the other way round.
+    #[tokio::test]
+    async fn read_markers_are_shared_with_the_app() {
+        let s = server().await;
+        let general = s.ctx.db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap().id;
+        let (mut irc, _) = Client::connect(&s.ctx, "ash", CAPS).await;
+        let mut app = Device::connect(&s.ctx, "ash", false).await;
+        let mut misty = Device::connect(&s.ctx, "misty", false).await;
+        let ids = post(&s.ctx, general, 3).await;
+        let mut times = Vec::new();
+        for id in &ids {
+            times.push(s.ctx.db.message_ms(general, *id).await.unwrap().unwrap());
+        }
+        let at = |ms| format!("MARKREAD #general timestamp={}", text::server_time_ms(ms));
+        let reads = |device: &mut Device| -> Vec<(i64, u32)> {
+            let reads = device.received().into_iter().filter_map(|m| match m {
+                ServerMsg::ReadState(reads) => Some(reads),
+                _ => None,
+            });
+            reads.flatten().map(|r| (r.read, r.unread)).collect()
+        };
+        app.received();
+
+        irc.ask(&at(times[0])).await;
+        assert_eq!(reads(&mut app), [(ids[0], 2)]);
+        // Again, or further back: nothing new to hear.
+        irc.ask(&at(times[0])).await;
+        assert_eq!(reads(&mut app), []);
+        // Between two messages is up to the first of them.
+        irc.ask(&at(times[1])).await;
+        assert_eq!(reads(&mut app), [(ids[1], 1)]);
+
+        irc.sync().await;
+        app.send(ClientMsg::MarkRead { channels: vec![(general, ids[2])] }).await;
+        assert_eq!(irc.sync().await, [format!(":fireside.local {}", at(times[2]))]);
+        app.received();
+        // A direct message's marker isn't the app's to know.
+        irc.ask("MARKREAD misty timestamp=2026-01-02T03:04:05.678Z").await;
+        assert_eq!(reads(&mut app), []);
+        assert_eq!(reads(&mut misty), []);
+    }
+
+    /// The name of a channel that has just been hidden, which this connection may still know, gets no
+    /// more than one that doesn't exist.
+    #[tokio::test]
+    async fn read_markers_of_a_hidden_channel_stay_put() {
+        let s = server().await;
+        let (staff, role) = crate::reads::tests::role_channel(&s.ctx, "staff").await;
+        let key = Target::Channel(staff).key();
+        let mut irc = connect_with(&s.ctx, "ash", &[role]).await;
+        irc.send("CAP REQ :draft/read-marker").await;
+        irc.sync().await;
+        post(&s.ctx, staff, 1).await;
+        let set = "MARKREAD #staff timestamp=2026-01-02T03:04:05.678Z";
+        assert_eq!(irc.ask("MARKREAD #staff").await, [":fireside.local MARKREAD #staff *"]);
+        let hide = || s.ctx.hub.update_identity("ash", |u| u.roles.clear());
+        let refused = [":fireside.local FAIL MARKREAD INVALID_PARAMS #staff :Invalid parameters"];
+
+        // Hidden while it waits its turn.
+        let changing = s.ctx.role_lock.lock().await;
+        irc.send(set).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        hide();
+        drop(changing);
+        assert_eq!(irc.sync().await, refused);
+        assert_eq!(s.ctx.db.read_marker("ash", &key).await.unwrap(), None);
+
+        // Hidden before it asked, and before it heard of another connection's.
+        assert_eq!(irc.ask(set).await, refused);
+        assert_eq!(irc.ask("MARKREAD #staff").await, refused);
+        s.ctx.irc.notify("ash", 0, &super::Note::ReadMarker { target: Target::Channel(staff), ms: 1000 });
+        assert!(irc.sync().await.is_empty());
+        assert_eq!(s.ctx.db.read_marker("ash", &key).await.unwrap(), None);
+
+        s.ctx.hub.update_identity("ash", |u| u.roles = vec![role]);
+        assert_eq!(irc.ask(set).await, [format!(":fireside.local {set}")]);
     }
 
     type RoleId = fireside_proto::RoleId;
