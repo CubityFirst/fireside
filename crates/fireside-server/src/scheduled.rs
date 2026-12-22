@@ -464,6 +464,7 @@ mod tests {
                 pings: Vec::new(),
                 role_pings: Vec::new(),
                 reply_to: None,
+                attachments: Vec::new(),
             })
             .await;
         alice.send(schedule(channel, "later", now())).await;

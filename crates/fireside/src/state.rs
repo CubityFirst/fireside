@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
+use fireside_core::files::Post;
 use fireside_core::store::{self, Bookmark, LocalUser, Settings, VoiceMode};
 use fireside_core::{
     Command, CoreHandle, Event, IdentitySummary, ImproveEvent, ServerEvent, UpdateEvent, VoiceStats, invite,
@@ -151,6 +152,14 @@ impl Server {
     /// client hides features the server lacks (see fireside-proto's docs on mixed versions).
     pub fn supports(&self, since: u32) -> bool {
         self.protocol >= since
+    }
+
+    /// The largest file it takes on messages, if it takes them at all.
+    pub fn takes_files(&self) -> Option<u64> {
+        if !self.supports(fireside_proto::attachment::SINCE) {
+            return None;
+        }
+        Some(self.info.as_ref()?.attachments?.max_bytes)
     }
 
     /// An older server's emoji come without ids: give them ids here, so its messages can be
@@ -860,6 +869,8 @@ pub struct State {
     pub search: crate::search::SearchUi,
     /// The message being edited in place.
     pub edit: crate::editing::Editing,
+    /// Files on messages, and those waiting to be sent.
+    pub attach: crate::attach::Attach,
 }
 
 /// One row of the `@` list.
@@ -1075,6 +1086,7 @@ impl State {
             search: Default::default(),
             tab_cycle: None,
             replies: Default::default(),
+            attach: Default::default(),
         }
     }
 
@@ -1346,6 +1358,7 @@ impl State {
             self.profile_card = None;
         }
         self.servers.remove(i);
+        self.forget_server_files(id);
         self.command(Command::Disconnect { server: id });
         self.save_bookmarks();
         let Some(selected) = self.selected else { return };
@@ -1424,8 +1437,8 @@ impl State {
     /// longer see it) and another one is on screen now. A draft written for the old channel,
     /// maybe a private one, mustn't go to the new one with a stray Enter, so it's cleared, along
     /// with the `@` picks made for it, and the notice says so.
-    fn text_channel_lost(&mut self, index: usize, name: &str) {
-        let had_draft = !self.draft.text.trim().is_empty();
+    fn text_channel_lost(&mut self, index: usize, name: &str, had_files: bool) {
+        let had_draft = had_files || !self.draft.text.trim().is_empty();
         self.draft.clear();
         self.mention_pick = None;
         self.mention_dismissed = None;
@@ -1795,10 +1808,14 @@ impl State {
         let body = crate::ui::emoji::replace_shortcodes(self.draft.text.trim(), |name| {
             crate::ui::custom_emoji::find(custom, name).is_some()
         });
-        if body.is_empty() {
+        let spot = self.channel_spot();
+        // With files still being read, Enter waits for them.
+        let Ok(files) = spot.map_or(Ok(false), |spot| self.files_ready(&spot)) else { return };
+        if body.is_empty() && !files {
             return;
         }
         let Some(server) = self.current() else { return };
+        let server_id = server.bookmark.id;
         let (Status::Online, Some(channel)) = (&server.status, server.text_channel) else { return };
         // Slow mode: Enter does nothing until the countdown ends, and the draft stays. (Scheduled
         // messages wait their turn on the server.)
@@ -1821,6 +1838,8 @@ impl State {
                 Some(format!("You can have at most {MAX_SCHEDULED} scheduled messages here."))
             } else if self.current_reply().is_some() {
                 Some("Replies can't be scheduled yet. Remove the reply, or send it now.".to_owned())
+            } else if files {
+                Some("Files can't be scheduled yet. Remove them, or send it now.".to_owned())
             } else {
                 check_time(at, crate::schedule::now().timestamp().as_second())
                     .err()
@@ -1848,7 +1867,10 @@ impl State {
         };
         match send_at {
             None => {
-                self.slow_mode_sent(&body);
+                if !files {
+                    self.slow_mode_sent(&body);
+                }
+                let reply = self.current_reply().cloned();
                 let (reply_to, answered) = self.take_reply();
                 let mut uids = pings.uids;
                 // Pinging the person you answer, if the reply's "@ ON".
@@ -1857,7 +1879,14 @@ impl State {
                 {
                     uids.push(uid);
                 }
-                self.send(ClientMsg::SendText { channel, body, pings: uids, role_pings: pings.roles, reply_to });
+                let role_pings = pings.roles;
+                if files {
+                    let post = Post { channel, body, pings: uids, role_pings, reply_to };
+                    self.post_with_files(server_id, post, reply);
+                } else {
+                    let attachments = Vec::new();
+                    self.send(ClientMsg::SendText { channel, body, pings: uids, role_pings, reply_to, attachments });
+                }
                 // Sent from further back: go to where it lands.
                 self.show_latest();
             }
@@ -3070,9 +3099,14 @@ impl State {
                 self.note_gif_offer(server, &event);
                 let Some(index) = self.servers.iter().position(|s| s.bookmark.id == server) else { return };
                 let scan = crate::ui::embeds::scan_for(&event);
+                let files = Self::attach_scan(&event);
                 self.slow_mode_event(index, &event);
+                self.attach_event(index, &event);
                 self.apply_server(index, event);
                 self.scan_link_images(index, scan);
+                if let Some(connected) = files {
+                    self.attach_after(server, connected);
+                }
             }
             Event::Update(event) => self.update = Some(event),
             Event::Improve(ImproveEvent::Progress { target, tried, rate, expected_secs, .. }) => {
@@ -3119,6 +3153,7 @@ impl State {
             | Event::VideoEnded { .. }
             | Event::WatchStats { .. }) => self.apply_video(event),
             Event::Dm(event) => self.apply_dm(event),
+            Event::File(event) => self.apply_file(event),
         }
     }
 
@@ -3161,6 +3196,7 @@ impl State {
                 .flatten()
                 .filter(|c| !self.servers[index].detached.contains_key(c));
         // The channel the composer writes to, in case this update takes it away.
+        let had_files = self.channel_spot().is_some_and(|spot| !self.attach.drafts(&spot).is_empty());
         let composing = (self.selected == Some(index))
             .then(|| self.servers[index].text_channel)
             .flatten()
@@ -3408,7 +3444,7 @@ impl State {
         if let Some((id, name)) = composing
             && self.servers[index].text_channel != Some(id)
         {
-            self.text_channel_lost(index, &name);
+            self.text_channel_lost(index, &name, had_files);
         }
         if save {
             self.save_bookmarks();
@@ -3707,6 +3743,7 @@ mod tests {
             emoji: Vec::new(),
             direct_messages: false,
             sounds: Vec::new(),
+            attachments: None,
         };
         let event = ServerEvent::Connected {
             version: fireside_proto::PROTOCOL_VERSION,
@@ -3850,6 +3887,7 @@ mod tests {
             edited_at: None,
             pinned: None,
             reactions: Vec::new(),
+            attachments: Vec::new(),
         };
         let general = fireside_proto::Channel {
             id: 9,
@@ -4159,6 +4197,7 @@ mod tests {
                 edited_at: None,
                 pinned: None,
                 reactions: Vec::new(),
+                attachments: Vec::new(),
             }))
         };
         s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![text(1), text(2)])));

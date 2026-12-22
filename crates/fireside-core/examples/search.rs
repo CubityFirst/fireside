@@ -101,6 +101,7 @@ impl Client {
             pings: Vec::new(),
             role_pings: Vec::new(),
             reply_to: None,
+            attachments: Vec::new(),
         });
         self.wait_for(&format!("the message \"{body}\""), |m| match m {
             ServerMsg::Text(t) if t.body == body => Some(t),

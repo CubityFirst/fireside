@@ -19,8 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fireside_identity::Uid;
+use fireside_proto::attachment::MAX_PER_MESSAGE;
 use fireside_proto::dm::{DM_BATCH, MAX_DM_ACKS, MAX_SEALED_DM};
-use fireside_proto::{Dm, DmRejectReason, SealedDm, ServerMsg};
+use fireside_proto::{AttachmentId, Dm, DmRejectReason, SealedDm, ServerMsg};
 use sqlx::SqliteExecutor;
 
 use crate::Ctx;
@@ -278,6 +279,7 @@ pub async fn accept(
     sender: (&str, [u8; 32]),
     to: &str,
     sealed: SealedDm,
+    files: &[AttachmentId],
 ) -> anyhow::Result<Result<Dm, DmRejectReason>> {
     let (sender_uid, sender_key) = sender;
     if !settings.enabled {
@@ -287,7 +289,7 @@ pub async fn accept(
         return Ok(Err(DmRejectReason::RateLimited));
     }
     let size_ok = sealed.ciphertext.len() > fireside_identity::dm::TAG_LEN && sealed.ciphertext.len() <= MAX_SEALED_DM;
-    if !size_ok || to == sender_uid || Uid::parse(to).is_none() {
+    if !size_ok || files.len() > MAX_PER_MESSAGE || to == sender_uid || Uid::parse(to).is_none() {
         return Ok(Err(DmRejectReason::Invalid));
     }
     let stored_at = now();
@@ -298,6 +300,9 @@ pub async fn accept(
         Ok(id) => id,
         Err(reason) => return Ok(Err(reason)),
     };
+    if !crate::attachments::claim_for_dm(&mut tx, files, sender_uid, to).await? {
+        return Ok(Err(DmRejectReason::FilesMissing));
+    }
     tx.commit().await?;
     Ok(Ok(Dm { id, from_uid: sender_uid.to_owned(), from_public_key: sender_key, sealed, stored_at }))
 }
@@ -342,9 +347,10 @@ pub async fn send(
     reply: &Sender,
     to: String,
     sealed: SealedDm,
+    files: &[AttachmentId],
 ) -> anyhow::Result<()> {
     let nonce = sealed.nonce;
-    match accept(&ctx.db, Settings::of(ctx), &ctx.dm_limiters, sender, &to, sealed).await? {
+    match accept(&ctx.db, Settings::of(ctx), &ctx.dm_limiters, sender, &to, sealed, files).await? {
         Ok(dm) => {
             for tx in ctx.hub.senders_for_uid(&to) {
                 let _ = tx.send(ServerMsg::DirectMessages(vec![dm.clone()]));
@@ -397,6 +403,18 @@ mod tests {
                 let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
             }
         }
+    }
+
+    /// [`super::accept`] for a message without files.
+    async fn accept(
+        db: &Db,
+        settings: Settings,
+        limiters: &Limiters,
+        sender: (&str, [u8; 32]),
+        to: &str,
+        sealed: SealedDm,
+    ) -> anyhow::Result<Result<Dm, DmRejectReason>> {
+        super::accept(db, settings, limiters, sender, to, sealed, &[]).await
     }
 
     async fn temp_db() -> TempDb {
@@ -612,7 +630,11 @@ mod tests {
             });
             (stored, refused.collect())
         };
-        let dm = |n: usize| ClientMsg::SendDm { to: victims[n % victims.len()].clone(), sealed: sealed(n as u8) };
+        let dm = |n: usize| ClientMsg::SendDm {
+            to: victims[n % victims.len()].clone(),
+            sealed: sealed(n as u8),
+            attachments: vec![],
+        };
         let burst = BURST as usize;
 
         // A burst from each of two devices at once, then another from a new connection.
@@ -698,14 +720,16 @@ mod tests {
         for i in 0..5 {
             let mut throwaway = Device::connect(&s.ctx, &uid(&format!("throwaway{i}")), false).await;
             for n in 0..3 {
-                throwaway.send(ClientMsg::SendDm { to: bob.clone(), sealed: sealed(i * 3 + n) }).await;
+                throwaway
+                    .send(ClientMsg::SendDm { to: bob.clone(), sealed: sealed(i * 3 + n), attachments: vec![] })
+                    .await;
             }
             taken += stored(throwaway.received());
         }
         assert_eq!(taken, 4);
         let mut device = Device::connect(&s.ctx, &alice, false).await;
         for n in 0..4 {
-            device.send(ClientMsg::SendDm { to: bob.clone(), sealed: sealed(100 + n) }).await;
+            device.send(ClientMsg::SendDm { to: bob.clone(), sealed: sealed(100 + n), attachments: vec![] }).await;
         }
         assert_eq!(stored(device.received()), 3);
     }

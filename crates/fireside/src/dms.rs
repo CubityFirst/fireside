@@ -8,7 +8,8 @@ use fireside_core::dm::{Conversation, DmCommand, DmEvent};
 use fireside_core::{Command, ServerId};
 use rune::{PointerPress, PopupItem, PopupMenu, TextEdit, Tx};
 
-use crate::state::{Page, State, Status};
+use crate::attach::Spot;
+use crate::state::{Page, Server, State, Status};
 
 pub struct Dms {
     /// By peer UID.
@@ -89,7 +90,8 @@ impl State {
     pub fn send_dm(&mut self) {
         let Some(peer) = self.dms.selected.clone() else { return };
         let body = self.dms.draft.text.trim().to_owned();
-        if body.is_empty() {
+        let Ok(files) = self.files_ready(&Spot::Dm(peer.clone())) else { return };
+        if body.is_empty() && !files {
             return;
         }
         if body.len() > fireside_proto::MAX_TEXT_LEN {
@@ -99,7 +101,11 @@ impl State {
         }
         let reply = self.current_dm_reply();
         self.cancel_dm_reply();
-        self.command(Command::Dm(DmCommand::Send { peer, body, reply }));
+        if files {
+            self.send_dm_with_files(peer, body, reply);
+        } else {
+            self.command(Command::Dm(DmCommand::Send { peer, body, reply }));
+        }
         self.dms.draft.clear();
     }
 
@@ -127,18 +133,20 @@ impl State {
         }
     }
 
-    /// Names of connected servers a message to `peer` would go through right now.
+    /// Connected servers a message to `peer` would go through right now.
+    pub fn dm_servers(&self, peer: &str) -> impl Iterator<Item = &Server> {
+        let contact = self.dms.conversations.get(peer).map(|c| &c.contact);
+        self.servers.iter().filter(move |sv| {
+            sv.status == Status::Online
+                && sv.info.as_ref().is_some_and(|i| i.direct_messages)
+                && contact
+                    .is_some_and(|c| c.seen_on.contains(&sv.bookmark.id) || sv.users.iter().any(|u| u.uid == c.uid))
+        })
+    }
+
+    /// Their names.
     pub fn dm_routes(&self, peer: &str) -> Vec<String> {
-        let Some(c) = self.dms.conversations.get(peer) else { return Vec::new() };
-        self.servers
-            .iter()
-            .filter(|sv| {
-                sv.status == Status::Online
-                    && sv.info.as_ref().is_some_and(|i| i.direct_messages)
-                    && (c.contact.seen_on.contains(&sv.bookmark.id) || sv.users.iter().any(|u| u.uid == peer))
-            })
-            .map(|sv| sv.bookmark.name.clone())
-            .collect()
+        self.dm_servers(peer).map(|sv| sv.bookmark.name.clone()).collect()
     }
 
     /// The name of a saved server, for messages about it.

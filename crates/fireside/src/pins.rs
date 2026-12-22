@@ -143,6 +143,7 @@ mod tests {
             edited_at: None,
             pinned: pinned_at.map(|at| Pin { by_uid: "mod".into(), by_nickname: "Mod".into(), at }),
             reactions: Vec::new(),
+            attachments: Vec::new(),
         }
     }
 

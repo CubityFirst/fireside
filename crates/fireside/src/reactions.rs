@@ -190,6 +190,7 @@ mod tests {
             edited_at: None,
             pinned: None,
             reactions,
+            attachments: Vec::new(),
         }
     }
 

@@ -3,14 +3,15 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anyhow::Context;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fireside_proto::reaction;
 use fireside_proto::{
-    Category, CategoryId, Channel, ChannelId, ChannelKind, CustomEmoji, EVERYONE_ROLE, Hierarchy, ImageHash,
-    JOIN_KEY_PREFIX, JoinMethod, KnownUser, MAX_PINS, MassMention, Member, MessageId, Original, Overwrite, Permissions,
-    Pin, Presence, Reaction, Reply, Role, RoleColor, RoleId, SoundId, TextMessage, UserProfile, VoiceCodec,
-    VoiceSettings,
+    AttachmentId, Category, CategoryId, Channel, ChannelId, ChannelKind, CustomEmoji, EVERYONE_ROLE, Hierarchy,
+    ImageHash, JOIN_KEY_PREFIX, JoinMethod, KnownUser, MAX_PINS, MassMention, Member, MessageId, Original, Overwrite,
+    Permissions, Pin, Presence, Reaction, Reply, Role, RoleColor, RoleId, SoundId, TextMessage, UserProfile,
+    VoiceCodec, VoiceSettings,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
@@ -126,6 +127,7 @@ fn message_from_row(channel: ChannelId, row: MessageRow) -> TextMessage {
         edited_at,
         pinned: pin_from((pinned_at, pinned_by, pinned_by_nickname)),
         reactions: Vec::new(),
+        attachments: Vec::new(),
     }
 }
 /// uid, nickname, avatar, first_seen, last_seen, banned, security_level, joined_via, join_key,
@@ -1175,6 +1177,22 @@ impl Db {
         pings: Pings,
         reply: Option<Reply>,
     ) -> anyhow::Result<TextMessage> {
+        let message = self.insert_message_with(channel, (uid, nickname), body, pings, reply, &[]).await?;
+        message.context("a message without files was refused for its files")
+    }
+
+    /// As [`Db::insert_message`], with the files `uid` uploaded for it. `None`, and nothing
+    /// stored, if any of them isn't there to use.
+    pub async fn insert_message_with(
+        &self,
+        channel: ChannelId,
+        (uid, nickname): (&str, &str),
+        body: &str,
+        pings: Pings,
+        reply: Option<Reply>,
+        files: &[AttachmentId],
+    ) -> anyhow::Result<Option<TextMessage>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let Pings { people: pings, mass, roles: role_pings } = pings;
         // `sent_ms` is unique and increasing per channel (see migration 0008); `sent_at` is its
         // second.
@@ -1196,9 +1214,13 @@ impl Db {
         .bind(mass.map(MassMention::word))
         .bind(role_pings.iter().map(i64::to_string).collect::<Vec<_>>().join(" "))
         .bind(reply.as_ref().map(|r| r.to))
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
-        Ok(TextMessage {
+        if !crate::attachments::claim_for_message(&mut tx, files, uid, channel, id).await? {
+            return Ok(None);
+        }
+        tx.commit().await?;
+        let mut message = TextMessage {
             id,
             channel,
             author_uid: uid.to_owned(),
@@ -1212,7 +1234,15 @@ impl Db {
             edited_at: None,
             pinned: None,
             reactions: Vec::new(),
-        })
+            attachments: Vec::new(),
+        };
+        if !files.is_empty() {
+            // Not `message.reply`: its preview counted the original's files already.
+            let reply = message.reply.take();
+            self.add_attachments([&mut message]).await?;
+            message.reply = reply;
+        }
+        Ok(Some(message))
     }
 
     /// A preview of message `id` for a reply to it, if it exists and is in `channel`.
@@ -1223,7 +1253,14 @@ impl Db {
                 .bind(channel)
                 .fetch_optional(&self.pool)
                 .await?;
-        Ok(row.map(|(uid, nickname, body)| Original::of(&uid, &nickname, &body)))
+        let Some((uid, nickname, body)) = row else { return Ok(None) };
+        let mut original = Original::of(&uid, &nickname, &body);
+        let (files,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM attachments WHERE message_id = ?")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        original.images = original.images.saturating_add(files as u8);
+        Ok(Some(original))
     }
 
     /// Replaces the body (and pings) of message `id` if it's in `channel` and `uid` wrote it, and
@@ -1263,7 +1300,9 @@ impl Db {
         let sql =
             concat!("SELECT ", message_columns!(), " FROM ", reply_join!(), " WHERE m.id = ? AND m.channel_id = ?");
         let row: Option<MessageRow> = sqlx::query_as(sql).bind(id).bind(channel).fetch_optional(&self.pool).await?;
-        Ok(row.map(|row| message_from_row(channel, row)))
+        let mut message = row.map(|row| message_from_row(channel, row));
+        self.add_attachments(&mut message).await?;
+        Ok(message)
     }
 
     /// Who wrote message `id`, if it exists and is in `channel`.
@@ -1369,7 +1408,9 @@ impl Db {
         );
         let rows: Vec<MessageRow> =
             sqlx::query_as(sql).bind(channel).bind(MAX_PINS as i64).fetch_all(&self.pool).await?;
-        Ok(rows.into_iter().map(|row| message_from_row(channel, row)).collect())
+        let mut messages: Vec<TextMessage> = rows.into_iter().map(|row| message_from_row(channel, row)).collect();
+        self.add_attachments(&mut messages).await?;
+        Ok(messages)
     }
 
     /// Records `uid`'s reaction to message `id` in `channel` under `key` (see [`crate::reactions`]),
@@ -1512,7 +1553,9 @@ impl Db {
         let mut rows: Vec<MessageRow> =
             sqlx::query_as(sql).bind(channel).bind(before).bind(HISTORY_LIMIT).fetch_all(&self.pool).await?;
         rows.reverse();
-        Ok(rows.into_iter().map(|row| message_from_row(channel, row)).collect())
+        let mut messages: Vec<TextMessage> = rows.into_iter().map(|row| message_from_row(channel, row)).collect();
+        self.add_attachments(&mut messages).await?;
+        Ok(messages)
     }
 
     /// Message `id` in a channel (if it's there) and up to [`AROUND`] on each side of it, oldest
@@ -1538,7 +1581,9 @@ impl Db {
             sqlx::query_as(sql).bind(channel).bind(id).bind(AROUND + 1).fetch_all(&self.pool).await?;
         let end = after.len() as i64 <= AROUND;
         after.truncate(AROUND as usize);
-        messages.extend(after.into_iter().map(|row| message_from_row(channel, row)));
+        let mut after: Vec<TextMessage> = after.into_iter().map(|row| message_from_row(channel, row)).collect();
+        self.add_attachments(&mut after).await?;
+        messages.extend(after);
         Ok((messages, extra == 0, end))
     }
 }

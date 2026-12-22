@@ -186,6 +186,9 @@ fn role_overrides(server: &Server, channel: &Channel, selected: fireside_proto::
         if perm == Permissions::ADD_REACTIONS && !server.supports(fireside_proto::reaction::SINCE) {
             continue;
         }
+        if perm == Permissions::ATTACH_FILES && !server.supports(fireside_proto::attachment::SINCE) {
+            continue;
+        }
         body = body.child(perm_row(server, channel, role, perm, OverrideState::of(o, perm), p));
     }
     if channel.kind == ChannelKind::Text && channel.slow_mode_secs == 0 {

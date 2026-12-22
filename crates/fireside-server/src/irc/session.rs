@@ -1106,6 +1106,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             // Only the app searches.
             | ServerMsg::SearchResults { .. }
             | ServerMsg::SearchFailed { .. }
+            // Files are sent and fetched by the app; here they're only named.
+            | ServerMsg::UploadProgress { .. }
+            | ServerMsg::UploadRefused { .. }
+            | ServerMsg::AttachmentChunk { .. }
+            | ServerMsg::AttachmentUnavailable { .. }
             // Only the app's Server settings asks for this.
             | ServerMsg::ServerUpdate(_) => {}
         }
@@ -1415,13 +1420,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         line::MAX_OUTPUT.saturating_sub(longest + CHANNELLEN.max(chan.len()) + 14)
     }
 
+    /// `body`, `message`'s text, with the names of its files.
+    fn with_files(body: String, message: &TextMessage) -> String {
+        fireside_proto::attachment::with_stand_in(&body, crate::attachments::names(&message.attachments))
+    }
+
     /// The text of a Fireside message as the PRIVMSG lines it's sent in: at most `most` of them
     /// ([`text::MAX_LINES`] to clients with `message-tags`), the last saying so if there was more.
+    ///
+    /// IRC has no way to show files, so it names them.
     fn irc_lines(&self, message: &TextMessage, chan: &str, most: usize) -> Vec<String> {
         let budget = self.line_budget(message, chan);
         // The server's emoji as `:name:`, by the name they have now.
         let body = fireside_proto::emoji::untag(&message.body, &self.ctx.config().custom_emoji());
-        text::lines(&body, budget, most)
+        text::lines(&Self::with_files(body, message), budget, most)
     }
 
     /// A Fireside message as PRIVMSG lines, sent at `ms`, in `batch` if given. Every line gets a
@@ -1508,7 +1520,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             return;
         }
         let ago = text::ago(crate::db::now() - message.sent_at);
-        let notice = format!("{nick} edited a message from {ago}: {}", text::to_irc(&message.body).join(" "));
+        let notice = format!(
+            "{nick} edited a message from {ago}: {}",
+            text::to_irc(&Self::with_files(message.body.clone(), message)).join(" ")
+        );
         let budget = line::MAX_OUTPUT.saturating_sub(self.server.len() + chan.len() + 14);
         for chunk in text::split(&notice, budget) {
             let line = Line::new(&self.server, "NOTICE").arg(&chan).text(chunk);
@@ -1681,7 +1696,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                         // `+draft/reply=<msgid>`: a later line of a long message stands for it.
                         let reply_to =
                             msg.tags.iter().find(|(k, _)| k == "+draft/reply").and_then(|(_, v)| message_id(v));
-                        self.fireside(ClientMsg::SendText { channel: id, body, pings, role_pings, reply_to }).await?
+                        self.fireside(ClientMsg::SendText {
+                            channel: id,
+                            body,
+                            pings,
+                            role_pings,
+                            reply_to,
+                            attachments: Vec::new(),
+                        })
+                        .await?
                     }
                 }
             } else if self.uid_by_nick(target).is_some() {
@@ -3150,7 +3173,14 @@ mod tests {
 
     /// Posts `body` from an app device. Everyone sees it after anything queued for them before.
     async fn say(app: &mut Device, channel: ChannelId, body: &str) {
-        let msg = ClientMsg::SendText { channel, body: body.into(), pings: vec![], role_pings: vec![], reply_to: None };
+        let msg = ClientMsg::SendText {
+            channel,
+            body: body.into(),
+            pings: vec![],
+            role_pings: vec![],
+            reply_to: None,
+            attachments: vec![],
+        };
         app.send(msg).await;
     }
 

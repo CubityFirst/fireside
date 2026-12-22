@@ -30,9 +30,11 @@ use std::time::Duration;
 
 use fireside_identity::dm::{Sealed, verify_key};
 use fireside_identity::{Identity, Uid};
-use fireside_proto::dm::{DmEnvelope, DmReply, MAX_DM_ACKS};
+use fireside_proto::attachment::{strip_stand_in, with_stand_in};
+use fireside_proto::dm::{DmAttachment, DmEnvelope, DmReply, MAX_DM_ACKS};
 use fireside_proto::{
-    ClientMsg, Dm, DmRejectReason, ImageHash, MAX_TEXT_LEN, SealedDm, ServerInfo, ServerMsg, SessionId, UserInfo, image,
+    AttachmentId, ClientMsg, Dm, DmRejectReason, ImageHash, MAX_TEXT_LEN, SealedDm, ServerInfo, ServerMsg, SessionId,
+    UserInfo, image,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
@@ -72,11 +74,21 @@ pub struct DmMessage {
     pub stored_on: Vec<ServerId>,
     /// The message this one answers, with the preview its sender saw.
     pub reply: Option<DmReply>,
+    /// Files on it, with the keys to open them.
+    pub attachments: Vec<DmAttachment>,
+    /// Outgoing only: the servers its files were left with. The message goes only to those.
+    pub files_on: Vec<ServerId>,
 }
 
 impl DmMessage {
     pub fn queued(&self) -> bool {
         self.outgoing && self.stored_on.is_empty()
+    }
+
+    /// Its files are gone from every server before any took the message, so it can't be
+    /// delivered: they have to be sent again.
+    pub fn files_lost(&self) -> bool {
+        self.queued() && !self.attachments.is_empty() && self.files_on.is_empty()
     }
 }
 
@@ -160,8 +172,44 @@ struct MessageFile {
     body: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     stored_on: Vec<ServerId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files_on: Vec<ServerId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reply: Option<ReplyFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<AttachmentFile>,
+}
+
+/// A file on a message. Its key is kept like the text it came with (see the module docs).
+#[derive(Serialize, Deserialize)]
+struct AttachmentFile {
+    id: String,
+    key: String,
+    name: String,
+    media_type: String,
+    size: u64,
+}
+
+impl AttachmentFile {
+    fn of(a: &DmAttachment) -> Self {
+        Self {
+            id: a.id.to_hex(),
+            key: hex::encode(a.key),
+            name: a.name.clone(),
+            media_type: a.media_type.clone(),
+            size: a.size,
+        }
+    }
+
+    fn into_attachment(self) -> Option<DmAttachment> {
+        Some(DmAttachment {
+            id: AttachmentId(hex::decode(&self.id).ok()?.try_into().ok()?),
+            key: hex::decode(&self.key).ok()?.try_into().ok()?,
+            name: self.name,
+            media_type: self.media_type,
+            size: self.size,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -196,7 +244,9 @@ impl MessageFile {
             sent_at: m.sent_at,
             body: m.body.clone(),
             stored_on: m.stored_on.clone(),
+            files_on: m.files_on.clone(),
             reply: m.reply.as_ref().map(ReplyFile::of),
+            attachments: m.attachments.iter().map(AttachmentFile::of).collect(),
         }
     }
 
@@ -207,7 +257,9 @@ impl MessageFile {
             sent_at: self.sent_at,
             body: self.body,
             stored_on: self.stored_on,
+            files_on: self.files_on,
             reply: self.reply.and_then(ReplyFile::into_reply),
+            attachments: self.attachments.into_iter().filter_map(AttachmentFile::into_attachment).collect(),
         })
     }
 }
@@ -313,7 +365,8 @@ fn fold_at(size: usize) -> usize {
 /// What a message counts as taking up, on disk and in memory.
 fn cost(m: &DmMessage) -> usize {
     let reply = m.reply.as_ref().map_or(0, |r| r.author_uid.len() + r.snippet.len());
-    MESSAGE_OVERHEAD + m.body.len() + reply
+    let files: usize = m.attachments.iter().map(|a| MESSAGE_OVERHEAD + a.name.len() + a.media_type.len()).sum();
+    MESSAGE_OVERHEAD + m.body.len() + reply + files
 }
 
 /// How fast one person may add messages to this machine: a token bucket.
@@ -464,6 +517,13 @@ pub(crate) struct Dms {
     sink: Sink,
 }
 
+/// The files of a message being sent, and the servers that have them.
+#[derive(Default)]
+struct Files {
+    attachments: Vec<DmAttachment>,
+    on: Vec<ServerId>,
+}
+
 /// Events collected under the lock and sent after it's released.
 type Out = Vec<DmEvent>;
 
@@ -513,8 +573,10 @@ impl Inner {
 
     /// Whether `m` should be offered to `server`: it hasn't stored it, and either no server has,
     /// or it was one of the peer's servers when the first one did.
+    /// A message with files only goes where its files are.
     fn owes(&self, m: &DmMessage, server: ServerId) -> bool {
         m.outgoing
+            && (m.attachments.is_empty() || m.files_on.contains(&server))
             && !m.stored_on.contains(&server)
             && (m.stored_on.is_empty() || self.owed.get(&m.id).is_some_and(|servers| servers.contains(&server)))
     }
@@ -534,6 +596,9 @@ impl Inner {
             // stay owed the message.
             let mut servers = conv.data.contact.seen_on.clone();
             servers.extend(online);
+            if !m.attachments.is_empty() {
+                servers.retain(|s| m.files_on.contains(s));
+            }
             self.owed.insert(id, servers);
         }
         m.stored_on.push(server);
@@ -585,8 +650,11 @@ impl Inner {
         };
         let mut sends = Vec::new();
         for (m, servers) in offers {
-            let mut envelope =
-                DmEnvelope { id: m.id, sent_at: m.sent_at, body: m.body.clone(), extensions: Vec::new() };
+            // A client that can't show files at least says what they're called.
+            let named = with_stand_in(&m.body, m.attachments.iter().map(|a| a.name.as_str()));
+            let body = if named.len() <= MAX_TEXT_LEN { named } else { m.body.clone() };
+            let mut envelope = DmEnvelope { id: m.id, sent_at: m.sent_at, body, extensions: Vec::new() };
+            envelope.set_attachments(&m.attachments);
             if let Some(reply) = &m.reply {
                 envelope.set_reply(reply);
             }
@@ -597,12 +665,14 @@ impl Inner {
                     return;
                 }
             };
-            sends.push((m.id, servers, sealed));
+            let files: Vec<AttachmentId> = m.attachments.iter().map(|a| a.id).collect();
+            sends.push((m.id, servers, sealed, files));
         }
-        for (id, servers, sealed) in sends {
+        for (id, servers, sealed, files) in sends {
             for server in servers {
                 let Some(link) = self.links.get(&server) else { continue };
-                if link.tx.send(ClientMsg::SendDm { to: peer.to_owned(), sealed: sealed.clone() }).is_ok() {
+                let msg = ClientMsg::SendDm { to: peer.to_owned(), sealed: sealed.clone(), attachments: files.clone() };
+                if link.tx.send(msg).is_ok() {
                     self.inflight.insert((server, sealed.nonce), (peer.to_owned(), id));
                 }
             }
@@ -905,6 +975,15 @@ impl Dms {
                     self.commit(&conv.data, out);
                 }
             }
+            // It won't turn up there again, so stop offering the message to this server.
+            DmRejectReason::FilesMissing => {
+                if let Some(conv) = inner.conversations.get_mut(&peer)
+                    && let Some(m) = conv.data.messages.iter_mut().find(|m| m.id == id)
+                {
+                    m.files_on.retain(|s| *s != server);
+                    self.commit(&conv.data, out);
+                }
+            }
             DmRejectReason::InboxFull
             | DmRejectReason::TooManyFromYou
             | DmRejectReason::RateLimited
@@ -955,13 +1034,19 @@ impl Dms {
                     None
                 }
             };
-            let message = envelope.map(|envelope| DmMessage {
-                id: envelope.id,
-                outgoing: false,
-                sent_at: envelope.sent_at,
-                reply: envelope.reply(),
-                body: envelope.body,
-                stored_on: Vec::new(),
+            let message = envelope.map(|envelope| {
+                let attachments = envelope.attachments();
+                let body = strip_stand_in(&envelope.body, attachments.iter().map(|a| a.name.as_str())).to_owned();
+                DmMessage {
+                    id: envelope.id,
+                    outgoing: false,
+                    sent_at: envelope.sent_at,
+                    reply: envelope.reply(),
+                    body,
+                    stored_on: Vec::new(),
+                    attachments,
+                    files_on: Vec::new(),
+                }
             });
             // Unreadable now means unreadable forever, and one too big to keep always will be:
             // don't let either come back.
@@ -1038,7 +1123,16 @@ impl Dms {
             let mut inner = self.inner.lock().unwrap();
             match command {
                 DmCommand::Open { server, uid } => self.open(&mut inner, server, uid, identity, &mut out),
-                DmCommand::Send { peer, body, reply } => self.send(&mut inner, peer, body, reply, identity, &mut out),
+                DmCommand::Send { peer, body, reply } => {
+                    if body.trim().is_empty() {
+                        return;
+                    }
+                    if let Err(message) =
+                        self.send(&mut inner, &peer, body, reply, Files::default(), identity, &mut out)
+                    {
+                        out.push(DmEvent::Problem { peer, server: None, message });
+                    }
+                }
                 DmCommand::MarkRead { peer } => {
                     if let Some(conv) = inner.conversations.get_mut(&peer)
                         && conv.data.unread > 0
@@ -1085,42 +1179,68 @@ impl Dms {
         out.push(DmEvent::Opened(uid));
     }
 
+    /// The connected servers a message to `peer` would go to now. Empty for someone you have no
+    /// conversation with.
+    pub fn targets(&self, peer: &str) -> Vec<ServerId> {
+        let inner = self.inner.lock().unwrap();
+        inner.conversations.get(peer).map(|c| inner.targets(&c.data.contact)).unwrap_or_default()
+    }
+
+    /// Sends a message whose files are already on `servers`.
+    pub fn send_with_files(
+        &self,
+        peer: &str,
+        body: String,
+        reply: Option<MessageId>,
+        files: Vec<DmAttachment>,
+        servers: Vec<ServerId>,
+        identity: &Identity,
+    ) -> Result<(), String> {
+        let mut out = Vec::new();
+        let files = Files { attachments: files, on: servers };
+        let sent = self.send(&mut self.inner.lock().unwrap(), peer, body, reply, files, identity, &mut out);
+        self.emit(out);
+        sent
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn send(
         &self,
         inner: &mut Inner,
-        peer: String,
+        peer: &str,
         body: String,
         reply: Option<MessageId>,
+        files: Files,
         identity: &Identity,
         out: &mut Out,
-    ) {
+    ) -> Result<(), String> {
         let body = body.trim().to_owned();
-        if body.is_empty() {
-            return;
-        }
         if body.len() > MAX_TEXT_LEN {
-            out.push(DmEvent::Problem {
-                peer,
-                server: None,
-                message: format!("messages are at most {MAX_TEXT_LEN} bytes"),
-            });
-            return;
+            return Err(format!("messages are at most {MAX_TEXT_LEN} bytes"));
         }
         let mut id = [0u8; 16];
-        if let Err(e) = getrandom::fill(&mut id) {
-            out.push(DmEvent::Problem { peer, server: None, message: format!("no randomness from the OS: {e}") });
-            return;
-        }
-        let Some(conv) = inner.conversations.get_mut(&peer) else { return };
+        getrandom::fill(&mut id).map_err(|e| format!("no randomness from the OS: {e}"))?;
+        let conv = inner.conversations.get_mut(peer).ok_or("that conversation is gone")?;
         // The preview travels with the reply, so the peer sees it even without the original.
         let reply = reply.and_then(|to| conv.data.messages.iter().find(|m| m.id == to)).map(|original| {
             let (snippet, images) = fireside_proto::reply::snippet(&original.body);
-            let author_uid = if original.outgoing { identity.uid().to_string() } else { peer.clone() };
+            let images = images.saturating_add(original.attachments.len() as u8);
+            let author_uid = if original.outgoing { identity.uid().to_string() } else { peer.to_owned() };
             DmReply { id: original.id, author_uid, snippet, images }
         });
-        conv.insert(DmMessage { id, outgoing: true, sent_at: now(), body, stored_on: Vec::new(), reply });
+        conv.insert(DmMessage {
+            id,
+            outgoing: true,
+            sent_at: now(),
+            body,
+            stored_on: Vec::new(),
+            reply,
+            attachments: files.attachments,
+            files_on: files.on,
+        });
         self.commit(&conv.data, out);
-        inner.flush(&peer, identity, None);
+        inner.flush(peer, identity, None);
+        Ok(())
     }
 
     /// Offers every queued message again to the servers that should get it.
@@ -1141,7 +1261,7 @@ pub(crate) fn spawn_retry(shared: Arc<Shared>) {
     });
 }
 
-/// Registers a connection for DMs and unregisters it when dropped (however the connection
+/// Registers a connection for DMs and files, and unregisters it when dropped (however the connection
 /// task ends).
 pub(crate) struct LinkGuard {
     pub shared: Arc<Shared>,
@@ -1152,6 +1272,7 @@ pub(crate) struct LinkGuard {
 impl Drop for LinkGuard {
     fn drop(&mut self) {
         self.shared.dms.disconnected(self.server, self.conn);
+        self.shared.files.disconnected(self.server, self.conn);
     }
 }
 
@@ -1218,6 +1339,7 @@ mod tests {
             emoji: Vec::new(),
             direct_messages: true,
             sounds: Vec::new(),
+            attachments: Some(fireside_proto::AttachmentLimits { max_bytes: 1 << 20 }),
         }
     }
 
@@ -1326,6 +1448,130 @@ mod tests {
         let reloaded = Dms::load(bob.dir.clone(), Arc::new(|_| {}));
         let back = reloaded.inner.lock().unwrap().conversations[&alice.identity.uid().to_string()].data.clone();
         assert_eq!(back, got);
+    }
+
+    fn file(n: u8) -> DmAttachment {
+        DmAttachment {
+            id: AttachmentId([n; 16]),
+            key: [n; 32],
+            name: format!("private-{n}.png"),
+            media_type: "image/png".into(),
+            size: 99,
+        }
+    }
+
+    /// Alice and Bob in a conversation on servers 1 and 2, and what Alice sends to each.
+    fn two_servers() -> (Side, Side, [tokio::sync::mpsc::UnboundedReceiver<ClientMsg>; 2]) {
+        let (alice, bob) = (side("alice"), side("bob"));
+        let users = [info(&alice.identity, 1), info(&bob.identity, 2)];
+        let rx = [1, 2].map(|server| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            alice.dms.connected(server, 1, &server_info(), &users, tx, &alice.identity);
+            let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+            bob.dms.connected(server, 1, &server_info(), &users, tx, &bob.identity);
+            rx
+        });
+        alice.dms.command(DmCommand::Open { server: 1, uid: bob.identity.uid().to_string() }, &alice.identity);
+        (alice, bob, rx)
+    }
+
+    #[test]
+    fn files_travel_sealed_and_persist() {
+        let (alice, bob, [mut rx, mut other]) = two_servers();
+        let bob_uid = bob.identity.uid().to_string();
+        assert_eq!(alice.dms.targets(&bob_uid), [1, 2]);
+        assert!(alice.dms.targets("nobody").is_empty());
+        let files = vec![file(1), file(2)];
+        alice.dms.send_with_files(&bob_uid, " ".into(), None, files.clone(), vec![1], &alice.identity).unwrap();
+        let sent = rx.try_recv().unwrap();
+        let ClientMsg::SendDm { sealed, attachments, .. } = &sent else { panic!("{sent:?}") };
+        assert_eq!(*attachments, [file(1).id, file(2).id]);
+        // Neither the names nor the keys are anywhere the server can see.
+        let seen = format!("{sent:?}");
+        assert!(!seen.contains("private") && !seen.contains("image/png"));
+        for secret in [&b"private-1.png"[..], &[1; 32]] {
+            assert!(!sealed.ciphertext.windows(secret.len()).any(|w| w == secret));
+        }
+        assert!(other.try_recv().is_err(), "not to a server that doesn't have the files");
+
+        let dm = Dm {
+            id: 1,
+            from_uid: alice.identity.uid().to_string(),
+            from_public_key: alice.identity.public_key(),
+            sealed: sealed.clone(),
+            stored_at: 0,
+        };
+        bob.dms.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+        let got = conversation(&bob, &alice.identity);
+        assert_eq!(got.messages[0].attachments, files);
+        assert_eq!(got.messages[0].body, "", "the names in place of text are only for older clients");
+
+        // Both sides still have them after a restart: from the journal, and from the file.
+        for (side, peer) in [(&bob, &alice.identity), (&alice, &bob.identity)] {
+            let reloaded = Dms::load(side.dir.clone(), Arc::new(|_| {}));
+            let back = reloaded.inner.lock().unwrap().conversations[&peer.uid().to_string()].data.clone();
+            assert_eq!(back, conversation(side, peer));
+            assert_eq!(back.messages[0].attachments, files);
+        }
+        // A reply to it says there was a file.
+        let first = got.messages[0].id;
+        alice.dms.command(DmCommand::Send { peer: bob_uid, body: "see?".into(), reply: Some(first) }, &alice.identity);
+        assert_eq!(conversation(&alice, &bob.identity).messages[1].reply.as_ref().unwrap().images, 2);
+    }
+
+    #[test]
+    fn older_clients_read_the_names_of_files() {
+        let (alice, bob, [mut rx, _]) = two_servers();
+        let bob_uid = bob.identity.uid().to_string();
+        let long = "x".repeat(MAX_TEXT_LEN);
+        for body in ["look", "", &long] {
+            alice.dms.send_with_files(&bob_uid, body.into(), None, vec![file(1)], vec![1], &alice.identity).unwrap();
+        }
+        let key = bob.identity.dm_key(&alice.identity.uid(), &alice.identity.public_key()).unwrap();
+        let bodies: Vec<String> = deliver(&mut rx, &alice.identity, 1)
+            .0
+            .into_iter()
+            .map(|dm| {
+                let SealedDm { format, nonce, ciphertext } = dm.sealed;
+                let plain = key.open(&Sealed { format, nonce, ciphertext }, false).unwrap();
+                DmEnvelope::from_bytes(&plain).expect("still a message they can read").body
+            })
+            .collect();
+        assert_eq!(bodies, ["look\n[attached: private-1.png]", "[attached: private-1.png]", &long]);
+    }
+
+    #[test]
+    fn a_message_whose_files_are_gone_stops_trying() {
+        let (alice, bob, [mut rx, mut other]) = two_servers();
+        let bob_uid = bob.identity.uid().to_string();
+        alice.dms.send_with_files(&bob_uid, "look".into(), None, vec![file(1)], vec![1, 2], &alice.identity).unwrap();
+        let reject = |server, nonce| {
+            let reason = DmRejectReason::FilesMissing;
+            alice.dms.observe(server, ServerMsg::DmRejected { to: bob_uid.clone(), nonce, reason }, &alice.identity);
+        };
+        reject(1, deliver(&mut rx, &alice.identity, 1).1[0]);
+        let m = &conversation(&alice, &bob.identity).messages[0];
+        assert!(m.queued() && !m.files_lost(), "the other server may still take it");
+        reject(2, deliver(&mut other, &alice.identity, 1).1[0]);
+        assert!(conversation(&alice, &bob.identity).messages[0].files_lost());
+        alice.dms.retry(&alice.identity);
+        assert!(rx.try_recv().is_err() && other.try_recv().is_err());
+    }
+
+    #[test]
+    fn files_count_towards_what_a_stranger_can_store_here() {
+        let plain = DmMessage {
+            id: [0; 16],
+            outgoing: false,
+            sent_at: 0,
+            body: String::new(),
+            stored_on: vec![],
+            reply: None,
+            attachments: vec![],
+            files_on: vec![],
+        };
+        let with = DmMessage { attachments: vec![file(1); 10], ..plain.clone() };
+        assert!(cost(&with) > cost(&plain) + 10 * MESSAGE_OVERHEAD);
     }
 
     #[test]

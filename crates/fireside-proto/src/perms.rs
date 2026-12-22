@@ -121,10 +121,17 @@ impl Permissions {
     /// React to messages with emoji (see [`crate::reaction`]). Taking your own back needs nothing.
     /// Separate from `SEND_MESSAGES`, so a read-only channel can still take reactions.
     pub const ADD_REACTIONS: Self = Self(1 << 52);
+    /// Put files on messages (see [`crate::attachment`]), along with `SEND_MESSAGES`.
+    pub const ATTACH_FILES: Self = Self(1 << 53);
 
     /// What a fresh `@everyone` role gets.
     pub const DEFAULT_EVERYONE: Self = Self(
-        Self::VIEW_CHANNELS.0 | Self::SEND_MESSAGES.0 | Self::ADD_REACTIONS.0 | Self::CONNECT_VOICE.0 | Self::SPEAK.0,
+        Self::VIEW_CHANNELS.0
+            | Self::SEND_MESSAGES.0
+            | Self::ATTACH_FILES.0
+            | Self::ADD_REACTIONS.0
+            | Self::CONNECT_VOICE.0
+            | Self::SPEAK.0,
     );
 
     /// Every permission this version knows.
@@ -441,6 +448,14 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
         false,
     ),
     info(P::SEND_MESSAGES, "send_messages", "Send messages", "Post in text channels.", None, false),
+    info(
+        P::ATTACH_FILES,
+        "attach_files",
+        "Attach files",
+        "Send pictures and other files in text channels.",
+        None,
+        false,
+    ),
     info(P::ADD_REACTIONS, "add_reactions", "Add reactions", "React to messages with emoji.", None, false),
     info(P::CONNECT_VOICE, "connect_voice", "Connect to voice", "Join voice channels.", None, false),
     info(P::SPEAK, "speak", "Speak", "Be heard in voice channels.", None, false),
@@ -464,6 +479,7 @@ pub fn permission_info(perm: Permissions) -> Option<&'static PermissionInfo> {
 pub const CHANNEL_PERMISSIONS: Permissions = Permissions(
     P::VIEW_CHANNELS.0
         | P::SEND_MESSAGES.0
+        | P::ATTACH_FILES.0
         | P::ADD_REACTIONS.0
         | P::BYPASS_SLOW_MODE.0
         | P::CONNECT_VOICE.0
@@ -473,7 +489,9 @@ pub const CHANNEL_PERMISSIONS: Permissions = Permissions(
 /// The overridable permissions that mean something in a channel of `kind`, in display order.
 pub fn channel_permissions_for(kind: crate::ChannelKind) -> &'static [Permissions] {
     match kind {
-        crate::ChannelKind::Text => &[P::VIEW_CHANNELS, P::SEND_MESSAGES, P::ADD_REACTIONS, P::BYPASS_SLOW_MODE],
+        crate::ChannelKind::Text => {
+            &[P::VIEW_CHANNELS, P::SEND_MESSAGES, P::ATTACH_FILES, P::ADD_REACTIONS, P::BYPASS_SLOW_MODE]
+        }
         crate::ChannelKind::Voice => &[P::VIEW_CHANNELS, P::CONNECT_VOICE, P::SPEAK],
     }
 }

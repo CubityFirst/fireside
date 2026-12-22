@@ -14,6 +14,7 @@
 // No console window behind the app in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod attach;
 #[cfg(not(target_arch = "wasm32"))]
 mod camera;
 mod channel_admin;
@@ -127,6 +128,13 @@ const SCENES: &[Scene] = &[
     ("message-link", message_link),
     ("message-link-refused", message_link_refused),
     ("dms-search", dms_search),
+    ("attachments", attachments),
+    ("attachments-compose", attachments_compose),
+    ("attachments-stopping", attachments_stopping),
+    ("attachments-drop", attachments_drop),
+    ("attachments-viewer", attachments_viewer),
+    ("attachments-denied", attachments_denied),
+    ("dms-attachments", dms_attachments),
     ("emoji-suggest", emoji_suggest),
     ("slow-mode", slow_mode),
     ("slow-mode-dialog", slow_mode_dialog),
@@ -443,6 +451,7 @@ fn demo(s: &mut State) {
         edited_at: None,
         pinned: None,
         reactions: Vec::new(),
+        attachments: Vec::new(),
     };
     let event = ServerEvent::Connected {
         version: fireside_proto::PROTOCOL_VERSION,
@@ -455,6 +464,7 @@ fn demo(s: &mut State) {
             emoji: Vec::new(),
             direct_messages: true,
             sounds: Vec::new(),
+            attachments: Some(fireside_proto::AttachmentLimits { max_bytes: 25 * 1024 * 1024 }),
         },
         roles: demo_roles(),
         channels,
@@ -893,6 +903,7 @@ fn mentions(s: &mut State) {
         edited_at: None,
         pinned: None,
         reactions: Vec::new(),
+        attachments: Vec::new(),
     };
     let uid = |nick: &str| format!("{nick}-uid-0000000000000000000");
     let pinging = |mut m: TextMessage, who: &[&str]| {
@@ -1072,6 +1083,7 @@ fn search_results(s: &mut State) {
             None,
         ),
     ];
+    found[0].attachments = vec![demo_attachment(8, "raid-map.png", "image/png", 412_300)];
     found[1].channel =
         s.servers[0].channels.iter().filter(|c| c.kind == fireside_proto::ChannelKind::Text).nth(1).unwrap().id;
     s.search_saw(0, &fireside_proto::ServerMsg::SearchResults { id: 1, messages: found, next: Some(-40) });
@@ -1215,6 +1227,7 @@ fn rook_message(s: &mut State) -> String {
         edited_at: None,
         pinned: None,
         reactions: Vec::new(),
+        attachments: Vec::new(),
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.insert(0, message);
@@ -1461,6 +1474,7 @@ fn chat_embeds(s: &mut State) {
         edited_at: None,
         pinned: None,
         reactions: Vec::new(),
+        attachments: Vec::new(),
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.push(message(6, "Juniper", format!("sunset from the campsite last night {photo}")));
@@ -1477,6 +1491,163 @@ fn chat_embeds(s: &mut State) {
     if let Some(ui::embeds::LinkImage::Ready(image)) = s.embeds.images.get(photo) {
         let _ = image.wait();
     }
+}
+
+/// Room for pictures in a headless scene, which may not have set up the app's image cache yet.
+fn ensure_image_cache(s: &mut State) {
+    if s.image_cache.is_none() {
+        s.image_cache = Some(ImageCache::new(std::sync::Arc::new(|| {})));
+    }
+}
+
+fn demo_attachment(n: u8, name: &str, media_type: &str, size: u64) -> fireside_proto::Attachment {
+    let id = fireside_proto::AttachmentId([n; 16]);
+    fireside_proto::Attachment { id, name: name.into(), media_type: media_type.into(), size }
+}
+
+/// As if the picture on a message had come on screen and been fetched.
+fn load_demo_picture(s: &mut State, source: fireside_core::files::Source, bytes: Result<Vec<u8>, String>) {
+    s.picture_seen(&source, true);
+    let result = bytes.map(Into::into);
+    s.apply(fireside_core::Event::File(fireside_core::files::FileEvent::Fetched { key: source.key(), result }));
+    if let Some(attach::Shown::Ready(image)) = s.attach.picture(&source.key()) {
+        let _ = image.wait();
+    }
+}
+
+/// Files on channel messages: a screenshot with text, documents, a picture on its own, one too
+/// big to load by itself and one that's gone.
+fn attachments(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+    ensure_image_cache(s);
+    let with = |mut m: TextMessage, files: Vec<fireside_proto::Attachment>| {
+        m.attachments = files;
+        m
+    };
+    let png = "image/png";
+    let long = "minutes of the very long meeting about naming things, final, really final this time (3).pdf";
+    let history = vec![
+        with(
+            chat_message(1, "Juniper", 0, "sunset from the campsite last night", None),
+            vec![demo_attachment(1, "campsite.png", png, 412_300)],
+        ),
+        with(
+            chat_message(2, "kestrel", 60, "notes and the map pack for Saturday", None),
+            vec![
+                demo_attachment(2, long, "application/pdf", 88_120),
+                demo_attachment(3, "maps.zip", "application/zip", 21_400_000),
+            ],
+        ),
+        with(
+            chat_message(3, "Moss", 120, "", None),
+            vec![
+                demo_attachment(4, "panorama.jpg", "image/jpeg", 18_900_000),
+                demo_attachment(5, "old.png", png, 9_000),
+            ],
+        ),
+    ];
+    s.servers[0].messages.insert(1, history);
+    let source = |n: u8, size| fireside_core::files::Source::Channel {
+        server: 1,
+        id: fireside_proto::AttachmentId([n; 16]),
+        size,
+    };
+    load_demo_picture(s, source(1, 412_300), Ok(sunset_png(640, 360)));
+    load_demo_picture(s, source(5, 9_000), Err("this file isn't on the server any more".into()));
+}
+
+/// Writing a message with files: two waiting, one message on its way, one that failed.
+fn attachments_compose(s: &mut State) {
+    use fireside_core::files::FileEvent;
+    demo(s);
+    s.select_text_channel(1);
+    ensure_image_cache(s);
+    let spot = attach::Spot::Channel(1, 1);
+    let bytes = |name: &str, bytes: Vec<u8>| files::Incoming::Bytes { name: name.into(), bytes };
+    let send = |s: &mut State, file: files::Incoming| {
+        s.attach_files(spot.clone(), vec![file]);
+        s.draft = rune::TextEdit::new("here you go");
+        s.send_draft();
+        s.attach.outgoing.last().expect("it's on its way").job
+    };
+    let sending = send(s, bytes("raid-recording.mp4", vec![0; 9_600_000]));
+    s.apply(fireside_core::Event::File(FileEvent::Sending { job: sending, sent: 3_900_000, total: 9_600_000 }));
+    let failed = send(s, bytes("map.png", sunset_png(320, 180)));
+    let why = "map.png: there's no room for more files on this server".to_owned();
+    s.apply(fireside_core::Event::File(FileEvent::Failed { job: failed, why }));
+    s.attach_files(
+        spot.clone(),
+        vec![bytes("image.png", sunset_png(640, 360)), bytes("patch notes (draft 2).txt", vec![b'a'; 5_230])],
+    );
+    for d in s.attach.drafts(&spot) {
+        if let Some(image) = &d.preview {
+            let _ = image.wait();
+        }
+    }
+    // One over the limit, refused.
+    s.attach_files(spot, vec![bytes("holiday.mov", vec![0; 26 * 1024 * 1024])]);
+    s.draft = rune::TextEdit::new("the screenshot from earlier");
+}
+
+/// The same, with the one on its way just cancelled.
+fn attachments_stopping(s: &mut State) {
+    attachments_compose(s);
+    s.take_back_job(s.attach.outgoing[0].job);
+}
+
+/// Files dragged over the chat.
+fn attachments_drop(s: &mut State) {
+    attachments(s);
+    s.attach.drop_over = true;
+}
+
+/// A picture opened from the chat.
+fn attachments_viewer(s: &mut State) {
+    attachments(s);
+    let item = attach::Item::of_channel(1, &s.servers[0].messages[&1][0]).remove(0);
+    s.open_picture(&item);
+    let (key, result) = (item.source.key(), Ok(sunset_png(1600, 900).into()));
+    s.apply(fireside_core::Event::File(fireside_core::files::FileEvent::Fetched { key, result }));
+    if let Some(attach::Viewer { shown: attach::Shown::Ready(image), .. }) = &s.attach.viewer {
+        let _ = image.wait();
+    }
+}
+
+/// A channel where you may write but not attach.
+fn attachments_denied(s: &mut State) {
+    attachments(s);
+    let mut roles = demo_roles();
+    roles[0].permissions = Permissions::DEFAULT_EVERYONE.difference(Permissions::ATTACH_FILES);
+    set_roles(s, roles, &[MEMBER]);
+    s.attach_files(attach::Spot::Channel(1, 1), Vec::new());
+}
+
+/// Encrypted files in a direct message conversation, and one waiting to be sent.
+fn dms_attachments(s: &mut State) {
+    use fireside_core::dm::DmEvent;
+    use fireside_core::files::Source;
+    use fireside_proto::dm::DmAttachment;
+    dms(s);
+    ensure_image_cache(s);
+    let file = |n: u8, name: &str, media_type: &str, size| DmAttachment {
+        id: fireside_proto::AttachmentId([n; 16]),
+        key: [n; 32],
+        name: name.into(),
+        media_type: media_type.into(),
+        size,
+    };
+    let mut c = s.dms.current().cloned().expect("Juniper's conversation");
+    let peer = c.contact.uid.clone();
+    let photo = file(1, "campsite.png", "image/png", 412_300);
+    let last = c.messages.len() - 1;
+    c.messages[last - 1].attachments = vec![photo.clone()];
+    c.messages[last].attachments = vec![file(2, "playlist.m3u", "audio/x-mpegurl", 2_048)];
+    c.messages[last].files_on = vec![1];
+    s.apply(fireside_core::Event::Dm(DmEvent::Conversation(Box::new(c))));
+    load_demo_picture(s, Source::Dm { peer: peer.clone(), file: photo }, Ok(sunset_png(640, 360)));
+    let draft = files::Incoming::Bytes { name: "tickets.pdf".into(), bytes: vec![0; 48_000] };
+    s.attach_files(attach::Spot::Dm(peer), vec![draft]);
 }
 
 /// A made-up sunset over hills, as PNG bytes.
@@ -1529,6 +1700,7 @@ fn chat_formatting(s: &mut State) {
         edited_at: None,
         pinned: None,
         reactions: Vec::new(),
+        attachments: Vec::new(),
     };
     let history = vec![
         message(
@@ -1575,6 +1747,7 @@ fn message_stack(s: &mut State) {
         edited_at: None,
         pinned: None,
         reactions: Vec::new(),
+        attachments: Vec::new(),
     };
     let history = vec![
         message(1, "Juniper", 0, "anyone up for a round later?"),
@@ -1612,6 +1785,7 @@ fn chat_message(id: i64, nick: &str, sent_at: i64, body: &str, reply: Option<fir
         edited_at: None,
         pinned: None,
         reactions: Vec::new(),
+        attachments: Vec::new(),
     }
 }
 
@@ -1703,6 +1877,8 @@ fn dms_reply(s: &mut State) {
         body: "also bring snacks this time".into(),
         stored_on: vec![],
         reply: Some(DmReply { id: first.id, author_uid: c.contact.uid.clone(), snippet, images }),
+        attachments: vec![],
+        files_on: vec![],
     });
     s.apply(fireside_core::Event::Dm(DmEvent::Conversation(Box::new(c))));
     s.replies.dm = Some(("Juniper-uid-0000000000000000000".into(), [40; 16]));
@@ -1728,7 +1904,7 @@ fn slow_mode(s: &mut State) {
     server.channels[2].slow_mode_secs = 30;
     let now = slow_mode::now_ms();
     s.slow_mode.sent((1, 1), "thanks!".into(), now - 17_500);
-    s.slow_mode.echoed((1, 1), now - 17_500);
+    s.slow_mode.echoed((1, 1), None, now - 17_500);
     s.select_text_channel(1);
     s.draft = rune::TextEdit::new("also, who has the spare mic?");
 }
@@ -1906,6 +2082,7 @@ fn custom_emoji_chat(s: &mut State) {
         edited_at: None,
         pinned: None,
         reactions: Vec::new(),
+        attachments: Vec::new(),
     };
     let history = vec![
         message(1, "ember", "new emoji just dropped :ember_blob: :campfire: :gold_star: and the wide one :wide_logs:"),
@@ -2176,6 +2353,7 @@ fn gifs_sent(s: &mut State) {
         edited_at: None,
         pinned: None,
         reactions: Vec::new(),
+        attachments: Vec::new(),
     };
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.push(message(6, "Juniper", shown_url));
@@ -2419,6 +2597,8 @@ fn demo_conversations(s: &mut State) {
             body: body.into(),
             stored_on: if outgoing && stored { vec![1] } else { vec![] },
             reply: None,
+            attachments: vec![],
+            files_on: vec![],
         }
     };
     let contact = |nick: &str, seen_on: &[u64]| Contact {

@@ -33,7 +33,7 @@ pub(crate) const DECODE_LIMITS: ImageLimits = ImageLimits::new()
     .with_stream_animations_over(2 * 1024 * 1024);
 
 /// Pixels to the point a linked image is decoded at, for sharp screens.
-const DECODE_SCALE: f32 = 2.0;
+pub(crate) const DECODE_SCALE: f32 = 2.0;
 
 /// Decodes a linked image no larger than it's drawn: scaled down to fit the embed box, so a
 /// forty-megapixel photo costs what a small one does for as long as its message is loaded.
@@ -382,6 +382,7 @@ mod tests {
             edited_at: None,
             pinned: None,
             reactions: Vec::new(),
+            attachments: Vec::new(),
         };
         s.servers[0]
             .messages

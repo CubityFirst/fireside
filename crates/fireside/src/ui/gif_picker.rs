@@ -324,6 +324,7 @@ impl State {
             pings: answered.into_iter().collect(),
             role_pings: Vec::new(),
             reply_to,
+            attachments: Vec::new(),
         };
         self.command(Command::Send { server, msg });
         // Sent from further back: go to where it lands.
@@ -700,7 +701,7 @@ mod tests {
                 s.servers[0].channels[2].slow_mode_secs = 30;
                 let now = crate::slow_mode::now_ms();
                 s.slow_mode.sent((1, 1), "hi".into(), now - 5_000);
-                s.slow_mode.echoed((1, 1), now - 5_000);
+                s.slow_mode.echoed((1, 1), None, now - 5_000);
             }
             open(&mut s);
             let seq = s.gifs.picker.as_ref().unwrap().seq;

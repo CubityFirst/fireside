@@ -47,7 +47,10 @@ pub struct Config {
     /// Largest size, frame rate and bitrate of each camera, and how many cameras one person may
     /// have on at once (the `[camera]` table).
     pub camera: crate::video::CameraConfig,
-    /// Days an undelivered direct message is kept before it's deleted.
+    /// Files people attach to messages (the `[attachments]` table).
+    pub attachments: crate::attachments::Config,
+    /// Days an undelivered direct message is kept before it's deleted, and the files sent with
+    /// one, delivered or not.
     pub dm_retention_days: u32,
     /// Most undelivered direct messages kept for one recipient. Further ones are refused until
     /// they connect and collect them.
@@ -216,6 +219,7 @@ impl Default for Config {
             screen_share: Default::default(),
             direct_messages: true,
             camera: Default::default(),
+            attachments: Default::default(),
             dm_retention_days: 30,
             dm_max_queued: 500,
             dm_max_per_sender: 100,
@@ -262,6 +266,7 @@ impl Config {
             emoji: self.custom_emoji(),
             direct_messages: self.direct_messages,
             sounds: self.sounds(),
+            attachments: self.attachments.limits(),
         }
     }
 

@@ -31,7 +31,7 @@ pub(super) enum Entry {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Line {
-    Message(MessageFile),
+    Message(Box<MessageFile>),
     Read,
 }
 
@@ -51,7 +51,7 @@ fn append(conversation: &Path, lines: impl Iterator<Item = Line>) -> io::Result<
 
 /// Adds messages that arrived. Returns the journal's length afterwards, in bytes.
 pub(super) fn append_messages(conversation: &Path, messages: &[DmMessage]) -> io::Result<u64> {
-    append(conversation, messages.iter().map(|m| Line::Message(MessageFile::of(m))))
+    append(conversation, messages.iter().map(|m| Line::Message(Box::new(MessageFile::of(m)))))
 }
 
 /// Adds that everything so far has been read.

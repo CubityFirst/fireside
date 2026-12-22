@@ -332,9 +332,11 @@ impl State {
                 }
             }
             ServerMsg::MessageEdited(edited) => {
+                let mut original = Original::of(&edited.author_uid, &edited.author_nickname, &edited.body);
+                original.images = original.images.saturating_add(edited.attachments.len() as u8);
                 for m in self.servers[index].messages.get_mut(&edited.channel).into_iter().flatten() {
                     if let Some(reply) = m.reply.as_mut().filter(|r| r.to == edited.id) {
-                        reply.original = Some(Original::of(&edited.author_uid, &edited.author_nickname, &edited.body));
+                        reply.original = Some(original.clone());
                     }
                 }
             }
@@ -531,6 +533,7 @@ mod tests {
             edited_at: None,
             pinned: None,
             reactions: Vec::new(),
+            attachments: Vec::new(),
         }
     }
 

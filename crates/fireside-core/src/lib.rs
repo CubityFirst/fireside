@@ -12,6 +12,7 @@
 
 mod conn;
 pub mod dm;
+pub mod files;
 pub mod fs;
 pub mod gifs;
 mod idle;
@@ -261,6 +262,8 @@ pub enum Command {
     PreviewCamera(Option<(video::CameraId, video::VideoOutput)>),
     /// Direct messages.
     Dm(dm::DmCommand),
+    /// Files attached to messages.
+    File(files::FileCommand),
 }
 
 #[derive(Debug, Clone)]
@@ -360,6 +363,8 @@ pub enum Event {
     },
     /// Direct messages.
     Dm(dm::DmEvent),
+    /// Files being sent or fetched.
+    File(files::FileEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -479,6 +484,8 @@ pub(crate) struct Shared {
     pub video: Arc<video::Video>,
     /// Direct message history and delivery.
     pub dms: dm::Dms,
+    /// Files being sent and fetched.
+    pub files: files::Files,
 }
 
 impl Shared {
@@ -651,6 +658,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
         profile: Mutex::new(profile),
         audio: voice::Voice::start(&config.audio, sink.clone(), store::ImageStore::sounds(config.paths.sounds())),
         dms: dm::Dms::load(config.paths.dms(uid), sink.clone()),
+        files: Default::default(),
         paths: config.paths,
         #[cfg(not(web))]
         video: video::Video::new(sink.clone()),
@@ -733,6 +741,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 Ok(true) => {
                     // The search belongs to the old key; it'd only burn CPU now.
                     stop_improving(&improving);
+                    shared.files.stop_all();
                     // Servers know you by the identity you signed in with.
                     for (_, c) in connections.drain() {
                         c.close();
@@ -964,6 +973,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 let customer = gifs::customer_id(&shared.identity.read().unwrap(), &search.app_key);
                 gif_search.shared(&search, &slug, &query, customer);
             }
+            Command::File(command) => files::command(&shared, command),
             Command::Dm(command) => shared.dms.command(command, &shared.identity.read().unwrap()),
         }
     }

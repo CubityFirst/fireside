@@ -9,13 +9,13 @@ use bytes::Bytes;
 use fireside_identity::PublicIdentity;
 use fireside_proto::perms::permission_info;
 use fireside_proto::{
-    AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, CategoryId, Channel, ChannelId, ChannelKind, ClientMsg,
-    EVERYONE_NAME, Hierarchy, ImageHash, JoinMethod, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS, MAX_CHANNEL_NAME_CHARS,
-    MAX_CHANNELS, MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PINS, MAX_PRUNE_DAYS, MAX_ROLE_NAME_CHARS,
-    MAX_ROLES, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member, MessageId, Overwrite,
-    PROTOCOL_VERSION, Permissions, Presence, RejectReason, Reply, Role, RoleId, ServerMsg, SessionId, TextMessage,
-    UserInfo, UserProfile, VoiceState, clean_color, clean_name, clean_nickname, clean_topic, emoji, image, mention,
-    profile, reaction, read_frame, sound, voice, write_frame,
+    AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, AttachmentId, CategoryId, Channel, ChannelId, ChannelKind,
+    ClientMsg, EVERYONE_NAME, Hierarchy, ImageHash, JoinMethod, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS,
+    MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS, MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PINS, MAX_PRUNE_DAYS,
+    MAX_ROLE_NAME_CHARS, MAX_ROLES, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member,
+    MessageId, Overwrite, PROTOCOL_VERSION, Permissions, Presence, RejectReason, Reply, Role, RoleId, ServerMsg,
+    SessionId, TextMessage, UserInfo, UserProfile, VoiceState, attachment, clean_color, clean_name, clean_nickname,
+    clean_topic, emoji, image, mention, profile, reaction, read_frame, sound, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -255,6 +255,9 @@ where
                 if version < emoji::TOKENS_SINCE {
                     untag_emoji(&mut msg, &ctx);
                 }
+                if version < attachment::SINCE {
+                    crate::attachments::name_attachments(&mut msg);
+                }
                 // It would only be skipped as unknown.
                 if version < reaction::SINCE && matches!(msg, ServerMsg::Reacted { .. }) {
                     continue;
@@ -346,6 +349,7 @@ pub(crate) struct Client {
     /// When this session last played a sound, for [`sound::PLAY_COOLDOWN_MS`].
     last_sound: Option<std::time::Instant>,
     reaction_limiter: crate::reactions::Limiter,
+    uploads: crate::attachments::Uploads,
 }
 
 impl Client {
@@ -364,6 +368,7 @@ impl Client {
             sent_texts: Vec::new(),
             last_sound: None,
             reaction_limiter: Default::default(),
+            uploads: Default::default(),
         }
     }
 
@@ -386,7 +391,7 @@ impl Client {
         // Fetches of pictures and sound clips are answered off to one side (see `send_stored`).
         // As many may wait as the app ever asks for at once.
         let (stored, fetches) = mpsc::channel(Costly::Image.allowance().0 as usize);
-        let answered = send_stored(self.ctx.clone(), self.tx.clone(), fetches);
+        let answered = send_stored(self.ctx.clone(), self.session, self.tx.clone(), fetches);
         tokio::select! {
             biased;
             ended = self.serve(recv, &stored) => ended,
@@ -426,7 +431,7 @@ impl Client {
             if let Some(fetch) = Stored::of(&msg) {
                 // Only a flood waits here: for room among the fetches already waiting.
                 let now = Instant::now();
-                let turn = now + self.throttle.take(Costly::Image, now);
+                let turn = now + self.throttle.take(fetch.kind(), now);
                 let _ = stored.send((fetch, turn)).await;
                 continue;
             }
@@ -556,7 +561,7 @@ impl Client {
                 }
             },
             ClientMsg::LeaveVoice => self.update_me(|u| u.voice_channel = None),
-            ClientMsg::SendText { channel, body, pings, role_pings, reply_to } => {
+            ClientMsg::SendText { channel, body, pings, role_pings, reply_to, attachments } => {
                 // A channel you can't see is as good as missing.
                 let Some((c, perms)) = self.channel_access(channel).filter(|(c, _)| c.kind == ChannelKind::Text) else {
                     self.error("not a text channel");
@@ -565,9 +570,17 @@ impl Client {
                 if !self.need_in(&c, perms, Permissions::SEND_MESSAGES) {
                     return Ok(());
                 }
+                if !attachments.is_empty() && !self.need_in(&c, perms, Permissions::ATTACH_FILES) {
+                    return Ok(());
+                }
                 let body = body.trim();
-                if body.is_empty() || body.len() > MAX_TEXT_LEN {
+                if (body.is_empty() && attachments.is_empty()) || body.len() > MAX_TEXT_LEN {
                     self.error("message is empty or too long");
+                } else if attachments.len() > attachment::MAX_PER_MESSAGE {
+                    self.error(format!("a message can have at most {} files", attachment::MAX_PER_MESSAGE));
+                } else if !ctx.db.attachments_ready(&attachments, &self.uid, channel).await? {
+                    // Before it counts as a post for slow mode.
+                    self.error(crate::attachments::FILES_MISSING);
                 } else if !self.text_allowed(channel, perms.has(Permissions::BYPASS_SLOW_MODE)).await? {
                     // Refused with the wait; nothing stored.
                 } else if let Some(me) = self.me() {
@@ -599,9 +612,14 @@ impl Client {
                     };
                     // The server's emoji go in by id, so renaming one doesn't lose it from here.
                     let body = emoji::tag(body, &ctx.config().custom_emoji());
-                    let message = ctx.db.insert_message(channel, &self.uid, &me.nickname, &body, pings, reply).await?;
-                    self.sent_text(message.id);
-                    ctx.broadcast_in(channel, &ServerMsg::Text(message), None);
+                    let author = (self.uid.as_str(), me.nickname.as_str());
+                    match ctx.db.insert_message_with(channel, author, &body, pings, reply, &attachments).await? {
+                        Some(message) => {
+                            self.sent_text(message.id);
+                            ctx.broadcast_in(channel, &ServerMsg::Text(message), None);
+                        }
+                        None => self.error(crate::attachments::FILES_MISSING),
+                    }
                 }
             }
             ClientMsg::FetchHistory { channel } => {
@@ -666,7 +684,25 @@ impl Client {
                 self.awaiting = rest.into();
                 queue.extend(ready.into_iter().map(|(_, m)| m));
             }
-            ClientMsg::FetchImage { hash } => self.send(Stored::Image(hash).answer(&ctx).await?),
+            ClientMsg::FetchImage { hash } => self.send(Stored::Image(hash).answer(&ctx, self.session).await?),
+            ClientMsg::StartUpload { id, target, name, media_type, size } => {
+                if let Some(me) = self.me() {
+                    let offer = crate::attachments::Offer { id, target, name, media_type, size };
+                    let answer = self.uploads.start(&ctx, &me, offer).await?;
+                    self.send(answer);
+                }
+            }
+            ClientMsg::UploadChunk { id, data } => {
+                if let Some(me) = self.me()
+                    && let Some(answer) = self.uploads.chunk(&ctx, &me, id, &data).await?
+                {
+                    self.send(answer);
+                }
+            }
+            ClientMsg::CancelUpload { id } => self.uploads.cancel(&ctx, &self.uid, id).await?,
+            ClientMsg::FetchAttachment { id, offset } => {
+                self.send(Stored::File(id, offset).answer(&ctx, self.session).await?)
+            }
             ClientMsg::SetVoiceState { self_mute, self_deaf } => self.update_me(|u| {
                 u.voice.self_deaf = self_deaf;
                 // Deafening also mutes, like every other voice app.
@@ -740,6 +776,7 @@ impl Client {
                     if author != self.uid {
                         tracing::info!(uid = %self.uid, channel, message, "deleted a message by {author}");
                     }
+                    ctx.attachments.sweep_soon();
                     ctx.broadcast_in(channel, &ServerMsg::MessageDeleted { channel, message }, None);
                 }
             }
@@ -790,15 +827,17 @@ impl Client {
                 if !self.need_in(&c, perms, Permissions::SEND_MESSAGES) {
                     return Ok(());
                 }
-                let body = body.trim();
-                if body.is_empty() || body.len() > MAX_TEXT_LEN {
-                    self.error("message is empty or too long");
-                    return Ok(());
-                }
                 let Some(current) = ctx.db.message(channel, message).await? else {
                     self.error("no such message");
                     return Ok(());
                 };
+                // A client that can't show files edits a text that names them.
+                let names = crate::attachments::names(&current.attachments);
+                let body = attachment::strip_stand_in(body.trim(), names).trim();
+                if (body.is_empty() && current.attachments.is_empty()) || body.len() > MAX_TEXT_LEN {
+                    self.error("message is empty or too long");
+                    return Ok(());
+                }
                 if current.author_uid != self.uid {
                     self.error("you can only edit your own messages");
                     return Ok(());
@@ -890,9 +929,9 @@ impl Client {
                 self.send(ServerMsg::HistoryAround { channel, message, messages, start, end });
             }
             ClientMsg::React { channel, message, emoji, add } => self.react(channel, message, &emoji, add).await?,
-            ClientMsg::SendDm { to, sealed } => {
+            ClientMsg::SendDm { to, sealed, attachments } => {
                 let sender = (self.uid.as_str(), self.public_key);
-                crate::dm::send(&ctx, sender, &self.tx, to, sealed).await?;
+                crate::dm::send(&ctx, sender, &self.tx, to, sealed, &attachments).await?;
             }
             ClientMsg::AckDms { ids } => {
                 ctx.db.ack_dms(&self.uid, &ids).await?;
@@ -928,7 +967,7 @@ impl Client {
                 ctx.db.set_entry_sound(&self.uid, sound).await?;
                 self.update_identity(|u| u.entry_sound = sound);
             }
-            ClientMsg::FetchSound { hash } => self.send(Stored::Sound(hash).answer(&ctx).await?),
+            ClientMsg::FetchSound { hash } => self.send(Stored::Sound(hash).answer(&ctx, self.session).await?),
         }
         Ok(())
     }
@@ -1091,6 +1130,7 @@ impl Client {
                     return Ok(());
                 }
                 ctx.db.delete_channel(channel).await?;
+                ctx.attachments.sweep_soon();
                 for info in ctx.hub.evict_channel(channel) {
                     ctx.video.moved(&ctx, info.session, None);
                 }
@@ -1490,6 +1530,7 @@ impl Client {
                     return Ok(());
                 }
                 let removed = ctx.db.prune_members(&uids, cutoff).await?;
+                ctx.attachments.sweep_soon();
                 tracing::info!(
                     uid = %self.uid,
                     days,
@@ -1841,6 +1882,8 @@ impl Client {
         // Banned first, so a device reconnecting meanwhile is refused.
         if ban {
             self.ctx.db.ban(&info.uid, &reason).await?;
+            // What they sent people privately goes, as the messages do.
+            self.ctx.attachments.sweep_soon();
             // Tells member lists to drop them.
             if let Some(member) = self.ctx.db.member(&info.uid).await? {
                 self.ctx.hub.broadcast(&ServerMsg::MemberUpdated(member), None);
@@ -1997,11 +2040,13 @@ fn id_or_len(text: &str) -> String {
     }
 }
 
-/// Something clients fetch by its hash: a picture, or one of the soundboard's clips.
+/// Something clients fetch: a picture or one of the soundboard's clips by its hash, or the piece
+/// of an attached file that starts at an offset.
 #[derive(Clone, Copy)]
 enum Stored {
     Image(ImageHash),
     Sound(ImageHash),
+    File(AttachmentId, u64),
 }
 
 impl Stored {
@@ -2009,11 +2054,20 @@ impl Stored {
         match *msg {
             ClientMsg::FetchImage { hash } => Some(Self::Image(hash)),
             ClientMsg::FetchSound { hash } => Some(Self::Sound(hash)),
+            ClientMsg::FetchAttachment { id, offset } => Some(Self::File(id, offset)),
             _ => None,
         }
     }
 
-    async fn answer(self, ctx: &Ctx) -> anyhow::Result<ServerMsg> {
+    fn kind(self) -> Costly {
+        match self {
+            Self::Image(_) | Self::Sound(_) => Costly::Image,
+            Self::File(..) => Costly::File,
+        }
+    }
+
+    /// The answer for `session`, whose access to a file is checked now rather than when it asked.
+    async fn answer(self, ctx: &Ctx, session: SessionId) -> anyhow::Result<ServerMsg> {
         Ok(match self {
             Self::Image(hash) => match ctx.db.image(&hash).await? {
                 Some(bytes) => ServerMsg::Image { hash, bytes },
@@ -2025,6 +2079,9 @@ impl Stored {
                 let bytes = if listed { ctx.db.image(&hash).await? } else { None };
                 ServerMsg::SoundClip { hash, bytes }
             }
+            Self::File(id, offset) => {
+                crate::attachments::fetch(ctx, ctx.hub.user(session).as_ref(), id, offset).await?
+            }
         })
     }
 
@@ -2033,6 +2090,7 @@ impl Stored {
         match self {
             Self::Image(hash) => ServerMsg::ImageUnavailable { hash },
             Self::Sound(hash) => ServerMsg::SoundClip { hash, bytes: None },
+            Self::File(id, _) => ServerMsg::AttachmentUnavailable { id },
         }
     }
 }
@@ -2041,18 +2099,26 @@ impl Stored {
 /// [`Throttle`] allows and once the client has read most of what it was sent already. The app
 /// asks for every one it lacks at once, so they wait here as hashes, where they don't hold up
 /// whatever it sends next.
-async fn send_stored(ctx: Arc<Ctx>, tx: Sender, mut fetches: mpsc::Receiver<(Stored, Instant)>) {
+async fn send_stored(ctx: Arc<Ctx>, session: SessionId, tx: Sender, mut fetches: mpsc::Receiver<(Stored, Instant)>) {
     while let Some((fetch, turn)) = fetches.recv().await {
+        let wait = turn.saturating_duration_since(Instant::now());
+        // Even a sleep of nothing lasts until the timer next ticks, which adds up over the many
+        // pieces of a file.
+        let turn = async {
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+        };
         tokio::select! {
             biased;
             // The connection went: nobody is waiting for the fetches it left behind.
             () = tx.closed() => continue,
-            () = tokio::time::sleep(turn.saturating_duration_since(Instant::now())) => {}
+            () = turn => {}
         }
         tx.caught_up().await;
         // One that can't be read goes without: not worth ending the session for, which may be
         // in the middle of a request.
-        let answer = fetch.answer(&ctx).await.unwrap_or_else(|e| {
+        let answer = fetch.answer(&ctx, session).await.unwrap_or_else(|e| {
             tracing::warn!("couldn't read what a client fetched: {e:#}");
             fetch.missing()
         });
@@ -2165,9 +2231,18 @@ pub(crate) mod tests {
             for ext in ["", "-wal", "-shm"] {
                 let _ = std::fs::remove_file(format!("{}{ext}", self.path.display()));
             }
+            // Attached files, if a test had any.
+            let _ = std::fs::remove_dir_all(self.path.with_extension("files"));
             // The config, once a test has changed a setting.
             let _ = std::fs::remove_file(self.path.with_extension("toml"));
         }
+    }
+
+    /// The defaults, with attached files in a folder of the test's own.
+    fn test_config(db: &std::path::Path) -> Config {
+        let mut config = Config::default();
+        config.attachments.dir = db.with_extension("files");
+        config
     }
 
     pub(crate) async fn server() -> Server {
@@ -2175,16 +2250,16 @@ pub(crate) mod tests {
         getrandom::fill(&mut tag).unwrap();
         let path = std::env::temp_dir().join(format!("fireside-conn-test-{}.db", hex::encode(tag)));
         let db = Db::open(&path).await.unwrap();
-        let ctx = Arc::new(Ctx::new(Config::default(), path.with_extension("toml"), db).await.unwrap());
+        let ctx = Arc::new(Ctx::new(test_config(&path), path.with_extension("toml"), db).await.unwrap());
         Server { ctx, path }
     }
 
     impl Server {
         /// Stops the server and starts it again on the same database: nobody's connected, and
         /// only what was stored is left.
-        async fn restart(&mut self) {
+        pub(crate) async fn restart(&mut self) {
             let db = Db::open(&self.path).await.unwrap();
-            self.ctx = Arc::new(Ctx::new(Config::default(), self.path.with_extension("toml"), db).await.unwrap());
+            self.ctx = Arc::new(Ctx::new(test_config(&self.path), self.path.with_extension("toml"), db).await.unwrap());
         }
     }
 
@@ -2229,12 +2304,12 @@ pub(crate) mod tests {
             Self { client: Client::new(session, uid.into(), tx, ctx.clone()), rx }
         }
 
-        fn session(&self) -> SessionId {
+        pub(crate) fn session(&self) -> SessionId {
             self.client.session
         }
 
         /// Closes the connection, as the end of a session does.
-        fn disconnect(self) {
+        pub(crate) fn disconnect(self) {
             self.client.ctx.hub.remove(self.client.session);
         }
 
@@ -2308,6 +2383,7 @@ pub(crate) mod tests {
             pings: Vec::new(),
             role_pings: Vec::new(),
             reply_to,
+            attachments: Vec::new(),
         };
         admin.send(text(&body, None)).await;
         let sent = admin.received().into_iter().find(|m| matches!(m, ServerMsg::Text(_))).unwrap();
@@ -2891,7 +2967,14 @@ pub(crate) mod tests {
     }
 
     fn say(channel: ChannelId, body: &str) -> ClientMsg {
-        ClientMsg::SendText { channel, body: body.into(), pings: Vec::new(), role_pings: Vec::new(), reply_to: None }
+        ClientMsg::SendText {
+            channel,
+            body: body.into(),
+            pings: Vec::new(),
+            role_pings: Vec::new(),
+            reply_to: None,
+            attachments: Vec::new(),
+        }
     }
 
     /// Bodies of the messages a device was sent.
@@ -3636,7 +3719,7 @@ pub(crate) mod tests {
         let s = server().await;
         let (tx, mut rx) = outbox::channel();
         let (stored, fetches) = mpsc::channel(4);
-        let sent = tokio::spawn(send_stored(s.ctx.clone(), tx, fetches));
+        let sent = tokio::spawn(send_stored(s.ctx.clone(), 0, tx, fetches));
         let turn = Instant::now() + Duration::from_millis(400);
         stored.send((Stored::Image([1; 32]), turn)).await.unwrap();
 
@@ -3653,7 +3736,7 @@ pub(crate) mod tests {
         let s = server().await;
         let (tx, mut rx) = outbox::channel();
         let (stored, fetches) = mpsc::channel(4);
-        let sent = tokio::spawn(send_stored(s.ctx.clone(), tx, fetches));
+        let sent = tokio::spawn(send_stored(s.ctx.clone(), 0, tx, fetches));
         s.ctx.db.pool.close().await;
         for hash in [[1; 32], [2; 32]] {
             stored.send((Stored::Image(hash), Instant::now())).await.unwrap();

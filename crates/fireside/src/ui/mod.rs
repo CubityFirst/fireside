@@ -1,6 +1,7 @@
 //! The window: app-drawn title bar on top, then server rail | page.
 
 mod add;
+mod attachments;
 #[cfg(not(target_arch = "wasm32"))]
 mod call;
 #[cfg(target_arch = "wasm32")]
@@ -61,6 +62,7 @@ pub const TITLEBAR_HEIGHT: f32 = 36.0;
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Pictures drawn from here on are the ones on screen, which aren't let go of.
     s.images.begin_view();
+    s.attach.begin_view();
     let p = palette();
     cx.caption_color(p.muted);
     // A stream watched full screen takes the whole window.
@@ -118,6 +120,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(dialog) = cropper::overlay(s, &p) {
         root = root.child(dialog);
+    }
+    if let Some(picture) = attachments::viewer(s, cx.window_size(), &p) {
+        root = root.child(picture);
     }
     if let Some(picker) = screen_share::picker(s, cx.window_size(), &p) {
         root = root.child(picker);

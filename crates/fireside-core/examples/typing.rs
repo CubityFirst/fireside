@@ -101,6 +101,7 @@ fn main() -> anyhow::Result<()> {
         pings: Vec::new(),
         role_pings: Vec::new(),
         reply_to: None,
+        attachments: Vec::new(),
     });
 
     let seen: Vec<ServerMsg> = bob

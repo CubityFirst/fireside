@@ -59,6 +59,7 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub mod attachment;
 pub mod dm;
 pub mod emoji;
 pub mod gifs;
@@ -78,7 +79,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 29;
+pub const PROTOCOL_VERSION: u32 = 30;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -144,6 +145,7 @@ pub const TYPING_SHOWN_MS: u64 = 8_000;
 pub type ChannelId = i64;
 pub type CategoryId = i64;
 pub type SessionId = u32;
+pub use attachment::{Attachment, AttachmentId, AttachmentLimits, UploadTarget};
 pub use dm::{Dm, DmRejectReason, SealedDm};
 pub use emoji::{CustomEmoji, EmojiId};
 pub use image::{ImageFormat, ImageHash, MAX_IMAGE_BYTES};
@@ -555,6 +557,10 @@ pub struct TextMessage {
     /// pinning leaves them as they were, so keep the ones you have.
     #[serde(default)]
     pub reactions: Vec<Reaction>,
+    /// Files on it (see [`attachment`]), at most [`attachment::MAX_PER_MESSAGE`]. `body` may be
+    /// empty when there are any. Clients before [`attachment::SINCE`] get their names in `body`.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -572,6 +578,10 @@ pub struct ServerInfo {
     /// The soundboard (see [`sound`]). Empty from servers before [`sound::SOUNDBOARD_SINCE`].
     #[serde(default)]
     pub sounds: Vec<Sound>,
+    /// What files it takes, or `None` if it doesn't take any (or is from before
+    /// [`attachment::SINCE`]).
+    #[serde(default)]
+    pub attachments: Option<AttachmentLimits>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -615,6 +625,10 @@ pub enum ClientMsg {
         /// (any more) is ignored. Its author may be in `pings` without being named in `body`:
         /// that's how a reply pings the person it answers.
         reply_to: Option<MessageId>,
+        /// Files you've uploaded for this channel, in the order to show them. The message is
+        /// refused if any isn't there. `body` may be empty with these.
+        #[serde(default)]
+        attachments: Vec<AttachmentId>,
     },
     /// Ask for everyone who has connected before, online or not: for the member list's offline
     /// section, and to manage their roles. Answered with [`ServerMsg::Members`]. Open to everyone
@@ -685,6 +699,11 @@ pub enum ClientMsg {
     SendDm {
         to: String,
         sealed: SealedDm,
+        /// The encrypted files it comes with, already uploaded here for `to`. Refused with
+        /// [`DmRejectReason::FilesMissing`] if any isn't there. The recipient finds the same ids
+        /// inside the message.
+        #[serde(default)]
+        attachments: Vec<AttachmentId>,
     },
     /// The recipient has safely stored these DMs (by [`Dm::id`]); the server deletes them. At
     /// most [`dm::MAX_DM_ACKS`] ids.
@@ -806,6 +825,34 @@ pub enum ClientMsg {
     FetchHistoryAround {
         channel: ChannelId,
         message: MessageId,
+    },
+    /// Start sending a file (see [`attachment`]). Answered with [`ServerMsg::UploadProgress`],
+    /// saying it's all there already if you uploaded this one before, or
+    /// [`ServerMsg::UploadRefused`].
+    StartUpload {
+        id: AttachmentId,
+        target: UploadTarget,
+        /// Empty for a direct message, as is `media_type`: they're in the encrypted message.
+        name: String,
+        media_type: String,
+        /// Bytes to come: of ciphertext, for a direct message.
+        size: u64,
+    },
+    /// The next [`attachment::CHUNK`] bytes of an upload.
+    UploadChunk {
+        id: AttachmentId,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    /// Forget an upload, finished or not, that no message has claimed. Not answered.
+    CancelUpload {
+        id: AttachmentId,
+    },
+    /// Ask for the [`attachment::CHUNK`] of a file that starts at `offset`. Answered with
+    /// [`ServerMsg::AttachmentChunk`] or [`ServerMsg::AttachmentUnavailable`].
+    FetchAttachment {
+        id: AttachmentId,
+        offset: u64,
     },
 }
 
@@ -1296,6 +1343,29 @@ pub enum ServerMsg {
         start: bool,
         end: bool,
     },
+    /// The server has the first `received` bytes of your upload. When that's all of it, the
+    /// file is stored and a message can name it.
+    UploadProgress {
+        id: AttachmentId,
+        received: u64,
+    },
+    /// Your upload was turned down or gave out. Nothing of it is kept.
+    UploadRefused {
+        id: AttachmentId,
+        reason: String,
+    },
+    /// Answer to [`ClientMsg::FetchAttachment`]: the bytes from `offset`, of `total`.
+    AttachmentChunk {
+        id: AttachmentId,
+        offset: u64,
+        total: u64,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    /// There's no such file, or you can't see it.
+    AttachmentUnavailable {
+        id: AttachmentId,
+    },
 }
 
 /// What a browser's `Hello` signs instead of TLS keying material: the server's nonce, bound to
@@ -1461,6 +1531,7 @@ mod tests {
             pings: vec!["uid".into()],
             role_pings: vec![2],
             reply_to: Some(7),
+            attachments: vec![AttachmentId([7; 16])],
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &msg).await.unwrap();
@@ -1555,6 +1626,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn older_clients_messages_have_no_attachments() {
+        #[derive(Serialize)]
+        enum Old {
+            SendText {
+                channel: ChannelId,
+                body: String,
+                pings: Vec<String>,
+                role_pings: Vec<RoleId>,
+                reply_to: Option<MessageId>,
+            },
+        }
+        let old = Old::SendText { channel: 1, body: "hi".into(), pings: vec![], role_pings: vec![], reply_to: None };
+        let buf = frames(&[old]).await;
+        let msg: ClientMsg = read_frame(&mut buf.as_slice()).await.unwrap();
+        assert!(matches!(msg, ClientMsg::SendText { attachments, .. } if attachments.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn file_chunks_stay_compact() {
+        let id = AttachmentId([0xEE; 16]);
+        let data = vec![0xAB; attachment::CHUNK];
+        let up = ClientMsg::UploadChunk { id, data: data.clone() };
+        let down = ServerMsg::AttachmentChunk { id, offset: 1 << 26, total: attachment::MAX_FILE_BYTES, data };
+        for len in [frame_len(&up), frame_len(&down)] {
+            assert!(len < attachment::CHUNK + 128, "{len} bytes");
+        }
+        let buf = frames(std::slice::from_ref(&up)).await;
+        assert_eq!(read_frame::<_, ClientMsg>(&mut buf.as_slice()).await.unwrap(), up);
+    }
+
+    #[tokio::test]
     async fn bytes_stay_compact() {
         let bytes = vec![0xAB; MAX_IMAGE_BYTES];
         let buf = frames(&[ClientMsg::UploadImage { bytes: bytes.clone() }]).await;
@@ -1570,6 +1672,7 @@ mod tests {
             pings: vec!["uid".into()],
             role_pings: vec![2],
             reply_to: None,
+            attachments: vec![],
         };
         for msg in [text, ClientMsg::UploadImage { bytes: vec![0xAB; 70_000] }, ClientMsg::LeaveVoice] {
             assert_eq!(frame_len(&msg), frames(std::slice::from_ref(&msg)).await.len(), "{msg:?}");
