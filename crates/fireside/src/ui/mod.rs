@@ -17,6 +17,7 @@ pub(crate) mod embeds;
 pub mod emoji;
 pub mod emoji_picker;
 pub mod gif_picker;
+pub mod integrations;
 mod leave_dialog;
 pub mod markdown;
 mod members;
@@ -326,6 +327,7 @@ fn breadcrumbs(s: &State) -> Vec<(String, Option<Crumb>)> {
                 ServerTab::Channels => "Channels",
                 ServerTab::Emoji => "Emoji",
                 ServerTab::Soundboard => "Soundboard",
+                ServerTab::Integrations => "Webhooks and apps",
                 ServerTab::Roles => "Roles",
                 ServerTab::Members => "Members",
                 ServerTab::Local => "This device",

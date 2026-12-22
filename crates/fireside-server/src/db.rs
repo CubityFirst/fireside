@@ -454,16 +454,20 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
-    /// When `uid` last posted in `channel` (Unix seconds), if ever.
+    /// When `uid` last posted or ran a command in `channel` (Unix seconds), if ever.
     pub async fn last_message_at(&self, channel: ChannelId, uid: &str) -> anyhow::Result<Option<i64>> {
-        let row: Option<(i64,)> = sqlx::query_as(
-            "SELECT sent_at FROM messages WHERE channel_id = ? AND author_uid = ? ORDER BY id DESC LIMIT 1",
+        let (at,): (Option<i64>,) = sqlx::query_as(
+            "SELECT MAX(at) FROM (
+                 SELECT * FROM (SELECT sent_at AS at FROM messages WHERE channel_id = ?1 AND author_uid = ?2
+                                ORDER BY id DESC LIMIT 1)
+                 UNION ALL SELECT at FROM last_commands WHERE channel_id = ?1 AND uid = ?2
+             )",
         )
         .bind(channel)
         .bind(uid)
-        .fetch_optional(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(row.map(|(at,)| at))
+        Ok(at)
     }
 
     /// Moves a channel to `index` among the channels of `category` (clamped to the end), and
@@ -2270,6 +2274,36 @@ mod tests {
         let perms = |name: &str| roles.iter().find(|r| r.name == name).unwrap().permissions;
         assert_eq!(perms("Mods"), Permissions::DELETE_MESSAGES | Permissions::PIN_MESSAGES);
         assert_eq!(perms("Topics"), Permissions::SET_TOPICS);
+    }
+
+    /// Webhooks landed after later migrations had: a server that already has those gets them too.
+    #[tokio::test]
+    async fn webhooks_come_to_a_server_with_later_migrations() {
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).unwrap();
+        let guard = TempDb(std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw))));
+        let options = SqliteConnectOptions::new().filename(&guard.0).create_if_missing(true);
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+        let mut before = sqlx::migrate!("./migrations");
+        before.migrations = before.migrations.iter().filter(|m| m.version != 29).cloned().collect::<Vec<_>>().into();
+        before.run(&pool).await.unwrap();
+        let versions = "SELECT version FROM _sqlx_migrations WHERE version >= 28 ORDER BY version";
+        let had: Vec<(i64,)> = sqlx::query_as(versions).fetch_all(&pool).await.unwrap();
+        assert_eq!(had[..2], [(28,), (31,)]);
+        sqlx::query("INSERT INTO server_owner (id, uid) VALUES (1, 'alice')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO channels (id, name, kind) VALUES (1, 'a', 'text')").execute(&pool).await.unwrap();
+        pool.close().await;
+
+        // Twice: it's only applied once.
+        for id in 1..=2 {
+            let db = Db::open(&guard.0).await.unwrap();
+            let has: Vec<(i64,)> = sqlx::query_as(versions).fetch_all(&db.pool).await.unwrap();
+            assert_eq!(has[..3], [(28,), (29,), (31,)]);
+            assert_eq!(db.owner().await.unwrap().as_deref(), Some("alice"));
+            let add = "INSERT INTO webhooks (channel_id, name, secret_hash, owner_uid) VALUES (1, 'a', x'00', 'alice')";
+            assert_eq!(sqlx::query(add).execute(&db.pool).await.unwrap().last_insert_rowid(), id);
+            db.pool.close().await;
+        }
     }
 
     /// Splitting Manage soundboard from Manage emoji gives it to the roles that had both, once.

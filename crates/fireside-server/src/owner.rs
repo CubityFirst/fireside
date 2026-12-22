@@ -404,7 +404,7 @@ mod tests {
         sqlx::query("DELETE FROM _sqlx_migrations WHERE version >= 31").execute(pool).await.unwrap();
         let (latest,): (i64,) =
             sqlx::query_as("SELECT MAX(version) FROM _sqlx_migrations").fetch_one(pool).await.unwrap();
-        assert_eq!(latest, 28);
+        assert_eq!(latest, 29);
         s.restart().await;
         assert_eq!(s.ctx.db.owner().await.unwrap(), None);
         assert_eq!(s.ctx.db.roles().await.unwrap(), roles);

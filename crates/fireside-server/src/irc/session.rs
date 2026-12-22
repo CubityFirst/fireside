@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use fireside_identity::Uid;
+use fireside_proto::integration::author_kind;
 use fireside_proto::{
     AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, Hierarchy, IDLE_AFTER_SECS, MAX_NICKNAME_CHARS, MessageId,
     Permissions, Presence, Reply, Role, ServerInfo, ServerMsg, SessionId, TextLimit, TextMessage, UserInfo, VoiceState,
@@ -1116,6 +1117,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             // IRC has MARKREAD instead, and no list of mentions.
             | ServerMsg::ReadState(_)
             | ServerMsg::Mentions { .. }
+            // Webhooks and apps are set up in the app, and it runs their commands.
+            | ServerMsg::Available(_)
+            | ServerMsg::Integrations(_)
+            | ServerMsg::IntegrationDone { .. }
+            | ServerMsg::CommandDone { .. }
             // Only the app's Server settings asks for this.
             | ServerMsg::ServerUpdate(_) => {}
         }
@@ -1380,12 +1386,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         }
     }
 
-    /// Someone's IRC nickname from their UID, or a stand-in for people who've left.
+    /// Someone's IRC nickname from their UID, or a stand-in for people who've left. A webhook or
+    /// app says that it's one.
     fn author_nick(&self, uid: &str, nickname: &str) -> String {
         if let Some(nick) = self.nicks.get(uid) {
             return nick.clone();
         }
-        let base = names::sanitize_nick(nickname);
+        let mut base = names::sanitize_nick(nickname);
+        if let Some(kind) = author_kind(uid) {
+            base = format!("{base}[{}]", kind.noun());
+        }
         if self.nicks.values().any(|n| fold(n) == fold(&base)) {
             let short: String = uid.chars().take(4).collect();
             format!("{base}|{short}")
@@ -1482,7 +1492,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     line = line.tag("+draft/reply", &reply.to.to_string());
                 }
             }
-            if self.has("account-tag") {
+            // A webhook or app has no account.
+            if self.has("account-tag") && author_kind(&message.author_uid).is_none() {
                 line = line.tag("account", &message.author_uid);
             }
             if let Some(batch) = batch {
@@ -2909,6 +2920,26 @@ mod tests {
         // Nothing before the first message: an empty batch.
         let empty = c.ask(&format!("CHATHISTORY BEFORE #general msgid={} 5", ids[0])).await;
         assert_eq!((empty.len(), bodies(&empty).len()), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn a_webhook_or_app_says_what_it_is_and_has_no_account() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        let (mut c, _) = Client::connect(&s.ctx, "ash", CAPS).await;
+        for (uid, name) in [("webhook.3", "CI bot"), ("app.1", "ash")] {
+            let m = s.ctx.db.insert_message(general, uid, name, "hello", Default::default(), None).await.unwrap();
+            s.ctx.broadcast_in(general, &ServerMsg::Text(m), None);
+        }
+        let live = c.until(|l| l.contains("!fs@app.1")).await;
+        let later = c.ask("CHATHISTORY LATEST #general * 10").await;
+        for lines in [live, later] {
+            let said: Vec<Message> =
+                lines.iter().filter(|l| l.contains("PRIVMSG #general")).map(|l| line::parse(l).unwrap()).collect();
+            let from: Vec<&str> = said.iter().map(|m| m.source.as_deref().unwrap()).collect();
+            assert_eq!(from, ["CI_bot[webhook]!fs@webhook.3", "ash[app]!fs@app.1"]);
+            assert!(said.iter().all(|m| tag(m, "account").is_none()));
+        }
     }
 
     #[tokio::test]

@@ -71,6 +71,8 @@ pub enum ServerTab {
     Emoji,
     /// The server's soundboard sounds.
     Soundboard,
+    /// Webhooks and apps.
+    Integrations,
     Roles,
     /// Everyone who has connected, online or not, and their roles.
     Members,
@@ -170,6 +172,7 @@ impl Server {
             (fireside_proto::reaction::SINCE, Permissions::ADD_REACTIONS),
             (fireside_proto::attachment::SINCE, Permissions::ATTACH_FILES),
             (perms::MANAGE_SOUNDBOARD_SINCE, Permissions::MANAGE_SOUNDBOARD),
+            (fireside_proto::integration::SINCE, Permissions::MANAGE_WEBHOOKS),
         ]
         .into_iter()
         .filter(|&(since, _)| !self.supports(since))
@@ -314,6 +317,7 @@ impl Server {
             ServerTab::Members,
             ServerTab::Emoji,
             ServerTab::Soundboard,
+            ServerTab::Integrations,
         ]
         .into_iter()
         .find(|t| self.can_open_tab(*t))
@@ -336,6 +340,7 @@ impl Server {
             }
             ServerTab::Emoji => self.can(Permissions::MANAGE_EMOJI),
             ServerTab::Soundboard => self.can_manage_sounds(),
+            ServerTab::Integrations => self.can_integrate(),
             ServerTab::Roles => self.can(Permissions::MANAGE_ROLES) || self.is_mine(),
             ServerTab::Members => self.can(Permissions::ASSIGN_ROLES) || self.is_mine(),
             ServerTab::Local => true,
@@ -943,6 +948,8 @@ pub struct State {
     /// Server settings → Emoji.
     pub emoji_admin: crate::ui::custom_emoji::EmojiAdmin,
     pub soundboard: crate::ui::soundboard::Soundboard,
+    /// Webhooks, apps and their commands.
+    pub integrations: crate::integrations::Integrations,
     /// GIF search: what each server offers, and the open picker.
     pub gifs: crate::ui::gif_picker::GifUi,
     /// Screen sharing: the picker, your share, and the one you watch.
@@ -1188,6 +1195,7 @@ impl State {
             slow_mode: Default::default(),
             emoji_admin: Default::default(),
             soundboard: Default::default(),
+            integrations: Default::default(),
             gifs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             video: Default::default(),
@@ -1271,6 +1279,7 @@ impl State {
     // Navigation
 
     pub fn select(&mut self, index: usize) {
+        self.hold_command();
         if self.selected != Some(index) {
             // Picks name people and roles on the server they were made on, where a voice channel's
             // draft stays.
@@ -1353,6 +1362,9 @@ impl State {
         if tab == ServerTab::Members {
             // Fresh every time: offline members change while you're away.
             self.send(ClientMsg::FetchMembers);
+        }
+        if tab == ServerTab::Integrations {
+            self.open_integrations();
         }
         if tab == ServerTab::Roles
             && let Some(server) = self.selected.and_then(|i| self.servers.get(i))
@@ -1487,6 +1499,8 @@ impl State {
     /// instead (or the "add a server" page when it was the last).
     pub fn remove_server(&mut self, id: u64) {
         let Some(i) = self.servers.iter().position(|s| s.bookmark.id == id) else { return };
+        // Your draft goes along to the server that shows instead.
+        self.hold_command();
         self.confirm_leave = None;
         if self.channel_dialog.open.is_some_and(|(server, _)| server == id) {
             self.channel_dialog.open = None;
@@ -1498,6 +1512,7 @@ impl State {
         self.end_share_on(id);
         self.servers.remove(i);
         self.forget_server_files(id);
+        self.integrations.forget(id);
         self.command(Command::Disconnect { server: id });
         self.save_bookmarks();
         let Some(selected) = self.selected else { return };
@@ -1563,6 +1578,7 @@ impl State {
     /// Shows a channel's messages, a voice channel's included (see [`crate::voice_chat`]): beside
     /// the call if that's the one on screen, otherwise in its place.
     pub fn select_text_channel(&mut self, channel: ChannelId) {
+        self.hold_command();
         let beside = self.call_visible() && self.current().is_some_and(|s| s.my_voice_channel() == Some(channel));
         let Some(server) = self.current_mut() else { return };
         server.leave_for(channel);
@@ -1594,6 +1610,7 @@ impl State {
     fn text_channel_lost(&mut self, index: usize, name: &str, had_files: bool) {
         let had_draft = had_files || !self.draft.text.trim().is_empty();
         self.draft.clear();
+        self.draft_edited();
         self.replies.to = None;
         self.mention_pick = None;
         self.mention_dismissed = None;
@@ -1949,6 +1966,9 @@ impl State {
 
     /// Sends the draft now, or with `send_at` (Unix seconds) has the server post it then.
     pub fn submit_draft(&mut self, send_at: Option<i64>) {
+        if self.run_draft(send_at) {
+            return;
+        }
         // `:fire:` → 🔥 as it's sent (the server's own emoji stay `:name:`); the body stays plain
         // text on the wire.
         let custom = crate::ui::custom_emoji::current(self);
@@ -2649,16 +2669,29 @@ impl State {
     }
 
     pub fn pick_server_icon(&mut self, tx: &mut Tx) {
-        self.pick_file(tx, image_dialog("Choose a server icon"), |s, picked| {
+        self.pick_server_image(tx, "Choose a server icon", |s, hash| {
+            if let Some(form) = &mut s.server_form {
+                form.icon = Some(hash);
+            }
+        });
+    }
+
+    /// Asks for a picture the server will keep, and hands `then` its hash once it's ready to be
+    /// uploaded.
+    pub(crate) fn pick_server_image(
+        &mut self,
+        tx: &mut Tx,
+        title: &str,
+        then: impl FnOnce(&mut State, ImageHash) + Send + 'static,
+    ) {
+        self.pick_file(tx, image_dialog(title), |s, picked| {
             let Some(bytes) = s.check_picked_image(picked, fireside_proto::MAX_IMAGE_BYTES, ICON_SIDE) else { return };
             let Ok(hash) = fireside_proto::image::validate(&bytes) else { return };
             if let Some(cache) = &s.image_cache {
                 s.images.load(cache, hash, bytes.as_slice());
             }
             s.command(Command::StoreImage(bytes));
-            if let Some(form) = &mut s.server_form {
-                form.icon = Some(hash);
-            }
+            then(s, hash);
         });
     }
 
@@ -3272,6 +3305,7 @@ impl State {
                 let scan = crate::ui::embeds::scan_for(&event);
                 let files = Self::attach_scan(&event);
                 self.slow_mode_event(index, &event);
+                self.integrations_event(index, &event);
                 self.attach_event(index, &event);
                 self.apply_server(index, event);
                 self.scan_link_images(index, scan);

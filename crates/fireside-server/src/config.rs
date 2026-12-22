@@ -69,6 +69,10 @@ pub struct Config {
     pub dm_max_from_newcomers: u32,
     /// The browser side: a site with the web client, and WebTransport on `bind`'s port.
     pub web: WebConfig,
+    /// How much webhooks may send (the `[webhooks]` table).
+    pub webhooks: crate::integrations::WebhooksConfig,
+    /// Apps with slash commands (the `[apps]` table).
+    pub apps: crate::integrations::AppsConfig,
 }
 
 /// One custom emoji in `config.toml`: `[emoji.<name>]` with its `id` and `image`, the SHA-256
@@ -227,6 +231,8 @@ impl Default for Config {
             dm_max_per_newcomer: 10,
             dm_max_from_newcomers: 100,
             web: WebConfig::default(),
+            webhooks: Default::default(),
+            apps: Default::default(),
         }
     }
 }

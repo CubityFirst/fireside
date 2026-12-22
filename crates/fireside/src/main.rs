@@ -24,6 +24,7 @@ mod editing;
 mod files;
 mod icons;
 mod identities;
+mod integrations;
 mod keybinds;
 mod mentions;
 mod mic_test;
@@ -162,6 +163,18 @@ const SCENES: &[Scene] = &[
     ("soundboard-empty", soundboard_empty),
     ("soundboard-empty-member", soundboard_empty_member),
     ("server-soundboard", server_soundboard_settings),
+    ("webhooks", webhook_settings),
+    ("webhook-new", webhook_new),
+    ("app-edit", app_edit),
+    ("app-channel-gone", app_channel_gone),
+    ("webhook-gone", webhook_gone),
+    ("webhook-offline", webhook_offline),
+    ("webhook-delete-offline", webhook_delete_offline),
+    ("webhook-chat", webhook_chat),
+    ("webhook-pins", webhook_pins),
+    ("commands", command_list),
+    ("command-failed", command_failed),
+    ("command-gone", command_gone),
     ("gifs", gifs_trending),
     ("gifs-search", gifs_search),
     ("gifs-empty", gifs_empty),
@@ -2575,6 +2588,233 @@ fn server_soundboard_settings(s: &mut State) {
     let mut edit = rune::TextEdit::new("air horn");
     edit.set_caret(edit.text.len());
     s.soundboard.renaming = Some((1, edit));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Webhooks and apps
+
+/// Names as long as they get.
+const LONG_WEBHOOK: &str = "Nightly integration test results";
+const LONG_APP: &str = "Workshop deployment assistant v2";
+
+/// Webhooks and apps on Night Owls: one of each with a picture, some with long names, and one
+/// that's paused.
+fn demo_integrations(s: &mut State) {
+    use fireside_proto::integration::{
+        App, AppCommand, AppSetup, Available, CommandInfo, Integrations as Listing, Webhook,
+    };
+    demo(s);
+    demo_custom_emoji(s);
+    let images: Vec<_> = s.servers[0].info.iter().flat_map(|i| &i.emoji).map(|e| e.image).collect();
+    let owner = "ember-uid-0000000000000000000";
+    let webhook = |id, channel, name: &str, avatar, last_used, paused: Option<&str>| Webhook {
+        id,
+        channel,
+        name: name.into(),
+        avatar,
+        owner_uid: owner.into(),
+        owner_nickname: "ember".into(),
+        last_used,
+        paused: paused.map(str::to_owned),
+    };
+    let webhooks = vec![
+        webhook(1, 1, "Build alerts", Some(images[2]), Some(1_700_000_000), None),
+        webhook(2, 7, LONG_WEBHOOK, None, None, None),
+        webhook(
+            3,
+            1,
+            "Garden sensors",
+            None,
+            Some(1_690_000_000),
+            Some("its owner no longer has the Manage webhooks permission"),
+        ),
+    ];
+    let command = |name: &str, description: &str| CommandInfo { name: name.into(), description: description.into() };
+    let app = |id, name: &str, avatar, channels: &[i64], commands| App {
+        id,
+        setup: AppSetup {
+            name: name.into(),
+            avatar,
+            endpoint: "https://bot.workshop.example/fireside/commands".into(),
+            channels: channels.to_vec(),
+            commands,
+        },
+        owner_uid: owner.into(),
+        owner_nickname: "ember".into(),
+        paused: None,
+    };
+    let apps = vec![
+        app(1, "Campfire", Some(images[1]), &[1, 2], vec![command("roll", "Roll dice, like 2d6")]),
+        app(
+            2,
+            LONG_APP,
+            None,
+            &[1, 2, 7],
+            vec![
+                command("deploy", "Deploy a branch to staging"),
+                command(
+                    "deploy-status",
+                    "Show what's on each environment, who put it there, when, and what's waiting to go out",
+                ),
+                command("remind-everyone-about-the-raid-x", "Post tonight's raid time"),
+            ],
+        ),
+    ];
+    let commands = apps
+        .iter()
+        .flat_map(|a| {
+            a.setup.commands.iter().map(|c| AppCommand {
+                app: a.id,
+                app_name: a.setup.name.clone(),
+                channels: a.setup.channels.clone(),
+                name: c.name.clone(),
+                description: c.description.clone(),
+            })
+        })
+        .collect();
+    let avatars = vec![("webhook.1".to_owned(), images[2]), ("app.1".to_owned(), images[1])];
+    let listing = Listing { webhooks, apps, webhooks_available: true, commands_available: true };
+    for msg in [ServerMsg::Available(Available { commands, avatars }), ServerMsg::Integrations(listing)] {
+        s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    }
+}
+
+/// Server settings → Webhooks and apps, just after making one: its URL, which is made up.
+fn webhook_settings(s: &mut State) {
+    use fireside_proto::integration::{Secret, SecretFor};
+    demo_integrations(s);
+    s.open_server_settings(ServerTab::Integrations);
+    let url = "https://fireside.example/api/webhooks/2/THIS-IS-AN-EXAMPLE-AND-NOT-A-REAL-SECRET";
+    s.integrations.add_secret(1, SecretFor::Webhook(2), Secret(url.into()));
+}
+
+/// The same, making a webhook whose name was refused.
+fn webhook_new(s: &mut State) {
+    demo_integrations(s);
+    s.open_server_settings(ServerTab::Integrations);
+    s.edit_integration(integrations::Editing::Webhook(None), &mut rune::Tx::default());
+    s.integration_form().name = rune::TextEdit::new("Juniper");
+    s.integrations.problem = Some("\"Juniper\" is a member's name. Pick one nobody could mistake for a person".into());
+}
+
+/// The same, changing the only app there is.
+fn app_edit(s: &mut State) {
+    demo_integrations(s);
+    let mut listing = s.integrations.listing(1).expect("demo_integrations lists some").clone();
+    listing.webhooks.clear();
+    listing.apps.remove(0);
+    let msg = ServerMsg::Integrations(listing);
+    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    s.open_server_settings(ServerTab::Integrations);
+    s.edit_integration(integrations::Editing::App(Some(2)), &mut rune::Tx::default());
+}
+
+/// The same, after someone else deleted one of its channels.
+fn app_channel_gone(s: &mut State) {
+    app_edit(s);
+    let left = s.servers[0].channels.iter().filter(|c| c.id != 7).cloned().collect();
+    let msg = ServerMsg::ChannelsUpdated(left);
+    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+}
+
+/// The same, after someone else deleted the webhook being changed.
+fn webhook_gone(s: &mut State) {
+    demo_integrations(s);
+    s.open_server_settings(ServerTab::Integrations);
+    s.edit_integration(integrations::Editing::Webhook(Some(1)), &mut rune::Tx::default());
+    let mut listing = s.integrations.listing(1).expect("demo_integrations lists some").clone();
+    listing.webhooks.retain(|w| w.id != 1);
+    let msg = ServerMsg::Integrations(listing);
+    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+}
+
+/// The same, changing a webhook while reconnecting.
+fn webhook_offline(s: &mut State) {
+    demo_integrations(s);
+    s.open_server_settings(ServerTab::Integrations);
+    s.edit_integration(integrations::Editing::Webhook(Some(1)), &mut rune::Tx::default());
+    s.reconnect_current();
+}
+
+/// The same, deleting one whose URL hasn't been copied.
+fn webhook_delete_offline(s: &mut State) {
+    webhook_settings(s);
+    let which = fireside_proto::integration::SecretFor::Webhook(2);
+    s.integrations.confirm = Some(integrations::Confirm::Delete(which));
+    s.reconnect_current();
+}
+
+/// Messages from webhooks and an app among people's, one of them answered.
+fn webhook_chat(s: &mut State) {
+    demo_integrations(s);
+    s.servers[0].text_channel = Some(1);
+    let at = 1_700_000_000;
+    let from = |id, uid: &str, name: &str, after, body: &str| TextMessage {
+        author_uid: uid.into(),
+        ..chat_message(id, name, at + after, body, None)
+    };
+    let mut list = vec![
+        chat_message(1, "Juniper", at, "merging the lantern branch now, watch the build", None),
+        from(
+            2,
+            "webhook.1",
+            "Build alerts",
+            60,
+            "**lantern** passed in 4m 12s\nhttps://ci.workshop.example/builds/418",
+        ),
+        from(3, "webhook.1", "Build alerts", 90, "Deployed to staging. @everyone doesn't ping from here."),
+        from(4, "webhook.2", LONG_WEBHOOK, 120, "214 passed, 1 skipped"),
+        from(5, "app.1", "Campfire", 180, "> Juniper used /roll\n**9** (4 + 5)"),
+        from(6, "app.2", LONG_APP, 240, "> ember used /deploy\nlantern is on staging"),
+    ];
+    let reply = answering(&list, 4);
+    list.push(chat_message(7, "kestrel", at + 300, "that's the flaky one again", reply));
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(ServerMsg::History { channel: 1, messages: list }),
+    });
+}
+
+/// The pins panel with a webhook's message and an app's.
+fn webhook_pins(s: &mut State) {
+    webhook_chat(s);
+    let pinned = fireside_proto::Pin {
+        by_uid: "ember-uid-0000000000000000000".into(),
+        by_nickname: "ember".into(),
+        at: 1_700_000_900,
+    };
+    let list = s.servers[0].messages[&1].iter().filter(|m| [4, 5].contains(&m.id));
+    let list = list.map(|m| TextMessage { pinned: Some(pinned.clone()), ..m.clone() }).collect();
+    s.servers[0].pins.insert(1, list);
+    s.pins.open = Some((1, 1));
+}
+
+/// A `/` in the message box.
+fn command_list(s: &mut State) {
+    webhook_chat(s);
+    s.draft = rune::TextEdit::new("/");
+    s.draft.set_caret(1);
+    s.draft.focused = true;
+}
+
+/// A command whose app didn't answer, back in the message box.
+fn command_failed(s: &mut State) {
+    webhook_chat(s);
+    s.draft = rune::TextEdit::new("/deploy lantern");
+    s.send_draft();
+    let error = Some("Workshop deployment assistant v2 took too long to answer".into());
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(ServerMsg::CommandDone { id: 1, posted: false, error }),
+    });
+}
+
+/// The same command after Enter, once its app has been deleted.
+fn command_gone(s: &mut State) {
+    command_failed(s);
+    let msg = ServerMsg::Available(Default::default());
+    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    s.send_draft();
 }
 
 // ---------------------------------------------------------------------------------------------

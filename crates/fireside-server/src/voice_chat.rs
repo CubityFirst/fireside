@@ -84,7 +84,12 @@ pub fn for_older_client(mut msg: ServerMsg, channels: &[Channel]) -> Option<Serv
         | ServerMsg::VoiceMovedElsewhere { .. }
         | ServerMsg::DirectMessages(_)
         | ServerMsg::DmStored { .. }
-        | ServerMsg::DmRejected { .. } => {}
+        | ServerMsg::DmRejected { .. }
+        // Webhooks and apps are only for text channels.
+        | ServerMsg::Available(_)
+        | ServerMsg::Integrations(_)
+        | ServerMsg::IntegrationDone { .. }
+        | ServerMsg::CommandDone { .. } => {}
     }
     Some(msg)
 }

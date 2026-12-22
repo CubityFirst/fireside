@@ -15,8 +15,8 @@ use fireside_proto::{
     MAX_ROLE_NAME_CHARS, MAX_ROLES, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member,
     MessageId, Overwrite, PROTOCOL_VERSION, Permissions, Presence, READS_SINCE, RejectReason, Reply, Role, RoleId,
     ServerMsg, SessionId, TextMessage, UserInfo, UserProfile, VOICE_CHAT_SINCE, VoiceState, attachment, clean_color,
-    clean_name, clean_nickname, clean_topic, emoji, image, mention, profile, reaction, read_frame, sound, voice,
-    write_frame,
+    clean_name, clean_nickname, clean_topic, emoji, image, integration, mention, profile, reaction, read_frame, sound,
+    voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -24,6 +24,7 @@ use tokio::time::timeout;
 
 use crate::Ctx;
 use crate::db::{Pings, Reacting, Redeemed, Without};
+use crate::integrations::Refusal;
 use crate::link::Link;
 use crate::outbox::{self, Sender};
 use crate::throttle::{Costly, Throttle};
@@ -220,6 +221,9 @@ where
         if (&channels, &categories) != (&snapshot.0, &snapshot.1) {
             let _ = tx.send(ServerMsg::CategoriesUpdated(categories));
             let _ = tx.send(ServerMsg::ChannelsUpdated(channels));
+        }
+        if let Some(me) = ctx.hub.user(session).filter(|_| !ctx.integrations.is_empty()) {
+            let _ = tx.send(ServerMsg::Available(ctx.integrations.available(&ctx, &me)));
         }
     }
     if let Some(gifs) = ctx.config().gifs.offer() {
@@ -477,6 +481,14 @@ impl Client {
         self.send(ServerMsg::Error { message });
     }
 
+    /// Gives up on a message that was waiting for an upload. Someone is waiting to hear how a
+    /// change to webhooks or apps went.
+    fn give_up(&self, msg: ClientMsg, why: &str) {
+        if let ClientMsg::Admin(AdminAction::Integration { id, .. }) = msg {
+            self.send(ServerMsg::IntegrationDone { id, error: Some(why.to_owned()), secret: None });
+        }
+    }
+
     fn me(&self) -> Option<UserInfo> {
         self.ctx.hub.user(self.session)
     }
@@ -532,8 +544,10 @@ impl Client {
 
     /// Parks `msg` until the client uploads `hash`, and asks for it.
     fn await_image(&mut self, hash: ImageHash, msg: ClientMsg) {
-        if self.awaiting.len() >= MAX_AWAITING {
-            self.awaiting.pop_front();
+        if self.awaiting.len() >= MAX_AWAITING
+            && let Some((_, msg)) = self.awaiting.pop_front()
+        {
+            self.give_up(msg, "too much else is waiting for pictures");
         }
         self.admin_log.parked = true;
         self.awaiting.push_back((hash, msg));
@@ -596,11 +610,10 @@ impl Client {
                         None => None,
                     };
                     // A reply may ping the person it answers without naming them.
-                    let answered = reply
-                        .as_ref()
-                        .and_then(|r| r.original.as_ref())
-                        .map(|o| o.author_uid.clone())
-                        .filter(|uid| *uid != self.uid && pings.contains(uid));
+                    let answered =
+                        reply.as_ref().and_then(|r| r.original.as_ref()).map(|o| o.author_uid.clone()).filter(|uid| {
+                            *uid != self.uid && pings.contains(uid) && integration::author_kind(uid).is_none()
+                        });
                     let mut people = checked_pings(&ctx, body, pings).await?;
                     if let Some(uid) = answered
                         && !people.contains(&uid)
@@ -677,7 +690,9 @@ impl Client {
                     Ok(hash) => hash,
                     Err(why) => {
                         // Forget whatever was waiting on it, or it would sit there forever.
-                        self.awaiting.clear();
+                        for (_, msg) in std::mem::take(&mut self.awaiting) {
+                            self.give_up(msg, why);
+                        }
                         self.error(why);
                         return Ok(());
                     }
@@ -739,6 +754,16 @@ impl Client {
                 ctx.video.viewer_wants_keyframe(&ctx.hub, self.session, (session, stream))
             }
             ClientMsg::Admin(ref action) => self.admin(action.clone(), &msg).await?,
+            ClientMsg::FetchIntegrations => {
+                if self.require(Permissions::MANAGE_WEBHOOKS) {
+                    self.send_integrations().await?;
+                }
+            }
+            ClientMsg::RunCommand { id, channel, app, command, arguments } => {
+                let session = self.session;
+                let run = crate::integrations::Run { id, session, channel, app, command, arguments };
+                crate::integrations::start(&ctx, self.tx.clone(), run).await;
+            }
             ClientMsg::FetchMembers => {
                 // Anyone may list members (the sidebar shows who's offline); how each joined is
                 // for those who manage roles, since it names privilege keys.
@@ -1382,6 +1407,25 @@ impl Client {
                     ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
                 }
             }
+            AdminAction::Integration { id, action } => {
+                // Without the permission `act` refuses it, by its id. Nothing is uploaded for it.
+                let may = rank.perms.has(Permissions::MANAGE_WEBHOOKS);
+                if may {
+                    self.admin_log.permitted.store(true, std::sync::atomic::Ordering::Relaxed);
+                    check!(self.have_image(crate::integrations::avatar(&action), msg).await?);
+                }
+                let (error, secret) = match crate::integrations::act(&ctx, self.session, action).await {
+                    Ok(secret) => (None, secret),
+                    Err(Refusal::Because(why)) => (Some(why), None),
+                    Err(Refusal::Failed(e)) => return Err(e),
+                };
+                self.admin_log.refused.lock().unwrap().clone_from(&error);
+                self.send(ServerMsg::IntegrationDone { id, error, secret });
+                if may {
+                    // Even if it was refused, in case what they were looking at is out of date.
+                    self.send_integrations().await?;
+                }
+            }
             AdminAction::CreateRole { name, color, permissions, hoist, mentionable } => {
                 check!(self.need(&rank, Permissions::MANAGE_ROLES));
                 let Some(name) = clean_name(&name, MAX_ROLE_NAME_CHARS) else {
@@ -1660,6 +1704,14 @@ impl Client {
         Ok(())
     }
 
+    async fn send_integrations(&self) -> anyhow::Result<()> {
+        if let Some(me) = self.me() {
+            let listing = crate::integrations::listing(&self.ctx, &me).await?;
+            self.send(ServerMsg::Integrations(listing));
+        }
+        Ok(())
+    }
+
     /// The channel `id` if I can see it, with what I may do there. A channel I can't see is
     /// treated like one that doesn't exist.
     fn channel_access(&self, id: ChannelId) -> Option<(Channel, Permissions)> {
@@ -1806,11 +1858,16 @@ impl Client {
 
     /// The permissions this client's version can show, and so change on a role.
     fn known_permissions(&self) -> Permissions {
-        if self.version < MANAGE_SOUNDBOARD_SINCE {
-            Permissions::ALL.difference(Permissions::MANAGE_SOUNDBOARD)
-        } else {
-            Permissions::ALL
+        let mut known = Permissions::ALL;
+        for (since, permission) in [
+            (MANAGE_SOUNDBOARD_SINCE, Permissions::MANAGE_SOUNDBOARD),
+            (integration::SINCE, Permissions::MANAGE_WEBHOOKS),
+        ] {
+            if self.version < since {
+                known = known.difference(permission);
+            }
         }
+        known
     }
 
     /// True if `rank` may put `perms` on a role; otherwise names one they lack.
@@ -2132,6 +2189,7 @@ fn admin_summary(action: &AdminAction) -> String {
         AdminAction::RenameSound { sound, name } => format!("rename-sound sound={sound} name_len={}", name.len()),
         AdminAction::DeleteSound { sound } => format!("delete-sound sound={sound}"),
         AdminAction::TransferOwnership { uid } => format!("transfer-ownership uid={}", id_or_len(uid)),
+        AdminAction::Integration { action, .. } => crate::integrations::summary(action),
     }
 }
 
@@ -2257,7 +2315,10 @@ fn for_version(mut msg: ServerMsg, version: u32, ctx: &Ctx) -> Option<ServerMsg>
     let unknown = version < reaction::SINCE && matches!(msg, ServerMsg::Reacted { .. })
         || version < READS_SINCE && matches!(msg, ServerMsg::ReadState(_))
         || version < OWNER_SINCE && matches!(msg, ServerMsg::ServerOwner { .. });
-    (!unknown).then_some(msg)
+    if unknown {
+        return None;
+    }
+    if version < integration::SINCE { crate::integrations::for_older_client(msg) } else { Some(msg) }
 }
 
 /// For a client before [`emoji::TOKENS_SINCE`]: the server's emoji in messages as `:name:`,
@@ -2342,6 +2403,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::config::Config;
     use crate::db::Db;
+    use fireside_proto::integration::{AppSetup, IntegrationAction};
     use fireside_proto::{EVERYONE_ROLE, MAX_IMAGE_BYTES};
 
     /// A server with a fresh database in a temp file, removed when the guard drops.
@@ -2444,7 +2506,11 @@ pub(crate) mod tests {
         }
 
         pub(crate) async fn send(&mut self, msg: ClientMsg) {
-            self.client.handle(msg, &mut VecDeque::new()).await.unwrap();
+            // As the connection does: what waited for an upload comes after it.
+            let mut queue = VecDeque::from([msg]);
+            while let Some(msg) = queue.pop_front() {
+                self.client.handle(msg, &mut queue).await.unwrap();
+            }
         }
 
         /// Everything queued for this device so far, as it's written to its connection.
@@ -2703,7 +2769,7 @@ pub(crate) mod tests {
 
     /// What's logged on this thread, from [`Logged::listen`] until its guard is dropped.
     #[derive(Clone, Default)]
-    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(crate) struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl std::io::Write for Logged {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -2721,7 +2787,7 @@ pub(crate) mod tests {
         /// is heard at all when the first thread reaches it, and with one listener it asks only
         /// that thread's: another test getting there first, with none, would silence it here
         /// too. A second listener that hears nothing makes it ask on every thread instead.
-        fn listen(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+        pub(crate) fn listen(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
             let log = self.clone();
             let hears = tracing_subscriber::fmt().with_ansi(false).with_writer(move || log.clone()).finish();
             let guard = tracing::subscriber::set_default(hears);
@@ -2729,7 +2795,7 @@ pub(crate) mod tests {
         }
 
         /// The lines logged since the last call.
-        fn take(&self) -> Vec<String> {
+        pub(crate) fn take(&self) -> Vec<String> {
             let bytes = std::mem::take(&mut *self.0.lock().unwrap());
             String::from_utf8(bytes).unwrap().lines().map(str::to_owned).collect()
         }
@@ -2821,6 +2887,7 @@ pub(crate) mod tests {
         let text = || "secret\n\u{1b}[31m ".repeat(fireside_proto::MAX_FRAME / 12);
         let (id, session, bits) = (i64::MIN, u32::MAX, Permissions(u64::MAX));
         let voice = fireside_proto::VoiceSettings::default();
+        let integration = |action| AdminAction::Integration { id: session, action };
         let actions = [
             AdminAction::UpdateServer { name: text(), motd: text(), icon: Some([0xAB; 32]), min_security_level: 255 },
             AdminAction::CreateChannel { name: text(), kind: ChannelKind::Voice, category: Some(id) },
@@ -2860,6 +2927,14 @@ pub(crate) mod tests {
             AdminAction::SetChannelOverwrite { channel: id, role: id, change: bits, allow: bits, deny: bits },
             AdminAction::ServerUpdate { install: false },
             AdminAction::TransferOwnership { uid: text() },
+            integration(IntegrationAction::CreateWebhook { channel: id, name: text(), avatar: None }),
+            integration(IntegrationAction::UpdateWebhook { webhook: id, name: text(), avatar: None }),
+            integration(IntegrationAction::RegenerateWebhook { webhook: id }),
+            integration(IntegrationAction::SaveApp {
+                app: Some(id),
+                setup: AppSetup { name: text(), endpoint: text(), channels: vec![id; 1000], ..Default::default() },
+            }),
+            integration(IntegrationAction::RegenerateApp { app: id }),
         ];
         for action in &actions {
             let summary = admin_summary(action);
@@ -4085,6 +4160,22 @@ pub(crate) mod tests {
         let mut ash = Device::with_roles(&s.ctx, "ash", &[keepers]).await;
         ash.client.version = MANAGE_SOUNDBOARD_SINCE - 1;
         assert_eq!(manages(&s.ctx, &mut ash).await, (true, false));
+    }
+
+    /// Nor can it show Manage webhooks before that was there, so saving a role leaves that alone.
+    #[tokio::test]
+    async fn an_older_app_leaves_manage_webhooks_as_it_was() {
+        use Permissions as P;
+        let s = server().await;
+        let (hooks, kick) = (P::MANAGE_WEBHOOKS, P::KICK_MEMBERS);
+        let role = s.ctx.db.create_role("Keepers", None, hooks, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        for (version, kept) in [(integration::SINCE - 1, kick | hooks), (integration::SINCE, kick)] {
+            admin.client.version = version;
+            admin.send(save_role(role, kick)).await;
+            assert_eq!(stored(&s.ctx, role), kept, "{version}");
+        }
     }
 
     /// Senders in the last video stream list a device was sent.

@@ -4,26 +4,35 @@
 //! - `/api/info`: name, MOTD, how many are online, the invite link, and where and how browsers
 //!   connect: the WebTransport URL and the hashes of the certificates it presents.
 //! - `/icon`: the server icon.
+//! - `/api/webhooks/…`: where programs post messages (see [`crate::integrations::webhook`]).
 //! - anything else: a file from `web.site_dir` (paths without one fall back to `index.html`), or
 //!   a built-in status page when there's no client build.
 
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::Context as _;
 use bytes::Bytes;
 use http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
-use hyper::body::Incoming;
+use hyper::body::{Frame, Incoming, SizeHint};
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use tokio::net::TcpListener;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use tokio::net::{TcpListener, TcpStream};
 
 use super::certs::WebCerts;
 use crate::Ctx;
+use crate::integrations::webhook;
+
+/// How long a request's headers may take. HTTP/1 counts the wait for the next request on an open
+/// connection as part of that, so it's also how long those stay open when idle: longer than the
+/// usual minute that proxies keep theirs, so that they're the ones to close them.
+const HEADERS_TIMEOUT: Duration = Duration::from_secs(75);
 
 struct Site {
     ctx: Arc<Ctx>,
@@ -61,22 +70,69 @@ pub fn spawn(certs: &WebCerts, ctx: Arc<Ctx>, invite: String) -> anyhow::Result<
                 }
             };
             let site = site.clone();
-            tokio::spawn(async move {
-                let served = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(tcp), service_fn(move |req| respond(req, site.clone())))
-                    .await;
-                if let Err(e) = served {
-                    tracing::debug!("web connection ended: {e}");
-                }
-            });
+            tokio::spawn(serve(tcp, HEADERS_TIMEOUT, move |req| respond(req, site.clone())));
         }
     });
     Ok(())
 }
 
+/// Answers requests on one connection until it ends, or one takes over `limit` to send its headers.
+/// Bodies, both ways, may take as long as they need.
+async fn serve<F>(tcp: TcpStream, limit: Duration, answer: impl Fn(Request<Incoming>) -> F)
+where
+    F: Future<Output = Result<Reply, Infallible>> + Send + 'static,
+{
+    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    // This also covers working out which version it is. The buffer is small because hyper starts on
+    // the next request's headers once the end of an answer is in it, however slowly that then goes out.
+    builder.http1().timer(TokioTimer::new()).header_read_timeout(limit).max_buf_size(4 * PIECE);
+    // HTTP/2 has no such limit, but whoever is partway through headers can't answer a ping.
+    builder.http2().timer(TokioTimer::new()).keep_alive_interval(limit).keep_alive_timeout(limit);
+    let service = service_fn(|req| {
+        let answered = answer(req);
+        async { answered.await.map(|reply| reply.map(Pieces)) }
+    });
+    let served = builder.serve_connection(TokioIo::new(tcp), service).await;
+    if let Err(e) = served {
+        tracing::debug!("web connection ended: {e}");
+    }
+}
+
+/// How much of an answer hyper is given at once.
+const PIECE: usize = 16 * 1024;
+
+/// A body in [`PIECE`]s, for [`serve`]: hyper takes a whole one into its buffer at once, whatever
+/// its size.
+struct Pieces(Full<Bytes>);
+
+impl hyper::body::Body for Pieces {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let Some(Ok(frame)) = std::task::ready!(Pin::new(&mut self.0).poll_frame(cx)) else { return Poll::Ready(None) };
+        let mut piece = frame.into_data().unwrap_or_default();
+        if piece.len() > PIECE {
+            self.0 = Full::new(piece.split_off(PIECE));
+        }
+        Poll::Ready(Some(Ok(Frame::data(piece))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.0.size_hint()
+    }
+}
+
 type Reply = Response<Full<Bytes>>;
 
 async fn respond(req: Request<Incoming>, site: Arc<Site>) -> Result<Reply, Infallible> {
+    if req.uri().path().starts_with(webhook::PATH) {
+        return Ok(with_common_headers(webhook::receive(&site.ctx, req).await));
+    }
     if req.method() != Method::GET && req.method() != Method::HEAD {
         return Ok(plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"));
     }
@@ -256,7 +312,102 @@ fn escape(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use http_body_util::BodyExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{Instant, sleep, timeout};
+
     use super::*;
+
+    const LIMIT: Duration = Duration::from_millis(600);
+
+    /// A connection that's served with [`LIMIT`], and answered with `len` bytes.
+    async fn connection(len: usize) -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
+        tokio::spawn(serve(tcp, LIMIT, move |_| async move { Ok(Response::new(Full::new(vec![b'x'; len].into()))) }));
+        client
+    }
+
+    fn frame(kind: u8, flags: u8, stream: u8, payload: &[u8]) -> Vec<u8> {
+        [&[0, 0, payload.len() as u8, kind, flags, 0, 0, 0, stream], payload].concat()
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_never_finishes_its_headers_is_closed() {
+        const ASK: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n";
+        let preface = [b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".as_slice(), &frame(4, 0, 0, &[])].concat();
+        // GET http://…/, whole and then without its end.
+        let (whole, part) = (frame(1, 5, 1, &[0x82, 0x84, 0x86]), frame(1, 1, 3, &[0x82]));
+        let cases = [
+            ("nothing", vec![]),
+            ("half a request", ASK.to_vec()),
+            ("half a second request", [ASK, b"\r\n", ASK].concat()),
+            ("half a word", b"PRI * HT".to_vec()),
+            ("no HTTP/2 request", preface.clone()),
+            ("half an HTTP/2 request", [preface.as_slice(), &part].concat()),
+            ("half a second HTTP/2 request", [preface.as_slice(), &whole, &part].concat()),
+        ];
+        let checks = cases.map(|(what, sent)| async move {
+            let mut client = connection(1).await;
+            let began = Instant::now();
+            client.write_all(&sent).await.unwrap();
+            let mut heard = Vec::new();
+            let ended = timeout(LIMIT * 15, client.read_to_end(&mut heard)).await;
+            assert!(ended.is_ok(), "{what}: still open");
+            assert!(began.elapsed() >= LIMIT, "{what}: closed after {:?}", began.elapsed());
+        });
+        all_of(checks).await;
+    }
+
+    async fn all_of<F: Future<Output = ()> + Send + 'static>(all: impl IntoIterator<Item = F>) {
+        let all: Vec<_> = all.into_iter().map(tokio::spawn).collect();
+        for one in all {
+            one.await.unwrap();
+        }
+    }
+
+    /// Bigger than what fits in the buffers between them, so the server has to wait for the reader.
+    const DOWNLOAD: usize = 32 << 20;
+
+    #[tokio::test]
+    async fn slow_downloads_and_short_waits_are_left_alone() {
+        let http1 = async {
+            let mut client = connection(DOWNLOAD).await;
+            for round in 0..2 {
+                client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+                sleep(LIMIT * 3).await;
+                let mut left = DOWNLOAD;
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(client.read_u8().await.unwrap_or_else(|e| panic!("request {round}: {e}")));
+                }
+                let mut chunk = vec![0; 1 << 20];
+                while left > 0 {
+                    let n = client.read(&mut chunk[..left.min(1 << 20)]).await.unwrap();
+                    assert!(n > 0, "cut off with {left} bytes left");
+                    left -= n;
+                }
+                sleep(LIMIT / 6).await;
+            }
+        };
+        let http2 = async {
+            let io = TokioIo::new(connection(DOWNLOAD).await);
+            let (mut ask, driving) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io).await.unwrap();
+            tokio::spawn(driving);
+            for _ in 0..2 {
+                let req = Request::get("http://localhost/").body(Full::<Bytes>::default()).unwrap();
+                let mut body = ask.send_request(req).await.unwrap().into_body();
+                sleep(LIMIT * 3).await;
+                let mut got = 0;
+                while let Some(frame) = body.frame().await {
+                    got += frame.unwrap().into_data().map_or(0, |d| d.len());
+                }
+                assert_eq!(got, DOWNLOAD);
+            }
+        };
+        tokio::join!(http1, http2);
+    }
 
     #[test]
     fn paths_cannot_leave_the_site_folder() {

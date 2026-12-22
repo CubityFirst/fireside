@@ -64,6 +64,7 @@ pub mod dm;
 pub mod emoji;
 pub mod gifs;
 pub mod image;
+pub mod integration;
 pub mod mention;
 pub mod perms;
 pub mod pins;
@@ -80,7 +81,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = VOICE_CHAT_SINCE;
+pub const PROTOCOL_VERSION: u32 = integration::SINCE;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -886,6 +887,22 @@ pub enum ClientMsg {
         #[serde(default)]
         unread_only: bool,
     },
+    /// Ask for the webhooks and apps in the channels you can see. Needs `MANAGE_WEBHOOKS`.
+    /// Answered with [`ServerMsg::Integrations`]. Since [`integration::SINCE`].
+    FetchIntegrations,
+    /// Run an app's slash command in a channel. Needs `SEND_MESSAGES` there. Answered with
+    /// [`ServerMsg::CommandDone`]; what the app says comes before it as a [`ServerMsg::Text`] for
+    /// everyone. Since [`integration::SINCE`].
+    RunCommand {
+        /// Any number, to tell which answer goes with which command.
+        id: u32,
+        channel: ChannelId,
+        app: integration::AppId,
+        /// Its name, without the slash.
+        command: String,
+        /// What was typed after it, at most [`integration::MAX_ARGUMENTS`] bytes.
+        arguments: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -1100,6 +1117,12 @@ pub enum AdminAction {
     /// broadcast [`ServerMsg::ServerOwner`]. Since [`perms::OWNER_SINCE`].
     TransferOwnership {
         uid: String,
+    },
+    /// Set up webhooks and apps. Needs `MANAGE_WEBHOOKS`. Since [`integration::SINCE`].
+    Integration {
+        /// Any number, to tell which answer goes with which change.
+        id: u32,
+        action: integration::IntegrationAction,
     },
 }
 
@@ -1426,6 +1449,27 @@ pub enum ServerMsg {
     /// [`perms::OWNER_SINCE`] are sent this.
     ServerOwner {
         uid: Option<String>,
+    },
+    /// The slash commands you can run and the pictures of webhooks and apps, in the channels you
+    /// can see. Sent after the welcome if there are any, and whenever that may have changed.
+    Available(integration::Available),
+    /// Answer to [`ClientMsg::FetchIntegrations`]. Also follows [`ServerMsg::IntegrationDone`].
+    Integrations(integration::Integrations),
+    /// The change you asked for with [`AdminAction::Integration`] was made, or `error` says why
+    /// not.
+    IntegrationDone {
+        id: u32,
+        error: Option<String>,
+        /// The URL of a webhook, or the signing secret of an app, that this made or gave a new
+        /// one. The server can't show it again.
+        secret: Option<(integration::SecretFor, integration::Secret)>,
+    },
+    /// A command you ran is finished. `error` says why if it didn't work, for you alone.
+    CommandDone {
+        id: u32,
+        /// The app said something, which came before this as a [`ServerMsg::Text`].
+        posted: bool,
+        error: Option<String>,
     },
 }
 

@@ -23,6 +23,7 @@ use fireside_proto::{
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::images::Images;
 use crate::rt::{self, MaybeSend};
 use crate::{Event, ServerEvent, ServerId, Shared};
 
@@ -413,11 +414,7 @@ fn deliver(
 /// Deals with image and sound traffic so the UI never sees raw bytes. Returns the message if the UI should
 /// get it.
 fn handle_images(shared: &Shared, msg: ServerMsg, out: &mpsc::UnboundedSender<ClientMsg>) -> Option<ServerMsg> {
-    let want = |hash: Option<fireside_proto::ImageHash>| {
-        if let Some(fetch) = hash.and_then(|h| shared.images.want(h, out)) {
-            let _ = out.send(fetch);
-        }
-    };
+    want_pictures(&shared.images, &msg, out);
     match &msg {
         ServerMsg::NeedImage { hash } => {
             match shared.images.bytes(hash) {
@@ -440,20 +437,34 @@ fn handle_images(shared: &Shared, msg: ServerMsg, out: &mpsc::UnboundedSender<Cl
             shared.audio.sound_received(*hash, bytes.as_deref());
             return None;
         }
-        ServerMsg::UserJoined(user) | ServerMsg::UserUpdated(user) => want(user.avatar),
-        ServerMsg::KnownUser(user) => want(user.avatar),
         ServerMsg::ServerUpdated(info) => {
-            server_images(info).for_each(|h| want(Some(h)));
             for fetch in shared.audio.fetch_sounds(&info.sounds) {
                 let _ = out.send(fetch);
             }
         }
-        // The members list shows offline people's pictures too.
-        ServerMsg::Members(members) => members.iter().for_each(|m| want(m.avatar)),
-        ServerMsg::MemberUpdated(member) => want(member.avatar),
         _ => {}
     }
     Some(msg)
+}
+
+/// Fetches the pictures a message mentions, unless they're here already.
+fn want_pictures(images: &Images, msg: &ServerMsg, out: &mpsc::UnboundedSender<ClientMsg>) {
+    let want = |hash: Option<fireside_proto::ImageHash>| {
+        if let Some(fetch) = hash.and_then(|h| images.want(h, out)) {
+            let _ = out.send(fetch);
+        }
+    };
+    match msg {
+        ServerMsg::UserJoined(user) | ServerMsg::UserUpdated(user) => want(user.avatar),
+        ServerMsg::KnownUser(user) => want(user.avatar),
+        ServerMsg::ServerUpdated(info) => server_images(info).for_each(|h| want(Some(h))),
+        // The members list shows offline people's pictures too.
+        ServerMsg::Members(members) => members.iter().for_each(|m| want(m.avatar)),
+        ServerMsg::MemberUpdated(member) => want(member.avatar),
+        // Those of webhooks and apps.
+        ServerMsg::Available(available) => available.avatars.iter().for_each(|(_, hash)| want(Some(*hash))),
+        _ => {}
+    }
 }
 
 /// The server icon and custom emoji.
@@ -475,5 +486,26 @@ mod tests {
         assert!(!understood(&idle, PRESENCE_VERSION - 1) && !understood(&away, PRESENCE_VERSION - 1));
         assert!(understood(&idle, PRESENCE_VERSION) && understood(&away, PRESENCE_VERSION));
         assert!(understood(&leave, PRESENCE_VERSION - 1));
+    }
+
+    #[test]
+    fn fetches_the_pictures_of_webhooks_and_apps() {
+        let dir = std::env::temp_dir().join(format!("fireside-test-webhook-pictures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, ready) = std::sync::mpsc::channel();
+        let sink = Arc::new(move |event| drop(tx.send(event)));
+        let images = Images::new(crate::store::ImageStore::new(dir.clone()), sink);
+        // A GIF of one pixel.
+        let picture = b"GIF89a\x01\0\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x01\0\0;".to_vec();
+        let hash = fireside_proto::image::validate(&picture).unwrap();
+        let avatars = vec![("webhook.1".to_owned(), hash)];
+        let msg = ServerMsg::Available(fireside_proto::integration::Available { commands: Vec::new(), avatars });
+        let (out, mut sent) = mpsc::unbounded_channel();
+        want_pictures(&images, &msg, &out);
+        assert_eq!(sent.try_recv().ok(), Some(ClientMsg::FetchImage { hash }));
+        images.received(hash, &picture, &out);
+        let shown = ready.try_recv();
+        assert!(matches!(&shown, Ok(Event::ImageReady { hash: h, bytes }) if *h == hash && **bytes == picture[..]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
