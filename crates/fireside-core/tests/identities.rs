@@ -1,11 +1,13 @@
 //! Creating, importing, switching and deleting identities through the core, against a scratch
-//! config directory.
+//! config directory. The last tests sign in to a server of their own, to see what reaches it and
+//! what still comes from it.
 
 use std::sync::mpsc;
 use std::time::Duration;
 
 use fireside_core::store::{self, Paths};
-use fireside_core::{Command, CoreConfig, CoreHandle, Event, Identity, IdentitySummary};
+use fireside_core::{Command, CoreConfig, CoreHandle, Event, Identity, IdentitySummary, ServerEvent};
+use fireside_proto::{ClientMsg, MessageId, PROTOCOL_VERSION, ServerInfo, ServerMsg, read_frame, write_frame};
 
 struct Harness {
     core: CoreHandle,
@@ -121,4 +123,196 @@ fn create_import_switch_and_delete() {
     assert_eq!(h.active_on_disk().uid(), alpha.uid());
     let saved = store::list_saved_identities(&h.paths, alpha.uid());
     assert_eq!(saved.iter().map(|s| s.identity.nickname.as_str()).collect::<Vec<_>>(), ["beta"]);
+}
+
+/// What one connection sent before it ended.
+struct Session {
+    public_key: [u8; 32],
+    /// The newest message of each report of what's been read.
+    read: Vec<MessageId>,
+}
+
+/// A read report that makes the server below stop reading, and talk instead.
+const STALL: MessageId = -1;
+
+/// Short bursts of (silent) voice from session 2, until the connection ends.
+async fn talk(conn: quinn::Connection) {
+    for seq in 0u16.. {
+        let mut packet = 2u32.to_le_bytes().to_vec();
+        let opus: &[u8] = if seq % 2 == 0 { &[0xF8, 0xFF, 0xFE] } else { &[] };
+        packet.extend(fireside_proto::voice::encode_outgoing(seq, opus));
+        if conn.send_datagram(packet.into()).is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A server that welcomes everyone, and tells what each connection sent once it has ended.
+fn listen(runtime: &tokio::runtime::Runtime) -> (String, mpsc::Receiver<Session>) {
+    let cert = rcgen::generate_simple_self_signed(vec![fireside_proto::TLS_SERVER_NAME.to_owned()]).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key.into())
+        .unwrap();
+    tls.alpn_protocols = vec![fireside_proto::ALPN.to_vec()];
+    let tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let mut config = quinn::ServerConfig::with_crypto(std::sync::Arc::new(tls));
+    // Shorter than the wait for a session, so one that's cut off still tells what arrived.
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(Duration::from_secs(4).try_into().unwrap()));
+    config.transport_config(std::sync::Arc::new(transport));
+    let _runtime = runtime.enter();
+    let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = endpoint.local_addr().unwrap().to_string();
+    let (tx, sessions) = mpsc::channel();
+    runtime.spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let conn = incoming.await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let Ok(ClientMsg::Hello { public_key, .. }) = read_frame(&mut recv).await else { panic!("no hello") };
+                let info = ServerInfo {
+                    name: "Test".into(),
+                    motd: String::new(),
+                    min_security_level: 0,
+                    icon: None,
+                    emoji: Vec::new(),
+                    direct_messages: false,
+                    sounds: Vec::new(),
+                    attachments: None,
+                };
+                let welcome = ServerMsg::Welcome {
+                    version: PROTOCOL_VERSION,
+                    session: 1,
+                    server: info,
+                    roles: Vec::new(),
+                    channels: Vec::new(),
+                    users: Vec::new(),
+                    categories: Vec::new(),
+                };
+                write_frame(&mut send, &welcome).await.unwrap();
+                let mut read = Vec::new();
+                while let Ok(msg) = read_frame::<_, ClientMsg>(&mut recv).await {
+                    if let ClientMsg::MarkRead { channels } = msg {
+                        read.push(channels[0].1);
+                        if channels[0].1 == STALL {
+                            talk(conn.clone()).await;
+                        }
+                    }
+                }
+                let _ = tx.send(Session { public_key, read });
+            });
+        }
+    });
+    (address, sessions)
+}
+
+/// Connects `h` to `address` as server 1.
+fn connect(h: &Harness, address: &str) {
+    h.core.send(Command::Connect { server: 1, address: address.into(), fingerprint: None, privilege_key: None });
+    h.wait(|e| matches!(e, Event::Server { event: ServerEvent::Connected { .. }, .. }).then_some(()));
+}
+
+/// Reports `message` as read in a lot of channels.
+fn mark(h: &Harness, message: MessageId) {
+    let channels = (1..=500).map(|channel| (channel, message)).collect();
+    h.core.send(Command::Send { server: 1, msg: ClientMsg::MarkRead { channels } });
+}
+
+/// Ends the core as the app does, and returns how long that took.
+fn finish(h: &mut Harness) -> Duration {
+    let core = std::mem::replace(&mut h.core, CoreHandle::detached().0);
+    let started = std::time::Instant::now();
+    core.finish();
+    started.elapsed()
+}
+
+#[test]
+fn what_was_sent_before_quitting_arrives() {
+    const REPORTS: MessageId = 200;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (address, sessions) = listen(&runtime);
+    let mut h = Harness::start("quit", Identity::generate("alpha").unwrap());
+    connect(&h, &address);
+    (1..=REPORTS).for_each(|message| mark(&h, message));
+    finish(&mut h);
+    let session = sessions.recv_timeout(Duration::from_secs(10)).expect("the connection ends");
+    assert!(session.read.iter().copied().eq(1..=REPORTS), "{} of {REPORTS} arrived", session.read.len());
+}
+
+#[test]
+fn quitting_isnt_held_up() {
+    // Nobody to tell.
+    let mut h = Harness::start("quit-offline", Identity::generate("alpha").unwrap());
+    let nobody = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = nobody.local_addr().unwrap().to_string();
+    h.core.send(Command::Connect { server: 1, address, fingerprint: None, privilege_key: None });
+    h.wait(|e| matches!(e, Event::Server { event: ServerEvent::Connecting, .. }).then_some(()));
+    let took = finish(&mut h);
+    assert!(took < Duration::from_millis(500), "{took:?} while connecting");
+
+    // A server that has stopped listening.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (address, _sessions) = listen(&runtime);
+    let mut h = Harness::start("quit-stuck", Identity::generate("alpha").unwrap());
+    connect(&h, &address);
+    mark(&h, STALL);
+    (1..=2_000).for_each(|message| mark(&h, message));
+    let took = finish(&mut h);
+    assert!(took < Duration::from_millis(1_600), "{took:?} with a server that doesn't answer");
+}
+
+#[test]
+fn a_connection_that_was_cut_off_says_no_more() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (address, _sessions) = listen(&runtime);
+    let h = Harness::start("cut-off", Identity::generate("alpha").unwrap());
+    connect(&h, &address);
+    let speaking =
+        |e| matches!(e, Event::Server { event: ServerEvent::Speaking { speaking: true, .. }, .. }).then_some(());
+    mark(&h, STALL);
+    h.wait(speaking);
+    // More than the server lets through without reading, so it's still being sent when the
+    // connection has to be cut off.
+    (1..=2_000).for_each(|message| mark(&h, message));
+    h.core.send(Command::Disconnect { server: 1 });
+    std::thread::sleep(Duration::from_millis(2_500));
+    while h.events.try_recv().is_ok() {}
+    std::thread::sleep(Duration::from_millis(500));
+    let late = std::iter::from_fn(|| h.events.try_recv().ok()).filter_map(speaking).count();
+    assert_eq!(late, 0, "heard from a connection that's gone");
+}
+
+#[test]
+fn what_was_sent_before_a_switch_arrives_as_the_old_identity() {
+    /// Far more than fits on the wire at once, so it's still on its way when the switch comes.
+    const REPORTS: MessageId = 200;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (address, sessions) = listen(&runtime);
+    let alpha = Identity::generate("alpha").unwrap();
+    let h = Harness::start("switch-order", alpha.clone());
+    h.core.send(Command::CreateIdentity { nickname: "beta".into() });
+    let beta = h.added();
+    connect(&h, &address);
+    (1..=REPORTS).for_each(|message| mark(&h, message));
+    h.core.send(Command::SwitchIdentity { uid: beta.uid.clone() });
+    // Too late: there's no connection for it to go out on, and the next one mustn't get it.
+    mark(&h, REPORTS + 1);
+    h.wait(|e| matches!(e, Event::IdentitySwitched).then_some(()));
+    let old = sessions.recv_timeout(Duration::from_secs(10)).expect("the old connection ends");
+    assert_eq!(old.public_key, alpha.public_key());
+    assert!(old.read.iter().copied().eq(1..=REPORTS), "{} of {REPORTS} arrived", old.read.len());
+
+    connect(&h, &address);
+    h.core.send(Command::Disconnect { server: 1 });
+    let new = sessions.recv_timeout(Duration::from_secs(10)).expect("the new connection ends");
+    assert_eq!(h.active_on_disk().public_key(), new.public_key);
+    assert_eq!((h.active_on_disk().uid().to_string(), new.read), (beta.uid, Vec::new()));
 }

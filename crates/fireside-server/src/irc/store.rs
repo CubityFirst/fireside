@@ -224,8 +224,9 @@ impl Db {
         Ok(row.map(|(ms,)| ms))
     }
 
-    /// Moves `uid`'s read marker for `target` forward to `ms`. Markers never move back. Returns
-    /// the marker now stored, and whether this moved it.
+    /// Moves `uid`'s read marker for `target` forward to `ms`, and with a channel's how far the app
+    /// has it as read. Markers never move back. Returns the marker now stored, and whether this
+    /// moved it.
     pub async fn set_read_marker(&self, uid: &str, target: &str, ms: i64) -> anyhow::Result<(i64, bool)> {
         let mut tx = self.pool.begin().await?;
         let done = sqlx::query(
@@ -237,6 +238,9 @@ impl Db {
         .bind(ms)
         .execute(&mut *tx)
         .await?;
+        if let Some(channel) = target.strip_prefix("c:").and_then(|id| id.parse().ok()) {
+            crate::reads::read_until(&mut tx, uid, channel, ms).await?;
+        }
         let (stored,): (i64,) = sqlx::query_as("SELECT read_ms FROM read_markers WHERE uid = ? AND target = ?")
             .bind(uid)
             .bind(target)

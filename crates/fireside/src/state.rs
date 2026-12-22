@@ -122,14 +122,11 @@ pub struct Server {
     pub prune_count: Option<(PruneOptions, u32)>,
     /// Outcome of the last real prune, shown on the Members tab.
     pub members_notice: Option<String>,
-    /// Mentions of you since you last looked at each channel (see [`mention`]). Only counts
-    /// messages that arrive while connected.
-    pub pings: HashMap<ChannelId, u32>,
-    /// Channels with messages from someone else since you last looked. Like `pings`, only
-    /// counts messages that arrive while connected.
-    pub unread: HashSet<ChannelId>,
-    /// `@here` messages that arrived while you were connected. Only those ping you: `@here`
-    /// means whoever is online when it's sent, so it doesn't flag history for latecomers.
+    /// Unread messages and mentions of you in each channel (see [`crate::reads`]).
+    pub reads: crate::reads::Reads,
+    /// `@here` messages that arrived while you were connected, or that the server says reached
+    /// you. Only those ping you: `@here` means whoever is online when it's sent, so it doesn't
+    /// flag history for latecomers.
     pub here_live: HashSet<MessageId>,
     /// When to try again in the background after losing the connection.
     pub retry: crate::reconnect::Retry,
@@ -199,8 +196,7 @@ impl Server {
             prune_queue: VecDeque::new(),
             prune_count: None,
             members_notice: None,
-            pings: HashMap::new(),
-            unread: HashSet::new(),
+            reads: Default::default(),
             here_live: HashSet::new(),
             retry: Default::default(),
             scheduled: Vec::new(),
@@ -345,11 +341,6 @@ impl Server {
     /// Does anyone else online share `user`'s nickname? (Their own other devices don't count.)
     pub fn name_is_shared(&self, user: &UserInfo) -> bool {
         self.users.iter().any(|u| u.uid != user.uid && mention::same_name(&u.nickname, &user.nickname))
-    }
-
-    /// Unread mentions of you across its channels.
-    pub fn ping_total(&self) -> u32 {
-        self.pings.values().sum()
     }
 
     /// May you change the roles of whoever holds `their_roles`? Needs `ASSIGN_ROLES`, and to
@@ -867,6 +858,7 @@ pub struct State {
     pub pins: crate::pins::PinsUi,
     /// The search panel, and the search over your conversations.
     pub search: crate::search::SearchUi,
+    pub mentions: crate::mentions::MentionsUi,
     /// The message being edited in place.
     pub edit: crate::editing::Editing,
     /// Files on messages, and those waiting to be sent.
@@ -1007,6 +999,10 @@ pub const TRANSPORT_STATS: bool = cfg!(not(target_arch = "wasm32"));
 /// Shown on a server when joining voice on another device took this one out.
 pub const VOICE_MOVED_NOTICE: &str = "You joined voice on another device, so this one left the call.";
 
+// The count last put on the taskbar button: tests have no window to look at.
+#[cfg(test)]
+thread_local!(pub(crate) static BADGE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+
 impl State {
     pub fn new(
         me: IdentitySummary,
@@ -1084,6 +1080,7 @@ impl State {
             schedule: Default::default(),
             pins: Default::default(),
             search: Default::default(),
+            mentions: Default::default(),
             tab_cycle: None,
             replies: Default::default(),
             attach: Default::default(),
@@ -1152,6 +1149,10 @@ impl State {
             // Picks name people and roles on the server they were made on.
             self.chosen_pings.clear();
             self.who = None;
+            // Back after looking elsewhere: only what's new since then is marked.
+            if let Some(server) = self.servers.get_mut(index) {
+                server.reads.line = None;
+            }
         }
         self.leave_voice_page();
         self.selected = Some(index);
@@ -1394,6 +1395,8 @@ impl State {
         let id = server.bookmark.id;
         let address = server.bookmark.address.clone();
         let menu = PopupMenu::new()
+            .item(PopupItem::new("read", "Mark all as read").enabled(server.reads.any_unread()))
+            .separator()
             .item(PopupItem::new("settings", "Server settings"))
             .item(PopupItem::new("reconnect", "Reconnect"))
             .item(PopupItem::new("copy-address", "Copy address"))
@@ -1412,6 +1415,7 @@ impl State {
                     let tab = s.servers[i].default_settings_tab();
                     s.open_server_settings(tab);
                 }
+                Some("read") => s.mark_all_read(i, None),
                 Some("reconnect") => s.connect(i),
                 Some("copy-address") => tx.copy(address.clone()),
                 Some("leave") => s.ask_leave(id),
@@ -1423,6 +1427,7 @@ impl State {
     pub fn select_text_channel(&mut self, channel: ChannelId) {
         let Some(server) = self.current_mut() else { return };
         server.text_channel = Some(channel);
+        server.reads.line.take_if(|l| l.channel != channel);
         // A channel opens on its newest messages, whatever was last looked at there.
         if server.detached.remove(&channel).is_some() {
             server.messages.remove(&channel);
@@ -1461,33 +1466,22 @@ impl State {
     // -----------------------------------------------------------------------------------------
     // Mentions
 
-    /// Clears unread messages and mentions in the channel on screen, if it's really in view.
-    pub(crate) fn mark_read(&mut self) {
-        if self.page != Page::Server || !self.window_focused || self.call_visible() {
-            return;
-        }
-        let Some(server) = self.current_mut() else { return };
-        let Some(channel) = server.text_channel else { return };
-        // The new ones aren't what's showing.
-        if server.detached.contains_key(&channel) {
-            return;
-        }
-        server.unread.remove(&channel);
-        if server.pings.remove(&channel).is_some() {
-            self.sync_taskbar();
-        }
-    }
-
     /// The window came to the foreground or went to the background.
     pub fn window_focus(&mut self, focused: bool) {
         self.window_focused = focused;
         if focused {
             self.mark_read();
+        } else {
+            // It may be closed next, with something still waiting to be sent.
+            for i in 0..self.servers.len() {
+                self.sync_reads(i, true);
+            }
         }
     }
 
     /// Someone mentioned you on server `index`, somewhere you aren't looking. Do Not Disturb there
-    /// keeps it quiet: only the unread count shows.
+    /// keeps it quiet: only the unread count shows. Only for a message that has just arrived, never
+    /// for one that's caught up on (see [`crate::reads`]).
     fn pinged(&mut self, index: usize) {
         let quiet = self.servers[index].me().is_some_and(|u| u.presence == Presence::DoNotDisturb);
         if self.settings.mention_sound && !self.settings.self_deaf && !self.held_deaf && !quiet {
@@ -1504,9 +1498,11 @@ impl State {
     }
 
     /// Shows the unread mention count on the taskbar button.
-    fn sync_taskbar(&self) {
-        let Some(window) = &self.window else { return };
+    pub(crate) fn sync_taskbar(&self) {
         let total: u32 = self.servers.iter().map(Server::ping_total).sum();
+        #[cfg(test)]
+        BADGE.set(total);
+        let Some(window) = &self.window else { return };
         let what = if total == 1 { "1 unread mention".to_owned() } else { format!("{total} unread mentions") };
         window.set_taskbar(Taskbar::new().badge(total, what));
     }
@@ -2452,7 +2448,7 @@ impl State {
     /// Relaunches into the freshly installed version. Does nothing in headless scenes.
     pub fn restart_for_update(&mut self) {
         if self.core.is_some() && matches!(self.update, Some(UpdateEvent::Installed { .. })) {
-            crate::restart();
+            self.restart();
         }
     }
 
@@ -2460,8 +2456,26 @@ impl State {
     /// every server. Does nothing in headless scenes.
     pub fn reload(&mut self) {
         if self.core.is_some() {
-            crate::restart();
+            self.restart();
         }
+    }
+
+    fn restart(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        self.flush_reads();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(core) = self.last_words() {
+            core.finish();
+        }
+        crate::restart();
+    }
+
+    /// The app is about to end: tells the servers what's left to tell them, and gives up the core to
+    /// wait for that with [`CoreHandle::finish`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn last_words(&mut self) -> Option<CoreHandle> {
+        self.flush_reads();
+        self.core.take()
     }
 
     pub fn update_ready(&self) -> bool {
@@ -3163,17 +3177,22 @@ impl State {
 
     fn apply_server(&mut self, index: usize, event: ServerEvent) {
         let id = self.servers[index].bookmark.id;
+        // For the taskbar. Taken first: what follows may already change it.
+        let mentions = self.servers[index].ping_total();
         match &event {
             ServerEvent::Message(msg) => {
                 self.apply_video_message(id, msg);
                 self.replies_saw(index, msg);
                 self.search_saw(index, msg);
+                self.reads_saw(index, msg);
+                self.mentions_saw(index, msg);
                 self.servers[index].pins_saw(msg);
             }
             ServerEvent::Connected { .. } | ServerEvent::Disconnected { .. } => {
                 self.video_disconnected(id);
                 self.replies_reset(id);
                 self.search_reset(id);
+                self.mentions_reset(id);
                 if let ServerEvent::Connected { channels, .. } = &event {
                     self.search_channels(id, channels);
                 }
@@ -3192,7 +3211,15 @@ impl State {
         // Members gone from the list (pruned or banned), to drop from the selection too.
         let mut removed: Vec<String> = Vec::new();
         let mut pinged = false;
-        let mut pings_dropped = false;
+        // For what mentions you by role.
+        let my_roles = self.servers[index].me().map(|me| me.roles.clone());
+        // A message arrived in the channel in front of you; true if others there were unread.
+        let mut arrived: Option<bool> = None;
+        // What's on screen may have been read: its messages arrived, or how far you'd read them.
+        let read = matches!(&event, ServerEvent::Message(ServerMsg::History { .. } | ServerMsg::ReadState(_)));
+        let mut mentioned: Option<TextMessage> = None;
+        let mut connected = false;
+        let mut channels_changed = false;
         // The channel in front of you, where mentions don't need to wait for you.
         let watching =
             (self.selected == Some(index) && self.page == Page::Server && self.window_focused && !self.call_visible())
@@ -3220,6 +3247,8 @@ impl State {
                     s.session = Some(session);
                     s.info = Some(info);
                     s.number_old_emoji();
+                    s.reads.connected(&channels);
+                    connected = true;
                     s.users = users;
                     s.roles = roles;
                     s.messages.clear();
@@ -3298,11 +3327,8 @@ impl State {
                         s.messages.retain(|id, _| channels.iter().any(|c| c.id == *id));
                         s.detached.retain(|id, _| channels.iter().any(|c| c.id == *id));
                         s.pins.retain(|id, _| channels.iter().any(|c| c.id == *id));
-                        let before = s.pings.len();
-                        s.pings.retain(|id, _| channels.iter().any(|c| c.id == *id));
-                        pings_dropped = s.pings.len() != before;
-                        s.unread.retain(|id| channels.iter().any(|c| c.id == *id));
                         s.fix_text_channel();
+                        channels_changed = true;
                         fetch = true;
                     }
                     ServerMsg::Text(message) => {
@@ -3310,13 +3336,18 @@ impl State {
                         if message.mass == Some(MassMention::Here) {
                             s.here_live.insert(message.id);
                         }
-                        // Counted even for channels whose history isn't loaded yet.
-                        if watching != Some(message.channel) && s.me().is_some_and(|me| me.uid != message.author_uid) {
-                            s.unread.insert(message.channel);
+                        let mention = s.mentions_me(&message);
+                        if watching == Some(message.channel) {
+                            arrived = Some(s.reads.first_unread(message.channel).is_some_and(|id| id < message.id));
+                        } else {
+                            pinged = mention;
                         }
-                        if watching != Some(message.channel) && s.mentions_me(&message) {
-                            *s.pings.entry(message.channel).or_default() += 1;
-                            pinged = true;
+                        // Counted even for channels whose history isn't loaded yet.
+                        if s.me().is_some_and(|me| me.uid != message.author_uid) {
+                            s.reads.arrived(message.channel, message.id, mention);
+                        }
+                        if mention {
+                            mentioned = Some(message.clone());
                         }
                         s.take_message(message);
                     }
@@ -3456,6 +3487,26 @@ impl State {
         if fetch_members {
             self.command(Command::Send { server: id, msg: ClientMsg::FetchMembers });
         }
+        let roles_moved = !connected && self.servers[index].me().is_some_and(|me| Some(&me.roles) != my_roles.as_ref());
+        if roles_moved {
+            self.servers[index].reads.recount();
+        }
+        if connected || channels_changed || roles_moved {
+            let channels = self.servers[index].channels.clone();
+            self.mentions_changed(id, &channels);
+        }
+        // Before the history, so where the unread messages begin is known when that arrives.
+        self.sync_reads(index, connected);
+        if let Some(message) = mentioned {
+            self.mentioned(index, &message);
+        }
+        if self.selected == Some(index) {
+            if read {
+                self.mark_read();
+            } else if let Some(line) = arrived {
+                self.read_arrival(line);
+            }
+        }
         if fetch && self.selected == Some(index) {
             self.request_history();
             self.request_pins();
@@ -3472,7 +3523,7 @@ impl State {
         }
         if pinged {
             self.pinged(index);
-        } else if pings_dropped {
+        } else if self.servers[index].ping_total() != mentions {
             self.sync_taskbar();
         }
     }
@@ -4204,28 +4255,34 @@ mod tests {
                 attachments: Vec::new(),
             }))
         };
+        let unread = |s: &State| -> Vec<ChannelId> { (1..=2).filter(|id| s.servers[0].reads.is_unread(*id)).collect() };
         s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![text(1), text(2)])));
+        for channel in [1, 2] {
+            let read = fireside_proto::ChannelRead { channel, ..Default::default() };
+            s.apply(server_msg(ServerMsg::ReadState(vec![read])));
+            s.apply(server_msg(ServerMsg::History { channel, messages: Vec::new() }));
+        }
         s.select_text_channel(1);
 
         // Someone else writes in the channel you're not looking at; yours never counts.
         s.apply(said(1, 2, "uid2"));
         s.apply(said(2, 1, "uid2"));
-        assert_eq!(s.servers[0].unread, HashSet::from([2]));
+        assert_eq!(unread(&s), [2]);
         s.select_text_channel(2);
         s.apply(said(3, 1, "uid1"));
-        assert!(s.servers[0].unread.is_empty());
+        assert!(unread(&s).is_empty());
 
         // With the window in the background even the open channel collects them, until you're back.
         s.window_focus(false);
         s.apply(said(4, 2, "uid2"));
-        assert_eq!(s.servers[0].unread, HashSet::from([2]));
+        assert_eq!(unread(&s), [2]);
         s.window_focus(true);
-        assert!(s.servers[0].unread.is_empty());
+        assert!(unread(&s).is_empty());
 
         // A channel that goes away takes its unread mark with it.
         s.apply(said(5, 1, "uid2"));
         s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![text(2)])));
-        assert!(s.servers[0].unread.is_empty());
+        assert!(unread(&s).is_empty());
     }
 
     #[test]

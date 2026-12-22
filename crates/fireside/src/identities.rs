@@ -75,6 +75,16 @@ impl State {
                 self.dms = Default::default();
                 self.search.close_dms();
                 self.reset_files();
+                self.close_mentions();
+                // What one identity has read says nothing about the next. Without the messages,
+                // looking at them until it's connected can't count as reading them either.
+                for server in &mut self.servers {
+                    server.reads = Default::default();
+                    server.here_live.clear();
+                    server.messages.clear();
+                    server.detached.clear();
+                }
+                self.sync_taskbar();
                 self.identities.notice =
                     Some(format!("You're now {}. Reconnecting to your servers…", self.me.nickname));
                 self.connect_all();
@@ -85,6 +95,8 @@ impl State {
 
     pub fn switch_identity(&mut self, uid: &str) {
         self.identities.confirm_delete = None;
+        // The core closes the old identity's connections, after what's sent on them by now.
+        self.flush_reads();
         self.command(Command::SwitchIdentity { uid: uid.to_owned() });
     }
 

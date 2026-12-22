@@ -79,6 +79,7 @@ pub struct Results {
 }
 
 /// A message the server found.
+#[derive(Clone)]
 pub struct Found {
     pub message: TextMessage,
     pub excerpt: Excerpt,
@@ -258,7 +259,7 @@ fn excerpt(text: &str, wanted: &[String], words: bool) -> Excerpt {
 }
 
 impl Found {
-    fn new(message: TextMessage, query: &SearchQuery) -> Self {
+    pub fn new(message: TextMessage, query: &SearchQuery) -> Self {
         let wanted: Vec<String> = search::terms(&query.text).iter().map(|t| plain(&t.text)).collect();
         let excerpt = excerpt(&crate::ui::markdown::plain(&message.body), &wanted, true);
         Self { message, excerpt }
@@ -349,6 +350,7 @@ impl State {
         if self.search.open != Some(id) {
             self.search.reset(Some(id));
         }
+        self.close_mentions();
         self.close_pins();
         tx.focus_when_shown(INPUT, false);
     }

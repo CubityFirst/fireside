@@ -69,6 +69,7 @@ pub mod perms;
 pub mod pins;
 pub mod profile;
 pub mod reaction;
+pub mod reads;
 pub mod reply;
 pub mod scheduled;
 pub mod search;
@@ -79,7 +80,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 30;
+pub const PROTOCOL_VERSION: u32 = 31;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -157,6 +158,7 @@ pub use perms::{
 pub use pins::{MAX_PINS, PINS_SINCE, Pin};
 pub use profile::{KnownUser, ProfileLink, UserProfile};
 pub use reaction::Reaction;
+pub use reads::{ChannelRead, READS_SINCE};
 pub use reply::{Original, Reply};
 pub use scheduled::{ScheduleFailure, ScheduledId, ScheduledText};
 pub use search::{SEARCH_SINCE, SearchQuery};
@@ -854,6 +856,30 @@ pub enum ClientMsg {
         id: AttachmentId,
         offset: u64,
     },
+    /// Ask what you have and haven't read (see [`reads`]). Answered with
+    /// [`ServerMsg::ReadState`] for every text channel you can see. Since [`READS_SINCE`].
+    FetchReadState,
+    /// You've read each of these text channels up to that message. Positions only move forward,
+    /// and channels you can't see are passed over. Answered with [`ServerMsg::ReadState`] for the
+    /// rest, moved or not; your other devices get it for those that moved. Since [`READS_SINCE`].
+    MarkRead {
+        /// Up to [`MAX_CHANNELS`].
+        channels: Vec<(ChannelId, MessageId)>,
+    },
+    /// Ask for the newest messages that mention you, in the text channels you can see. Answered
+    /// with [`ServerMsg::Mentions`]. For the next page, ask again with `before` as that answer's
+    /// `next`. Since [`READS_SINCE`].
+    FetchMentions {
+        /// Any number, to tell which answer goes with which request.
+        #[serde(default)]
+        id: u32,
+        /// Only messages with a lower id than this.
+        #[serde(default)]
+        before: Option<MessageId>,
+        /// Only those you haven't read.
+        #[serde(default)]
+        unread_only: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -1366,6 +1392,20 @@ pub enum ServerMsg {
     AttachmentUnavailable {
         id: AttachmentId,
     },
+    /// What you have and haven't read in these text channels: the answer to
+    /// [`ClientMsg::FetchReadState`] or [`ClientMsg::MarkRead`], or news that another of your
+    /// devices read them. Channels that aren't listed haven't changed.
+    ReadState(Vec<ChannelRead>),
+    /// Answer to [`ClientMsg::FetchMentions`] with the same `id`: up to [`reads::MENTIONS_PAGE`]
+    /// messages, newest first. Their reactions are left out. There may be none and still be more.
+    Mentions {
+        #[serde(default)]
+        id: u32,
+        messages: Vec<TextMessage>,
+        /// There may be more: ask again with this as `before`.
+        #[serde(default)]
+        next: Option<MessageId>,
+    },
 }
 
 /// What a browser's `Hello` signs instead of TLS keying material: the server's nonce, bound to
@@ -1623,6 +1663,29 @@ mod tests {
         let msg: ClientMsg = read_frame(&mut buf.as_slice()).await.unwrap();
         let query = SearchQuery { text: "raid".into(), ..Default::default() };
         assert_eq!(msg, ClientMsg::SearchMessages { id: 4, query, before: None });
+    }
+
+    #[tokio::test]
+    async fn read_state_leaves_room_to_grow() {
+        // From a server that says more about a channel, and one that leaves out all it can.
+        #[derive(Serialize)]
+        struct Read {
+            channel: ChannelId,
+            latest: MessageId,
+            read: MessageId,
+            muted: bool,
+        }
+        #[derive(Serialize)]
+        enum Newer {
+            ReadState(Vec<Read>),
+        }
+        let buf = frames(&[Newer::ReadState(vec![Read { channel: 3, latest: 9, read: 7, muted: true }])]).await;
+        let msg: ServerMsg = read_frame(&mut buf.as_slice()).await.unwrap();
+        let read = ChannelRead { channel: 3, latest: 9, read: 7, ..Default::default() };
+        assert_eq!(msg, ServerMsg::ReadState(vec![read]));
+        // Everything there is to say fits easily.
+        let all = vec![ChannelRead { channel: i64::MAX, latest: i64::MAX, ..Default::default() }; MAX_CHANNELS];
+        assert!(frame_len(&ServerMsg::ReadState(all)) < 16 * 1024);
     }
 
     #[tokio::test]

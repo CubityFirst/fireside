@@ -273,7 +273,8 @@ Over IRC:
     on what it missed while asleep and scrolls back through a channel. Every message carries a
     stable `msgid` and a millisecond `time`. Clients that use it don't get the replay on join.
   - `draft/read-marker` (`MARKREAD`): how far you've read each channel is kept per identity, so
-    your IRC clients on different devices share it. The Fireside app doesn't use it yet.
+    your IRC clients and the Fireside app share it on every device. Direct messages' markers are
+    only for IRC.
   - `draft/message-edit` (`EDIT`, from the IRCv3 work-in-progress spec): edit your own messages,
     and see others' edits in place. A message that's more than one line on IRC can only be
     edited from the app. Clients without it get a `NOTICE` in the channel with the new text.
@@ -523,6 +524,15 @@ server and `@here` whoever is online, but only from someone with the Mention @ev
 permission; from anyone else they're plain text. The server checks every ping against the
 message text, so a client can't ping people it doesn't name.
 
+The server remembers how far each identity has read every text channel, so coming back shows what
+you missed, and reading on one device clears it on the others. A channel with unread messages opens
+with a line where they begin, and **Jump to first unread** goes there however far back it is. The
+`@` in the channel header lists the messages that mention you, read or not, in the channels you can
+see. **Mark all as read** is there and in the server's right-click menu, and **Mark as read** in a
+channel's. Nobody else is told what you've read. Counting what you missed never makes a sound;
+only messages that arrive while you're connected do. On servers from before version 31 of the
+protocol, only what arrives while you're connected is counted, on that device alone.
+
 Roles work like Discord's. Server settings → Roles creates them, with a colour, a place in the
 member list, whether anyone may `@mention` them, and their permissions, grouped as server,
 channel, text, voice and member management. A role can only be managed by someone ranked above
@@ -547,6 +557,7 @@ identities (in `<dir>/alice` and `<dir>/bob`) against a server:
 cargo run -p fireside-core --example probe -- "fireside://localhost:7710?fp=…"
 cargo run -p fireside-core --example dm_e2e -- "fireside://localhost:7710?fp=…" ./dm-test
 cargo run -p fireside-core --example typing -- "fireside://localhost:7710?fp=…" ./typing-test
+cargo run -p fireside-core --example catch_up -- target/debug/fireside-server ./catch-up-test
 ```
 
 For video, `PROBE_SHARE=pattern` shares a generated test picture, `PROBE_CAMERAS=2` sends two
@@ -629,6 +640,8 @@ notarised yet, so the first launch needs right-click → Open.
 - [x] Roles and permissions, `@mentions` of people, roles, `@everyone` and `@here`
 - [x] Editing your own messages (pencil on hover, right-click, or Up in an empty message box)
 - [x] Files on channel and direct messages: attach, paste or drop them, up to the server's size limit
+- [x] Catching up: unread messages and mentions kept per identity across devices, with a jump to
+  the first unread one, a list of mentions and Mark all as read
 - [x] Pinned messages: the pin in a channel's header lists them; people with the Pin messages
   permission pin from a message's hover bar or right-click menu
 - [ ] Per-channel permission overrides

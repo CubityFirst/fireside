@@ -25,11 +25,13 @@ mod files;
 mod icons;
 mod identities;
 mod keybinds;
+mod mentions;
 mod picture;
 mod pictures;
 mod pins;
 mod profile;
 mod reactions;
+mod reads;
 mod reconnect;
 mod replies;
 mod schedule;
@@ -190,7 +192,13 @@ const SCENES: &[Scene] = &[
     ("message-hover", message_hover),
     ("message-edit", message_edit),
     ("mentions", mentions),
+    ("mentions-list", mentions_list),
+    ("mentions-unread", mentions_unread),
+    ("mentions-none", mentions_none),
     ("unread", unread),
+    ("unread-line", unread_line),
+    ("unread-far", unread_far),
+    ("unread-jumped", unread_jumped),
     ("mention-suggest", mention_suggest),
     ("mention-who", mention_who),
     ("send-later", send_later),
@@ -251,6 +259,7 @@ fn main() {
         poll: Some(|s: &mut State, _, tx| {
             s.sync_feeds();
             s.images.settle();
+            s.reads_due(tx);
             s.gif_poll() | s.reconnect_due(tx)
         }),
         ..AppSpec::new(title, (1240.0, 780.0), || unreachable!("state comes from App::init"), ui::view)
@@ -290,6 +299,8 @@ fn main() {
                 s.apply(event);
                 // A dropped connection schedules its retry here.
                 s.reconnect_due(tx);
+                // What was just read may have to wait a moment to be sent.
+                s.reads_due(tx);
                 // A jump to an older message may have just loaded it.
                 s.reveal_pending(tx);
             }
@@ -324,6 +335,17 @@ fn main() {
     let app = app.on_window(move |window: &rune::WindowHandle| {
         let window = window.clone();
         window_state.update(move |s: &mut State, _| s.window = Some(window));
+    });
+    // The window is gone by then, and the process stays until the servers have heard what was read.
+    #[cfg(not(target_arch = "wasm32"))]
+    let app = app.on_quit_cleanup(std::time::Duration::from_secs(2), |s: &mut State, cleanup, _| {
+        let core = s.last_words();
+        std::thread::spawn(move || {
+            if let Some(core) = core {
+                core.finish();
+            }
+            cleanup.finish();
+        });
     });
     app.run();
 }
@@ -938,16 +960,135 @@ fn mentions(s: &mut State) {
     members.role_pings = vec![MEMBER];
     list.push(members);
     server.here_live.insert(9);
-    server.pings.insert(2, 3);
-    s.servers[2].pings.insert(1, 1);
+    behind(server, 2, 3, 3);
+    behind(&mut s.servers[2], 1, 1, 1);
+}
+
+/// `unread` messages in `channel` since you last looked, `mentions` of them mentioning you.
+fn behind(server: &mut state::Server, channel: i64, unread: u32, mentions: u32) {
+    let first_unread = Some(1_000);
+    let read = fireside_proto::ChannelRead { channel, latest: 2_000, read: 999, first_unread, unread, mentions };
+    let channel = fireside_proto::Channel {
+        id: channel,
+        name: String::new(),
+        kind: fireside_proto::ChannelKind::Text,
+        position: 0,
+        voice: Default::default(),
+        topic: String::new(),
+        category: None,
+        slow_mode_secs: 0,
+        overwrites: Vec::new(),
+    };
+    server.reads.counted(&[read], &[channel]);
 }
 
 /// New messages in #announcements and #screenshots since you looked, one of them pinging you.
 fn unread(s: &mut State) {
     demo(s);
     let server = &mut s.servers[0];
-    server.unread.extend([7, 2]);
-    server.pings.insert(2, 1);
+    behind(server, 7, 4, 0);
+    behind(server, 2, 12, 1);
+    // Nothing that mentions you there, only the short pill beside it.
+    behind(&mut s.servers[1], 1, 2, 0);
+}
+
+/// Back after a night away: #general opened, with a line where the unread messages begin and the
+/// bar that leads there.
+fn unread_line(s: &mut State) {
+    unread_far(s);
+    let list = s.servers[0].messages.get_mut(&1).unwrap();
+    for (i, m) in list.iter_mut().enumerate() {
+        m.id = 990 + i as i64;
+    }
+    // All but the first few are new.
+    s.servers[0].reads.line = Some(reads::Line { channel: 1, first: 993, count: 9, hidden: false });
+}
+
+/// More unread messages than are loaded: only the bar shows how many.
+fn unread_far(s: &mut State) {
+    unread(s);
+    s.select_text_channel(1);
+    s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
+    let now = state::unix_now();
+    let lines = [
+        ("Wren", "anyone up for the lava level?"),
+        ("Rook", "tomorrow maybe"),
+        ("Juniper", "I'll be there around eight"),
+        ("Heron", "Morning! I tidied up the shared chest, potions are on the left now"),
+        ("Wren", "thank you!!"),
+        ("Fennel", "does anyone still have the map from last week?"),
+        ("Rook", "it's in #screenshots, scroll up a bit"),
+        ("Juniper", "Pinned it too"),
+        ("Heron", "We could split into two groups of four and try the left side first"),
+        ("Wren", "left side it is"),
+        ("Fennel", "I can bring two more people if there's room"),
+        ("Juniper", "There's always room"),
+    ];
+    let list = lines
+        .iter()
+        .enumerate()
+        .map(|(i, (who, body))| chat_message(1_100 + i as i64, who, now - 7_200 + i as i64 * 500, body, None));
+    s.servers[0].messages.insert(1, list.collect());
+    s.servers[0].reads.line = Some(reads::Line { channel: 1, first: 1_000, count: 100, hidden: false });
+}
+
+/// After "Jump to first unread", with the messages around it.
+fn unread_jumped(s: &mut State) {
+    unread_line(s);
+    s.servers[0].detached.insert(1, 0);
+    s.hide_new_bar();
+    s.replies.flash = Some((replies::row_key(993), i64::MAX));
+}
+
+/// The list of mentions: by name, by role, `@everyone` and an `@here`, two of them unread.
+fn mentions_list(s: &mut State) {
+    unread(s);
+    s.select_text_channel(1);
+    s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
+    // As if it had just been counted.
+    behind(&mut s.servers[0], 2, 12, 2);
+    s.toggle_mentions();
+    let now = state::unix_now();
+    let mut found = vec![
+        chat_message(
+            1_900,
+            "Juniper",
+            now - 1_900,
+            "@ember is this the spot you meant? The bridge is on the right",
+            None,
+        ),
+        chat_message(1_200, "Heron", now - 9 * 3600, "@Moderator could someone pin the new map?", None),
+        chat_message(700, "Wren", now - 2 * 86_400, "@everyone raid night moves to **Friday, 20:00** this week", None),
+        chat_message(400, "Rook", now - 16 * 86_400, "@here one more for the lava level, starting now", None),
+    ];
+    for m in &mut found[..2] {
+        m.channel = 2;
+    }
+    found[0].pings = vec!["ember-uid-0000000000000000000".into()];
+    found[0].attachments = vec![demo_attachment(8, "bridge.png", "image/png", 412_300)];
+    found[1].role_pings = vec![MODERATOR];
+    found[2].mass = Some(fireside_proto::MassMention::Everyone);
+    found[3].mass = Some(fireside_proto::MassMention::Here);
+    let list = fireside_proto::ServerMsg::Mentions { id: s.mentions.asked, messages: found, next: Some(400) };
+    s.mentions_saw(0, &list);
+}
+
+/// Only the unread ones, with nothing left.
+fn mentions_unread(s: &mut State) {
+    mentions_list(s);
+    s.mark_all_read(0, None);
+    s.set_mentions_unread(true);
+    let none = fireside_proto::ServerMsg::Mentions { id: s.mentions.asked, messages: Vec::new(), next: None };
+    s.mentions_saw(0, &none);
+}
+
+/// Nobody has mentioned you yet, and nothing is unread.
+fn mentions_none(s: &mut State) {
+    members(s);
+    s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
+    s.toggle_mentions();
+    let none = fireside_proto::ServerMsg::Mentions { id: s.mentions.asked, messages: Vec::new(), next: None };
+    s.mentions_saw(0, &none);
 }
 
 /// Two people online are called kestrel and the draft pings "kestrel": sending asks which.

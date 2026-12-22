@@ -36,10 +36,21 @@ pub struct Params {
 pub struct Handle {
     tx: mpsc::UnboundedSender<ClientMsg>,
     task: rt::Task,
+    stage: Arc<Stage>,
+    /// Resolves once the task has ended.
+    #[cfg_attr(web, allow(dead_code))]
+    ended: oneshot::Receiver<()>,
+}
+
+/// How far along a connection is.
+#[derive(Default)]
+struct Stage {
+    /// The server has let it in.
+    welcomed: AtomicBool,
     /// Set by [`Handle::close`]. A connection the core closed itself (replaced, removed, or
     /// dropped for an identity switch) doesn't report its end: a late `Disconnected` would
     /// land after the replacement's `Connecting` and mark a live server offline.
-    closed: Arc<AtomicBool>,
+    closed: AtomicBool,
 }
 
 impl Handle {
@@ -47,10 +58,10 @@ impl Handle {
         let _ = self.tx.send(msg);
     }
 
-    /// Dropping the sender makes the task close the connection cleanly. The abort is a backstop
-    /// for a task still stuck connecting.
+    /// Dropping the sender makes the task close the connection cleanly, once the server has read
+    /// what was sent before. The abort is a backstop for a task still stuck connecting.
     pub fn close(self) {
-        self.closed.store(true, Ordering::Relaxed);
+        self.stage.closed.store(true, Ordering::Relaxed);
         drop(self.tx);
         let task = self.task;
         rt::spawn(async move {
@@ -58,33 +69,47 @@ impl Handle {
             task.abort();
         });
     }
+
+    /// [`Handle::close`] when nothing runs after it: returns once the server has read what was sent
+    /// before, or [`LAST_WORDS`] have passed. At once if it isn't connected.
+    #[cfg(not(web))]
+    pub async fn finish(self) {
+        self.stage.closed.store(true, Ordering::Relaxed);
+        drop(self.tx);
+        if self.stage.welcomed.load(Ordering::Relaxed) {
+            let _ = rt::timeout(LAST_WORDS + LAST_WORDS / 5, self.ended).await;
+        }
+        self.task.abort();
+    }
 }
 
 pub fn spawn(params: Params, shared: Arc<Shared>) -> Handle {
     let (tx, rx) = mpsc::unbounded_channel();
-    let closed = Arc::new(AtomicBool::new(false));
-    let quiet = closed.clone();
+    let stage = Arc::new(Stage::default());
+    let at = stage.clone();
+    let (running, ended) = oneshot::channel();
     // Who this connection signs in as. A switch swaps the identity before closing connections,
     // so one still connecting mustn't pick up the new identity.
     let uid = shared.identity.read().unwrap().uid();
     let task = rt::spawn(async move {
+        let _running: oneshot::Sender<()> = running;
         let server = params.server;
         let sink = shared.sink.clone();
         let emit = |event| sink(Event::Server { server, event });
         emit(ServerEvent::Connecting);
         #[cfg(not(web))]
-        let served = quic::serve(params, &shared, rx, uid, &quiet).await;
+        let served = quic::serve(params, &shared, rx, uid, &at).await;
         #[cfg(web)]
-        let served = web::serve(params, &shared, rx, uid, &quiet).await;
+        let served = web::serve(params, &shared, rx, uid, &at).await;
         let reason = match served {
             Ok(reason) => reason,
             Err(e) => format!("{e:#}"),
         };
-        if !quiet.load(Ordering::Relaxed) {
+        if !at.closed.load(Ordering::Relaxed) {
             emit(ServerEvent::Disconnected { reason });
         }
     });
-    Handle { tx, task, closed }
+    Handle { tx, task, stage, ended }
 }
 
 /// The `Hello` that signs in as `uid`, with `material` signed: TLS keying material natively, the
@@ -137,16 +162,17 @@ async fn read_reply<R: AsyncRead + Unpin>(
     recv: &mut R,
     shared: &Shared,
     server: ServerId,
-    closed: &AtomicBool,
+    stage: &Stage,
 ) -> anyhow::Result<Reply> {
     match read_frame::<_, ServerMsg>(recv).await? {
         ServerMsg::Welcome { version, .. } if version < MIN_PROTOCOL_VERSION => {
             bail!("{}", too_old_server(Some(version)))
         }
         ServerMsg::Welcome { version, session, server: info, mut roles, channels, users, categories } => {
-            if closed.load(Ordering::Relaxed) {
+            if stage.closed.load(Ordering::Relaxed) {
                 return Ok(Reply::Ended("closed".to_owned()));
             }
+            stage.welcomed.store(true, Ordering::Relaxed);
             fireside_proto::perms::upgrade_roles(version, &mut roles);
             Ok(Reply::Welcomed(Box::new(Welcome { version, session, info, roles, channels, users, categories })))
         }
@@ -261,6 +287,10 @@ where
     }));
     pump(send, version, rx, &mut internal_rx, ended).await
 }
+
+/// How long a closing connection waits for the server to have read everything it was sent. Less
+/// than the backstop in [`Handle::close`].
+const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// Someone counts as speaking until this long after their last voice packet.
 const SPEAKING_HOLD: Duration = Duration::from_millis(300);

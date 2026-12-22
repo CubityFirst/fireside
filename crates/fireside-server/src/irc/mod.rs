@@ -22,7 +22,8 @@
 //! - `draft/message-edit` edits your own messages (one IRC line long) and shows everyone's edits;
 //!   clients without it get a NOTICE with the new text
 //! - `draft/read-marker` read markers are per identity, shared by all of its IRC connections
-//!   ([`Peers`] carries changes between them); the Fireside app keeps its read state locally
+//!   ([`Peers`] carries changes between them) and, for channels, with the Fireside app (see
+//!   [`crate::reads`])
 //! - reactions are `TAGMSG`s with `+draft/react` (`+draft/unreact` takes one back) and
 //!   `+draft/reply` naming the message, both ways, for clients with `message-tags`; the server's
 //!   emoji are `:name:`. Clients without it don't see reactions, and history doesn't replay them
@@ -155,8 +156,8 @@ impl Drop for Slot {
     }
 }
 
-/// What one IRC connection tells the others of the same identity. Stays inside the server: the
-/// Fireside protocol doesn't carry it.
+/// What an identity's IRC connections are told by each other, and by its app. Stays inside the
+/// server: the Fireside protocol doesn't carry it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Note {
     /// The identity's read marker for a target moved (Unix ms).
@@ -172,7 +173,7 @@ pub enum Target {
 
 impl Target {
     /// The key read markers are stored under.
-    fn key(&self) -> String {
+    pub fn key(&self) -> String {
         match self {
             Self::Channel(id) => format!("c:{id}"),
             Self::User(uid) => format!("u:{uid}"),
@@ -198,7 +199,7 @@ impl Peers {
     }
 
     /// Sends `note` to every IRC connection of `uid` but `except`.
-    fn notify(&self, uid: &str, except: fireside_proto::SessionId, note: &Note) {
+    pub fn notify(&self, uid: &str, except: fireside_proto::SessionId, note: &Note) {
         for (session, (owner, tx)) in self.sessions.lock().unwrap().iter() {
             if owner == uid && *session != except {
                 let _ = tx.send(note.clone());

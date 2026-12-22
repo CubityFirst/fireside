@@ -14,7 +14,7 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -23,13 +23,13 @@ use fireside_proto::{ClientMsg, ServerMsg, read_frame, web_auth_material, write_
 use futures_util::FutureExt;
 use js_sys::{Object, Reflect, Uint8Array};
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{ReadableStreamDefaultReader, WritableStreamDefaultWriter};
 
-use super::{End, Params, Reply};
+use super::{End, Params, Reply, Stage};
 use crate::rt;
 use crate::{Event, ServerEvent, Shared};
 
@@ -134,7 +134,7 @@ pub(super) async fn serve(
     shared: &Arc<Shared>,
     mut rx: mpsc::UnboundedReceiver<ClientMsg>,
     uid: fireside_identity::Uid,
-    closed: &AtomicBool,
+    stage: &Stage,
 ) -> anyhow::Result<String> {
     let server = params.server;
     let emit = |event| (shared.sink)(Event::Server { server, event });
@@ -171,7 +171,7 @@ pub(super) async fn serve(
     {
         emit(ServerEvent::FingerprintLearned(fingerprint));
     }
-    session(&transport, &domain, params, shared, &mut rx, uid, closed).await
+    session(&transport, &domain, params, shared, &mut rx, uid, stage).await
 }
 
 /// Closes the session however the connection ends, aborts included.
@@ -232,7 +232,7 @@ async fn session(
     shared: &Arc<Shared>,
     rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
     uid: fireside_identity::Uid,
-    closed: &AtomicBool,
+    stage: &Stage,
 ) -> anyhow::Result<String> {
     let server = params.server;
     let stream = JsFuture::from(transport.0.create_bidirectional_stream()).await.map_err(js_error)?;
@@ -249,7 +249,7 @@ async fn session(
     };
     let material = web_auth_material(&nonce, domain);
     write_frame(&mut send, &super::hello(shared, uid, &material, params.privilege_key)?).await?;
-    let reply = rt::timeout(HANDSHAKE_TIMEOUT, super::read_reply(&mut recv, shared, server, closed))
+    let reply = rt::timeout(HANDSHAKE_TIMEOUT, super::read_reply(&mut recv, shared, server, stage))
         .await
         .map_err(|_| anyhow!("the server didn't answer"))??;
     let welcome = match reply {
@@ -270,10 +270,10 @@ async fn session(
         shared.self_voice(),
     );
     // Unregisters from voice routing however this function exits, aborts included.
-    let _voice = super::VoiceGuard { shared: shared.clone(), server, conn: link };
+    let voice = super::VoiceGuard { shared: shared.clone(), server, conn: link };
     let version = welcome.version;
     let internal = welcome.start(&mut send, shared, server, link, uid).await?;
-    let _dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: link };
+    let dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: link };
     // Voice packets: played by the audio engine, and they drive the speaking indicators.
     let reader: ReadableStreamDefaultReader = datagrams.datagrams_readable().get_reader().unchecked_into();
     let next = move || {
@@ -287,9 +287,18 @@ async fn session(
             Some(value.dyn_into::<Uint8Array>().ok()?.to_vec())
         }
     };
-    let _voice_rx = super::AbortOnDrop(rt::spawn(super::receive_voice(next, shared.clone(), server)));
+    let voice_rx = super::AbortOnDrop(rt::spawn(super::receive_voice(next, shared.clone(), server)));
     match super::run(&mut send, recv, shared, server, version, uid, rx, internal).await? {
-        End::Closed => Ok("disconnected".to_owned()),
+        End::Closed => {
+            drop((voice, dms, voice_rx));
+            // As natively: what's still on its way would be lost, so the server hangs up first.
+            let _ = rt::timeout(super::LAST_WORDS, async {
+                let _ = send.shutdown().await;
+                let _ = JsFuture::from(transport.0.closed()).await;
+            })
+            .await;
+            Ok("disconnected".to_owned())
+        }
         End::Lost(reason) => Ok(reason),
     }
 }
@@ -392,7 +401,9 @@ impl AsyncWrite for StreamWriter {
         let this = self.get_mut();
         ready!(this.poll_pending(cx))?;
         // Ends the stream; closing the transport ends it anyway, so its outcome doesn't matter.
-        let _ = this.writer.close();
+        IGNORE.with(|ignore| {
+            let _ = this.writer.close().catch(ignore);
+        });
         Poll::Ready(Ok(()))
     }
 }

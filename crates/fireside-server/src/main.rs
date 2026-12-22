@@ -19,6 +19,7 @@ mod irc;
 mod link;
 mod outbox;
 mod reactions;
+mod reads;
 mod scheduled;
 mod search;
 mod slow_mode;
@@ -114,6 +115,8 @@ pub struct Ctx {
     pub video: video::Video,
     /// IRC connections, so one can reach the others of its identity.
     pub irc: irc::Peers,
+    /// Keeps what an identity's devices hear about its read state in order.
+    pub reads: reads::Locks,
     /// Files attached to messages.
     pub attachments: attachments::Store,
     /// Wakes the scheduled message loop when a message is scheduled.
@@ -142,6 +145,7 @@ impl Ctx {
             dm_limiters: Default::default(),
             video: Default::default(),
             irc: Default::default(),
+            reads: Default::default(),
             scheduler: Default::default(),
             updater: Default::default(),
         };

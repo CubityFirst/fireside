@@ -249,7 +249,9 @@ impl State {
             && server.hierarchy().top > 0
             && server.supports(fireside_proto::perms::CHANNEL_PERMISSIONS_SINCE);
         let mut menu = PopupMenu::new();
-        let mut any = false;
+        if c.kind == ChannelKind::Text {
+            menu = menu.item(PopupItem::new("read", "Mark as read").enabled(server.reads.is_unread(channel)));
+        }
         if c.kind == ChannelKind::Voice {
             let here = server.my_voice_channel() == Some(channel);
             let allowed = here || server.can_in(channel, Permissions::CONNECT_VOICE);
@@ -260,12 +262,9 @@ impl State {
             } else {
                 menu.item(PopupItem::new("voice", "Join voice").enabled(allowed))
             };
-            any = true;
         }
         if edit || create {
-            if any {
-                menu = menu.separator();
-            }
+            menu = menu.separator();
             if edit {
                 menu = menu.item(PopupItem::new("edit", "Edit channel…"));
             }
@@ -275,20 +274,19 @@ impl State {
             if create {
                 menu = menu.item(PopupItem::new("new", "Create channel…"));
             }
-            any = true;
         }
         if delete {
-            if any {
-                menu = menu.separator();
-            }
+            menu = menu.separator();
             menu = menu.item(PopupItem::new("delete", "Delete channel").destructive(true));
-            any = true;
-        }
-        if !any {
-            return;
         }
         let category = c.category;
+        let id = server.bookmark.id;
         tx.popup_menu(menu, at, move |s: &mut State, pick, _| match pick {
+            Some("read") => {
+                if let Some(index) = s.servers.iter().position(|s| s.bookmark.id == id) {
+                    s.mark_all_read(index, Some(channel));
+                }
+            }
             Some("voice") => s.toggle_voice(channel),
             #[cfg(not(target_arch = "wasm32"))]
             Some("call") => s.open_call(),
