@@ -172,6 +172,7 @@ Include that folder when you back up the server's database.
 cargo run --release -p fireside-server            # creates ./fireside-data on first run
 cargo run --release -p fireside-server -- --data /srv/fireside
 cargo run --release -p fireside-server -- token --group admin   # mint another privilege key
+cargo run --release -p fireside-server -- owner set <UID>       # choose the server's owner (see below)
 ```
 
 On first run it writes `fireside-data/config.toml`, generates a self-signed certificate, and logs
@@ -192,6 +193,39 @@ record. Clients look up `_fireside._udp.<domain>` for links without a port and f
 ```
 _fireside._udp.example.com. 3600 IN SRV 10 0 7710 voice.example.com.
 ```
+
+### The server's owner (optional)
+
+A server can have one owner: someone who can edit every role, including the top Administrator role
+and their own highest role, whatever roles they hold. Nobody else can edit a role ranked level with
+or above their own, so without an owner a server's top role can't be changed. No server starts with
+an owner, new or upgraded, and being an administrator doesn't make anyone one. You choose them on
+the machine the server runs on:
+
+```sh
+fireside-server --data /srv/fireside owner set <UID>   # make them the owner, replacing any other
+fireside-server --data /srv/fireside owner show
+fireside-server --data /srv/fireside owner clear       # no owner
+```
+
+Run it as the user the server runs as, with the server's own data directory. The server can stay
+up: the change counts from the next thing anyone does, and clients show it within a few seconds.
+Get the UID from **Copy identity UID** in the person's right-click menu. Nicknames aren't taken,
+because anyone can use any nickname. A new server has to have been started once, and the person has
+to have connected to it: a mistyped UID would otherwise take the server from its owner. Add
+`--in-advance` to appoint someone who hasn't joined yet.
+
+The owner is marked in *Server settings → Members*, and can hand the server to another member from
+the menu on that member's row. The last owner loses it at once, on every device. If the owner loses
+their identity, or shouldn't have the server any more, run `owner set` again with someone else's
+UID.
+
+Owning the server only covers editing roles: name, colour, options and permissions. Creating,
+deleting, reordering and giving out roles, kicking, banning and everything else still go by the
+roles the owner holds, and an administrator ranked above them can still kick or ban them. The
+owner can't take the Administrator permission from the last people who have it either, nor, before
+anyone has it, from the last role an admin key could give. Ownership isn't a role, so it stays with
+the identity through role changes, pruning and restarts.
 
 ### GIF search (optional)
 
@@ -573,7 +607,7 @@ protocol, only what arrives while you're connected is counted, on that device al
 Roles work like Discord's. Server settings → Roles creates them, with a colour, a place in the
 member list, whether anyone may `@mention` them, and their permissions, grouped as server,
 channel, text, voice and member management. A role can only be managed by someone ranked above
-it, and moderation (mute, kick, ban, disconnect from voice, giving roles) only reaches people
+it (the server's [owner](#the-servers-owner-optional) can edit any), and moderation (mute, kick, ban, disconnect from voice, giving roles) only reaches people
 ranked below you. Server settings → Members lists everyone who has joined, online or not, with
 their roles, and can prune people who haven't been seen in a while. Every server starts with
 an Admin role, which the first privilege key grants.

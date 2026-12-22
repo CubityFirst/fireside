@@ -187,7 +187,10 @@ impl State {
                 self.known_users.insert((server, user.uid.clone()), Lookup::Found(user.clone()));
             }
             ServerEvent::Message(ServerMsg::UserUnknown { uid }) => {
-                self.known_users.insert((server, uid.clone()), Lookup::Unknown);
+                // Not the ones that only mark the end of a role save (see `RoleSave`).
+                if let Some(lookup) = self.known_users.get_mut(&(server, uid.clone())) {
+                    *lookup = Lookup::Unknown;
+                }
             }
             _ => {}
         }

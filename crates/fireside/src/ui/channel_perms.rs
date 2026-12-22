@@ -190,11 +190,8 @@ fn role_overrides(server: &Server, channel: &Channel, selected: fireside_proto::
         );
     }
     for &perm in channel_permissions_for(channel.kind) {
-        // An older server has no reactions to allow or deny.
-        if perm == Permissions::ADD_REACTIONS && !server.supports(fireside_proto::reaction::SINCE) {
-            continue;
-        }
-        if perm == Permissions::ATTACH_FILES && !server.supports(fireside_proto::attachment::SINCE) {
+        // Nothing to allow or deny on a server from before it.
+        if server.unsupported_permissions().has(perm) {
             continue;
         }
         body = body.child(perm_row(server, channel, role, perm, OverrideState::of(o, perm), p));

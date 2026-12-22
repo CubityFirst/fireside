@@ -80,7 +80,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 36;
+pub const PROTOCOL_VERSION: u32 = 41;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -985,7 +985,8 @@ pub enum AdminAction {
         mentionable: bool,
     },
     /// Needs `MANAGE_ROLES` and to outrank the role. For `@everyone` only `permissions` is used.
-    /// Permissions you lack can't be added (ones already on the role may stay).
+    /// Permissions you lack can't be added (ones already on the role may stay). The server's owner
+    /// needs none of that: they may edit every role and add any permission.
     UpdateRole {
         role: RoleId,
         name: String,
@@ -1088,6 +1089,12 @@ pub enum AdminAction {
     /// chime again.
     DeleteSound {
         sound: SoundId,
+    },
+    /// Makes `uid` the server's owner instead of you (see [`perms`]). Only the owner may, whatever
+    /// anyone's roles. `uid` must have connected before and not be banned. Answered with a
+    /// broadcast [`ServerMsg::ServerOwner`]. Since [`perms::OWNER_SINCE`].
+    TransferOwnership {
+        uid: String,
     },
 }
 
@@ -1408,6 +1415,12 @@ pub enum ServerMsg {
         /// There may be more: ask again with this as `before`.
         #[serde(default)]
         next: Option<MessageId>,
+    },
+    /// The UID of the server's owner (see [`perms`]), or `None` if it has none. Sent right after
+    /// [`ServerMsg::Welcome`] if it has one, and to everyone when it changes. Only clients from
+    /// [`perms::OWNER_SINCE`] are sent this.
+    ServerOwner {
+        uid: Option<String>,
     },
 }
 

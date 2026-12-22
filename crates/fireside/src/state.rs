@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fireside_core::files::Post;
 use fireside_core::store::{self, Bookmark, LocalUser, Settings, VoiceMode};
@@ -97,6 +98,10 @@ pub struct Server {
     pub users: Vec<UserInfo>,
     /// Every role on the server, `@everyone` included, in no particular order.
     pub roles: Vec<Role>,
+    /// The UID of the server's owner, if it has one (see [`crate::owner`]).
+    pub owner: Option<String>,
+    /// The role save that's still on its way, if there is one. There's never a second.
+    pub role_save: Option<RoleSave>,
     pub messages: HashMap<ChannelId, Vec<TextMessage>>,
     /// Each channel's pinned messages, most recently pinned first, once fetched (see
     /// [`crate::pins`]).
@@ -152,6 +157,28 @@ impl Server {
         self.protocol >= since
     }
 
+    /// Permissions the server is too old to know. It drops them from what it's sent and leaves
+    /// alone any already on a role, so they're never offered, changed or sent there.
+    pub fn unsupported_permissions(&self) -> Permissions {
+        // Every permission added after `MIN_PROTOCOL_VERSION`, and when.
+        [
+            (perms::CHANNEL_PERMISSIONS_SINCE, Permissions::VIEW_CHANNELS),
+            (fireside_proto::PINS_SINCE, Permissions::PIN_MESSAGES),
+            (fireside_proto::reaction::SINCE, Permissions::ADD_REACTIONS),
+            (fireside_proto::attachment::SINCE, Permissions::ATTACH_FILES),
+            (perms::MANAGE_SOUNDBOARD_SINCE, Permissions::MANAGE_SOUNDBOARD),
+        ]
+        .into_iter()
+        .filter(|&(since, _)| !self.supports(since))
+        .fold(Permissions::NONE, |all, (_, perm)| all | perm)
+    }
+
+    /// The editor for `role`, showing a save of it that's still on its way as saved.
+    pub fn edit_role(&self, role: &Role) -> RoleEditor {
+        let sent = self.role_save.as_ref().map(|s| &s.sent).filter(|sent| sent.id == role.id);
+        RoleEditor::of(sent.unwrap_or(role))
+    }
+
     /// The largest file it takes on messages, if it takes them at all.
     pub fn takes_files(&self) -> Option<u64> {
         if !self.supports(fireside_proto::attachment::SINCE) {
@@ -186,6 +213,8 @@ impl Server {
             offline_collapsed: false,
             users: Vec::new(),
             roles: Vec::new(),
+            owner: None,
+            role_save: None,
             messages: HashMap::new(),
             pins: HashMap::new(),
             text_channel: None,
@@ -303,8 +332,8 @@ impl Server {
             }
             ServerTab::Emoji => self.can(Permissions::MANAGE_EMOJI),
             ServerTab::Soundboard => self.can_manage_sounds(),
-            ServerTab::Roles => self.can(Permissions::MANAGE_ROLES),
-            ServerTab::Members => self.can(Permissions::ASSIGN_ROLES),
+            ServerTab::Roles => self.can(Permissions::MANAGE_ROLES) || self.is_mine(),
+            ServerTab::Members => self.can(Permissions::ASSIGN_ROLES) || self.is_mine(),
             ServerTab::Local => true,
         }
     }
@@ -422,6 +451,7 @@ impl Server {
             || m.nickname.to_lowercase().contains(query)
             || m.uid.to_lowercase().contains(query)
             || self.roles.iter().any(|r| m.roles.contains(&r.id) && r.name.to_lowercase().contains(query))
+            || (self.is_owner(&m.uid) && "owner".starts_with(query))
     }
 
     /// Does someone with this identity show as connected right now? Someone invisible doesn't,
@@ -581,6 +611,11 @@ pub struct ServerForm {
     pub member_page_size: usize,
     /// Members ticked for bulk role changes, by UID.
     pub member_selection: HashSet<String>,
+    /// Why the server refused the last change made on this page, until dismissed.
+    pub notice: Option<String>,
+    /// That unsaved role edits can't be saved now, when the role editor isn't there to say it
+    /// (see [`State::owner_changed`]). Apart from `notice`, so neither hides the other.
+    pub lost_edits: Option<String>,
 }
 
 /// Rows per page offered on the Members tab.
@@ -658,8 +693,7 @@ fn join_order(how: &JoinMethod) -> (u8, String) {
     }
 }
 
-/// The Roles tab's editor for one role. `base` is what the server last said, for Reset and
-/// for telling whether anything changed.
+/// The Roles tab's editor for one role.
 pub struct RoleEditor {
     pub id: RoleId,
     pub name: TextEdit,
@@ -668,7 +702,33 @@ pub struct RoleEditor {
     pub permissions: Permissions,
     pub hoist: bool,
     pub mentionable: bool,
+    /// The role without the unsaved edits, for Reset and for telling whether there are any: what
+    /// the server last said, or while a save of it is on its way, what was sent.
     pub base: Role,
+}
+
+/// A role save the server may not have handled yet. Kept with the server, so it's still known
+/// when the editor it came from is gone.
+///
+/// Nothing the server says names the save it answers: a refusal is an error like any other, and
+/// an accepted save is a role list like those other people's changes bring, which may not hold
+/// all that was sent. So a question goes out right after it (see [`State::save_role`]). A server
+/// handles a connection's requests one at a time and answers this one whatever became of the
+/// save, so with the answer the save is over and its outcome is in the role list. Without one, the
+/// connection was lost, and the next one brings the list.
+pub struct RoleSave {
+    pub sent: Role,
+    /// The role before it.
+    before: Role,
+    /// The question: a UID nobody has, which the answer repeats.
+    pub end: String,
+}
+
+impl RoleSave {
+    fn new(sent: Role, before: Role) -> Self {
+        static SAVES: AtomicU64 = AtomicU64::new(0);
+        Self { sent, before, end: format!("role-save-{}", SAVES.fetch_add(1, Ordering::Relaxed)) }
+    }
 }
 
 impl RoleEditor {
@@ -684,17 +744,64 @@ impl RoleEditor {
         }
     }
 
+    /// The server's `role` is this now. Fields you haven't changed follow it, permission by
+    /// permission, so saving your own edits doesn't undo someone else's. `over` is the save of it
+    /// that just ended, if one did. `unsupported` permissions are always the server's.
+    fn follow(&mut self, role: &Role, over: Option<RoleSave>, unsupported: Permissions) {
+        let mut from = self.base.clone();
+        if let Some(RoleSave { sent, before, .. }) = over {
+            from = before;
+            // What the role has of the save was saved; what you've changed since is unsaved. The
+            // rest wasn't, and is unsaved again.
+            if role.name == sent.name {
+                from.name = sent.name;
+            }
+            if role.color == sent.color {
+                from.color = sent.color;
+            }
+            let landed = !(role.permissions.0 ^ sent.permissions.0);
+            from.permissions = Permissions((sent.permissions.0 & landed) | (from.permissions.0 & !landed));
+            if role.hoist == sent.hoist {
+                from.hoist = sent.hoist;
+            }
+            if role.mentionable == sent.mentionable {
+                from.mentionable = sent.mentionable;
+            }
+        }
+        if self.name.text == from.name && role.name != from.name {
+            self.name = TextEdit::new(&role.name);
+        }
+        if self.parsed_color() == Some(from.color) && role.color != from.color {
+            self.color = TextEdit::new(role.color.map(color_hex).unwrap_or_default());
+        }
+        let flipped = (self.permissions.0 ^ from.permissions.0) & !unsupported.0;
+        self.permissions = Permissions((role.permissions.0 & !flipped) | (self.permissions.0 & flipped));
+        if self.hoist == from.hoist {
+            self.hoist = role.hoist;
+        }
+        if self.mentionable == from.mentionable {
+            self.mentionable = role.mentionable;
+        }
+        self.base = role.clone();
+    }
+
     /// The colour field, read: `Some(None)` for no colour, `None` when it isn't a colour.
     pub fn parsed_color(&self) -> Option<Option<RoleColor>> {
         parse_color(&self.color.text)
     }
 
+    /// Has `perm`'s switch been flipped?
+    pub fn flipped(&self, perm: Permissions) -> bool {
+        self.permissions.contains(perm) != self.base.permissions.contains(perm)
+    }
+
     pub fn dirty(&self) -> bool {
-        self.name.text != self.base.name
-            || self.parsed_color() != Some(self.base.color)
-            || self.permissions != self.base.permissions
-            || self.hoist != self.base.hoist
-            || self.mentionable != self.base.mentionable
+        let saved = &self.base;
+        self.name.text != saved.name
+            || self.parsed_color() != Some(saved.color)
+            || self.permissions != saved.permissions
+            || self.hoist != saved.hoist
+            || self.mentionable != saved.mentionable
     }
 }
 
@@ -745,6 +852,8 @@ impl ServerForm {
             member_page_for: (String::new(), MemberSort::default()),
             member_page_size: MEMBER_PAGE_SIZES[0],
             member_selection: HashSet::new(),
+            notice: None,
+            lost_edits: None,
         }
     }
 }
@@ -1225,8 +1334,13 @@ impl State {
                 member_page_for: (String::new(), MemberSort::default()),
                 member_page_size: MEMBER_PAGE_SIZES[0],
                 member_selection: HashSet::new(),
+                notice: None,
+                lost_edits: None,
             });
         }
+        // They were about something on the tab before.
+        let form = self.form_mut();
+        (form.notice, form.lost_edits) = (None, None);
         if tab == ServerTab::Members {
             // Fresh every time: offline members change while you're away.
             self.send(ClientMsg::FetchMembers);
@@ -1237,10 +1351,9 @@ impl State {
             && form.role.as_ref().is_none_or(|r| server.role(r.id).is_none())
         {
             // Start on the highest role you can edit, else the top one.
-            let hierarchy = server.hierarchy();
             let roles = server.sorted_roles();
-            let pick = roles.iter().find(|r| !r.is_everyone() && hierarchy.outranks_role(r)).or(roles.first());
-            form.role = pick.map(|r| RoleEditor::of(r));
+            let pick = roles.iter().find(|r| !r.is_everyone() && server.may_edit_role(r)).or(roles.first());
+            form.role = pick.map(|r| server.edit_role(r));
         }
         self.page = Page::ServerSettings(tab);
     }
@@ -2488,7 +2601,11 @@ impl State {
     // -----------------------------------------------------------------------------------------
     // Server administration
 
-    pub fn admin(&self, action: AdminAction) {
+    pub fn admin(&mut self, action: AdminAction) {
+        // What was refused before isn't about this.
+        if let Some(form) = &mut self.server_form {
+            form.notice = None;
+        }
         self.send(ClientMsg::Admin(action));
     }
 
@@ -2815,8 +2932,13 @@ impl State {
                 menu = menu.item(PopupItem::new("ban", format!("Ban {}", user.nickname)).destructive(true));
             }
         }
+        if server.new_owner(&uid).is_some() {
+            menu =
+                menu.separator().item(PopupItem::new(crate::owner::TRANSFER, "Transfer ownership…").destructive(true));
+        }
         tx.popup_menu(menu, anchor.to_owned(), move |s: &mut State, pick, tx| match (pick, session) {
             (Some("copy-uid"), _) => tx.copy(uid.clone()),
+            (Some(crate::owner::TRANSFER), _) => s.confirm_transfer(&uid),
             (Some("kick"), Some(session)) => s.admin(AdminAction::Kick { session, reason: String::new() }),
             (Some("ban"), Some(session)) => s.admin(AdminAction::Ban { session, reason: String::new() }),
             (Some(other), _) => {
@@ -2980,9 +3102,9 @@ impl State {
     }
 
     pub fn select_role(&mut self, id: RoleId) {
-        let Some(role) = self.current().and_then(|s| s.role(id)).cloned() else { return };
+        let Some(editor) = self.current().and_then(|s| Some(s.edit_role(s.role(id)?))) else { return };
         if let Some(form) = &mut self.server_form {
-            form.role = Some(RoleEditor::of(&role));
+            form.role = Some(editor);
         }
     }
 
@@ -3003,6 +3125,9 @@ impl State {
 
     /// Flips one permission on the role being edited.
     pub fn toggle_role_permission(&mut self, p: Permissions) {
+        if self.current().is_none_or(|s| s.unsupported_permissions().has(p)) {
+            return;
+        }
         if let Some(r) = self.role_form() {
             r.permissions = if r.permissions.has(p) { r.permissions.difference(p) } else { r.permissions | p };
         }
@@ -3028,12 +3153,18 @@ impl State {
 
     pub fn reset_role(&mut self) {
         if let Some(r) = self.role_form() {
-            *r = RoleEditor::of(&r.base.clone());
+            *r = RoleEditor::of(&r.base);
         }
     }
 
     pub fn save_role(&mut self) {
         let Some(r) = self.server_form.as_ref().and_then(|f| f.role.as_ref()) else { return };
+        let Some(server) = self.current() else { return };
+        // One at a time: with two on their way, there's no telling which edits a refusal is about.
+        if server.role_save.is_some() || server.refuses(r).is_some() {
+            return;
+        }
+        let unsupported = server.unsupported_permissions();
         let Some(color) = r.parsed_color() else {
             self.error = Some("Role colours look like #E8B04B. Leave it blank for none.".into());
             return;
@@ -3052,29 +3183,32 @@ impl State {
         };
         let action = AdminAction::UpdateRole {
             role: r.id,
+            name: name.clone(),
+            color,
+            permissions: r.permissions.difference(unsupported),
+            hoist: r.hoist,
+            mentionable: r.mentionable,
+        };
+        // Shown as saved until it's over (see `RoleEditor::follow`).
+        let before = r.base.clone();
+        let sent = Role {
             name,
             color,
             permissions: r.permissions,
             hoist: r.hoist,
             mentionable: r.mentionable,
+            ..before.clone()
         };
-        // What we sent becomes the baseline, so the server's echo refreshes the form. If the
-        // server refuses, its error resets the baseline (see `refresh_role_form`).
-        if let (Some(form), AdminAction::UpdateRole { name, color, permissions, hoist, mentionable, .. }) =
-            (self.role_form(), &action)
-        {
-            form.base = Role {
-                name: name.clone(),
-                color: *color,
-                permissions: *permissions,
-                hoist: *hoist,
-                mentionable: *mentionable,
-                ..form.base.clone()
-            };
-            form.name = TextEdit::new(name);
-            form.color = TextEdit::new(color.map(color_hex).unwrap_or_default());
+        if let Some(r) = self.role_form() {
+            *r = RoleEditor::of(&sent);
+        }
+        let save = RoleSave::new(sent, before);
+        let end = save.end.clone();
+        if let Some(server) = self.current_mut() {
+            server.role_save = Some(save);
         }
         self.admin(action);
+        self.send(ClientMsg::FetchUser { uid: end });
     }
 
     /// Asks before deleting, in the same dialog as channel deletes.
@@ -3199,6 +3333,12 @@ impl State {
         // Ask for everyone, online or not, for the member list's offline section.
         let mut fetch_members = false;
         let mut roles_changed = false;
+        // A role asked for before this won't be made any more.
+        let mut answered = false;
+        // The role save that was on its way, now it's over (see `RoleSave`).
+        let mut save_over = None;
+        let mut owner_told = false;
+        let mut refused = None;
         // Members gone from the list (pruned or banned), to drop from the selection too.
         let mut removed: Vec<String> = Vec::new();
         let mut pinged = false;
@@ -3242,6 +3382,8 @@ impl State {
                     connected = true;
                     s.users = users;
                     s.roles = roles;
+                    // The server says who it is next, if anyone.
+                    s.owner = None;
                     s.messages.clear();
                     s.detached.clear();
                     s.pins.clear();
@@ -3252,8 +3394,10 @@ impl State {
                     s.fix_text_channel();
                     s.notice = None;
                     s.server_update = None;
-                    // They may have changed while you were away, if only by the server updating.
+                    // Anything may have changed while you were away, if only by the server updating.
                     roles_changed = true;
+                    answered = true;
+                    save_over = s.role_save.take();
                     fetch = true;
                     fetch_members = s.supports(MEMBER_LIST_VERSION);
                 }
@@ -3414,8 +3558,14 @@ impl State {
                         for m in s.members.iter_mut().flatten() {
                             m.roles.retain(known);
                         }
+                        // Nothing's left to save.
+                        s.role_save.take_if(|save| !known(&save.sent.id));
                         s.roles = roles;
                         roles_changed = true;
+                    }
+                    ServerMsg::ServerOwner { uid } => {
+                        s.owner = uid;
+                        owner_told = true;
                     }
                     ServerMsg::Kicked { reason, banned } => {
                         let what = if banned { "Banned" } else { "Kicked" };
@@ -3432,9 +3582,11 @@ impl State {
                         if s.server_update == Some(None) {
                             s.server_update = None;
                         }
-                        s.notice = Some(message);
-                        // A refused role save leaves the editor showing it as unsaved again.
-                        roles_changed = true;
+                        refused = Some(message);
+                        answered = true;
+                    }
+                    ServerMsg::UserUnknown { uid } => {
+                        save_over = s.role_save.take_if(|save| save.end == uid);
                     }
                     // Not your own typing, from this device or another.
                     ServerMsg::Typing { channel, session }
@@ -3506,8 +3658,19 @@ impl State {
             // The channel on screen may have changed under you.
             self.mark_read();
         }
-        if roles_changed {
-            self.refresh_role_form(index);
+        if roles_changed || answered || save_over.is_some() {
+            self.refresh_role_form(index, answered, save_over);
+        }
+        self.close_lost_transfer(index);
+        if owner_told {
+            self.owner_changed(index);
+        }
+        if let Some(message) = refused {
+            // Beside what was refused: the settings page covers the chat, where it'd go unseen.
+            match self.settings_form(index) {
+                Some(form) => form.notice = Some(message),
+                None => self.servers[index].notice = Some(message),
+            }
         }
         if !removed.is_empty()
             && let Some(form) = self.server_form.as_mut().filter(|f| f.server == self.servers[index].bookmark.id)
@@ -3521,33 +3684,42 @@ impl State {
         }
     }
 
+    /// The server settings form, if `index`'s settings are on screen.
+    pub fn settings_form(&mut self, index: usize) -> Option<&mut ServerForm> {
+        let id = self.servers[index].bookmark.id;
+        let shown = self.selected == Some(index) && matches!(self.page, Page::ServerSettings(_));
+        self.server_form.as_mut().filter(|f| shown && f.server == id)
+    }
+
     /// After a role list update: select a role we just created, follow the edited role's new
-    /// values unless there are unsaved edits, and drop it if it was deleted.
-    fn refresh_role_form(&mut self, index: usize) {
+    /// values where there are no unsaved edits, and drop it if it was deleted. `answered` if a role
+    /// that was asked for won't come any more; `save_over` is the save that just ended, if one did.
+    fn refresh_role_form(&mut self, index: usize, answered: bool, save_over: Option<RoleSave>) {
         let server = &self.servers[index];
         let Some(form) = self.server_form.as_mut().filter(|f| f.server == server.bookmark.id) else { return };
+        if answered {
+            // A new role from here on is someone else's.
+            form.creating_role = None;
+        }
         if let Some(known) = &form.creating_role
             && let Some(new) = server.sorted_roles().into_iter().find(|r| !known.contains(&r.id))
         {
-            form.role = Some(RoleEditor::of(new));
+            form.role = Some(server.edit_role(new));
             form.creating_role = None;
             return;
         }
-        let Some(editor) = &form.role else { return };
+        let Some(editor) = &mut form.role else { return };
         match server.role(editor.id) {
-            Some(role) if !editor.dirty() => form.role = Some(RoleEditor::of(role)),
+            // What comes while a save is on its way waits for it to be over.
+            Some(role) if server.role_save.as_ref().is_some_and(|s| s.sent.id == role.id) => {}
             Some(role) => {
-                // Keep the edits against what the server really has, so a refused save shows as
-                // unsaved and a late echo of an accepted one doesn't.
-                if let Some(r) = &mut form.role {
-                    r.base = role.clone();
-                }
+                let over = save_over.filter(|s| s.sent.id == role.id);
+                editor.follow(role, over, server.unsupported_permissions());
             }
             None => {
-                let hierarchy = server.hierarchy();
                 let roles = server.sorted_roles();
-                let pick = roles.iter().find(|r| !r.is_everyone() && hierarchy.outranks_role(r)).or(roles.first());
-                form.role = pick.map(|r| RoleEditor::of(r));
+                let pick = roles.iter().find(|r| !r.is_everyone() && server.may_edit_role(r)).or(roles.first());
+                form.role = pick.map(|r| server.edit_role(r));
             }
         }
     }

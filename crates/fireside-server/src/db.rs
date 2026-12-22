@@ -210,12 +210,16 @@ pub struct Redeemed {
 /// `roles` must be sorted by position.
 fn resolve_group<'a>(roles: &'a [Role], group: &str) -> Option<&'a Role> {
     let group = group.trim();
-    let others = || roles.iter().rev().filter(|r| !r.is_everyone());
-    group
-        .eq_ignore_ascii_case(ADMIN_GROUP)
-        .then(|| others().find(|r| r.permissions.contains(Permissions::ADMINISTRATOR)))
-        .flatten()
-        .or_else(|| others().find(|r| r.name.to_lowercase() == group.to_lowercase()))
+    group.eq_ignore_ascii_case(ADMIN_GROUP).then(|| admin_key_role(roles, None)).flatten().or_else(|| {
+        roles.iter().rev().filter(|r| !r.is_everyone()).find(|r| r.name.to_lowercase() == group.to_lowercase())
+    })
+}
+
+/// The role with `ADMINISTRATOR` an [`ADMIN_GROUP`] key grants, if `without` weren't one. `roles`
+/// must be sorted by position.
+pub fn admin_key_role(roles: &[Role], without: Option<RoleId>) -> Option<&Role> {
+    let admin = |r: &&Role| r.permissions.contains(Permissions::ADMINISTRATOR);
+    roles.iter().rev().filter(|r| !r.is_everyone() && Some(r.id) != without).find(admin)
 }
 
 fn kind_from_sql(kind: &str) -> ChannelKind {

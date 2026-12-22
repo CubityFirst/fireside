@@ -56,6 +56,15 @@ fn role_list(server: &Server, hierarchy: &Hierarchy, form: &ServerForm, p: &Pale
     let selected = form.role.as_ref().map(|r| r.id);
     let roles = server.sorted_roles();
     let full = server.roles.len() >= MAX_ROLES;
+    // The owner may be here without the permission. A new role goes in at the bottom, which you'd
+    // have to outrank to manage it.
+    let blocked = if !hierarchy.perms.has(Permissions::MANAGE_ROLES) {
+        Some("Creating roles needs the Manage roles permission".to_owned())
+    } else if hierarchy.top < 1 {
+        Some("You need a role above @everyone to create roles".to_owned())
+    } else {
+        full.then(|| format!("A server can have {MAX_ROLES} roles at most."))
+    };
     let mut list = col()
         .key("roles/list")
         .w(208.0)
@@ -68,12 +77,9 @@ fn role_list(server: &Server, hierarchy: &Hierarchy, form: &ServerForm, p: &Pale
         .child(
             button("roles/create", "Create role", Kind::Secondary, p)
                 .w_full()
-                .disabled(full)
-                .help(if full {
-                    format!("A server can have {MAX_ROLES} roles at most.")
-                } else {
-                    "Adds a role just above @everyone".to_owned()
-                })
+                .disabled(blocked.is_some())
+                .dim(if blocked.is_some() { 0.5 } else { 1.0 })
+                .help(blocked.unwrap_or_else(|| "Adds a role just above @everyone".to_owned()))
                 .on_press(|s: &mut State| s.create_role()),
         )
         .child(
@@ -90,7 +96,7 @@ fn role_list(server: &Server, hierarchy: &Hierarchy, form: &ServerForm, p: &Pale
         }
         let id = role.id;
         let is_selected = selected == Some(id);
-        let locked = !hierarchy.outranks_role(role);
+        let locked = !server.may_edit_role(role);
         let mut r = row()
             .key(format!("roles/role-{id}"))
             .role("tab")
@@ -125,13 +131,13 @@ fn role_list(server: &Server, hierarchy: &Hierarchy, form: &ServerForm, p: &Pale
 // Editor
 
 fn role_editor(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleEditor, p: &Palette) -> El {
-    let editable = hierarchy.outranks_role(role);
+    let editable = server.may_edit_role(role);
     let everyone = role.is_everyone();
     let mut out = col()
         .key(format!("roles/editor-{}", role.id))
         .w_full()
         .gap(16.0)
-        .child(header(server, hierarchy, role, form, editable, p));
+        .child(header(server, hierarchy, role, form, p));
     if !editable {
         out = out.child(notice(
             &icons::LOCK,
@@ -143,21 +149,10 @@ fn role_editor(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleE
     if !everyone {
         out = out.child(display(form, editable, p));
     }
-    // An older server drops a permission it doesn't know, so it isn't offered there.
-    let mut hidden =
-        if server.supports(fireside_proto::PINS_SINCE) { Permissions::NONE } else { Permissions::PIN_MESSAGES };
-    if !server.supports(fireside_proto::reaction::SINCE) {
-        hidden |= Permissions::ADD_REACTIONS;
-    }
-    if !server.supports(fireside_proto::attachment::SINCE) {
-        hidden |= Permissions::ATTACH_FILES;
-    }
-    if !server.supports(fireside_proto::perms::MANAGE_SOUNDBOARD_SINCE) {
-        hidden |= Permissions::MANAGE_SOUNDBOARD;
-    }
-    out = out.child(permissions(server, hierarchy, form, editable, hidden, p));
-    if editable && form.dirty() {
-        out = out.child(save_bar(form, p));
+    out = out.child(permissions(server, form, editable, p));
+    // On a role that's locked now too, for changes made before it was.
+    if form.dirty() {
+        out = out.child(save_bar(form, server.role_save.is_some(), server.refuses(form), p));
     }
     out
 }
@@ -176,7 +171,7 @@ fn notice(glyph: &'static rune::Icon, message: &str, color: Color, p: &Palette) 
 }
 
 /// Name, colour and member count, with reorder and delete.
-fn header(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleEditor, editable: bool, p: &Palette) -> El {
+fn header(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleEditor, p: &Palette) -> El {
     let id = role.id;
     let everyone = role.is_everyone();
     let members =
@@ -196,7 +191,8 @@ fn header(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleEditor
             .child(text(role.name.clone()).font(theme::HEADING).color(color.map_or(p.text, Color::srgb)).single_line())
             .child(text(detail).font(theme::LABEL).color(p.faint).single_line()),
     );
-    if !everyone && editable {
+    // Moving and deleting go by rank for everyone, the owner included.
+    if !everyone && hierarchy.may_edit_role(role, false) {
         let ranked: Vec<&Role> = server.sorted_roles().into_iter().filter(|r| !r.is_everyone()).collect();
         let i = ranked.iter().position(|r| r.id == id);
         let above = i.and_then(|i| i.checked_sub(1)).and_then(|i| ranked.get(i));
@@ -344,20 +340,22 @@ fn perm_state(raw: Permissions, info: &PermissionInfo) -> PermState {
     if raw.has(info.perm) { PermState::On } else { PermState::Off }
 }
 
-fn permissions(
-    server: &Server,
-    hierarchy: &Hierarchy,
-    form: &RoleEditor,
-    editable: bool,
-    hidden: Permissions,
-    p: &Palette,
-) -> El {
+impl Server {
+    /// `info`, described as this server takes it.
+    pub fn describe_permission<'a>(&self, info: &'a PermissionInfo) -> &'a PermissionInfo {
+        let older = [self.older_reactions_permission(), self.older_emoji_permission()];
+        older.into_iter().flatten().find(|o| o.perm == info.perm).unwrap_or(info)
+    }
+}
+
+fn permissions(server: &Server, form: &RoleEditor, editable: bool, p: &Palette) -> El {
+    let hidden = server.unsupported_permissions();
     let raw = form.permissions;
-    let older = [server.older_reactions_permission(), server.older_emoji_permission()];
     let row_for = |info: &PermissionInfo, child: bool| {
-        // Described as this server takes it.
-        let info = older.into_iter().flatten().find(|o| o.perm == info.perm).unwrap_or(info);
-        perm_row(info, perm_state(raw, info), editable && hierarchy.may_grant(info.perm), child, p)
+        let info = server.describe_permission(info);
+        // A switch you've flipped can always go back.
+        let usable = server.may_add_permissions(info.perm) || form.flipped(info.perm);
+        perm_row(info, perm_state(raw, info), editable && usable, child, p)
     };
     let mut body =
         card(p).gap(4.0).child(text("Permissions".to_uppercase()).font(theme::SECTION).color(p.muted).pb(4.0));
@@ -454,9 +452,14 @@ fn description(info: &PermissionInfo) -> String {
     }
 }
 
-fn save_bar(form: &RoleEditor, p: &Palette) -> El {
-    let valid = form.parsed_color().is_some()
+/// `refused` says why the changes can't be saved, if they can't. While another save is on its way
+/// (`saving`) they have to wait for it.
+fn save_bar(form: &RoleEditor, saving: bool, refused: Option<String>, p: &Palette) -> El {
+    let valid = refused.is_none()
+        && !saving
+        && form.parsed_color().is_some()
         && (form.base.is_everyone() || fireside_proto::clean_name(&form.name.text, MAX_ROLE_NAME_CHARS).is_some());
+    let color = if refused.is_some() { p.warn } else { p.text };
     let mut save = button("roles/save", "Save changes", Kind::Primary, p);
     save = if valid { save.on_press(|s: &mut State| s.save_role()) } else { save.disabled(true).dim(0.5) };
     row()
@@ -471,7 +474,15 @@ fn save_bar(form: &RoleEditor, p: &Palette) -> El {
         .border(1.0, p.separator)
         .shadow(6.0, 18.0, Color::BLACK.alpha(0.3))
         .sticky_bottom(12.0)
-        .child(text("Careful, you have unsaved changes.").font(theme::LABEL).color(p.text).grow(1.0).shrink())
+        .child(
+            text(refused.unwrap_or_else(|| "Careful, you have unsaved changes.".to_owned()))
+                .key("roles/save-hint")
+                .font(theme::LABEL)
+                .color(color)
+                .grow(1.0)
+                .shrink()
+                .wrap(),
+        )
         .child(button("roles/reset", "Reset", Kind::Ghost, p).on_press(|s: &mut State| s.reset_role()))
         .child(save)
 }
