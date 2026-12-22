@@ -17,7 +17,7 @@ use fireside_core::Command;
 use fireside_core::dm::{Conversation, DmMessage, MessageId as DmId};
 use fireside_core::message_link::{self, MessageLink};
 use fireside_proto::search::{self, SEARCH_SINCE, SearchQuery};
-use fireside_proto::{ChannelId, ChannelKind, ClientMsg, MessageId, ServerMsg, TextMessage};
+use fireside_proto::{Channel, ChannelId, ChannelKind, ClientMsg, MessageId, ServerMsg, TextMessage};
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use rune::{PopupItem, PopupMenu, TextEdit, Tx};
@@ -511,18 +511,28 @@ impl State {
                 }
             }
             ServerMsg::ChannelsUpdated(channels) => {
-                let gone = |id: ChannelId| !channels.iter().any(|c| c.id == id);
-                if let Some(results) = &mut ui.results {
-                    results.found.retain(|f| !gone(f.message.channel));
-                }
-                if ui.channel.is_some_and(gone) {
-                    ui.channel = None;
-                    // They were for that channel only.
-                    ui.results = None;
-                    ui.waiting = None;
-                }
+                let id = server.bookmark.id;
+                self.search_channels(id, channels);
             }
             _ => {}
+        }
+    }
+
+    /// The channels you can see on `server` are now these: nothing stays of the others.
+    pub(crate) fn search_channels(&mut self, server: u64, channels: &[Channel]) {
+        let ui = &mut self.search;
+        if ui.open != Some(server) {
+            return;
+        }
+        let gone = |id: ChannelId| !channels.iter().any(|c| c.id == id);
+        if let Some(results) = &mut ui.results {
+            results.found.retain(|f| !gone(f.message.channel));
+        }
+        if ui.channel.is_some_and(gone) {
+            ui.channel = None;
+            // They were for that channel only.
+            ui.results = None;
+            ui.waiting = None;
         }
     }
 
@@ -833,6 +843,31 @@ mod tests {
         assert!(!rt.state.search.searching());
     }
 
+    /// Connecting again, with or without the channel the search was narrowed to.
+    #[test]
+    fn the_channel_filter_goes_with_its_channel_on_reconnecting() {
+        for (still_there, want) in [(true, Some(2)), (false, None)] {
+            let (mut rt, mut sent) = window(crate::members);
+            click(&mut rt, "chat/search");
+            rt.state.search.channel = Some(2);
+            rt.state.search.text = TextEdit::new("raid");
+            let s = &rt.state.servers[0];
+            let connected = ServerEvent::Connected {
+                version: fireside_proto::PROTOCOL_VERSION,
+                session: s.session.unwrap(),
+                info: s.info.clone().unwrap(),
+                roles: s.roles.clone(),
+                channels: s.channels.iter().filter(|c| still_there || c.id != 2).cloned().collect(),
+                users: s.users.clone(),
+                categories: s.categories.clone(),
+            };
+            rt.state.apply(Event::Server { server: 1, event: connected });
+            assert_eq!(rt.state.search.channel, want);
+            rt.state.run_search();
+            assert_eq!(searches(&mut sent)[0].1.channel, want, "what the menu shows is what's searched");
+        }
+    }
+
     #[test]
     fn older_servers_have_no_search() {
         let (mut rt, _) = window(crate::members);
@@ -998,6 +1033,42 @@ mod tests {
         assert!(rt.state.add_error.is_some());
         assert_eq!(rt.state.servers.len(), 3);
         assert!(!sent().iter().any(|c| matches!(c, Command::Connect { .. })));
+    }
+
+    /// Something like a link to a message doesn't join, save or redeem anything, from the Join page
+    /// or as the invite the app starts with. An invite still does.
+    #[test]
+    fn broken_links_never_join_a_server() {
+        for link in [
+            "fireside://elsewhere.example/message/1/2/",
+            "fireside://elsewhere.example/message/1/2/?key=tok",
+            "fireside://host0.example:7710/message/1/2/?key=tok",
+            "fireside://elsewhere.example/message/1/2?fp=nothex&key=tok",
+            "elsewhere.example/message/1/2?key=tok",
+        ] {
+            let (mut rt, mut sent) = window(crate::members);
+            rt.state.open_add();
+            rt.state.add_input = TextEdit::new(link);
+            sent();
+            rt.frame(0.0);
+            click(&mut rt, "add/connect");
+            assert!(rt.state.add_error.is_some(), "{link}");
+            rt.state.add_startup_invite(link);
+            assert_eq!(rt.state.servers.len(), 3, "{link}");
+            assert!(rt.state.servers.iter().all(|s| s.pending_key.is_none()), "{link}");
+            assert_eq!(sent().len(), 0, "{link}");
+        }
+        let invite = "fireside://elsewhere.example:7710?key=tok";
+        let (mut rt, mut sent) = window(crate::members);
+        rt.state.add_startup_invite(invite);
+        assert_eq!(rt.state.servers[3].pending_key.as_deref(), Some("tok"));
+        rt.state.servers.pop();
+        rt.state.open_add();
+        rt.state.add_input = TextEdit::new(invite);
+        rt.frame(0.0);
+        click(&mut rt, "add/connect");
+        assert_eq!(rt.state.servers.len(), 4);
+        assert!(sent().iter().any(|c| matches!(c, Command::Connect { .. })));
     }
 
     #[test]

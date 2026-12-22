@@ -198,6 +198,7 @@ pub fn scan_for(event: &ServerEvent) -> Scan {
         ServerEvent::Message(
             ServerMsg::History { .. }
             | ServerMsg::HistoryBefore { .. }
+            | ServerMsg::HistoryAround { .. }
             | ServerMsg::ChannelsUpdated(_)
             | ServerMsg::MessageEdited(_),
         )
@@ -415,6 +416,27 @@ mod tests {
         assert!(s.embeds.images.contains_key("https://a.test/new.png"));
         s.apply(text(fireside_proto::TextMessage { channel: 2, ..message(4, "https://a.test/elsewhere.png") }));
         assert!(!s.embeds.images.contains_key("https://a.test/elsewhere.png"));
+
+        // So do the messages around one you jump to.
+        let far = ServerMsg::HistoryAround {
+            channel: 1,
+            message: 1,
+            messages: vec![message(1, "https://a.test/far.png")],
+            start: true,
+            end: false,
+        };
+        let far = fireside_core::Event::Server { server: 1, event: ServerEvent::Message(far) };
+        s.selected = Some(0);
+        s.servers[0].text_channel = Some(1);
+        s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
+        s.servers[0].channels = {
+            let mut demo = crate::offline_state();
+            crate::demo(&mut demo);
+            demo.servers.remove(0).channels
+        };
+        s.jump_to(1, 1, &mut Tx::default());
+        s.apply(far);
+        assert!(s.embeds.images.contains_key("https://a.test/far.png"));
     }
 
     #[test]

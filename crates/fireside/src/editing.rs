@@ -67,10 +67,14 @@ impl State {
     }
 
     /// Up in the empty message box edits your latest message in the channel, if it's the last
-    /// thing you sent there and you may edit it. True when it did.
+    /// thing you sent there and you may edit it. True when it did. Not while older messages are
+    /// showing: the latest of those isn't your latest.
     pub fn edit_last_message(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         let m = event.mods;
         if event.key != Key::Up || m.ctrl || m.alt || m.shift || m.logo || m.cmd || !self.draft.text.is_empty() {
+            return false;
+        }
+        if self.detached() {
             return false;
         }
         let Some(server) = self.current() else { return false };

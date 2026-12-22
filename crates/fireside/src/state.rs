@@ -3135,6 +3135,9 @@ impl State {
                 self.video_disconnected(id);
                 self.replies_reset(id);
                 self.search_reset(id);
+                if let ServerEvent::Connected { channels, .. } = &event {
+                    self.search_channels(id, channels);
+                }
             }
             _ => {}
         }
@@ -3502,19 +3505,26 @@ fn parse_role_pick(pick: &str) -> Option<(RoleId, bool)> {
 /// port is added), and a pasted URL's scheme and path are dropped.
 fn parse_invite(input: &str) -> Result<invite::Invite, String> {
     #[cfg(target_arch = "wasm32")]
-    if !input.trim().starts_with("fireside://") {
-        let input = input.trim();
-        let rest = match input.split_once("://") {
-            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") => rest,
-            _ => input,
-        };
-        let address = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        if address.is_empty() {
-            return Err("enter the server's website address".into());
-        }
-        return Ok(invite::Invite { address: address.to_owned(), fingerprint: None, privilege_key: None });
-    }
+    return parse_site(input);
+    #[cfg(not(target_arch = "wasm32"))]
     invite::parse(input)
+}
+
+/// What the browser takes: a server's website, or an invite link.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn parse_site(input: &str) -> Result<invite::Invite, String> {
+    let input = input.trim();
+    let rest = match input.split_once("://") {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("fireside") => return invite::parse(input),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") => rest,
+        _ => input,
+    };
+    invite::not_a_message_link(input)?;
+    let address = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if address.is_empty() {
+        return Err("enter the server's website address".into());
+    }
+    Ok(invite::Invite { address: address.to_owned(), fingerprint: None, privilege_key: None })
 }
 
 /// Largest side, in pixels, a server icon is scaled down to when it has to be re-encoded to fit
@@ -3540,6 +3550,27 @@ pub fn default_device_label(input: bool) -> &'static str {
 mod tests {
     use super::*;
     use fireside_core::IdentitySummary;
+
+    #[test]
+    fn a_browser_takes_websites_and_invites_but_not_message_links() {
+        for (input, address) in [
+            ("chat.example.com", "chat.example.com"),
+            (" https://chat.example.com:8443/ ", "chat.example.com:8443"),
+            ("HTTP://localhost:7780/app?x=1#y", "localhost:7780"),
+            ("fireside://chat.example.com:7710?key=tok", "chat.example.com:7710"),
+        ] {
+            assert_eq!(parse_site(input).unwrap().address, address);
+        }
+        for input in [
+            "fireside://a.example/message/1/2/?key=tok",
+            "FIRESIDE://a.example/message/1/2/",
+            "a.example/message/1/2",
+            "https://a.example/message/1/2/",
+            "fireside:/a.example/message/1/2",
+        ] {
+            assert!(parse_site(input).is_err(), "{input}");
+        }
+    }
 
     #[test]
     fn the_member_list_toggle_is_saved() {
