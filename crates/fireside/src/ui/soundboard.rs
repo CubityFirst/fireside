@@ -1,10 +1,10 @@
 //! The soundboard: short sounds a server keeps (see `fireside_proto::sound`). In a voice channel
 //! you play them to everyone there from the voice panel's dialog, and pick one as your entry
 //! sound, which plays instead of the join chime when you join a voice channel on that server.
-//! People with the Manage emoji and sounds permission add, rename and remove them in server
-//! settings.
+//! People with the Manage soundboard permission add, rename and remove them in server settings.
 
 use fireside_core::Command;
+use fireside_proto::perms::{MANAGE_SOUNDBOARD_SINCE, PermissionInfo};
 use fireside_proto::sound::{self as limits, SOUNDBOARD_SINCE, Sound, SoundId};
 use fireside_proto::{AdminAction, ChannelId, ClientMsg, Permissions};
 use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
@@ -45,6 +45,33 @@ fn cant_play(s: &State, server: &Server) -> Option<&'static str> {
         Some("Undeafen to play sounds.")
     } else {
         None
+    }
+}
+
+impl Server {
+    /// May you add, rename and remove sounds here? An older server's Manage emoji covers that.
+    pub fn can_manage_sounds(&self) -> bool {
+        let need = if self.supports(MANAGE_SOUNDBOARD_SINCE) {
+            Permissions::MANAGE_SOUNDBOARD
+        } else {
+            Permissions::MANAGE_EMOJI
+        };
+        self.supports(SOUNDBOARD_SINCE) && self.can(need)
+    }
+
+    /// How roles describe `MANAGE_EMOJI` when it covers sounds too: on a server with a soundboard
+    /// from before [`MANAGE_SOUNDBOARD_SINCE`].
+    pub fn older_emoji_permission(&self) -> Option<&'static PermissionInfo> {
+        const OLDER: &PermissionInfo = &PermissionInfo {
+            perm: Permissions::MANAGE_EMOJI,
+            key: "manage_emoji",
+            label: "Manage emoji and sounds",
+            description: "Add, rename and delete the server's custom emoji and soundboard sounds. This server is an \
+                          older version, so they can't be given separately.",
+            parent: Some(Permissions::SERVER_MANAGEMENT),
+            is_parent: false,
+        };
+        (self.supports(SOUNDBOARD_SINCE) && !self.supports(MANAGE_SOUNDBOARD_SINCE)).then_some(OLDER)
     }
 }
 
@@ -163,8 +190,10 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
         grid = grid.child(tile(sound, entry == Some(sound.id), blocked.is_some(), p));
     }
     let body = if list.is_empty() {
-        let hint = if server.can(Permissions::MANAGE_EMOJI) {
+        let hint = if server.can_manage_sounds() {
             "This server has no sounds yet. Add some in Server settings → Soundboard."
+        } else if server.supports(MANAGE_SOUNDBOARD_SINCE) {
+            "This server has no sounds yet. Someone who can manage the soundboard can add some."
         } else {
             "This server has no sounds yet. Someone who can manage emoji and sounds can add some."
         };
@@ -253,7 +282,7 @@ fn tile(sound: &Sound, is_entry: bool, blocked: bool, p: &Palette) -> El {
 // ---------------------------------------------------------------------------------------------
 // Server settings
 
-/// Server settings → Soundboard (needs Manage emoji and sounds).
+/// Server settings → Soundboard (needs Manage soundboard).
 pub fn settings(s: &State, p: &Palette) -> El {
     let Some(server) = s.current() else { return col() };
     let list = sounds(server);
@@ -346,6 +375,213 @@ mod tests {
         assert_eq!(name_from_file("air_horn-final"), "air horn final");
         assert_eq!(name_from_file("  "), "sound");
         assert_eq!(name_from_file(&"x".repeat(80)).chars().count(), limits::MAX_NAME_CHARS);
+    }
+
+    use fireside_proto::{Role, ServerMsg};
+    use rune::{Env, Runtime};
+
+    use crate::state::{Page, ServerTab};
+    use crate::{ADMIN, MEMBER, keeper};
+
+    /// Both, on a server from before they were split.
+    const OLDER: u32 = MANAGE_SOUNDBOARD_SINCE - 1;
+
+    fn run(s: State) -> Runtime<State> {
+        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    /// Which of the Emoji and Soundboard tabs server settings lists.
+    fn tabs(rt: &Runtime<State>) -> (bool, bool) {
+        let has = |tab: &str| rt.find(&format!("server-settings/tab-{tab}")).is_some();
+        (has("Emoji"), has("Soundboard"))
+    }
+
+    #[test]
+    fn tabs_and_hints_follow_each_permission() {
+        use Permissions as P;
+        const ADD: &str = "Add some in Server settings";
+        const ASK: &str = "Someone who can manage the soundboard can add some";
+        const ASK_OLDER: &str = "Someone who can manage emoji and sounds can add some";
+        let new = MANAGE_SOUNDBOARD_SINCE;
+        for (protocol, perms, mine, want, hint) in [
+            (new, P::NONE, MEMBER, (false, false), ASK),
+            (new, P::MANAGE_EMOJI, MEMBER, (true, false), ASK),
+            (new, P::MANAGE_SOUNDBOARD, MEMBER, (false, true), ADD),
+            (new, P::MANAGE_EMOJI | P::MANAGE_SOUNDBOARD, MEMBER, (true, true), ADD),
+            (new, P::SERVER_MANAGEMENT, MEMBER, (true, true), ADD),
+            (new, P::NONE, ADMIN, (true, true), ADD),
+            // There Manage emoji is for both, and the new one means nothing.
+            (OLDER, P::NONE, MEMBER, (false, false), ASK_OLDER),
+            (OLDER, P::MANAGE_EMOJI, MEMBER, (true, true), ADD),
+            (OLDER, P::MANAGE_SOUNDBOARD, MEMBER, (false, false), ASK_OLDER),
+            (OLDER, P::SERVER_MANAGEMENT, MEMBER, (true, true), ADD),
+            (OLDER, P::NONE, ADMIN, (true, true), ADD),
+            (SOUNDBOARD_SINCE - 1, P::MANAGE_EMOJI, MEMBER, (true, false), ""),
+        ] {
+            let what = format!("{perms:?} as role {mine} on {protocol}");
+            let mut s = crate::offline_state();
+            keeper(&mut s, perms, mine);
+            s.servers[0].protocol = protocol;
+            s.servers[0].info.as_mut().unwrap().sounds.clear();
+            s.open_server_settings(ServerTab::Local);
+            let mut rt = run(s);
+            assert_eq!(tabs(&rt), want, "{what}");
+
+            rt.state.close_settings();
+            rt.state.open_soundboard();
+            rt.invalidate();
+            rt.frame(0.0);
+            let said = format!("{:?}", rt.accessibility_tree());
+            for text in [ADD, ASK, ASK_OLDER] {
+                assert_eq!(said.contains(text), text == hint, "{what}: {text}");
+            }
+        }
+    }
+
+    /// Server settings open on the first thing you can do there.
+    #[test]
+    fn settings_open_on_the_only_thing_you_manage() {
+        use Permissions as P;
+        for (perms, tab) in [
+            (P::MANAGE_EMOJI, ServerTab::Emoji),
+            (P::MANAGE_SOUNDBOARD, ServerTab::Soundboard),
+            (P::MANAGE_SOUNDBOARD | P::MANAGE_ROLES, ServerTab::Roles),
+            (P::NONE, ServerTab::Local),
+        ] {
+            let mut s = crate::offline_state();
+            keeper(&mut s, perms, MEMBER);
+            assert_eq!(s.servers[0].default_settings_tab(), tab);
+        }
+    }
+
+    #[test]
+    fn losing_a_permission_puts_its_open_page_away() {
+        use Permissions as P;
+        let (emoji, sounds) = ("server/emoji-upload", "server/sound-upload");
+        for (tab, mine, other, page, other_tab) in [
+            (ServerTab::Soundboard, P::MANAGE_SOUNDBOARD, P::MANAGE_EMOJI, sounds, (true, false)),
+            (ServerTab::Emoji, P::MANAGE_EMOJI, P::MANAGE_SOUNDBOARD, emoji, (false, true)),
+        ] {
+            let mut s = crate::offline_state();
+            keeper(&mut s, mine | other, MEMBER);
+            s.open_server_settings(tab);
+            let sound = sounds_of(&s)[0].clone();
+            let mut rt = run(s);
+            if tab == ServerTab::Soundboard {
+                rt.click(&format!("server/sound-{}/rename", sound.id));
+                rt.frame(0.0);
+                assert!(rt.find(RENAME).is_some());
+            }
+            let give = |rt: &mut Runtime<State>, perms| {
+                let mut roles: Vec<Role> = rt.state.servers[0].roles.clone();
+                roles.iter_mut().find(|r| r.id == MEMBER).unwrap().permissions = perms;
+                let event = fireside_core::ServerEvent::Message(ServerMsg::RolesUpdated(roles));
+                rt.state.apply(fireside_core::Event::Server { server: 1, event });
+                rt.invalidate();
+                rt.frame(0.0);
+            };
+            let title = |rt: &Runtime<State>, title: &str| rt.find(&format!("settings/page-{title}")).is_some();
+            assert!(rt.find(page).is_some() && !title(&rt, "This device"));
+
+            // The other one going changes nothing here.
+            give(&mut rt, mine);
+            assert!(rt.find(page).is_some());
+            // This one going leaves none of its controls, and says where you are now.
+            give(&mut rt, other);
+            assert!(rt.find(emoji).is_none() && rt.find(sounds).is_none() && rt.find(RENAME).is_none());
+            assert!(title(&rt, "This device"));
+            assert_eq!(tabs(&rt), other_tab);
+            assert_eq!(rt.state.servers[0].shown_tab(tab), ServerTab::Local);
+            // Back again, so is the page.
+            give(&mut rt, mine);
+            assert!(rt.find(page).is_some());
+            assert_eq!(rt.state.page, Page::ServerSettings(tab));
+        }
+    }
+
+    fn sounds_of(s: &State) -> &[Sound] {
+        sounds(&s.servers[0])
+    }
+
+    /// The Roles tab names and saves what the server on screen has.
+    #[test]
+    fn roles_offer_the_permissions_this_server_has() {
+        use Permissions as P;
+        let (emoji, soundboard) = ("roles/perm-manage_emoji", "roles/perm-manage_soundboard");
+        let open = |protocol| {
+            let mut s = crate::offline_state();
+            keeper(&mut s, P::NONE, ADMIN);
+            s.servers[0].protocol = protocol;
+            s.open_server_settings(ServerTab::Roles);
+            s.select_role(MEMBER);
+            let (core, rx) = fireside_core::CoreHandle::detached();
+            s.core = Some(core);
+            let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 2400.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            (rt, rx)
+        };
+        for (protocol, label, others, both) in [
+            (MANAGE_SOUNDBOARD_SINCE, "Manage emojis", ["Manage emoji and sounds", "older version, so they"], true),
+            (OLDER, "Manage emoji and sounds", ["Manage emojis", "Manage soundboard"], false),
+            // No sounds there at all.
+            (SOUNDBOARD_SINCE - 1, "Manage emojis", ["Manage emoji and sounds", "Manage soundboard"], false),
+        ] {
+            let (mut rt, mut rx) = open(protocol);
+            let said = format!("{:?}", rt.accessibility_tree());
+            assert!(said.contains(label), "{protocol}: {label}");
+            for other in others {
+                assert!(!said.contains(other), "{protocol}: {other}");
+            }
+            assert_eq!(rt.find(soundboard).is_some(), both, "{protocol}");
+
+            let mut saves = |rt: &mut Runtime<State>, key: &str| {
+                rt.click(key);
+                rt.frame(0.0);
+                rt.click("roles/save");
+                rt.frame(0.0);
+                std::iter::from_fn(|| rx.try_recv().ok()).find_map(|c| match c {
+                    Command::Send { msg: ClientMsg::Admin(AdminAction::UpdateRole { permissions, .. }), .. } => {
+                        Some(permissions)
+                    }
+                    _ => None,
+                })
+            };
+            assert_eq!(saves(&mut rt, emoji), Some(P::MANAGE_EMOJI), "{protocol}");
+            if both {
+                assert_eq!(saves(&mut rt, soundboard), Some(P::MANAGE_EMOJI | P::MANAGE_SOUNDBOARD));
+                assert_eq!(saves(&mut rt, emoji), Some(P::MANAGE_SOUNDBOARD));
+            }
+        }
+    }
+
+    /// A role open in the editor while its server updates: saving it afterwards keeps what the
+    /// update gave it.
+    #[test]
+    fn a_role_left_open_follows_the_server_updating() {
+        use Permissions as P;
+        let mut s = crate::offline_state();
+        keeper(&mut s, P::MANAGE_EMOJI, ADMIN);
+        s.servers[0].protocol = OLDER;
+        s.open_server_settings(ServerTab::Roles);
+        s.select_role(MEMBER);
+        let sv = &s.servers[0];
+        let (info, channels, users) = (sv.info.clone().unwrap(), sv.channels.clone(), sv.users.clone());
+        let mut roles = sv.roles.clone();
+        let both = P::MANAGE_EMOJI | P::MANAGE_SOUNDBOARD;
+        roles.iter_mut().find(|r| r.id == MEMBER).unwrap().permissions = both;
+        let event = fireside_core::ServerEvent::Connected {
+            version: MANAGE_SOUNDBOARD_SINCE,
+            session: 1,
+            info,
+            roles,
+            channels,
+            users,
+            categories: Vec::new(),
+        };
+        s.apply(fireside_core::Event::Server { server: 1, event });
+        assert_eq!(s.role_mut().permissions, both);
     }
 
     /// The dialog's content stays inside its padding, and the dialog inside the window.

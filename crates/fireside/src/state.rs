@@ -273,10 +273,22 @@ impl Server {
 
     /// The first server settings tab you can use.
     pub fn default_settings_tab(&self) -> ServerTab {
-        [ServerTab::Overview, ServerTab::Channels, ServerTab::Roles, ServerTab::Members, ServerTab::Local]
-            .into_iter()
-            .find(|t| self.can_open_tab(*t))
-            .unwrap_or(ServerTab::Local)
+        [
+            ServerTab::Overview,
+            ServerTab::Channels,
+            ServerTab::Roles,
+            ServerTab::Members,
+            ServerTab::Emoji,
+            ServerTab::Soundboard,
+        ]
+        .into_iter()
+        .find(|t| self.can_open_tab(*t))
+        .unwrap_or(ServerTab::Local)
+    }
+
+    /// The tab that shows when `tab` is the open one: `Local` while you may not use it.
+    pub fn shown_tab(&self, tab: ServerTab) -> ServerTab {
+        if self.can_open_tab(tab) { tab } else { ServerTab::Local }
     }
 
     /// Whether a server settings tab has anything you're allowed to do.
@@ -289,9 +301,7 @@ impl Server {
                     || self.can(Permissions::DELETE_CHANNELS)
             }
             ServerTab::Emoji => self.can(Permissions::MANAGE_EMOJI),
-            ServerTab::Soundboard => {
-                self.supports(fireside_proto::sound::SOUNDBOARD_SINCE) && self.can(Permissions::MANAGE_EMOJI)
-            }
+            ServerTab::Soundboard => self.can_manage_sounds(),
             ServerTab::Roles => self.can(Permissions::MANAGE_ROLES),
             ServerTab::Members => self.can(Permissions::ASSIGN_ROLES),
             ServerTab::Local => true,
@@ -3262,6 +3272,8 @@ impl State {
                     s.fix_text_channel();
                     s.notice = None;
                     s.server_update = None;
+                    // They may have changed while you were away, if only by the server updating.
+                    roles_changed = true;
                     fetch = true;
                     fetch_members = s.supports(MEMBER_LIST_VERSION);
                 }

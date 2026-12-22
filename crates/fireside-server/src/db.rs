@@ -2275,6 +2275,67 @@ mod tests {
         assert_eq!(perms("Topics"), Permissions::SET_TOPICS);
     }
 
+    /// Splitting Manage soundboard from Manage emoji gives it to the roles that had both, once.
+    #[tokio::test]
+    async fn manage_soundboard_is_split_off_once() {
+        use Permissions as P;
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).unwrap();
+        let guard = TempDb(std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw))));
+        let options = SqliteConnectOptions::new().filename(&guard.0).create_if_missing(true);
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+        let mut before = sqlx::migrate!("./migrations");
+        before.migrations = before.migrations.iter().filter(|m| m.version < 28).cloned().collect::<Vec<_>>().into();
+        before.run(&pool).await.unwrap();
+        let rest = P::ALL.difference(P::ADMINISTRATOR | P::MANAGE_EMOJI | P::MANAGE_SOUNDBOARD);
+        for (name, perms) in [
+            ("Emoji", P::MANAGE_EMOJI),
+            ("Too", P::MANAGE_EMOJI | P::KICK_MEMBERS),
+            ("Group", P::SERVER_MANAGEMENT),
+            ("Group and emoji", P::SERVER_MANAGEMENT | P::MANAGE_EMOJI),
+            ("Rest", rest),
+            ("None", P::NONE),
+        ] {
+            sqlx::query(
+                "INSERT INTO roles (name, permissions, position) VALUES (?, ?, (SELECT MAX(position) + 1 FROM roles))",
+            )
+            .bind(name)
+            .bind(perms.0 as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+
+        let stored = |roles: &[Role]| roles.iter().map(|r| (r.name.clone(), r.permissions)).collect::<Vec<_>>();
+        let db = Db::open(&guard.0).await.unwrap();
+        let roles = db.roles().await.unwrap();
+        let want = |emoji, too| {
+            [
+                (fireside_proto::EVERYONE_NAME, P::DEFAULT_EVERYONE),
+                ("Admin", P::ADMINISTRATOR),
+                ("Emoji", emoji),
+                ("Too", too),
+                ("Group", P::SERVER_MANAGEMENT),
+                ("Group and emoji", P::SERVER_MANAGEMENT | P::MANAGE_EMOJI | P::MANAGE_SOUNDBOARD),
+                ("Rest", rest),
+                ("None", P::NONE),
+            ]
+            .map(|(name, perms)| (name.to_owned(), perms))
+        };
+        let both = P::MANAGE_EMOJI | P::MANAGE_SOUNDBOARD;
+        assert_eq!(stored(&roles), want(both, both | P::KICK_MEMBERS));
+
+        // Either one taken away stays away the next time the server starts.
+        for (name, perms) in [("Emoji", P::MANAGE_EMOJI), ("Too", P::MANAGE_SOUNDBOARD)] {
+            let id = roles.iter().find(|r| r.name == name).unwrap().id;
+            db.update_role(id, name, None, perms, false, false).await.unwrap();
+        }
+        db.pool.close().await;
+        let db = Db::open(&guard.0).await.unwrap();
+        assert_eq!(stored(&db.roles().await.unwrap()), want(P::MANAGE_EMOJI, P::MANAGE_SOUNDBOARD));
+    }
+
     #[tokio::test]
     async fn only_the_author_edits_a_message_and_history_shows_it() {
         let (db, _guard) = open().await;

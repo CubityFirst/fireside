@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use fireside_identity::PublicIdentity;
-use fireside_proto::perms::permission_info;
+use fireside_proto::perms::{MANAGE_SOUNDBOARD_SINCE, permission_info};
 use fireside_proto::{
     AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, AttachmentId, CategoryId, Channel, ChannelId, ChannelKind,
     ClientMsg, EVERYONE_NAME, Hierarchy, ImageHash, JoinMethod, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS,
@@ -287,6 +287,7 @@ where
 
     let mut client = Client::new(session, uid.clone(), tx.clone(), ctx.clone());
     client.public_key = public_key;
+    client.version = version;
     if let (Some(hash), false) = (avatar, avatar_known) {
         let msg = ClientMsg::SetProfile { nickname: nickname.clone(), avatar: Some(hash), profile };
         client.await_image(hash, msg);
@@ -329,6 +330,8 @@ pub(crate) struct Client {
     /// What became of the admin action being handled, for its log line.
     admin_log: AdminLog,
     public_key: [u8; 32],
+    /// The client's protocol version.
+    version: u32,
     /// Paces the requests with big answers (see [`Client::pace`]).
     throttle: Throttle,
     /// When the last typing notice was passed on.
@@ -345,7 +348,8 @@ pub(crate) struct Client {
 
 impl Client {
     pub(crate) fn new(session: SessionId, uid: String, tx: Sender, ctx: Arc<Ctx>) -> Self {
-        // The handshake sets `public_key`; IRC sessions can't send DMs, so never need it.
+        // The handshake sets `public_key` and `version`; IRC sessions can't send DMs, so never need
+        // the key.
         Self {
             session,
             uid,
@@ -354,6 +358,7 @@ impl Client {
             awaiting: VecDeque::new(),
             admin_log: AdminLog::default(),
             public_key: [0; 32],
+            version: PROTOCOL_VERSION,
             throttle: Throttle::new(std::time::Instant::now()),
             last_typing: None,
             sent_texts: Vec::new(),
@@ -1031,6 +1036,14 @@ impl Client {
                 | AdminAction::SetChannelOverwrite { .. }
                 // A server mute is stored, then applied: two for one person mustn't interleave.
                 | AdminAction::SetUserVoice { .. }
+                // These check, then change, in several steps: taking the permission away mustn't land
+                // in between.
+                | AdminAction::AddEmoji { .. }
+                | AdminAction::RenameEmoji { .. }
+                | AdminAction::DeleteEmoji { .. }
+                | AdminAction::AddSound { .. }
+                | AdminAction::RenameSound { .. }
+                | AdminAction::DeleteSound { .. }
         );
         let _guard = if role_change { Some(ctx.role_lock.lock().await) } else { None };
         let roles = ctx.roles();
@@ -1296,7 +1309,7 @@ impl Client {
                 }
             }
             AdminAction::AddSound { name, clip } => {
-                check!(self.need(&rank, Permissions::MANAGE_EMOJI));
+                check!(self.need(&rank, Permissions::MANAGE_SOUNDBOARD));
                 let Some(name) = sound::clean_name(&name) else {
                     self.error("sound names are 1 to 32 characters");
                     return Ok(());
@@ -1329,7 +1342,7 @@ impl Client {
                 }
             }
             AdminAction::RenameSound { sound: id, name } => {
-                check!(self.need(&rank, Permissions::MANAGE_EMOJI));
+                check!(self.need(&rank, Permissions::MANAGE_SOUNDBOARD));
                 let Some(name) = sound::clean_name(&name) else {
                     self.error("sound names are 1 to 32 characters");
                     return Ok(());
@@ -1348,7 +1361,7 @@ impl Client {
                 }
             }
             AdminAction::DeleteSound { sound: id } => {
-                check!(self.need(&rank, Permissions::MANAGE_EMOJI));
+                check!(self.need(&rank, Permissions::MANAGE_SOUNDBOARD));
                 if ctx.config().sounds.iter().any(|e| e.id == id) {
                     // Entry sounds that name it stay put: clients play the chime for an id the
                     // server no longer lists, and ids aren't reused.
@@ -1375,8 +1388,8 @@ impl Client {
                     self.error(format!("you need a role above {EVERYONE_NAME} to create roles"));
                     return Ok(());
                 }
-                // Bits this version doesn't know mean nothing; don't store them.
-                let permissions = Permissions(permissions.0 & Permissions::ALL.0);
+                // Bits either side doesn't know mean nothing; don't store them.
+                let permissions = permissions.intersection(self.known_permissions());
                 check!(self.may_grant(&rank, permissions));
                 let id = ctx.db.create_role(&name, color, permissions, hoist, mentionable).await?;
                 tracing::info!(uid = %self.uid, role = id, "created role '{name}'");
@@ -1400,9 +1413,9 @@ impl Client {
                     };
                     (name, color, hoist, mentionable)
                 };
-                // Known bits come from the client; unknown ones already on the role stay put.
-                let permissions =
-                    Permissions((permissions.0 & Permissions::ALL.0) | (old.permissions.0 & !Permissions::ALL.0));
+                // Known bits come from the client; the role's others stay put.
+                let known = self.known_permissions();
+                let permissions = permissions.intersection(known) | old.permissions.difference(known);
                 check!(self.may_grant(&rank, permissions.difference(old.permissions)));
                 let loses_admin = old.permissions.contains(Permissions::ADMINISTRATOR)
                     && !permissions.contains(Permissions::ADMINISTRATOR);
@@ -1410,6 +1423,13 @@ impl Client {
                 if ctx.db.update_role(role, &name, color, permissions, hoist, mentionable).await? {
                     tracing::info!(uid = %self.uid, role, "updated role '{name}'");
                     self.roles_changed().await?;
+                    let flipped = Permissions(permissions.0 ^ old.permissions.0);
+                    if flipped.has(Permissions::MANAGE_EMOJI) && !known.has(Permissions::MANAGE_SOUNDBOARD) {
+                        // Their app calls it Manage emoji and sounds. Not a refusal, so not `error`.
+                        let message = "The Manage emoji and sounds switch now changes only emoji management. Update \
+                                       Fireside to change Manage soundboard separately.";
+                        self.send(ServerMsg::Error { message: message.into() });
+                    }
                 }
             }
             AdminAction::DeleteRole { role } => {
@@ -1739,6 +1759,15 @@ impl Client {
         let label = permission_info(need).map_or("required", |p| p.label);
         self.error(format!("you need the {label} permission to do that"));
         false
+    }
+
+    /// The permissions this client's version can show, and so change on a role.
+    fn known_permissions(&self) -> Permissions {
+        if self.version < MANAGE_SOUNDBOARD_SINCE {
+            Permissions::ALL.difference(Permissions::MANAGE_SOUNDBOARD)
+        } else {
+            Permissions::ALL
+        }
     }
 
     /// True if `rank` may put `perms` on a role; otherwise names one they lack.
@@ -3662,11 +3691,11 @@ pub(crate) mod tests {
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         let mut misty = Device::connect(&s.ctx, "misty", false).await;
 
-        // Adding needs Manage emoji and sounds, and a real clip.
+        // Adding needs Manage soundboard, and a real clip.
         let clip = sound::pack([&[31u8 << 3, 1, 2][..]; 10]);
         let add = |clip: Vec<u8>| ClientMsg::Admin(AdminAction::AddSound { name: " air horn ".into(), clip });
         ash.send(add(clip.clone())).await;
-        assert_eq!(errors(&ash.received()), ["you need the Manage emoji and sounds permission to do that"]);
+        assert_eq!(errors(&ash.received()), ["you need the Manage soundboard permission to do that"]);
         admin.send(add(b"RIFF....WAVE".to_vec())).await;
         assert_eq!(errors(&admin.received()).len(), 1);
         admin.send(add(clip.clone())).await;
@@ -3731,6 +3760,238 @@ pub(crate) mod tests {
         assert_eq!(errors(&ash.received()), ["no such sound"]);
         admin.send(add(clip)).await;
         assert!(s.ctx.config().sounds()[0].id > horn);
+    }
+
+    const NO_EMOJI: &str = "you need the Manage emojis permission to do that";
+    const NO_SOUNDS: &str = "you need the Manage soundboard permission to do that";
+
+    fn add_sound() -> ClientMsg {
+        let clip = sound::pack([&[31u8 << 3, 1, 2][..]; 10]);
+        ClientMsg::Admin(AdminAction::AddSound { name: "horn".into(), clip })
+    }
+
+    /// Whether `d` may manage emoji, and sounds. Adding, renaming and deleting are each tried on a
+    /// server with one of both, and all have to go the same way: done, or refused and unchanged.
+    async fn manages(ctx: &Ctx, d: &mut Device) -> (bool, bool) {
+        ctx.db.put_image(&[0xAB; 32], b"pixels").await.unwrap();
+        let ClientMsg::Admin(add_sound) = add_sound() else { unreachable!() };
+        let actions = [
+            AdminAction::AddEmoji { name: "new".into(), image: [0xAB; 32] },
+            AdminAction::RenameEmoji { from: "old".into(), to: "newer".into() },
+            AdminAction::DeleteEmoji { name: "old".into() },
+            add_sound,
+            AdminAction::RenameSound { sound: 1, name: "newer".into() },
+            AdminAction::DeleteSound { sound: 1 },
+        ];
+        let mut done = Vec::new();
+        for (i, action) in actions.into_iter().enumerate() {
+            let hash = "ab".repeat(32);
+            let before = ctx
+                .update_config(|c| {
+                    c.emoji = [("old".to_owned(), crate::config::Emoji { id: 1, image: hash.clone() })].into();
+                    c.sounds = vec![crate::config::SoundEntry { id: 1, name: "old".into(), clip: hash }];
+                })
+                .unwrap();
+            d.received();
+            d.send(ClientMsg::Admin(action)).await;
+            let errors = errors(&d.received());
+            let changed = ctx.config().server_info() != before;
+            if !changed {
+                assert_eq!(errors, [if i < 3 { NO_EMOJI } else { NO_SOUNDS }], "action {i}");
+            }
+            assert_eq!(changed, errors.is_empty(), "action {i}: {errors:?}");
+            done.push(changed);
+        }
+        let (emoji, sounds) = done.split_at(3);
+        assert!(emoji.iter().all(|x| *x == emoji[0]) && sounds.iter().all(|x| *x == sounds[0]), "{done:?}");
+        (emoji[0], sounds[0])
+    }
+
+    fn save_role(role: RoleId, permissions: Permissions) -> ClientMsg {
+        ClientMsg::Admin(AdminAction::UpdateRole {
+            role,
+            name: "Keepers".into(),
+            color: None,
+            permissions,
+            hoist: false,
+            mentionable: false,
+        })
+    }
+
+    fn stored(ctx: &Ctx, role: RoleId) -> Permissions {
+        ctx.roles().iter().find(|r| r.id == role).unwrap().permissions
+    }
+
+    #[tokio::test]
+    async fn emoji_and_sounds_have_a_permission_each() {
+        use Permissions as P;
+        let mut s = server().await;
+        let keepers = s.ctx.db.create_role("Keepers", None, P::NONE, false, false).await.unwrap();
+        let others = s.ctx.db.create_role("Others", None, P::MANAGE_SOUNDBOARD, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut ash = Device::with_roles(&s.ctx, "ash", &[keepers]).await;
+        assert_eq!(manages(&s.ctx, &mut admin).await, (true, true));
+        for (perms, may) in [
+            (P::NONE, (false, false)),
+            (P::MANAGE_EMOJI, (true, false)),
+            (P::MANAGE_SOUNDBOARD, (false, true)),
+            (P::MANAGE_EMOJI | P::MANAGE_SOUNDBOARD, (true, true)),
+            (P::SERVER_MANAGEMENT, (true, true)),
+            (P::ALL.difference(P::ADMINISTRATOR | P::SERVER_MANAGEMENT | P::MANAGE_SOUNDBOARD), (true, false)),
+            // Taken away again while they're connected.
+            (P::MANAGE_EMOJI, (true, false)),
+        ] {
+            admin.send(save_role(keepers, perms)).await;
+            assert_eq!(errors(&admin.received()), Vec::<String>::new());
+            assert_eq!(manages(&s.ctx, &mut ash).await, may, "{perms:?}");
+        }
+        // One from each of two roles.
+        let mut bo = Device::with_roles(&s.ctx, "bo", &[keepers, others]).await;
+        assert_eq!(manages(&s.ctx, &mut bo).await, (true, true));
+        // From @everyone, as for any other.
+        admin.send(everyone_may(P::DEFAULT_EVERYONE | P::MANAGE_SOUNDBOARD)).await;
+        let mut misty = Device::connect(&s.ctx, "misty", false).await;
+        assert_eq!(manages(&s.ctx, &mut misty).await, (false, true));
+
+        s.restart().await;
+        let mut ash = Device::with_roles(&s.ctx, "ash", &[keepers]).await;
+        assert_eq!(manages(&s.ctx, &mut ash).await, (true, true), "with what @everyone has");
+        assert_eq!(stored(&s.ctx, keepers), P::MANAGE_EMOJI);
+    }
+
+    /// The permission counts when the change is made, not when it was asked for.
+    #[tokio::test]
+    async fn losing_the_permission_stops_a_change_on_its_way() {
+        use Permissions as P;
+        let s = server().await;
+        let both = P::MANAGE_EMOJI | P::MANAGE_SOUNDBOARD;
+        let keepers = s.ctx.db.create_role("Keepers", None, both, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut ash = Device::with_roles(&s.ctx, "ash", &[keepers]).await;
+
+        // A role change is being made as the sound comes in.
+        let guard = s.ctx.role_lock.lock().await;
+        let adding = tokio::spawn(async move {
+            ash.send(add_sound()).await;
+            ash
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        s.ctx.db.update_role(keepers, "Keepers", None, P::MANAGE_EMOJI, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        drop(guard);
+        let mut ash = adding.await.unwrap();
+        assert_eq!(errors(&ash.received()), [NO_SOUNDS]);
+        assert!(s.ctx.config().sounds.is_empty());
+
+        // An emoji whose picture is still to come.
+        let png = "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489\
+                   0000000d49444154789c6360f8cfc0f01f0005000180a5a4c1ef0000000049454e44ae426082";
+        let bytes = hex::decode(png).unwrap();
+        let hash = image::validate(&bytes).unwrap();
+        ash.send(ClientMsg::Admin(AdminAction::AddEmoji { name: "dot".into(), image: hash })).await;
+        assert_eq!(ash.received(), [ServerMsg::NeedImage { hash }]);
+        admin.send(save_role(keepers, P::MANAGE_SOUNDBOARD)).await;
+        ash.received();
+        let mut ready = VecDeque::new();
+        ash.client.handle(ClientMsg::UploadImage { bytes }, &mut ready).await.unwrap();
+        assert_eq!(ready.len(), 1);
+        ash.send(ready.pop_front().unwrap()).await;
+        assert_eq!(errors(&ash.received()), [NO_EMOJI]);
+        assert!(s.ctx.config().emoji.is_empty());
+    }
+
+    #[tokio::test]
+    async fn manage_soundboard_is_only_given_by_those_who_have_it() {
+        use Permissions as P;
+        let s = server().await;
+        let role = |name: &'static str, perms| s.ctx.db.create_role(name, None, perms, false, false);
+        // Each goes in below the ones before it.
+        let peers = role("Peers", P::NONE).await.unwrap();
+        let managers = role("Managers", P::MANAGE_ROLES | P::MANAGE_EMOJI).await.unwrap();
+        let keepers = role("Keepers", P::NONE).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut ash = Device::with_roles(&s.ctx, "ash", &[managers]).await;
+        let refused = |label: &str| vec![format!("you can't grant the {label} permission because you don't have it")];
+
+        ash.send(save_role(keepers, P::MANAGE_EMOJI)).await;
+        assert_eq!(errors(&ash.received()), Vec::<String>::new());
+        ash.send(save_role(keepers, P::MANAGE_EMOJI | P::MANAGE_SOUNDBOARD)).await;
+        assert_eq!(errors(&ash.received()), refused("Manage soundboard"));
+        ash.send(save_role(keepers, P::SERVER_MANAGEMENT)).await;
+        assert_eq!(errors(&ash.received()), refused("Server management"));
+        assert_eq!(stored(&s.ctx, keepers), P::MANAGE_EMOJI);
+
+        admin.send(save_role(managers, P::MANAGE_ROLES | P::MANAGE_SOUNDBOARD)).await;
+        ash.received();
+        ash.send(save_role(keepers, P::MANAGE_EMOJI | P::MANAGE_SOUNDBOARD)).await;
+        assert_eq!(errors(&ash.received()), Vec::<String>::new());
+        assert_eq!(stored(&s.ctx, keepers), P::MANAGE_EMOJI | P::MANAGE_SOUNDBOARD);
+        // Not on a role ranked with or above theirs, though they have it to give. (Saving one here
+        // also names it Keepers.)
+        for (role, name, how) in
+            [(managers, "Keepers", "level with your highest role"), (peers, "Peers", "above yours")]
+        {
+            let before = stored(&s.ctx, role);
+            ash.send(save_role(role, P::MANAGE_SOUNDBOARD)).await;
+            assert_eq!(errors(&ash.received()), [format!("the {name} role is ranked {how}")]);
+            assert_eq!(stored(&s.ctx, role), before);
+        }
+    }
+
+    /// An app from before the split doesn't show Manage soundboard, so nothing it sends changes it.
+    #[tokio::test]
+    async fn older_apps_leave_manage_soundboard_as_it_is() {
+        use Permissions as P;
+        let s = server().await;
+        let keepers = s.ctx.db.create_role("Keepers", None, P::NONE, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut old = Device::connect(&s.ctx, "elder", true).await;
+        old.client.version = MANAGE_SOUNDBOARD_SINCE - 1;
+        let told = "The Manage emoji and sounds switch now changes only emoji management. Update Fireside to change \
+                    Manage soundboard separately.";
+        let (emoji, sounds, kick) = (P::MANAGE_EMOJI, P::MANAGE_SOUNDBOARD, P::KICK_MEMBERS);
+        for (had, sent, kept, says) in [
+            // Not dropped by one that doesn't send it, nor granted by one that still does.
+            (sounds, kick, kick | sounds, None),
+            (kick, sounds, P::NONE, None),
+            (sounds, sounds | kick, sounds | kick, None),
+            // Its Manage emoji and sounds is only Manage emojis here, which it's told.
+            (emoji | sounds, P::NONE, sounds, Some(told)),
+            (emoji | sounds, sounds, sounds, Some(told)),
+            (P::NONE, emoji, emoji, Some(told)),
+            // The group still gives everything under it.
+            (P::NONE, P::SERVER_MANAGEMENT, P::SERVER_MANAGEMENT, None),
+        ] {
+            admin.send(save_role(keepers, had)).await;
+            assert_eq!(stored(&s.ctx, keepers), had);
+            old.received();
+            old.send(save_role(keepers, sent)).await;
+            assert_eq!(stored(&s.ctx, keepers), kept, "{had:?} saved as {sent:?}");
+            assert_eq!(errors(&old.received()), Vec::from_iter(says), "{had:?} saved as {sent:?}");
+        }
+
+        let create = |permissions| {
+            ClientMsg::Admin(AdminAction::CreateRole {
+                name: "Made".into(),
+                color: None,
+                permissions,
+                hoist: false,
+                mentionable: false,
+            })
+        };
+        let made =
+            |ctx: &Ctx| ctx.roles().iter().filter(|r| r.name == "Made").map(|r| r.permissions).collect::<Vec<_>>();
+        old.send(create(emoji | sounds)).await;
+        assert_eq!(made(&s.ctx), [emoji]);
+        // The rest goes by the same rules: someone with only emoji manages only those.
+        admin.send(save_role(keepers, emoji)).await;
+        let mut ash = Device::with_roles(&s.ctx, "ash", &[keepers]).await;
+        ash.client.version = MANAGE_SOUNDBOARD_SINCE - 1;
+        assert_eq!(manages(&s.ctx, &mut ash).await, (true, false));
     }
 
     /// Senders in the last video stream list a device was sent.

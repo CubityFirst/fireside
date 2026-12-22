@@ -178,6 +178,10 @@ const SCENES: &[Scene] = &[
     ("roles", roles),
     ("roles-edit", roles_edit),
     ("roles-mod", roles_mod),
+    ("emoji-keeper", emoji_keeper),
+    ("sound-keeper", sound_keeper),
+    ("roles-emoji-keeper", roles_emoji_keeper),
+    ("roles-sound-keeper", roles_sound_keeper),
     ("role-delete", role_delete),
     ("members", members),
     ("members-hidden", members_hidden),
@@ -596,6 +600,43 @@ fn roles_mod(s: &mut State) {
     let mut roles = demo_roles();
     roles[2].permissions = roles[2].permissions | Permissions::MANAGE_ROLES | Permissions::ASSIGN_ROLES;
     set_roles(s, roles, &[MODERATOR]);
+    s.open_server_settings(ServerTab::Roles);
+    s.select_role(MEMBER);
+}
+
+/// The demo with emoji and sounds, a Keeper role holding `permissions`, and `mine` as your role.
+fn keeper(s: &mut State, permissions: Permissions, mine: RoleId) {
+    demo(s);
+    demo_custom_emoji(s);
+    demo_sounds(s);
+    let mut roles = demo_roles();
+    roles[3].name = "Keeper".into();
+    roles[3].permissions = permissions;
+    set_roles(s, roles, &[mine]);
+}
+
+/// Server settings for someone who may only manage emojis.
+fn emoji_keeper(s: &mut State) {
+    keeper(s, Permissions::MANAGE_EMOJI, MEMBER);
+    s.open_server_settings(ServerTab::Emoji);
+}
+
+/// Server settings for someone who may only manage the soundboard.
+fn sound_keeper(s: &mut State) {
+    keeper(s, Permissions::MANAGE_SOUNDBOARD, MEMBER);
+    s.open_server_settings(ServerTab::Soundboard);
+}
+
+/// The Roles tab on a role that only manages emojis.
+fn roles_emoji_keeper(s: &mut State) {
+    keeper(s, Permissions::MANAGE_EMOJI, ADMIN);
+    s.open_server_settings(ServerTab::Roles);
+    s.select_role(MEMBER);
+}
+
+/// The Roles tab on a role that only manages the soundboard.
+fn roles_sound_keeper(s: &mut State) {
+    keeper(s, Permissions::MANAGE_SOUNDBOARD, ADMIN);
     s.open_server_settings(ServerTab::Roles);
     s.select_role(MEMBER);
 }

@@ -80,7 +80,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 35;
+pub const PROTOCOL_VERSION: u32 = 36;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -1072,18 +1072,20 @@ pub enum AdminAction {
     ServerUpdate {
         install: bool,
     },
-    /// Adds a sound to the soundboard: a clip as described in [`sound`]. Needs `MANAGE_EMOJI`.
+    /// Adds a sound to the soundboard: a clip as described in [`sound`]. Needs `MANAGE_SOUNDBOARD`
+    /// (before [`perms::MANAGE_SOUNDBOARD_SINCE`], `MANAGE_EMOJI`).
     AddSound {
         name: String,
         #[serde(with = "serde_bytes")]
         clip: Vec<u8>,
     },
-    /// Needs `MANAGE_EMOJI`.
+    /// Needs what [`Self::AddSound`] does.
     RenameSound {
         sound: SoundId,
         name: String,
     },
-    /// Needs `MANAGE_EMOJI`. Anyone who had it as their entry sound gets the join chime again.
+    /// Needs what [`Self::AddSound`] does. Anyone who had it as their entry sound gets the join
+    /// chime again.
     DeleteSound {
         sound: SoundId,
     },

@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! ADMINISTRATOR                 everything, including the base permissions
-//! ├─ SERVER_MANAGEMENT          EDIT_SERVER, MANAGE_ROLES, ASSIGN_ROLES
+//! ├─ SERVER_MANAGEMENT          EDIT_SERVER, MANAGE_ROLES, ASSIGN_ROLES, MANAGE_EMOJI,
+//! │                             MANAGE_SOUNDBOARD
 //! ├─ CHANNEL_MANAGEMENT         CREATE_CHANNELS, EDIT_CHANNELS, DELETE_CHANNELS,
 //! │                             MANAGE_CATEGORIES, ARRANGE_CHANNELS
 //! ├─ TEXT_MANAGEMENT            DELETE_MESSAGES, SET_TOPICS, MENTION_EVERYONE,
@@ -71,8 +72,11 @@ impl Permissions {
     pub const MANAGE_ROLES: Self = Self(1 << 9);
     /// Give and take roles ranked below your highest role.
     pub const ASSIGN_ROLES: Self = Self(1 << 10);
-    /// Add, rename and delete the server's custom emoji.
+    /// Add, rename and delete the server's custom emoji. Before [`MANAGE_SOUNDBOARD_SINCE`], its
+    /// sounds too.
     pub const MANAGE_EMOJI: Self = Self(1 << 11);
+    /// Add, rename and delete the soundboard's sounds. Playing them needs [`Self::SPEAK`].
+    pub const MANAGE_SOUNDBOARD: Self = Self(1 << 12);
 
     // Channel management.
     pub const CREATE_CHANNELS: Self = Self(1 << 16);
@@ -282,8 +286,16 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
     info(
         P::MANAGE_EMOJI,
         "manage_emoji",
-        "Manage emoji and sounds",
-        "Add, rename and delete the server's custom emoji and soundboard sounds.",
+        "Manage emojis",
+        "Add, rename and delete the server's custom emoji.",
+        Some(P::SERVER_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::MANAGE_SOUNDBOARD,
+        "manage_soundboard",
+        "Manage soundboard",
+        "Add, rename and delete the server's soundboard sounds.",
         Some(P::SERVER_MANAGEMENT),
         false,
     ),
@@ -472,10 +484,10 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
 /// The group bits, in display order.
 pub const GROUPS: &[PermissionInfo] = &[
     PERMISSIONS[1],  // SERVER_MANAGEMENT
-    PERMISSIONS[6],  // CHANNEL_MANAGEMENT
-    PERMISSIONS[12], // TEXT_MANAGEMENT
-    PERMISSIONS[18], // VOICE_MANAGEMENT
-    PERMISSIONS[22], // MEMBER_MANAGEMENT
+    PERMISSIONS[7],  // CHANNEL_MANAGEMENT
+    PERMISSIONS[13], // TEXT_MANAGEMENT
+    PERMISSIONS[19], // VOICE_MANAGEMENT
+    PERMISSIONS[23], // MEMBER_MANAGEMENT
 ];
 
 /// Looks up the metadata for a single permission bit.
@@ -506,6 +518,10 @@ pub fn channel_permissions_for(kind: crate::ChannelKind) -> &'static [Permission
 
 /// Protocol version that added [`Permissions::VIEW_CHANNELS`] and channel overrides.
 pub const CHANNEL_PERMISSIONS_SINCE: u32 = 24;
+/// Protocol version that split [`Permissions::MANAGE_SOUNDBOARD`] from
+/// [`Permissions::MANAGE_EMOJI`], which covers both on older servers. A client from before it
+/// doesn't show the new one, so servers don't let it change that on a role.
+pub const MANAGE_SOUNDBOARD_SINCE: u32 = 36;
 
 /// Makes roles from a server on protocol `version` mean what they meant there. Before
 /// [`CHANNEL_PERMISSIONS_SINCE`] there was no `VIEW_CHANNELS` and everyone saw every channel they
@@ -702,6 +718,9 @@ mod tests {
         assert!(!text.has(P::ADMINISTRATOR));
         assert_eq!(text.expand(), text);
         assert!(!P::DELETE_MESSAGES.expand().has(P::TEXT_MANAGEMENT));
+        assert!(P::SERVER_MANAGEMENT.expand().has(P::MANAGE_EMOJI | P::MANAGE_SOUNDBOARD));
+        assert!(!P::MANAGE_EMOJI.expand().has(P::MANAGE_SOUNDBOARD));
+        assert!(!P::MANAGE_SOUNDBOARD.expand().has(P::MANAGE_EMOJI));
     }
 
     #[test]

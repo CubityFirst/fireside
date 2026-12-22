@@ -1,7 +1,7 @@
 //! A server's own emoji. People type `:name:`, and the server stores each as a `<:name:id>` token
 //! (see `fireside_proto::emoji`), so a message keeps its emoji through a rename. The server's
 //! list (in its `ServerInfo`) says which image each id draws, fetched by hash like avatars.
-//! People with the Manage emoji permission add, rename and remove them in server settings.
+//! People with the Manage emojis permission add, rename and remove them in server settings.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -171,7 +171,7 @@ impl State {
 
 const RENAME: &str = "server/emoji-rename";
 
-/// Server settings → Emoji (needs Manage emoji).
+/// Server settings → Emoji (needs Manage emojis).
 pub fn settings(s: &State, p: &Palette) -> El {
     let list = current(s);
     let full = list.len() >= limits::MAX_EMOJI;
