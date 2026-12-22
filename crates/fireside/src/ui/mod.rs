@@ -310,7 +310,7 @@ fn breadcrumbs(s: &State) -> Vec<(String, Option<Crumb>)> {
                 crumbs.push((server.bookmark.name.clone(), Some(Crumb::Server(index, None))));
             }
             crumbs.push(("Server settings".to_owned(), Some(Crumb::ServerSettings)));
-            crumbs.push(page(match tab {
+            crumbs.push(page(match s.current().map_or(tab, |sv| sv.shown_tab(tab)) {
                 ServerTab::Overview => "Overview",
                 ServerTab::Channels => "Channels",
                 ServerTab::Emoji => "Emoji",

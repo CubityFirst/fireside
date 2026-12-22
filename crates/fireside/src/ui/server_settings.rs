@@ -14,6 +14,7 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
     let (Some(server), Some(form)) = (s.current(), s.server_form.as_ref()) else {
         return super::add::page(s, p);
     };
+    let tab = server.shown_tab(tab);
     let mut nav = col().w_full().gap(2.0).child(nav_heading(&server.bookmark.name, p));
     let tabs = [
         (ServerTab::Overview, "Overview"),
@@ -33,7 +34,6 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
         ));
     }
     let (title, content) = match tab {
-        _ if !server.can_open_tab(tab) => ("This device", local(server, p)),
         ServerTab::Overview if server.can(Permissions::ADMINISTRATOR) && server.supports(SERVER_UPDATE_SINCE) => {
             ("Overview", col().w_full().gap(16.0).child(overview(s, form, p)).child(server_update(server, p)))
         }

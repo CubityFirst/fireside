@@ -463,7 +463,7 @@ panel and click a sound: everyone in the channel hears it, you included. Star on
 your **entry sound** on that server, played instead of the join chime when you join a voice
 channel there (to you and to everyone already in it). Press the star again for the chime.
 
-- **Adding sounds:** people with the Manage emoji and sounds permission upload them in Server
+- **Adding sounds:** people with the Manage soundboard permission upload them in Server
   settings → Soundboard (MP3, WAV, Ogg Vorbis or FLAC). The app keeps the first 5 seconds,
   turns them into Opus and sends that, so servers never handle audio files. The server keeps the
   list under `[[sounds]]` in `config.toml` and the clips in its database.
@@ -474,6 +474,10 @@ channel there (to you and to everyone already in it). Press the star again for t
   person can play one sound a second.
 - **Entry sounds** belong to your identity on each server, like your status, so they follow you
   to your other devices. If a sound is deleted, the people who had it get the chime again.
+- **Older versions:** until protocol 36, one permission covered both emoji and sounds. Roles that
+  had it get both when the server updates. An app from before then can't show or change Manage
+  soundboard, so saving a role from one leaves that as it was. On an older server the app shows
+  the one permission it has.
 
 ## Running the client
 
@@ -502,7 +506,7 @@ font (see `crates/fireside/assets/twemoji`). Twemoji graphics are copyright 2014
 2022–present Jason Sofonia & Justine De Caires, licensed
 [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
-Servers can have their own emoji too. People with the Manage emoji permission upload them in
+Servers can have their own emoji too. People with the Manage emojis permission upload them in
 Server settings → Emoji (PNG, JPEG,
 WebP or GIF, up to 256 KB, at most 100 per server), and everyone can then use them as `:name:`
 from the picker, autocomplete or by typing. Messages still carry the plain `:name:` text; clients

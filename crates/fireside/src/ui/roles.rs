@@ -152,6 +152,9 @@ fn role_editor(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleE
     if !server.supports(fireside_proto::attachment::SINCE) {
         hidden |= Permissions::ATTACH_FILES;
     }
+    if !server.supports(fireside_proto::perms::MANAGE_SOUNDBOARD_SINCE) {
+        hidden |= Permissions::MANAGE_SOUNDBOARD;
+    }
     out = out.child(permissions(server, hierarchy, form, editable, hidden, p));
     if editable && form.dirty() {
         out = out.child(save_bar(form, p));
@@ -350,7 +353,10 @@ fn permissions(
     p: &Palette,
 ) -> El {
     let raw = form.permissions;
+    let older = [server.older_reactions_permission(), server.older_emoji_permission()];
     let row_for = |info: &PermissionInfo, child: bool| {
+        // Described as this server takes it.
+        let info = older.into_iter().flatten().find(|o| o.perm == info.perm).unwrap_or(info);
         perm_row(info, perm_state(raw, info), editable && hierarchy.may_grant(info.perm), child, p)
     };
     let mut body =
@@ -376,8 +382,7 @@ fn permissions(
         .child(separator(p).my(8.0))
         .child(text("General".to_uppercase()).font(theme::SECTION).color(p.faint).py(6.0));
     for base in PERMISSIONS.iter().filter(|i| !i.is_parent && i.parent.is_none() && !hidden.has(i.perm)) {
-        let older = server.older_reactions_permission().filter(|o| o.perm == base.perm);
-        body = body.child(row_for(older.unwrap_or(base), false));
+        body = body.child(row_for(base, false));
     }
     body
 }
