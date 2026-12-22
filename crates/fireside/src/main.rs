@@ -149,6 +149,7 @@ const SCENES: &[Scene] = &[
     ("emoji-saved", emoji_saved),
     ("reactions", reactions_chat),
     ("reaction-picker", reaction_picker),
+    ("reactions-join-only", reactions_join_only),
     ("server-emoji", server_emoji_settings),
     ("soundboard", soundboard),
     ("soundboard-long", soundboard_long),
@@ -2294,6 +2295,16 @@ fn reaction_picker(s: &mut State) {
     let react = ui::emoji_picker::ReactTo { server: 1, channel: 1, message: 3, anchor };
     s.chat.picker = Some(ui::emoji_picker::Picker { react: Some(react), ..ui::emoji_picker::Picker::new() });
     s.hovered_message = None;
+}
+
+/// A read-only channel that doesn't let you add new reactions: the chips there can still be
+/// joined, and nothing on the message under the pointer offers another emoji.
+fn reactions_join_only(s: &mut State) {
+    reactions_chat(s);
+    set_roles(s, demo_roles(), &[MEMBER]);
+    let deny = Permissions::SEND_MESSAGES | Permissions::ADD_REACTIONS;
+    let general = s.servers[0].channels.iter_mut().find(|c| c.id == 1).expect("demo channel");
+    general.overwrites = vec![fireside_proto::Overwrite { role: EVERYONE_ROLE, allow: Permissions::NONE, deny }];
 }
 
 /// Server settings → Emoji, one being renamed.

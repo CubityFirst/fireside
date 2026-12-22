@@ -118,8 +118,9 @@ impl Permissions {
     pub const SPEAK: Self = Self(1 << 50);
     /// See channels and read their messages. Channels hide themselves from roles by denying it.
     pub const VIEW_CHANNELS: Self = Self(1 << 51);
-    /// React to messages with emoji (see [`crate::reaction`]). Taking your own back needs nothing.
-    /// Separate from `SEND_MESSAGES`, so a read-only channel can still take reactions.
+    /// Put an emoji on a message that doesn't have it yet (see [`crate::reaction`]). Joining a
+    /// reaction that's there, or taking your own back, only needs seeing the channel. Separate
+    /// from `SEND_MESSAGES`, so a read-only channel can still take new reactions.
     pub const ADD_REACTIONS: Self = Self(1 << 52);
     /// Put files on messages (see [`crate::attachment`]), along with `SEND_MESSAGES`.
     pub const ATTACH_FILES: Self = Self(1 << 53);
@@ -456,7 +457,14 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
         None,
         false,
     ),
-    info(P::ADD_REACTIONS, "add_reactions", "Add reactions", "React to messages with emoji.", None, false),
+    info(
+        P::ADD_REACTIONS,
+        "add_reactions",
+        "Add new reactions",
+        "React with an emoji a message doesn't have yet. Without this, people can still join reactions already there.",
+        None,
+        false,
+    ),
     info(P::CONNECT_VOICE, "connect_voice", "Connect to voice", "Join voice channels.", None, false),
     info(P::SPEAK, "speak", "Speak", "Be heard in voice channels.", None, false),
 ];

@@ -3286,6 +3286,50 @@ mod tests {
         assert!(app_reacted(&app.received()).is_empty());
     }
 
+    /// Reacting from IRC follows the same rule: without Add new reactions, only ones that are there.
+    #[tokio::test]
+    async fn irc_joins_reactions_but_needs_the_permission_for_new_ones() {
+        let s = server().await;
+        s.ctx
+            .update_config(|c| {
+                let id = c.new_emoji_id();
+                c.emoji.insert("parrot".into(), crate::config::Emoji { id, image: "ab".repeat(32) });
+            })
+            .unwrap();
+        let general = general(&s.ctx).await;
+        let id = post(&s.ctx, general, 1).await[0];
+        let mut app = Device::connect(&s.ctx, "misty", true).await;
+        app.send(ClientMsg::Admin(AdminAction::SetChannelOverwrite {
+            channel: general,
+            role: fireside_proto::EVERYONE_ROLE,
+            change: fireside_proto::CHANNEL_PERMISSIONS,
+            allow: Permissions::NONE,
+            deny: Permissions::ADD_REACTIONS | Permissions::SEND_MESSAGES,
+        }))
+        .await;
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", "message-tags").await;
+        for emoji in ["\u{2764}\u{fe0f}", "<:parrot:1>"] {
+            app.send(ClientMsg::React { channel: general, message: id, emoji: emoji.into(), add: true }).await;
+        }
+        let both = || vec!["misty".to_owned(), "ash".to_owned()];
+
+        for emoji in ["\u{2764}", ":parrot:"] {
+            let got = ash.ask(&react_line("react", emoji, &id.to_string())).await;
+            assert!(!got.iter().any(|l| l.contains("NOTICE")), "{got:#?}");
+        }
+        let want = [("\u{2764}\u{fe0f}".to_owned(), both()), ("<:parrot:1>".to_owned(), both())];
+        assert_eq!(reactions(&s.ctx, general, id).await, want);
+
+        ash.send(&react_line("react", "👍", &id.to_string())).await;
+        let got = ash.until(|l| l.contains(" NOTICE ")).await;
+        let refusal = "you need the Add new reactions permission in #general to add it";
+        assert!(got.iter().any(|l| l.ends_with(refusal)), "{got:#?}");
+        assert_eq!(reactions(&s.ctx, general, id).await, want);
+
+        ash.ask(&react_line("unreact", ":parrot:", &id.to_string())).await;
+        assert_eq!(reactions(&s.ctx, general, id).await[1].1, ["misty"]);
+    }
+
     #[tokio::test]
     async fn server_emoji_react_by_name_both_ways() {
         let s = server().await;

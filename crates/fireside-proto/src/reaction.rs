@@ -1,5 +1,7 @@
 //! Reactions: marking a message with an emoji, as on Discord. Each emoji shows once under the
-//! message with how many people chose it, and anyone may add theirs to it or take it back.
+//! message with how many people chose it, and anyone who can see it may add theirs to it or take it
+//! back. Putting an emoji on a message that doesn't have it, even one it had until its last person
+//! took theirs back, needs [`ADD_REACTIONS`](crate::Permissions::ADD_REACTIONS).
 //!
 //! A reaction's emoji is a string: a standard emoji as itself (fully qualified, as the server
 //! spells it back), or one of the server's own as its [token](crate::emoji::token). Tell two apart
@@ -19,6 +21,9 @@ use crate::EmojiId;
 /// The protocol version that added reactions. Older servers don't store them; older clients
 /// aren't sent [`ServerMsg::Reacted`](crate::ServerMsg::Reacted).
 pub const SINCE: u32 = 28;
+/// The protocol version from which joining a reaction a message already has needs no permission.
+/// Older servers want `ADD_REACTIONS` for that too, so clients don't offer it there without.
+pub const JOIN_SINCE: u32 = 35;
 /// Most different emoji one message can have. Adding to one already there always works.
 pub const MAX_KINDS: usize = 20;
 /// Most people [`Reaction::uids`] names. Past that only the count grows, which keeps a page of

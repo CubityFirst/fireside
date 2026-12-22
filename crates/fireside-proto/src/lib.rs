@@ -80,7 +80,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = 31;
+pub const PROTOCOL_VERSION: u32 = 35;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -800,10 +800,11 @@ pub enum ClientMsg {
         hash: ImageHash,
     },
     /// Add your reaction to a message (`add`), or take it back (see [`reaction`]). `emoji` is a
-    /// standard emoji or a [token](emoji::token) for one of the server's own. Adding needs
-    /// `ADD_REACTIONS` in the channel, and is refused once the message has
-    /// [`reaction::MAX_KINDS`] other emoji. Answered with a broadcast [`ServerMsg::Reacted`] if
-    /// it changed anything.
+    /// standard emoji or a [token](emoji::token) for one of the server's own. Anyone who can see
+    /// the channel may join a reaction the message has; an emoji it doesn't have needs
+    /// `ADD_REACTIONS` in the channel (before [`reaction::JOIN_SINCE`], joining did too), and is
+    /// refused once the message has [`reaction::MAX_KINDS`] others. Answered with a broadcast
+    /// [`ServerMsg::Reacted`] if it changed anything.
     React {
         channel: ChannelId,
         message: MessageId,

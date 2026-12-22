@@ -5,6 +5,7 @@
 //! Nothing changes on screen until the server says so: it tells everyone, you included.
 
 use fireside_core::Command;
+use fireside_proto::perms::PermissionInfo;
 use fireside_proto::reaction::{self, Key, Reaction};
 use fireside_proto::{ChannelId, ClientMsg, MessageId, Permissions};
 
@@ -23,9 +24,33 @@ pub fn button_key(id: MessageId) -> String {
 }
 
 impl Server {
-    /// May you add reactions in `channel`? Taking yours back only needs a connection.
+    /// May you put a new emoji on messages in `channel`? Taking yours back only needs a
+    /// connection.
     pub fn can_react(&self, channel: ChannelId) -> bool {
         self.status == Status::Online && self.supports(SINCE) && self.can_in(channel, Permissions::ADD_REACTIONS)
+    }
+
+    /// May you add yours to a reaction a message in `channel` already has? An older server wants
+    /// the same permission for that as for a new one.
+    pub fn can_join_reactions(&self, channel: ChannelId) -> bool {
+        let need =
+            if self.supports(reaction::JOIN_SINCE) { Permissions::VIEW_CHANNELS } else { Permissions::ADD_REACTIONS };
+        self.status == Status::Online && self.supports(SINCE) && self.can_in(channel, need)
+    }
+
+    /// How the server's settings describe `ADD_REACTIONS` when this server means more by it than
+    /// this version does: one from before [`reaction::JOIN_SINCE`].
+    pub fn older_reactions_permission(&self) -> Option<&'static PermissionInfo> {
+        const OLDER: &PermissionInfo = &PermissionInfo {
+            perm: Permissions::ADD_REACTIONS,
+            key: "add_reactions",
+            label: "Add reactions",
+            description: "React to messages with emoji. This server is an older version, so without this people can't \
+                          join reactions that are already there either.",
+            parent: None,
+            is_parent: false,
+        };
+        (!self.supports(reaction::JOIN_SINCE)).then_some(OLDER)
     }
 
     /// Whether you're one of the people who reacted with `r`.
@@ -60,7 +85,7 @@ impl State {
         let Some(m) = server.message(channel, message) else { return };
         let Some(r) = m.reactions.iter().find(|r| reaction::same(&r.emoji, emoji)) else { return };
         let add = !server.reacted(r);
-        if add && !server.can_react(channel) {
+        if add && !server.can_join_reactions(channel) {
             return;
         }
         let msg = ClientMsg::React { channel, message, emoji: r.emoji.clone(), add };

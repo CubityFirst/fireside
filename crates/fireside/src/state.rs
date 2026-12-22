@@ -3125,6 +3125,7 @@ impl State {
                 if let Some(connected) = files {
                     self.attach_after(server, connected);
                 }
+                self.drop_stale_reaction_picker();
             }
             Event::Update(event) => self.update = Some(event),
             Event::Improve(ImproveEvent::Progress { target, tried, rate, expected_secs, .. }) => {

@@ -1648,30 +1648,42 @@ impl Client {
         }
     }
 
-    /// Adds or takes back my reaction to a message, and tells everyone who can see it.
+    /// Adds or takes back my reaction to a message, and tells everyone who can see it. Every
+    /// reaction comes through here, from the app and IRC alike, so this is where who may react is
+    /// decided.
     async fn react(&mut self, channel: ChannelId, message: MessageId, emoji: &str, add: bool) -> anyhow::Result<()> {
         let ctx = self.ctx.clone();
+        // Before waiting for the lock, so a flood is turned away instead of queueing on it.
+        if !self.reaction_limiter.take(std::time::Instant::now()) {
+            self.error("you're reacting too fast; wait a moment");
+            return Ok(());
+        }
+        let _guard = ctx.reaction_lock.lock().await;
+        // Only now, so what changed while waiting (a permission, the channel, the emoji) counts.
         let Some((c, perms)) = self.channel_access(channel).filter(|(c, _)| c.kind == ChannelKind::Text) else {
             self.error("no such message");
             return Ok(());
         };
-        // Taking yours back needs nothing more than seeing the channel.
-        if add && !self.need_in(&c, perms, Permissions::ADD_REACTIONS) {
-            return Ok(());
-        }
+        // Joining a reaction the message has, or taking yours back, needs nothing more than seeing
+        // the channel. The database tells whether the message has it as it adds yours.
+        let may_start = perms.has(Permissions::ADD_REACTIONS);
         let list = ctx.config().custom_emoji();
         let Some((key, name)) = crate::reactions::key(emoji, &list, add) else {
             self.error("that isn't an emoji you can react with");
             return Ok(());
         };
-        if !self.reaction_limiter.take(std::time::Instant::now()) {
-            self.error("you're reacting too fast; wait a moment");
-            return Ok(());
-        }
         let stored_name = if add {
-            match ctx.db.add_reaction(channel, message, &self.uid, &key, name.as_deref()).await? {
+            match ctx.db.add_reaction(channel, message, &self.uid, &key, name.as_deref(), may_start).await? {
                 Reacting::Added => name,
                 Reacting::Already => return Ok(()),
+                Reacting::NotThere => {
+                    let label = permission_info(Permissions::ADD_REACTIONS).map_or("", |p| p.label);
+                    self.error(format!(
+                        "that reaction isn't on the message now, and you need the {label} permission in #{} to add it",
+                        c.name
+                    ));
+                    return Ok(());
+                }
                 Reacting::Full => {
                     self.error(format!("a message can have at most {} different reactions", reaction::MAX_KINDS));
                     return Ok(());
@@ -3163,6 +3175,256 @@ pub(crate) mod tests {
         assert!(s.ctx.db.pins(general).await.unwrap().is_empty());
     }
 
+    /// Refusing someone without Add new reactions an emoji the message doesn't have.
+    const NOT_THERE: &str =
+        "that reaction isn't on the message now, and you need the Add new reactions permission in #general to add it";
+
+    /// Everyone's permissions, server-wide.
+    fn everyone_may(permissions: Permissions) -> ClientMsg {
+        ClientMsg::Admin(AdminAction::UpdateRole {
+            role: EVERYONE_ROLE,
+            name: fireside_proto::EVERYONE_NAME.into(),
+            color: None,
+            permissions,
+            hoist: false,
+            mentionable: false,
+        })
+    }
+
+    /// The reactions to `message` as `d` is sent them in history: (emoji, count).
+    async fn reactions_in_history(d: &mut Device, channel: ChannelId, message: i64) -> Vec<(String, u32)> {
+        d.received();
+        d.send(ClientMsg::FetchHistory { channel }).await;
+        let history = d.received().into_iter().find_map(|m| match m {
+            ServerMsg::History { messages, .. } => Some(messages),
+            _ => None,
+        });
+        let m = history.unwrap().into_iter().find(|m| m.id == message).unwrap();
+        m.reactions.into_iter().map(|r| (r.emoji, r.count)).collect()
+    }
+
+    #[tokio::test]
+    async fn without_add_new_reactions_you_can_only_join_those_there() {
+        let s = server().await;
+        s.ctx
+            .update_config(|c| {
+                let id = c.new_emoji_id();
+                c.emoji.insert("parrot".into(), crate::config::Emoji { id, image: "ab".repeat(32) });
+            })
+            .unwrap();
+        let general = channel_named(&s.ctx, "general").await;
+        let reactors = s.ctx.db.create_role("Reactors", None, Permissions::NONE, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        let mut brock = Device::with_roles(&s.ctx, "brock", &[reactors]).await;
+        admin.send(say(general, "one")).await;
+        admin.send(say(general, "two")).await;
+        let ids: Vec<i64> = s.ctx.db.history(general).await.unwrap().iter().map(|m| m.id).collect();
+        let (one, two) = (ids[0], ids[1]);
+        let react =
+            |message, emoji: &str, add| ClientMsg::React { channel: general, message, emoji: emoji.into(), add };
+        let change = |uid: &str, emoji: &str, added| (uid.to_owned(), emoji.to_owned(), added);
+        let without = Permissions::DEFAULT_EVERYONE.difference(Permissions::ADD_REACTIONS);
+        let read_only = without.difference(Permissions::SEND_MESSAGES);
+        let nothing = Permissions::NONE;
+
+        // Denied by role, by the channel, and in read-only channels either way: all the same.
+        let denied = [
+            (without, nothing, nothing),
+            (read_only, nothing, nothing),
+            (Permissions::DEFAULT_EVERYONE, nothing, Permissions::ADD_REACTIONS),
+            (Permissions::DEFAULT_EVERYONE, nothing, Permissions::ADD_REACTIONS | Permissions::SEND_MESSAGES),
+        ];
+        for (i, (everyone, allow, deny)) in denied.into_iter().enumerate() {
+            admin.send(everyone_may(everyone)).await;
+            admin.send(overwrite(general, EVERYONE_ROLE, allow, deny)).await;
+            for d in [&mut admin, &mut ash, &mut brock] {
+                d.client.reaction_limiter = Default::default();
+            }
+            for emoji in ["👍", "\u{2764}\u{fe0f}", "<:parrot:1>"] {
+                admin.send(react(one, emoji, true)).await;
+            }
+            admin.received();
+            ash.received();
+
+            // Join them, however they're spelled, once.
+            ash.send(react(one, "👍", true)).await;
+            ash.send(react(one, "👍", true)).await;
+            ash.send(react(one, "\u{2764}", true)).await;
+            ash.send(react(one, "<:its_old_name:1>", true)).await;
+            let joined = ["👍", "\u{2764}\u{fe0f}", "<:parrot:1>"].map(|e| change("ash", e, true));
+            assert_eq!(reacted(&admin.received()), joined, "case {i}");
+            let got = ash.received();
+            assert_eq!((reacted(&got), errors(&got)), (joined.to_vec(), vec![]), "case {i}");
+
+            // Nothing else: another emoji or skin tone, or the same one on another message.
+            for (message, emoji) in [(one, "🎉"), (one, "👍🏽"), (two, "👍"), (two, "<:parrot:1>")] {
+                ash.send(react(message, emoji, true)).await;
+            }
+            assert_eq!(errors(&ash.received()), [NOT_THERE; 4], "case {i}");
+            assert!(reacted(&admin.received()).is_empty(), "case {i}");
+
+            // Taken back and joined again while someone else has it there; not once nobody has.
+            ash.client.reaction_limiter = Default::default();
+            ash.send(react(one, "👍", false)).await;
+            ash.send(react(one, "👍", true)).await;
+            admin.send(react(one, "👍", false)).await;
+            ash.send(react(one, "👍", false)).await;
+            ash.send(react(one, "👍", true)).await;
+            let got = ash.received();
+            let [off, on] = [false, true].map(|added| change("ash", "👍", added));
+            assert_eq!(reacted(&got), [off.clone(), on, change("admin", "👍", false), off], "case {i}");
+            assert_eq!(errors(&got), [NOT_THERE], "case {i}");
+            let left = vec![("\u{2764}\u{fe0f}".to_owned(), 2), ("<:parrot:1>".to_owned(), 2)];
+            assert_eq!(reactions_in_history(&mut ash, general, one).await, left, "case {i}");
+            assert!(reactions_in_history(&mut ash, general, two).await.is_empty(), "case {i}");
+            for d in [&mut admin, &mut ash] {
+                d.send(react(one, "\u{2764}", false)).await;
+                d.send(react(one, "<:parrot:1>", false)).await;
+            }
+        }
+
+        // Allowed by a role, server-wide or here, over a channel that denies everyone.
+        brock.client.reaction_limiter = Default::default();
+        brock.send(react(one, "🎉", true)).await;
+        admin.send(overwrite(general, reactors, Permissions::ADD_REACTIONS, nothing)).await;
+        brock.received();
+        brock.send(react(one, "🎉", true)).await;
+        ash.client.reaction_limiter = Default::default();
+        ash.received();
+        ash.send(react(one, "🎉", true)).await;
+        assert_eq!(reacted(&brock.received()), [change("brock", "🎉", true), change("ash", "🎉", true)]);
+
+        // A renamed emoji is still the one that's there; a deleted one can't be joined, as ever.
+        admin.client.reaction_limiter = Default::default();
+        admin.send(react(two, "<:parrot:1>", true)).await;
+        s.ctx
+            .update_config(|c| {
+                let e = c.emoji.remove("parrot").unwrap();
+                c.emoji.insert("bird".into(), e);
+            })
+            .unwrap();
+        ash.received();
+        ash.send(react(two, "<:parrot:1>", true)).await;
+        assert_eq!(reacted(&ash.received()), [change("ash", "<:bird:1>", true)]);
+
+        // Joining needs seeing the channel.
+        admin.send(overwrite(general, EVERYONE_ROLE, nothing, Permissions::VIEW_CHANNELS)).await;
+        ash.received();
+        ash.send(react(one, "🎉", true)).await;
+        assert_eq!(errors(&ash.received()), ["no such message"]);
+    }
+
+    /// The last person takes theirs back while someone without the permission joins it: whoever
+    /// the server hears first, everyone ends up with what it stored, and a refusal comes after
+    /// the change that caused it.
+    #[tokio::test]
+    async fn the_last_reaction_going_as_someone_joins_it() {
+        let s = server().await;
+        let general = channel_named(&s.ctx, "general").await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        admin.send(overwrite(general, EVERYONE_ROLE, Permissions::NONE, Permissions::ADD_REACTIONS)).await;
+        admin.send(say(general, "hello")).await;
+        let message = s.ctx.db.history(general).await.unwrap()[0].id;
+        let react = |add| ClientMsg::React { channel: general, message, emoji: "👍".into(), add };
+        let mut outcomes = [0, 0];
+        for round in 0..20 {
+            for d in [&mut admin, &mut ash] {
+                d.client.reaction_limiter = Default::default();
+            }
+            admin.send(react(true)).await;
+            admin.received();
+            ash.received();
+            if round % 2 == 0 {
+                tokio::join!(admin.send(react(false)), ash.send(react(true)));
+            } else {
+                tokio::join!(ash.send(react(true)), admin.send(react(false)));
+            }
+            let got = ash.received();
+            let refused = errors(&got);
+            // What each of them has on screen, from what was there and what they were told since.
+            let shown = |msgs: &[ServerMsg], me: &str| {
+                let mut list =
+                    vec![fireside_proto::Reaction { emoji: "👍".into(), count: 1, uids: vec!["admin".into()] }];
+                for (uid, emoji, added) in reacted(msgs) {
+                    reaction::apply(&mut list, &emoji, &uid, added, Some(me));
+                }
+                list.into_iter().map(|r| (r.emoji, r.count)).collect::<Vec<_>>()
+            };
+            let (on_admin, on_ash) = (shown(&admin.received(), "admin"), shown(&got, "ash"));
+            let stored = reactions_in_history(&mut ash, general, message).await;
+            assert_eq!((&on_admin, &on_ash), (&stored, &stored), "round {round}");
+            if refused.is_empty() {
+                assert_eq!(stored, [("👍".to_owned(), 1)], "round {round}");
+                outcomes[0] += 1;
+            } else {
+                assert_eq!(refused, [NOT_THERE], "round {round}");
+                assert!(stored.is_empty(), "round {round}");
+                assert!(matches!(got.last(), Some(ServerMsg::Error { .. })), "told it went before being refused");
+                outcomes[1] += 1;
+            }
+            ash.send(react(false)).await;
+        }
+        assert!(outcomes.iter().all(|&n| n > 0), "both orders came up: {outcomes:?}");
+    }
+
+    /// A reaction waiting for its turn is held to what's allowed when that comes, not when it was
+    /// asked for, and one over the rate limit doesn't wait at all.
+    #[tokio::test]
+    async fn a_waiting_reaction_goes_by_what_is_allowed_when_its_turn_comes() {
+        let s = server().await;
+        s.ctx
+            .update_config(|c| {
+                let id = c.new_emoji_id();
+                c.emoji.insert("parrot".into(), crate::config::Emoji { id, image: "ab".repeat(32) });
+            })
+            .unwrap();
+        let general = channel_named(&s.ctx, "general").await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        admin.send(say(general, "hello")).await;
+        let message = s.ctx.db.history(general).await.unwrap()[0].id;
+        let react = |emoji: &str| ClientMsg::React { channel: general, message, emoji: emoji.into(), add: true };
+        admin.send(react("🔥")).await;
+        let there = vec![("🔥".to_owned(), 1)];
+
+        // The permission goes while a new one waits, then the channel while one to join does.
+        let changes =
+            [(Permissions::ADD_REACTIONS, "👍", NOT_THERE), (Permissions::VIEW_CHANNELS, "🔥", "no such message")];
+        for (deny, emoji, refusal) in changes {
+            ash.received();
+            let turn = s.ctx.reaction_lock.lock().await;
+            tokio::join!(ash.send(react(emoji)), async {
+                admin.send(overwrite(general, EVERYONE_ROLE, Permissions::NONE, deny)).await;
+                drop(turn);
+            });
+            assert_eq!(errors(&ash.received()), [refusal]);
+            assert_eq!(reactions_in_history(&mut admin, general, message).await, there);
+            admin.send(overwrite(general, EVERYONE_ROLE, Permissions::NONE, Permissions::NONE)).await;
+        }
+
+        // So does the emoji.
+        ash.received();
+        let turn = s.ctx.reaction_lock.lock().await;
+        tokio::join!(ash.send(react("<:parrot:1>")), async {
+            s.ctx.update_config(|c| c.emoji.clear()).unwrap();
+            drop(turn);
+        });
+        assert_eq!(errors(&ash.received()), ["that isn't an emoji you can react with"]);
+        assert_eq!(reactions_in_history(&mut admin, general, message).await, there);
+
+        // Over the limit, it's refused with the lock still held.
+        let now = std::time::Instant::now();
+        while ash.client.reaction_limiter.take(now) {}
+        ash.received();
+        let _turn = s.ctx.reaction_lock.lock().await;
+        let refused = tokio::time::timeout(std::time::Duration::from_millis(200), ash.send(react("👍"))).await;
+        assert!(refused.is_ok(), "it waited for the lock");
+        assert_eq!(errors(&ash.received()), ["you're reacting too fast; wait a moment"]);
+    }
+
     #[tokio::test]
     async fn reacting_to_messages() {
         let s = server().await;
@@ -3215,7 +3477,7 @@ pub(crate) mod tests {
         assert_eq!(reacted(&admin.received()), [yes("ash", "👍"), yes("misty", "<:parrot:1>"), taken_back.clone()]);
         assert_eq!(reacted(&ash.received()), [taken_back]);
 
-        // A read-only channel still takes reactions, unless they're denied too; taking yours
+        // A read-only channel still takes new reactions, unless they're denied too; taking yours
         // back always works.
         admin.send(overwrite(general, EVERYONE_ROLE, Permissions::NONE, Permissions::SEND_MESSAGES)).await;
         ash.send(react("🔥", true)).await;
@@ -3226,7 +3488,7 @@ pub(crate) mod tests {
         ash.send(react("🎉", true)).await;
         ash.send(react("🔥", false)).await;
         let got = ash.received();
-        assert_eq!(errors(&got), ["you need the Add reactions permission in #general to do that"]);
+        assert_eq!(errors(&got), [NOT_THERE]);
         assert_eq!(reacted(&got), [("ash".to_owned(), "🔥".to_owned(), false)]);
 
         // A channel you can't see is as good as missing.
