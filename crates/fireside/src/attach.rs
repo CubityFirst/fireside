@@ -1448,27 +1448,38 @@ mod tests {
 
     #[test]
     fn moving_through_the_history_lets_go_of_pictures_and_not_of_downloads() {
-        let mut rt = app(crate::attachments);
-        let s = &mut rt.state;
-        let key = |n: u8| FileKey { place: Place::Server(1), id: fireside_proto::AttachmentId([n; 16]) };
-        let to = FileHandle::from_path(std::env::temp_dir().join("fireside-never-written"));
-        for n in [1, 3] {
-            s.attach.saving.insert(key(n), Saving { to: to.clone(), received: 0 });
+        for jump in [false, true] {
+            let mut rt = app(crate::attachments);
+            let s = &mut rt.state;
+            let key = |n: u8| FileKey { place: Place::Server(1), id: fireside_proto::AttachmentId([n; 16]) };
+            let to = FileHandle::from_path(std::env::temp_dir().join("fireside-never-written"));
+            for n in [1, 3] {
+                s.attach.saving.insert(key(n), Saving { to: to.clone(), received: 0 });
+            }
+            s.attach.pictures.get_mut(&key(1)).unwrap().shown = Shown::Loading;
+            assert!(s.attach.picture(&key(5)).is_some());
+            let mut asked = commands(s);
+            if jump {
+                let messages = vec![crate::chat_message(-9, "Moss", 0, "hi", None)];
+                s.jump_to(1, -9, &mut Tx::default());
+                asked();
+                apply(s, ServerMsg::HistoryAround { channel: 1, message: -9, messages, start: false, end: false });
+                assert!(s.detached());
+            } else {
+                let messages = vec![crate::chat_message(95, "Moss", 0, "hi", None)];
+                s.servers[0].detached.insert(1, 0);
+                s.show_latest();
+                asked();
+                apply(s, ServerMsg::History { channel: 1, messages });
+            }
+            assert!(s.attach.pictures.is_empty());
+            assert_eq!(s.attach.saving.len(), 2);
+            let sent = asked();
+            assert!(!sent.iter().any(|c| matches!(c, Command::File(FileCommand::CancelFetch(_)))), "{sent:?}");
+            // The server going takes them along.
+            s.remove_server(1);
+            assert!(s.attach.saving.is_empty());
         }
-        s.attach.pictures.get_mut(&key(1)).unwrap().shown = Shown::Loading;
-        assert!(s.attach.picture(&key(5)).is_some());
-        let mut asked = commands(s);
-        s.servers[0].detached.insert(1, 0);
-        s.show_latest();
-        asked();
-        apply(s, ServerMsg::History { channel: 1, messages: vec![crate::chat_message(95, "Moss", 0, "hi", None)] });
-        assert!(s.attach.pictures.is_empty());
-        assert_eq!(s.attach.saving.len(), 2);
-        let sent = asked();
-        assert!(!sent.iter().any(|c| matches!(c, Command::File(FileCommand::CancelFetch(_)))), "{sent:?}");
-        // The server going takes them along.
-        s.remove_server(1);
-        assert!(s.attach.saving.is_empty());
     }
 
     #[test]
