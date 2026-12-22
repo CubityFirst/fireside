@@ -217,7 +217,7 @@ impl Welcome {
         let event = ServerEvent::Connected { version, session, info, roles, channels, users, categories };
         (shared.sink)(Event::Server { server, event });
 
-        let (self_mute, self_deaf) = shared.self_voice();
+        let (self_mute, self_deaf) = shared.audio.self_voice();
         if self_mute || self_deaf {
             write_frame(send, &ClientMsg::SetVoiceState { self_mute, self_deaf }).await?;
         }
@@ -304,7 +304,7 @@ struct VoiceGuard {
 
 impl Drop for VoiceGuard {
     fn drop(&mut self) {
-        self.shared.audio.disconnected(self.server, self.conn, self.shared.self_voice());
+        self.shared.audio.disconnected(self.server, self.conn);
     }
 }
 
@@ -396,7 +396,7 @@ fn deliver(
     msg: ServerMsg,
     internal_tx: &mpsc::UnboundedSender<ClientMsg>,
 ) {
-    shared.audio.message(server, &msg, shared.self_voice());
+    shared.audio.message(server, &msg);
     #[cfg(not(web))]
     shared.video.message(server, &msg);
     let msg = shared.files.observe(server, msg).and_then(|msg| handle_images(shared, msg, internal_tx));

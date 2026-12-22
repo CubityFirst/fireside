@@ -8,13 +8,13 @@
 //! Defaults: 10 seconds, -50 dBFS, 64 kbps (mono Opus Voice; 96 and up is stereo Opus Music), the
 //! system default devices
 //! (`LOOPBACK_INPUT` / `LOOPBACK_OUTPUT` pick others by name). Speak and you should hear yourself about
-//! 60-100 ms late. Prints the devices, the input level, talk bursts and packet counts.
+//! 60-100 ms late. Prints the devices, talk bursts and packet counts.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use fireside_audio::{Audio, AudioEvent, AudioSettings, Source, TransmitMode};
+use fireside_audio::{Audio, AudioSettings, Source, TransmitMode};
 use fireside_proto::{VoiceSettings, voice};
 
 fn main() {
@@ -48,33 +48,22 @@ fn main() {
         ..AudioSettings::default()
     };
     let started = Instant::now();
-    let engine = Audio::start(
-        settings,
-        move |event| match event {
-            AudioEvent::InputLevel(db) => {
-                let bar = "#".repeat(((db + 80.0).max(0.0) / 2.0) as usize);
-                println!("{:6.2}s level {db:6.1} dBFS {bar}", started.elapsed().as_secs_f32());
+    let engine = Audio::start(settings, move |event| println!("{:6.2}s {event:?}", started.elapsed().as_secs_f32()), {
+        let (audio, packets, bytes, largest) = (audio.clone(), packets.clone(), bytes.clone(), largest.clone());
+        // Pretend to be the server: relay our own packets straight back as session 1.
+        move |datagram: Vec<u8>| {
+            let Some((seq, opus)) = voice::decode_outgoing(&datagram) else { return };
+            packets.fetch_add(1, Ordering::Relaxed);
+            bytes.fetch_add(opus.len() as u64, Ordering::Relaxed);
+            largest.fetch_max(opus.len() as u64, Ordering::Relaxed);
+            if let Some(audio) = audio.get() {
+                audio.push(Source { server: 0, session: 1 }, seq, opus);
             }
-            other => println!("{:6.2}s {other:?}", started.elapsed().as_secs_f32()),
-        },
-        {
-            let (audio, packets, bytes, largest) = (audio.clone(), packets.clone(), bytes.clone(), largest.clone());
-            // Pretend to be the server: relay our own packets straight back as session 1.
-            move |datagram: Vec<u8>| {
-                let Some((seq, opus)) = voice::decode_outgoing(&datagram) else { return };
-                packets.fetch_add(1, Ordering::Relaxed);
-                bytes.fetch_add(opus.len() as u64, Ordering::Relaxed);
-                largest.fetch_max(opus.len() as u64, Ordering::Relaxed);
-                if let Some(audio) = audio.get() {
-                    audio.push(Source { server: 0, session: 1 }, seq, opus);
-                }
-            }
-        },
-    );
+        }
+    });
     engine.set_codec(voice_settings);
     engine.set_transmit(true);
     engine.set_playback(true);
-    engine.set_monitor(true);
     let _ = audio.set(engine);
 
     std::thread::sleep(Duration::from_secs(seconds));

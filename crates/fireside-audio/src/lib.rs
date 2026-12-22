@@ -2,8 +2,9 @@
 //! and sends the ones this produces.
 //!
 //! - **Capture:** the microphone (any rate, any channel count) is folded to mono or stereo,
-//!   resampled to 48 kHz, cut into 20 ms frames, gated by voice activity ([`vad`]) or
-//!   push-to-talk, and Opus-encoded ([`codec`]) with the channel's
+//!   resampled to 48 kHz, cut into 20 ms frames, cleaned of echo and noise (`enhance`; browsers
+//!   do it themselves), gated by voice activity ([`vad`]) or push-to-talk, and Opus-encoded
+//!   ([`codec`]) with the channel's
 //!   [`fireside_proto::VoiceSettings`]: mono for Opus Voice, stereo for Opus Music, in 20 ms
 //!   packets or 10 ms ones at the highest bitrates. Each talk burst ends with one empty Opus
 //!   payload. See [`capture`].
@@ -24,14 +25,22 @@ pub mod cues;
 mod device;
 #[cfg(not(target_arch = "wasm32"))]
 mod engine;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod enhance;
+pub mod gate;
 pub mod jitter;
+#[cfg(not(target_arch = "wasm32"))]
+mod microphone;
 pub mod mixer;
 pub mod resample;
+pub mod ring;
 mod settings;
 pub mod sound;
 pub mod vad;
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod web_state;
 
 pub use cues::Cue;
 #[cfg(not(target_arch = "wasm32"))]
@@ -49,6 +58,11 @@ pub const SAMPLE_RATE: u32 = 48_000;
 pub const FRAME_MS: u32 = 20;
 /// Samples per frame at [`SAMPLE_RATE`], per channel.
 pub const FRAME_SAMPLES: usize = (SAMPLE_RATE * FRAME_MS / 1000) as usize;
+
+/// How late a microphone is taken to be, at most, if what it says can't be true.
+const MOST_LATE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long it's taken to if it doesn't say.
+const UNSAID: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Where received voice came from: a session on one server connection. Session ids are only
 /// unique per server.

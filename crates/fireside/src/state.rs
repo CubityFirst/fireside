@@ -26,6 +26,7 @@ use crate::channel_admin::{ChannelDialog, Dragged, DropSlot};
 use crate::compose::{self, TabCycle, Target};
 use crate::identities::Identities;
 use crate::keybinds::{self, Action, key_label};
+use crate::mic_test::MicTest;
 use crate::pictures::Pictures;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -550,8 +551,6 @@ pub struct ImproveStatus {
     pub finished: Option<bool>,
 }
 
-/// Samples kept for the microphone test graph (about 8 seconds at the engine's ~15 Hz).
-pub const MIC_TEST_SAMPLES: usize = 120;
 /// Range the microphone test graph and the voice activity threshold cover, in dBFS.
 pub const MIC_FLOOR_DB: f32 = -80.0;
 
@@ -780,8 +779,10 @@ pub struct State {
     pub error: Option<String>,
     pub nick_input: TextEdit,
     pub server_form: Option<ServerForm>,
-    /// Input levels (dBFS) while the microphone test runs, oldest first. `None` when not testing.
-    pub mic_test: Option<VecDeque<f32>>,
+    /// The microphone test, while it's running.
+    pub mic_test: Option<MicTest>,
+    /// Why the last one stopped by itself.
+    pub mic_test_error: Option<String>,
     /// Registers global shortcuts. `None` in headless scenes.
     pub app: Option<AppHandle<State>>,
     shortcuts: Vec<ShortcutId>,
@@ -1047,6 +1048,7 @@ impl State {
             error: None,
             server_form: None,
             mic_test: None,
+            mic_test_error: None,
             app: None,
             shortcuts: Vec::new(),
             #[cfg(target_arch = "wasm32")]
@@ -1944,7 +1946,7 @@ impl State {
     }
 
     /// Tells the servers. The microphone test counts as muted, so nobody hears you testing.
-    fn send_voice_state(&self) {
+    pub(crate) fn send_voice_state(&self) {
         self.command(Command::SetVoiceState {
             self_mute: self.settings.self_mute
                 || self.settings.self_deaf
@@ -1953,14 +1955,6 @@ impl State {
                 || self.held_deaf,
             self_deaf: self.settings.self_deaf || self.held_deaf,
         });
-    }
-
-    pub fn start_mic_test(&mut self) {
-        if self.mic_test.is_none() {
-            self.mic_test = Some(VecDeque::with_capacity(MIC_TEST_SAMPLES));
-            self.send_voice_state();
-            self.command(Command::MonitorInputLevel(true));
-        }
     }
 
     /// Leaving Settings → Voice ends the mic test and any key recording.
@@ -2038,13 +2032,6 @@ impl State {
             );
         }
         out
-    }
-
-    pub fn stop_mic_test(&mut self) {
-        if self.mic_test.take().is_some() {
-            self.command(Command::MonitorInputLevel(false));
-            self.send_voice_state();
-        }
     }
 
     /// Sets the voice activity threshold directly (dragging the line in the mic test).
@@ -3155,15 +3142,8 @@ impl State {
             }
             Event::Error(message) | Event::AudioError(message) => self.error = Some(message),
             Event::LocalSpeaking(speaking) => self.local_speaking = speaking,
-            // Device list and input meter: shown once the voice settings page uses them.
-            Event::InputLevel(db) => {
-                if let Some(levels) = &mut self.mic_test {
-                    if levels.len() == MIC_TEST_SAMPLES {
-                        levels.pop_front();
-                    }
-                    levels.push_back(db.max(MIC_FLOOR_DB));
-                }
-            }
+            Event::InputLevel { db, raw_db } => self.mic_level(db, raw_db),
+            Event::MicError(why) => self.mic_failed(why),
             Event::AudioDevices { inputs, outputs } => self.audio_devices = Some((inputs, outputs)),
             Event::VoiceStats(stats) => {
                 if self.page == Page::CallStats {

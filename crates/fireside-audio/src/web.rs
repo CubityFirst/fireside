@@ -3,8 +3,10 @@
 //! engine's clock. Capture, Opus and the mixer run on the page, the same code as on desktops.
 //!
 //! The browser's own echo cancellation, noise suppression and gain control clean up the
-//! microphone first. It always uses the default devices: browsers pick them, and ask permission
-//! for the microphone the first time it opens.
+//! microphone first, so ours (`enhance`) isn't built here. The first two can be switched off;
+//! browsers don't reliably change them on an open microphone, so it's asked for again and
+//! takes over from the old one once it's open. It always uses the default devices: browsers pick
+//! them, and ask permission for the microphone the first time it opens.
 //!
 //! Everything runs on the page's one thread, so the state is an `Rc<RefCell<_>>`.
 
@@ -25,6 +27,7 @@ use web_sys::{
 use crate::capture::{Controls, Output, Processor};
 use crate::cues::{self, Cue};
 use crate::mixer::{Mixer, TICK_LEN};
+use crate::web_state::{self, Answer, Cleanup, Generations, Requests, Setup};
 use crate::{AudioEvent, AudioSettings, FRAME_SAMPLES, LocalUser, SAMPLE_RATE, Source, TransmitMode};
 
 /// Mixed ticks the worklet should hold: enough to ride out a busy page without adding much delay.
@@ -33,7 +36,9 @@ const TARGET_BUFFERED: u64 = 3;
 const CUE_TAIL_TICKS: usize = 20;
 
 /// The worklet: collects the microphone into 20 ms frames for the page, and plays the stereo
-/// ticks the page sends. A frame comes back as `null` when no microphone is connected.
+/// ticks the page sends. The frame is `null` when no microphone is connected. Told of a new
+/// generation (see [`Generations`]), it starts another frame, which the next tick cuts short; the
+/// ticks go on as they were.
 const WORKLET: &str = r#"
 class FiresideIo extends AudioWorkletProcessor {
   constructor() {
@@ -41,6 +46,8 @@ class FiresideIo extends AudioWorkletProcessor {
     this.frame = new Float32Array(FRAME);
     this.filled = 0;
     this.heard = false;
+    this.generation = 0;
+    this.ticks = 0;
     this.queue = [];
     this.head = null;
     this.at = 0;
@@ -50,28 +57,29 @@ class FiresideIo extends AudioWorkletProcessor {
         this.finished += this.queue.length + (this.head ? 1 : 0);
         this.queue = [];
         this.head = null;
+      } else if (e.data.generation) {
+        this.filled = 0;
+        this.heard = false;
+        this.generation = e.data.generation;
       } else {
         this.queue.push(e.data);
       }
     };
   }
   process(inputs, outputs) {
-    const input = inputs[0] && inputs[0][0];
+    const mic = inputs[0] && inputs[0][0];
     const left = outputs[0][0];
     const right = outputs[0][1] || left;
-    if (input) this.heard = true;
+    if (mic) this.heard = true;
     for (let i = 0; i < left.length; i++) {
-      this.frame[this.filled++] = input ? input[i] : 0;
-      if (this.filled === FRAME) {
-        const finished = this.finished;
-        if (this.heard) {
-          this.port.postMessage({ input: this.frame, finished }, [this.frame.buffer]);
-          this.frame = new Float32Array(FRAME);
-        } else {
-          this.port.postMessage({ input: null, finished });
-        }
+      this.frame[this.filled++] = mic ? mic[i] : 0;
+      if (++this.ticks === FRAME) {
+        const input = this.heard ? this.frame.slice(0, this.filled) : null;
+        const { generation, finished } = this;
+        this.port.postMessage({ input, generation, finished }, input ? [input.buffer] : []);
         this.filled = 0;
-        this.heard = !!input;
+        this.ticks = 0;
+        this.heard = !!mic;
       }
       if (!this.head && this.queue.length) { this.head = this.queue.shift(); this.at = 0; }
       if (this.head) {
@@ -109,18 +117,33 @@ struct Inner {
     me: Weak<RefCell<Inner>>,
 }
 
-#[derive(Default)]
+struct Mic {
+    stream: MediaStream,
+    source: MediaStreamAudioSourceNode,
+    /// Hears about the microphone being unplugged, or permission being taken away.
+    _on_ended: Closure<dyn FnMut()>,
+}
+
+impl Mic {
+    fn close(self) {
+        let _ = self.source.disconnect();
+        stop_tracks(&self.stream);
+    }
+}
+
+/// Lets go of a microphone. Its tracks don't report ending when it's us who end them.
+fn stop_tracks(stream: &MediaStream) {
+    for track in stream.get_tracks().iter() {
+        track.unchecked_into::<MediaStreamTrack>().stop();
+    }
+}
+
 struct Device {
     context: Option<Context>,
-    /// The context is being set up.
-    starting: bool,
-    /// Setting up the context failed. Not tried again until it's no longer wanted.
-    failed: bool,
-    mic: Option<(MediaStream, MediaStreamAudioSourceNode)>,
-    /// The microphone is being asked for.
-    mic_starting: bool,
-    /// The microphone was refused or failed. Not asked for again until it's no longer wanted.
-    mic_failed: bool,
+    setup: Setup,
+    mic: Option<Mic>,
+    requests: Requests,
+    generations: Generations,
 }
 
 struct Context {
@@ -146,29 +169,42 @@ impl Audio {
             input_gain: settings.input_volume.clamp(0.0, 2.0),
             ..Controls::default()
         };
+        let mixer = Mixer::with_volume(settings.output_volume);
+        let processor = Processor::new(VoiceSettings::default(), settings.vad_threshold_db, &mixer);
+        let cleanup =
+            Cleanup { echo_cancellation: settings.echo_cancellation, noise_suppression: settings.noise_suppression };
         let inner = Rc::new_cyclic(|me| {
             RefCell::new(Inner {
                 controls,
                 playback: false,
-                mixer: Mixer::with_volume(settings.output_volume),
-                processor: Processor::new(VoiceSettings::default(), settings.vad_threshold_db),
+                mixer,
+                processor,
                 events: Rc::new(events),
                 outgoing: Rc::new(outgoing),
                 cue_ticks: 0,
-                device: Device::default(),
+                device: Device {
+                    context: None,
+                    setup: Setup::default(),
+                    mic: None,
+                    requests: Requests::new(cleanup),
+                    generations: Generations::default(),
+                },
                 me: me.clone(),
             })
         });
         Self { inner }
     }
 
-    /// Runs `f`, then opens or closes the devices to match.
+    /// Runs `f`, then opens or closes the devices to match. If nothing may be sent any more, that
+    /// goes for sound on its way too, and a talk burst has ended once this returns.
     fn update(&self, f: impl FnOnce(&mut Inner)) {
-        let outputs = {
+        let mut outputs = Vec::new();
+        {
             let mut inner = self.inner.borrow_mut();
             f(&mut inner);
-            inner.reconcile()
-        };
+            inner.controls_changed(&mut outputs);
+            outputs.extend(inner.reconcile());
+        }
         self.inner.borrow().emit(outputs);
     }
 
@@ -187,19 +223,41 @@ impl Audio {
     /// Whether the microphone may transmit at all (in a voice channel, not muted or deafened).
     /// Disallowing it ends a talk burst in progress before returning.
     pub fn set_transmit(&self, allowed: bool) {
-        let mut outputs = Vec::new();
-        self.update(|i| {
-            if i.controls.transmit && !allowed {
-                i.processor.end(&mut |output| outputs.push(output));
-            }
-            i.controls.transmit = allowed;
-        });
-        self.inner.borrow().emit(outputs);
+        self.update(|i| i.controls.transmit = allowed);
     }
 
-    /// Reports [`AudioEvent::InputLevel`] while on, opening the microphone if needed.
+    /// Whether anything may be sent now: it's allowed, and the microphone isn't being tested.
+    pub fn may_send(&self) -> bool {
+        self.inner.borrow().controls.may_send()
+    }
+
+    /// Reports [`AudioEvent::InputLevel`] while on, opening the microphone if needed. Nothing is
+    /// sent meanwhile, whatever [`Self::set_transmit`] says.
     pub fn set_monitor(&self, on: bool) {
-        self.update(|i| i.controls.monitor = on);
+        self.update(|i| {
+            i.controls.monitor = on;
+            if on {
+                // Try again even if it failed before: either it works, or the test hears why not.
+                i.device.requests.retry();
+                i.device.setup.retry();
+            }
+            i.mixer.clear_heard();
+        });
+    }
+
+    /// Plays your own microphone on the speakers while monitoring is on, as others would hear
+    /// it. Nothing is sent anywhere for it.
+    pub fn set_hear(&self, on: bool) {
+        self.update(|i| {
+            i.controls.hear = on;
+            i.mixer.clear_heard();
+        });
+    }
+
+    /// What the browser should take out of the microphone: what the speakers play, and
+    /// background noise.
+    pub fn set_cleanup(&self, echo_cancellation: bool, noise_suppression: bool) {
+        self.update(|i| i.device.requests.set_cleanup(Cleanup { echo_cancellation, noise_suppression }));
     }
 
     /// Whether received voice is played (in a voice channel and not deafened).
@@ -304,8 +362,34 @@ impl Inner {
         self.controls.transmit || self.controls.monitor
     }
 
-    fn wants_context(&self) -> bool {
-        self.wants_input() || self.playback || self.cue_ticks > 0
+    fn wants_output(&self) -> bool {
+        self.playback || self.cue_ticks > 0
+    }
+
+    /// Tells sound captured from now on from what came before, if it may be sent and that may
+    /// not, or the other way round.
+    fn controls_changed(&mut self, outputs: &mut Vec<Output>) {
+        let allowed = self.controls.may_capture();
+        if let Some(generation) = self.device.generations.allow(allowed) {
+            self.announce(generation);
+        }
+        if !allowed {
+            self.processor.close(&mut |output| outputs.push(output));
+        }
+    }
+
+    fn announce(&self, generation: u32) {
+        let message = Object::new();
+        let _ = Reflect::set(&message, &"generation".into(), &generation.into());
+        self.post(&message);
+    }
+
+    fn post(&self, message: &JsValue) {
+        if let Some(context) = &self.device.context
+            && let Ok(port) = context.node.port()
+        {
+            let _ = port.post_message(message);
+        }
     }
 
     fn emit(&self, outputs: Vec<Output>) {
@@ -313,7 +397,7 @@ impl Inner {
             match output {
                 Output::Datagram(datagram) => (self.outgoing)(datagram),
                 Output::Speaking(on) => (self.events)(AudioEvent::LocalSpeaking(on)),
-                Output::Level(db) => (self.events)(AudioEvent::InputLevel(db)),
+                Output::Level { db, raw_db } => (self.events)(AudioEvent::InputLevel { db, raw_db }),
             }
         }
     }
@@ -323,88 +407,89 @@ impl Inner {
         (self.events)(AudioEvent::Error(message));
     }
 
+    fn mic_error(&self, message: String) {
+        tracing::warn!("audio: {message}");
+        (self.events)(AudioEvent::MicError(message));
+    }
+
     /// Opens or closes the context and microphone to match what's wanted. Returns what closing
     /// the microphone produced (the end of a talk burst).
     fn reconcile(&mut self) -> Vec<Output> {
         let mut outputs = Vec::new();
-        if !self.wants_input() {
-            self.device.mic_failed = false;
-            if self.close_mic() {
-                self.processor.stop(&mut |output| outputs.push(output));
-            }
+        self.device.requests.want(self.wants_input());
+        if !self.wants_input() && self.close_mic() {
+            self.processor.stop(&mut |output| outputs.push(output));
         }
         // Only worklet ticks count a chime down, so with audio failed one would keep it wanted
         // (and the failure latched) for good.
-        if self.device.failed && self.cue_ticks > 0 {
+        if self.device.setup == Setup::Failed && self.cue_ticks > 0 {
             self.cue_ticks = 0;
             self.mixer.clear_cues();
         }
-        if !self.wants_context() {
-            self.device.failed = false;
+        if !self.wants_input() && !self.wants_output() {
+            self.device.setup.retry();
             self.close_context();
             return outputs;
         }
-        match &self.device.context {
-            None if !self.device.starting && !self.device.failed => {
-                self.device.starting = true;
-                wasm_bindgen_futures::spawn_local(open_context(self.me.clone()));
+        if let Some(context) = &self.device.context {
+            // Browsers start a context suspended until the page has been interacted with.
+            if context.context.state() == AudioContextState::Suspended {
+                let _ = context.context.resume();
             }
-            Some(context) => {
-                // Browsers start a context suspended until the page has been interacted with.
-                if context.context.state() == AudioContextState::Suspended {
-                    let _ = context.context.resume();
-                }
-                if self.wants_input()
-                    && self.device.mic.is_none()
-                    && !self.device.mic_starting
-                    && !self.device.mic_failed
-                {
-                    self.device.mic_starting = true;
-                    wasm_bindgen_futures::spawn_local(open_mic(self.me.clone()));
-                }
+            if let Some(cleanup) = self.device.requests.next() {
+                wasm_bindgen_futures::spawn_local(open_mic(self.me.clone(), cleanup));
             }
-            None => {}
+        } else if self.device.setup.start() {
+            wasm_bindgen_futures::spawn_local(open_context(self.me.clone()));
         }
         outputs
     }
 
     /// Returns whether a microphone was open.
     fn close_mic(&mut self) -> bool {
-        let Some((stream, source)) = self.device.mic.take() else { return false };
-        let _ = source.disconnect();
-        for track in stream.get_tracks().iter() {
-            track.unchecked_into::<MediaStreamTrack>().stop();
-        }
+        let Some(mic) = self.device.mic.take() else { return false };
+        mic.close();
+        self.device.requests.closed();
+        self.mic_changed(0);
         true
+    }
+
+    /// One microphone's sound never passes for the next one's.
+    fn mic_changed(&mut self, delay: usize) {
+        let generation = self.device.generations.restart(delay);
+        self.announce(generation);
     }
 
     fn close_context(&mut self) {
         if let Some(context) = self.device.context.take() {
             context.node.port().map(|port| port.set_onmessage(None)).ok();
             let _ = context.context.close();
+            self.device.setup = Setup::Idle;
         }
     }
 
     fn clear_worklet(&self) {
-        if let Some(context) = &self.device.context
-            && let Ok(port) = context.node.port()
-        {
-            let _ = port.post_message(&"clear".into());
-        }
+        self.post(&"clear".into());
     }
 
-    /// One 20 ms tick from the worklet: `input` is the microphone, if one is connected, and
-    /// `finished` how many mixed ticks it had played or cleared when it sent this.
-    fn tick(&mut self, input: Option<Vec<f32>>, finished: u64) -> Vec<Output> {
+    /// The microphone's sound, from the worklet.
+    fn heard(&mut self, samples: &[f32], generation: u32) -> Vec<Output> {
         let mut outputs = Vec::new();
-        if let Some(samples) = input
-            && self.device.mic.is_some()
-            && self.wants_input()
+        if self.device.mic.is_some()
+            && let Some(refused) = self.device.generations.accept(generation, samples.len())
         {
             let controls = self.controls;
-            self.processor.push(SAMPLE_RATE, 1, &samples, &controls, &mut |output| outputs.push(output));
+            self.processor.push_captured((SAMPLE_RATE, 1), samples, refused, &controls, &mut |output| {
+                outputs.push(output);
+            });
         }
-        if self.playback || self.cue_ticks > 0 {
+        outputs
+    }
+
+    /// One 20 ms tick from the worklet. `finished` is how many mixed ticks it had played or
+    /// cleared when it sent this.
+    fn tick(&mut self, finished: u64) -> Vec<Output> {
+        if self.playback || self.cue_ticks > 0 || (self.controls.monitor && self.controls.hear) {
             // Keep a few ticks queued in the worklet. A message that waited while the page was
             // busy undercounts what has played, so it can only hold back a tick, never pile
             // up delay.
@@ -421,8 +506,7 @@ impl Inner {
                 self.mixer.clear_cues();
             }
         }
-        outputs.extend(self.reconcile());
-        outputs
+        self.reconcile()
     }
 
     fn send_tick(&mut self, tick: &[f32]) {
@@ -438,9 +522,13 @@ impl Inner {
 /// Sets up the context and worklet, then hands them to the engine.
 async fn open_context(me: Weak<RefCell<Inner>>) {
     let opened = context().await;
-    let Some(inner) = me.upgrade() else { return };
+    let Some(inner) = me.upgrade() else {
+        if let Ok((context, _)) = opened {
+            let _ = context.close();
+        }
+        return;
+    };
     let mut guard = inner.borrow_mut();
-    guard.device.starting = false;
     match opened {
         Ok((context, node)) => {
             let on_tick = {
@@ -448,12 +536,14 @@ async fn open_context(me: Weak<RefCell<Inner>>) {
                 Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
                     let Some(inner) = me.upgrade() else { return };
                     let data = event.data();
-                    let finished = Reflect::get(&data, &"finished".into()).ok().and_then(|b| b.as_f64()).unwrap_or(0.0);
-                    let input = Reflect::get(&data, &"input".into())
-                        .ok()
-                        .and_then(|i| i.dyn_into::<Float32Array>().ok())
-                        .map(|i| i.to_vec());
-                    let outputs = inner.borrow_mut().tick(input, finished as u64);
+                    let get = |key: &str| Reflect::get(&data, &key.into()).unwrap_or_default();
+                    let number = |key| get(key).as_f64().unwrap_or(0.0);
+                    let mut outputs = Vec::new();
+                    if let Ok(input) = get("input").dyn_into::<Float32Array>() {
+                        let generation = number("generation") as u32;
+                        outputs = inner.borrow_mut().heard(&input.to_vec(), generation);
+                    }
+                    outputs.extend(inner.borrow_mut().tick(number("finished") as u64));
                     inner.borrow().emit(outputs);
                 })
             };
@@ -461,10 +551,18 @@ async fn open_context(me: Weak<RefCell<Inner>>) {
                 port.set_onmessage(Some(on_tick.as_ref().unchecked_ref()));
             }
             guard.device.context = Some(Context { context, node, sent: 0, _on_tick: on_tick });
+            guard.mic_changed(0);
         }
         Err(e) => {
-            guard.device.failed = true;
-            guard.error(format!("couldn't start audio: {e}"));
+            let (input, output) = (guard.wants_input(), guard.wants_output());
+            let tell = guard.device.setup.fail(input, output);
+            let message = format!("couldn't start audio: {e}");
+            if tell.speakers {
+                guard.error(message.clone());
+            }
+            if tell.microphone {
+                guard.mic_error(message);
+            }
         }
     }
     let outputs = guard.reconcile();
@@ -502,58 +600,124 @@ async fn context() -> Result<(AudioContext, AudioWorkletNode), String> {
     Ok((context, node))
 }
 
-/// Asks for the microphone and connects it to the worklet.
-async fn open_mic(me: Weak<RefCell<Inner>>) {
-    let stream = microphone().await;
-    let Some(inner) = me.upgrade() else { return };
+/// Asks for the microphone and connects it to the worklet, in place of any that's open.
+async fn open_mic(me: Weak<RefCell<Inner>>, cleanup: Cleanup) {
+    let stream = microphone(cleanup).await;
+    let Some(inner) = me.upgrade() else {
+        // The engine is gone, and nothing else would let go of it.
+        if let Ok(stream) = stream {
+            stop_tracks(&stream);
+        }
+        return;
+    };
     let mut guard = inner.borrow_mut();
-    guard.device.mic_starting = false;
-    let stream = match stream {
-        Ok(stream) => stream,
-        Err(e) => {
-            guard.device.mic_failed = true;
-            guard.error(format!("couldn't open the microphone: {e}"));
-            return;
-        }
-    };
-    let connected = match &guard.device.context {
-        Some(context) if guard.wants_input() => context
-            .context
-            .create_media_stream_source(&stream)
-            .and_then(|source| source.connect_with_audio_node(&context.node).map(|_| source))
-            .map_err(js_message),
-        // No longer wanted, or the context closed while the browser asked.
-        _ => Err(String::new()),
-    };
-    match connected {
-        Ok(source) => guard.device.mic = Some((stream, source)),
-        Err(e) => {
-            for track in stream.get_tracks().iter() {
-                track.unchecked_into::<MediaStreamTrack>().stop();
+    let ends = guard.device.context.as_ref().map(|c| (c.context.clone(), c.node.clone()));
+    let mut answer = guard.device.requests.answered(stream.is_ok(), ends.is_some());
+    let mut why = String::new();
+    match (stream, ends) {
+        (Ok(stream), Some((context, node))) if answer == Answer::Connect => match connect(&context, &node, &stream) {
+            Ok(source) => {
+                let on_ended = on_ended(&me, &stream);
+                let delay = delay(&stream);
+                let mic = Mic { stream, source, _on_ended: on_ended };
+                // Only now that the new one is connected, and before the page lets any sound
+                // through, so there's neither a gap nor both at once.
+                match guard.device.mic.replace(mic) {
+                    Some(old) => {
+                        old.close();
+                        guard.device.generations.replaced(delay);
+                    }
+                    None => guard.mic_changed(delay),
+                }
+                guard.device.requests.opened();
             }
-            if !e.is_empty() {
-                guard.device.mic_failed = true;
-                guard.error(format!("couldn't open the microphone: {e}"));
+            Err(e) => {
+                stop_tracks(&stream);
+                why = e;
+                answer = guard.device.requests.fail();
             }
-        }
+        },
+        (Ok(stream), _) => stop_tracks(&stream),
+        (Err(e), _) => why = e,
     }
+    match answer {
+        Answer::Connect | Answer::Drop => {}
+        Answer::NoChange => guard.error(format!("couldn't change the microphone's processing: {why}")),
+        Answer::NoMicrophone => guard.mic_error(format!("couldn't open the microphone: {why}")),
+    }
+    // It may have been changed again while the browser asked.
+    let outputs = guard.reconcile();
+    drop(guard);
+    inner.borrow().emit(outputs);
 }
 
-async fn microphone() -> Result<MediaStream, String> {
+fn connect(
+    context: &AudioContext,
+    node: &AudioWorkletNode,
+    stream: &MediaStream,
+) -> Result<MediaStreamAudioSourceNode, String> {
+    let source = context.create_media_stream_source(stream).map_err(js_message)?;
+    source.connect_with_audio_node(node).map_err(js_message)?;
+    Ok(source)
+}
+
+/// How many samples the microphone's sound takes to reach the worklet, as far as the browser says.
+fn delay(stream: &MediaStream) -> usize {
+    let track = stream.get_audio_tracks().get(0).unchecked_into::<MediaStreamTrack>();
+    web_state::delay(Reflect::get(&track.get_settings(), &"latency".into()).ok().and_then(|l| l.as_f64()))
+}
+
+/// Watches for the microphone going away by itself.
+fn on_ended(me: &Weak<RefCell<Inner>>, stream: &MediaStream) -> Closure<dyn FnMut()> {
+    let (me, id) = (me.clone(), stream.id());
+    let on_ended = Closure::<dyn FnMut()>::new(move || {
+        let Some(inner) = me.upgrade() else { return };
+        // Taken out rather than dropped here: it owns the closure that's running.
+        let gone = inner.borrow_mut().device.mic.take_if(|mic| mic.stream.id() == id);
+        let Some(gone) = gone else { return };
+        let mut outputs = Vec::new();
+        {
+            let mut inner = inner.borrow_mut();
+            inner.device.requests.lost();
+            inner.mic_changed(0);
+            inner.processor.stop(&mut |output| outputs.push(output));
+            inner.mic_error("the microphone was disconnected, or the browser took it away".into());
+        }
+        inner.borrow().emit(outputs);
+        wasm_bindgen_futures::spawn_local(async move { gone.close() });
+    });
+    for track in stream.get_tracks().iter() {
+        track.unchecked_into::<MediaStreamTrack>().set_onended(Some(on_ended.as_ref().unchecked_ref()));
+    }
+    on_ended
+}
+
+async fn microphone(cleanup: Cleanup) -> Result<MediaStream, String> {
     let devices = web_sys::window()
         .ok_or("not in a browser window")?
         .navigator()
         .media_devices()
         .map_err(|_| "this page can't use a microphone (it needs HTTPS)".to_owned())?;
     let audio = Object::new();
-    for key in ["echoCancellation", "noiseSuppression", "autoGainControl"] {
-        let _ = Reflect::set(&audio, &key.into(), &true.into());
+    for (key, on) in [
+        ("echoCancellation", cleanup.echo_cancellation),
+        ("noiseSuppression", cleanup.noise_suppression),
+        ("autoGainControl", true),
+    ] {
+        let _ = Reflect::set(&audio, &key.into(), &on.into());
     }
     let _ = Reflect::set(&audio, &"channelCount".into(), &1.into());
     let constraints = MediaStreamConstraints::new();
     constraints.set_audio(&audio);
     let promise = devices.get_user_media_with_constraints(&constraints).map_err(js_message)?;
-    let stream = JsFuture::from(promise).await.map_err(js_message)?;
+    let stream = JsFuture::from(promise).await.map_err(|e| {
+        let name = Reflect::get(&e, &"name".into()).ok().and_then(|n| n.as_string());
+        match name.as_deref() {
+            Some("NotAllowedError") => "it's blocked. Allow it for this site in your browser, then try again".into(),
+            Some("NotFoundError") => "there isn't one".into(),
+            _ => js_message(e),
+        }
+    })?;
     Ok(stream.unchecked_into())
 }
 

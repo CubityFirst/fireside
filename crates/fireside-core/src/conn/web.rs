@@ -267,7 +267,6 @@ async fn session(
         &welcome.channels,
         &welcome.users,
         &welcome.info.sounds,
-        shared.self_voice(),
     );
     // Unregisters from voice routing however this function exits, aborts included.
     let voice = super::VoiceGuard { shared: shared.clone(), server, conn: link };

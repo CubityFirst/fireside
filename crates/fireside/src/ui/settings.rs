@@ -11,7 +11,8 @@ use super::widgets::{
 };
 use crate::icons;
 use crate::keybinds::{Action, key_label};
-use crate::state::{MIC_FLOOR_DB, MIC_TEST_SAMPLES, State, UserTab, default_device_label};
+use crate::mic_test::{self, Level};
+use crate::state::{MIC_FLOOR_DB, State, UserTab, default_device_label};
 use crate::theme::{self, Palette};
 
 /// Shared by user and server settings: a nav column, the page, and a close button.
@@ -476,7 +477,7 @@ fn voice(s: &State, window_width: f32, p: &Palette) -> El {
         ],
         p,
     );
-    let mut c = card(p).child(devices).child(volumes).child(field("Input mode", None, modes, p));
+    let mut c = card(p).child(devices).child(volumes).child(cleanup(s, p)).child(field("Input mode", None, modes, p));
     c = match mode {
         VoiceMode::VoiceActivity => c.child(field(
             "Sensitivity",
@@ -493,6 +494,37 @@ fn voice(s: &State, window_width: f32, p: &Palette) -> El {
         VoiceMode::PushToTalk => c.child(push_to_talk_key(s, p)),
     };
     c.child(mic_test(s, window_width, p))
+}
+
+/// Noise suppression and echo cancellation.
+fn cleanup(s: &State, p: &Palette) -> El {
+    let switch = |toggle: El, hint: &str| {
+        col().w_full().child(toggle).child(text(hint.to_owned()).font(theme::LABEL).color(p.faint).w_full().wrap())
+    };
+    let (noise, echo) = if cfg!(target_arch = "wasm32") {
+        (
+            "Your browser takes out background noise. Turn it off for music.",
+            "Your browser takes out what your speakers play. You don't need it with headphones.",
+        )
+    } else {
+        (
+            "Takes out background noise, like a fan. Turn it off for music, which it takes for noise.",
+            "Takes out what Fireside plays on your speakers, so people don't hear themselves. You don't need it with headphones.",
+        )
+    };
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(switch(
+            toggle("voice/noise-suppression", "Noise suppression", s.settings.noise_suppression, p)
+                .on_press(|s: &mut State| s.toggle_noise_suppression()),
+            noise,
+        ))
+        .child(switch(
+            toggle("voice/echo-cancellation", "Echo cancellation", s.settings.echo_cancellation, p)
+                .on_press(|s: &mut State| s.toggle_echo_cancellation()),
+            echo,
+        ))
 }
 
 const INPUT_MENU: &str = "voice/input-device";
@@ -624,20 +656,29 @@ fn y_to_db(y: f32, h: f32) -> f32 {
     MIC_FLOOR_DB * (y / h.max(1.0)).clamp(0.0, 1.0)
 }
 
-/// "Test microphone": your live input level (yellow) against the voice activity threshold
-/// (red, draggable). Testing mutes you everywhere else.
+/// "Test microphone": the level others would hear (yellow), what it was before noise and echo
+/// were taken out (grey), and the voice activity threshold (red, draggable). Testing mutes you
+/// everywhere else.
 fn mic_test(s: &State, window_width: f32, p: &Palette) -> El {
-    let Some(levels) = &s.mic_test else {
+    let Some(test) = &s.mic_test else {
+        let start = button("voice/test-start", "Test microphone", Kind::Secondary, p)
+            .on_press(|s: &mut State| s.start_mic_test());
+        let mut c = col().w_full().gap(10.0).child(row().child(start));
+        if let Some(why) = &s.mic_test_error {
+            let why = format!(
+                "Couldn't use your microphone: {}. Check that it's plugged in, and that Fireside is allowed to use it.",
+                why.trim_end_matches('.')
+            );
+            c = c.child(text(why).font(theme::LABEL).color(p.danger).w_full().wrap());
+        }
         return field(
             "Microphone test",
-            Some(
-                "See how loud your microphone is and where the sensitivity sits. You're muted on every server while testing.",
-            ),
-            button("voice/test-start", "Test microphone", Kind::Secondary, p)
-                .on_press(|s: &mut State| s.start_mic_test()),
+            Some("See and hear what others would. You're muted on every server while testing, and nothing is sent."),
+            c,
             p,
         );
     };
+    let levels = &test.levels;
     // Settings content: window minus rail, nav, close column and padding; capped by the page.
     let w = (window_width - 72.0 - 232.0 - 72.0 - 80.0).clamp(280.0, 660.0) - 36.0;
     let threshold = s.settings.voice_activity_threshold;
@@ -648,11 +689,15 @@ fn mic_test(s: &State, window_width: f32, p: &Palette) -> El {
         shape = shape.line([0.0, y], [w, y], 2.0, LineCap::Butt, p.danger);
     }
     if levels.len() >= 2 {
-        let dx = w / (MIC_TEST_SAMPLES - 1) as f32;
+        let dx = w / (mic_test::SAMPLES - 1) as f32;
         let start = w - dx * (levels.len() - 1) as f32;
-        let points: Vec<[f32; 2]> =
-            levels.iter().enumerate().map(|(i, db)| [start + dx * i as f32, db_to_y(*db)]).collect();
-        shape = shape.stroke(points, 2.5, p.warn);
+        let line = |level: fn(&Level) -> f32| -> Vec<[f32; 2]> {
+            levels.iter().enumerate().map(|(i, l)| [start + dx * i as f32, db_to_y(level(l))]).collect()
+        };
+        if RAW_LEVEL {
+            shape = shape.stroke(line(|l| l.raw_db), 1.5, p.faint);
+        }
+        shape = shape.stroke(line(|l| l.db), 2.5, p.warn);
     }
     let mut graph = el()
         .key("voice/test-graph")
@@ -672,32 +717,65 @@ fn mic_test(s: &State, window_width: f32, p: &Palette) -> El {
             },
         );
     }
+    let key = |color: Color, label: &str| {
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(el().size(12.0, 3.0).radius(1.5).fill(color))
+            .child(text(label.to_owned()).font(theme::LABEL).color(p.muted).single_line())
+    };
+    let mut keys = row().w_full().flex_wrap().gap(16.0).child(key(p.warn, "What others hear"));
+    if RAW_LEVEL {
+        keys = keys.child(key(p.faint, "Your microphone"));
+    }
 
-    let latest = levels.back().copied().unwrap_or(MIC_FLOOR_DB);
+    let latest = levels.back().map_or(MIC_FLOOR_DB, |l| l.db);
     let open = va && latest >= threshold;
-    let status = if levels.is_empty() {
-        "Listening…".to_owned()
+    let (status, color) = if levels.is_empty() {
+        ("Waiting for your microphone…".to_owned(), p.muted)
+    } else if test.is_silent() {
+        let who = if cfg!(target_arch = "wasm32") { "your browser and system let" } else { "your system lets" };
+        (
+            format!("Your microphone is completely silent. Check that it isn't muted, and that {who} Fireside use it."),
+            p.danger,
+        )
     } else if !va {
-        format!("{latest:.0} dB. In push-to-talk you transmit while holding the key, whatever the level.")
+        (format!("{latest:.0} dB. In push-to-talk you transmit while holding the key, whatever the level."), p.muted)
     } else if open {
-        format!("{latest:.0} dB · this would transmit")
+        (format!("{latest:.0} dB · this would transmit"), p.muted)
     } else {
-        format!("{latest:.0} dB · below the {threshold:.0} dB threshold")
+        (format!("{latest:.0} dB · below the {threshold:.0} dB threshold"), p.muted)
     };
     let status_row = row()
         .w_full()
         .gap(8.0)
         .center_y()
         .child(el().size(8.0, 8.0).radius(4.0).fill(if open { p.live } else { p.faint }))
-        .child(text(status).font(theme::LABEL).color(p.muted).grow(1.0).shrink().wrap())
+        .child(text(status).font(theme::LABEL).color(color).grow(1.0).shrink().wrap())
         .child(button("voice/test-stop", "Stop test", Kind::Secondary, p).on_press(|s: &mut State| s.stop_mic_test()));
+    let hear = col()
+        .w_full()
+        .child(
+            toggle("voice/test-hear", "Hear yourself", test.hear, p)
+                .on_press(|s: &mut State| s.toggle_hear_microphone()),
+        )
+        .child(
+            text("Plays it on your speakers a moment later. Use headphones, or your microphone may pick itself up and howl.")
+                .font(theme::LABEL)
+                .color(p.faint)
+                .w_full()
+                .wrap(),
+        );
     field(
         "Microphone test",
-        Some("You're muted on every server while this runs."),
-        col().w_full().gap(10.0).child(graph).child(status_row),
+        Some("You're muted on every server while this runs, and nothing is sent."),
+        col().w_full().gap(10.0).child(graph).child(keys).child(status_row).child(hear),
         p,
     )
 }
+
+/// Whether the level before processing is worth showing: a browser only gives it afterwards.
+const RAW_LEVEL: bool = !cfg!(target_arch = "wasm32");
 
 fn updates(s: &State, p: &Palette) -> El {
     let status = match &s.update {

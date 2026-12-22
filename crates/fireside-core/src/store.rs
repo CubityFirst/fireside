@@ -200,6 +200,10 @@ pub struct Settings {
     pub input_volume: f32,
     /// Speaker volume, 0.0 to 2.0.
     pub output_volume: f32,
+    /// Take what the speakers play out of the microphone. In browsers, by the browser.
+    pub echo_cancellation: bool,
+    /// Take background noise out of the microphone. In browsers, by the browser.
+    pub noise_suppression: bool,
     pub local_users: std::collections::BTreeMap<String, LocalUser>,
     /// Load images linked in chat automatically. Off by default: fetching a link shows its host
     /// your IP address. When off, each image is a placeholder that loads on click.
@@ -255,6 +259,8 @@ impl Default for Settings {
             output_device: None,
             input_volume: 1.0,
             output_volume: 1.0,
+            echo_cancellation: true,
+            noise_suppression: true,
             local_users: Default::default(),
             show_link_images: false,
             mention_sound: true,
@@ -656,6 +662,14 @@ mod tests {
         assert!(!paths.dms(other.uid()).exists());
         assert!(paths.dms(me.uid()).join("peer.toml").exists());
         std::fs::remove_dir_all(&paths.dir).unwrap();
+    }
+
+    #[test]
+    fn microphone_cleanup_is_on_for_settings_from_before_it_existed() {
+        let old: Settings = toml::from_str("input_volume = 0.5\n").unwrap();
+        assert!(old.noise_suppression && old.echo_cancellation);
+        let changed = Settings { echo_cancellation: false, ..old };
+        assert_eq!(toml::from_str::<Settings>(&toml::to_string_pretty(&changed).unwrap()).unwrap(), changed);
     }
 
     #[test]
