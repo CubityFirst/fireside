@@ -1256,6 +1256,8 @@ impl State {
             fingerprint: server.bookmark.fingerprint.clone(),
             privilege_key: server.pending_key.take(),
         };
+        let id = server.bookmark.id;
+        self.share_disconnected(id);
         self.command(command);
     }
 
@@ -1357,6 +1359,8 @@ impl State {
         if self.profile_card.as_ref().is_some_and(|c| c.server == id) {
             self.profile_card = None;
         }
+        // Now, not when the disconnect is reported: that's ignored once the server is gone.
+        self.end_share_on(id);
         self.servers.remove(i);
         self.forget_server_files(id);
         self.command(Command::Disconnect { server: id });

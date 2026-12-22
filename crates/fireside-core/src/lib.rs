@@ -227,9 +227,11 @@ pub enum Command {
     ListCameras,
     /// Sends a screen, window or camera in your voice channel on `server` as `stream`, replacing
     /// whatever that stream showed (and ending your streams on other servers). With `preview`,
-    /// small copies of captured frames go there too (mirrored, for cameras): your self-view.
+    /// small copies of the pictures go there too (mirrored, for cameras): your self-view. `run`
+    /// comes back in everything said about it.
     #[cfg(not(web))]
     StartVideo {
+        run: video::RunId,
         server: ServerId,
         stream: StreamId,
         target: video::VideoTarget,
@@ -349,6 +351,7 @@ pub enum Event {
     /// One of your streams ended. `reason` is set when you didn't stop it yourself.
     #[cfg(not(web))]
     VideoEnded {
+        run: video::RunId,
         server: ServerId,
         stream: StreamId,
         reason: Option<String>,
@@ -914,16 +917,11 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
             // In order on the video worker, so a quick Stop can't overtake its Start (or an
             // Unwatch a later Watch).
             #[cfg(not(web))]
-            Command::StartVideo { server, stream, target, fps, resolution, preview } => {
+            Command::StartVideo { run, server, stream, target, fps, resolution, preview } => {
                 let (video, sink) = (shared.video.clone(), sink.clone());
                 shared.video.in_order(move || {
-                    let what = match target {
-                        video::VideoTarget::Camera(_) => "turn on your camera",
-                        _ => "share your screen",
-                    };
-                    if let Err(e) = video.start(server, stream, target, fps, resolution, preview) {
-                        sink(Event::Error(format!("couldn't {what}: {e}")));
-                        sink(Event::VideoEnded { server, stream, reason: Some(e) });
+                    if let Err(e) = video.start(run, server, stream, target, fps, resolution, preview) {
+                        sink(Event::VideoEnded { run, server, stream, reason: Some(e) });
                     }
                 });
             }

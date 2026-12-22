@@ -26,7 +26,8 @@
 //! - `PROBE_SHARE=pattern` shares a generated 1920x1080 test picture in the voice channel
 //!   (`pattern:1280x720` for another size); `PROBE_SHARE=screen` shares the first monitor for
 //!   real (only point that at a test server you run yourself). `PROBE_FPS` (default 30) and
-//!   `PROBE_RES` (`720p`, `1080p`, `1440p`, `source`; default 1080p) pick the settings.
+//!   `PROBE_RES` (`720p`, `1080p`, `1440p`, `source`; default 1080p) pick the settings. Prints how
+//!   many pictures the share's own preview got, and how many differed from the one before.
 //! - `PROBE_CAMERAS=2` also sends that many cameras (generated 1280x720 pictures, streams 1, 2,
 //!   ...); `PROBE_CAMERAS=device:0` turns on the first real camera instead.
 //! - `PROBE_WATCH=1` watches every stream others send in the voice channel and prints what each
@@ -41,11 +42,21 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use fireside_core::video::{Resolution, VideoOutput, VideoTarget};
+use fireside_core::video::{Resolution, RunId, VideoOutput, VideoTarget};
 use fireside_core::{Command, Event, ServerEvent, invite, store};
 use fireside_proto::{
     AdminAction, ChannelKind, ClientMsg, ProfileLink, ServerMsg, ServerUpdateState, UserProfile, VoiceSettings,
 };
+
+/// Pictures the share's own preview got.
+#[derive(Default)]
+struct Previews {
+    shown: u32,
+    /// Different from the one before.
+    changed: u32,
+    size: (u32, u32),
+    last: Vec<u8>,
+}
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -109,6 +120,7 @@ fn main() -> anyhow::Result<()> {
     };
     let snapshot = std::env::var_os("PROBE_SNAPSHOT");
     let last_picture: Arc<Mutex<Option<fireside_core::video::Picture>>> = Arc::default();
+    let previews: Arc<Mutex<Previews>> = Arc::default();
     let mut my_session = None;
     let mut sharing = false;
     let mut watching = std::collections::HashSet::new();
@@ -178,6 +190,13 @@ fn main() -> anyhow::Result<()> {
                     st.encode_ms,
                     status.viewers
                 );
+                if status.stream == fireside_proto::video::SCREEN_STREAM {
+                    let seen = previews.lock().unwrap();
+                    println!(
+                        "PREVIEW {} pictures {} changed, {}x{}",
+                        seen.shown, seen.changed, seen.size.0, seen.size.1
+                    );
+                }
                 continue;
             }
             Event::WatchStats { session, stream, stats, .. } => {
@@ -204,10 +223,20 @@ fn main() -> anyhow::Result<()> {
                 sharing = true;
                 if let Some(target) = target.clone() {
                     let stream = fireside_proto::video::SCREEN_STREAM;
-                    core.send(Command::StartVideo { server: 1, stream, target, fps, resolution, preview: None });
+                    let seen = previews.clone();
+                    let preview = Some(VideoOutput(Arc::new(move |picture| {
+                        let mut seen = seen.lock().unwrap();
+                        seen.shown += 1;
+                        seen.changed += u32::from(seen.last != picture.rgba);
+                        seen.size = (picture.width, picture.height);
+                        Some(std::mem::replace(&mut seen.last, picture.rgba))
+                    })));
+                    let run = RunId::new();
+                    core.send(Command::StartVideo { run, server: 1, stream, target, fps, resolution, preview });
                 }
                 for (i, target) in cameras.iter().enumerate() {
                     core.send(Command::StartVideo {
+                        run: RunId::new(),
                         server: 1,
                         stream: 1 + i as u8,
                         target: target.clone(),

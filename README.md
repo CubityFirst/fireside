@@ -292,10 +292,13 @@ In a voice channel, press the screen button in the voice panel, pick a screen or
 rate (15, 30 or 60 fps) and a resolution (720p, 1080p, 1440p or the source size, always keeping
 the aspect ratio), then **Go live**. Others in the channel see a **LIVE** badge next to your name
 and click it to watch. The stream replaces the chat; it can go full screen or into its own
-window. The voice panel shows what you're sending: resolution, frame rate, bitrate and viewers.
+window. The voice panel shows what you're sending: a small live picture, resolution, frame rate,
+bitrate and viewers. In the call view your share's tile shows the picture instead.
 
 - **Capture:** Windows.Graphics.Capture on Windows 10 1903 and later. macOS and Linux build, but
   sharing from them isn't supported yet (watching works everywhere).
+- **Your own preview:** a copy of at most 640x360, about 15 times a second, made on your machine
+  from the frames already being sent. It works with nobody watching and never counts as a viewer.
 - **Codec:** H.264 through OpenH264, compiled from source by the `openh264` crate. That needs
   only a C compiler, so every platform the release workflow builds can both encode and decode.
 - **Transport:** one QUIC stream per frame. A lost packet is retransmitted inside its own frame

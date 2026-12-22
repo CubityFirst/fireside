@@ -8,7 +8,7 @@ use fireside_proto::video::ShareSource;
 use fireside_proto::{SessionId, UserInfo};
 use rune::{Color, Cx, El, Pixels, SharedWindowSpec, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 
-use super::screen_share::{bitrate, live_badge};
+use super::screen_share::{bitrate, live_badge, my_share_picture};
 use super::widgets::{Kind, button, icon_button, segment, segments, user_picture, wide_button};
 use crate::icons;
 use crate::state::{Server, State};
@@ -24,7 +24,7 @@ const GAP: f32 = 10.0;
 const STRIP_W: f32 = 192.0;
 const STRIP_H: f32 = 108.0;
 /// Background behind video.
-fn stage_fill() -> Color {
+pub(super) fn stage_fill() -> Color {
     rune::oklch(0.12, 0.0, 0.0)
 }
 
@@ -70,8 +70,13 @@ fn tiles(s: &State, server: &Server) -> Vec<Tile> {
         if tiles.len() == before {
             tiles.push(Tile::Person(u.session));
         }
-        if let Some(share) = s.video.share_of(id, u.session) {
-            tiles.push(if here { Tile::MyShare } else { Tile::Stream { session: u.session, stream: share.stream } });
+        if here {
+            // From this device's own state, so it comes and goes with the share, not a round trip later.
+            if s.video.sharing.as_ref().is_some_and(|sh| sh.server == id) {
+                tiles.push(Tile::MyShare);
+            }
+        } else if let Some(share) = s.video.share_of(id, u.session) {
+            tiles.push(Tile::Stream { session: u.session, stream: share.stream });
         }
     }
     tiles
@@ -122,13 +127,22 @@ fn tile_el(s: &State, server: &Server, tile: Tile, size: (f32, f32), p: &Palette
             video_tile(base(format!("tile-me-{}", camera.stream)), &camera.self_view, me, &label, talking, s, p)
                 .help(format!("Your camera: {}", camera.name))
         }
-        Tile::MyShare => base("tile-my-share".into()).center().fill(stage_fill()).child(
-            col()
-                .gap(8.0)
-                .center()
-                .child(icon(&icons::SCREEN_SHARE, if small { 22.0 } else { 34.0 }).color(p.live))
-                .child(text("You're sharing your screen").font(theme::LABEL).color(p.muted).single_line()),
-        ),
+        Tile::MyShare => {
+            let tile = base("tile-my-share".into());
+            let Some(share) = &s.video.sharing else { return tile };
+            if share.has_picture() {
+                return my_share_picture(tile, share)
+                    .help(format!("You're sharing {}", share.name))
+                    .child(name_overlay("Your share", Some(&icons::SCREEN_SHARE), p));
+            }
+            tile.center().fill(stage_fill()).child(
+                col()
+                    .gap(8.0)
+                    .center()
+                    .child(icon(&icons::SCREEN_SHARE, if small { 22.0 } else { 34.0 }).color(p.live))
+                    .child(text("You're sharing your screen").font(theme::LABEL).color(p.muted).single_line()),
+            )
+        }
         Tile::Stream { session, stream } => {
             let key = (id, session, stream);
             let user = server.user(session);
@@ -757,6 +771,22 @@ const PICKER_W: f32 = 560.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn your_share_has_a_tile_exactly_while_it_runs_beside_your_camera() {
+        let mut s = crate::offline_state();
+        crate::share_call_camera(&mut s);
+        assert_eq!(tiles(&s, &s.servers[0]), [Tile::MyCamera(0), Tile::MyShare]);
+        // Before the server lists the stream, too.
+        let listed = s.video.streams.remove(&1).unwrap();
+        assert_eq!(tiles(&s, &s.servers[0]), [Tile::MyCamera(0), Tile::MyShare]);
+        // Stopped: gone at once, though the server still lists it.
+        s.video.streams.insert(1, listed);
+        s.stop_share();
+        assert_eq!(tiles(&s, &s.servers[0]), [Tile::MyCamera(0)]);
+        s.video.cameras.clear();
+        assert_eq!(tiles(&s, &s.servers[0]), [Tile::Person(1)]);
+    }
 
     #[test]
     fn grids_pick_the_columns_that_make_tiles_biggest() {

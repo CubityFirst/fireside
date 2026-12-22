@@ -14,6 +14,7 @@ pub mod codec;
 pub mod convert;
 mod player;
 mod preview;
+mod share_preview;
 mod sharer;
 pub mod synthetic;
 
@@ -22,6 +23,7 @@ pub use capture::{CaptureSource, SourceId, Thumbnail};
 use fireside_proto::video::{VideoLimits, fit_within};
 pub use player::{Picture, PictureSink, Player};
 pub use preview::{CameraPreview, Preview};
+pub use share_preview::SharePreview;
 pub use sharer::{EncodedFrame, FrameSink, ShareConfig, ShareStats, Sharer, SharerEvent, camera_size};
 
 /// Frame rates offered in the share picker.

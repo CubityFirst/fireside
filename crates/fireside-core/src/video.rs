@@ -12,18 +12,21 @@
 //!   decoder chokes on, means waiting for a keyframe and asking the sender for one. A keyframe
 //!   past a gap is jumped to straight away: the server skips to keyframes when a viewer falls
 //!   behind.
-//! - **Self-view:** your own cameras are shown from captured frames (see [`Preview`]), never
-//!   decoded from what you send.
+//! - **Self-view:** your own cameras are shown from captured frames (see [`Preview`]) and your own
+//!   screen share from the frames given to the encoder (see [`SharePreview`]), never decoded from
+//!   what you send or asked of the server.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use fireside_proto::video::{self, Frame, Limits, ShareRequest, ShareSource, StreamId, VideoStream};
 use fireside_proto::{ClientMsg, ServerMsg, SessionId};
 use fireside_video::{
-    CameraPreview, EncodedFrame, FrameSink, PictureSink, Player, Preview, ShareConfig, Sharer, SharerEvent,
+    CameraPreview, EncodedFrame, FrameSink, PictureSink, Player, Preview, ShareConfig, SharePreview, Sharer,
+    SharerEvent,
 };
 use tokio::sync::mpsc;
 
@@ -79,6 +82,22 @@ impl VideoTarget {
     }
 }
 
+/// One start of one of your streams, picked by whoever sends [`Command::StartVideo`]. Stream ids
+/// are reused by whatever replaces a stream; these never are, so late news about an earlier start
+/// can't be taken for the one running now.
+///
+/// [`Command::StartVideo`]: crate::Command::StartVideo
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RunId(u64);
+
+impl RunId {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// Where decoded pictures of a watched stream go, called on the decoder thread. Return a spent
 /// buffer to have it reused.
 #[derive(Clone)]
@@ -93,6 +112,7 @@ impl std::fmt::Debug for VideoOutput {
 /// One of your streams, once a second while it runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharingStatus {
+    pub run: RunId,
     pub server: ServerId,
     pub stream: StreamId,
     pub stats: ShareStats,
@@ -377,7 +397,11 @@ struct ServerVideo {
 
 /// One stream you send.
 struct ActiveStream {
+    run: RunId,
     server: ServerId,
+    /// The connection it's sent on ([`quinn::Connection::stable_id`]), and its control messages.
+    conn: usize,
+    control: mpsc::UnboundedSender<ClientMsg>,
     sharer: Sharer,
     request: ShareRequest,
     accepted: Option<ShareRequest>,
@@ -462,15 +486,14 @@ impl Video {
     fn disconnected(&self, server: ServerId, conn: usize) {
         {
             let mut servers = self.servers.lock().unwrap();
-            if servers.get(&server).is_none_or(|s| s.conn.stable_id() != conn) {
-                return;
+            // Unless it has been replaced already.
+            if servers.get(&server).is_some_and(|s| s.conn.stable_id() == conn) {
+                servers.remove(&server);
             }
-            servers.remove(&server);
         }
-        let ids: Vec<StreamId> =
-            self.streams.lock().unwrap().iter().filter(|(_, st)| st.server == server).map(|(&id, _)| id).collect();
-        for stream in ids {
-            self.end_stream_on(server, stream, Some("disconnected from the server".into()));
+        // Its own streams only: one started since on a new connection stays.
+        for (stream, run) in self.runs(|st| st.conn == conn) {
+            self.end_run(stream, run, "disconnected from the server".into());
         }
     }
 
@@ -504,7 +527,12 @@ impl Video {
                     active.sharer.request_keyframe();
                 }
             }
-            ServerMsg::VideoStopped { stream, reason } => self.end_stream_on(server, *stream, Some(reason.clone())),
+            ServerMsg::VideoStopped { stream, reason } => {
+                let running = self.runs(|st| st.server == server);
+                if let Some(&(id, run)) = running.iter().find(|(id, _)| id == stream) {
+                    self.end_run(id, run, reason.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -514,8 +542,10 @@ impl Video {
 
     /// Starts sending `target` as `stream` on `server`, replacing whatever that stream showed.
     /// Streams on other servers end: you can only be in voice on one.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         self: &Arc<Self>,
+        run: RunId,
         server: ServerId,
         stream: StreamId,
         target: VideoTarget,
@@ -523,16 +553,8 @@ impl Video {
         resolution: Resolution,
         preview: Option<VideoOutput>,
     ) -> Result<(), String> {
-        let elsewhere: Vec<(ServerId, StreamId)> = self
-            .streams
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, st)| st.server != server)
-            .map(|(&id, st)| (st.server, id))
-            .collect();
-        for (other, id) in elsewhere {
-            self.end_stream_on(other, id, Some("you started video on another server".into()));
+        for (id, other) in self.runs(|st| st.server != server) {
+            self.end_run(id, other, "you started video on another server".into());
         }
         // Replacing a stream: the UI already shows the new one.
         self.end_own(stream, Some(server));
@@ -559,33 +581,8 @@ impl Video {
         let request = ShareRequest { source: kind, width, height, fps: config.fps };
         let conn_id = conn.stable_id();
         let uploader = Uploader::start(conn, &tokio::runtime::Handle::current());
-        let on_event = {
-            let (video, control) = (Arc::downgrade(self), control.clone());
-            move |event: SharerEvent| {
-                let Some(video) = video.upgrade() else { return };
-                match event {
-                    SharerEvent::Resized { width, height } => {
-                        let request = {
-                            let mut streams = video.streams.lock().unwrap();
-                            let Some(active) = streams.get_mut(&stream).filter(|st| st.server == server) else {
-                                return;
-                            };
-                            if (active.request.width, active.request.height) == (width, height) {
-                                return;
-                            }
-                            active.request.width = width;
-                            active.request.height = height;
-                            active.request
-                        };
-                        let _ = control.send(ClientMsg::StartVideo { stream, request });
-                    }
-                    // Not from this thread: stopping joins the share thread we're on.
-                    SharerEvent::Ended(reason) => {
-                        std::thread::spawn(move || video.end_stream_on(server, stream, Some(reason)));
-                    }
-                }
-            }
-        };
+        let (say, news) = std::sync::mpsc::channel();
+        let on_event = move |event| drop(say.send(event));
         let sharer = match &target {
             VideoTarget::Screen { source, .. } => Sharer::capture(stream, *source, config, uploader, on_event)?,
             VideoTarget::Camera(camera) => Sharer::camera(stream, camera, config, uploader, on_event)?,
@@ -594,17 +591,34 @@ impl Video {
             }
         };
         if let Some(output) = preview {
-            sharer.set_preview(Some(Preview::new(kind.is_camera(), move |p| (output.0)(p))));
+            if kind.is_camera() {
+                sharer.set_preview(Some(Preview::new(true, move |p| (output.0)(p))));
+            } else {
+                sharer.set_share_preview(Some(SharePreview::new(move |p| (output.0)(p))));
+            }
         }
         // Registered before asking, so the server's answer always finds it.
-        self.streams.lock().unwrap().insert(stream, ActiveStream { server, sharer, request, accepted: None });
-        let _ = control.send(ClientMsg::StartVideo { stream, request });
+        let active = ActiveStream { run, server, conn: conn_id, control, sharer, request, accepted: None };
+        self.begin(stream, active, news);
         // Disconnected (or reconnected) while the capture started: nothing would end it otherwise.
         let live = self.servers.lock().unwrap().get(&server).is_some_and(|s| s.conn.stable_id() == conn_id);
         if !live {
-            self.end_stream_on(server, stream, Some("disconnected from the server".into()));
+            self.end_run(stream, run, "disconnected from the server".into());
         }
         Ok(())
+    }
+
+    /// Tells the server `run`'s new size.
+    fn resized(&self, stream: StreamId, run: RunId, (width, height): (u32, u32)) {
+        let mut streams = self.streams.lock().unwrap();
+        let Some(active) = streams.get_mut(&stream).filter(|st| st.run == run) else { return };
+        if (active.request.width, active.request.height) == (width, height) {
+            return;
+        }
+        active.request.width = width;
+        active.request.height = height;
+        // Under the lock, like every start and stop: see `take`.
+        let _ = active.control.send(ClientMsg::StartVideo { stream, request: active.request });
     }
 
     /// Stops one of your streams, if it's running, and tells its server.
@@ -615,33 +629,66 @@ impl Video {
     /// Stops a stream and tells its server; reports it ended unless it's being replaced on
     /// `replacing`.
     fn end_own(&self, stream: StreamId, replacing: Option<ServerId>) {
-        let Some(active) = self.streams.lock().unwrap().remove(&stream) else { return };
-        if let Some(s) = self.servers.lock().unwrap().get(&active.server) {
-            let _ = s.control.send(ClientMsg::StopVideo { stream });
-        }
-        let server = active.server;
+        let Some(active) = self.take(stream, |_| true) else { return };
+        let (run, server) = (active.run, active.server);
         drop(active);
         if replacing != Some(server) {
-            (self.sink)(Event::VideoEnded { server, stream, reason: None });
+            (self.sink)(Event::VideoEnded { run, server, stream, reason: None });
         }
     }
 
-    /// Ends a stream on `server` without asking it (it already knows, or is gone).
-    fn end_stream_on(&self, server: ServerId, stream: StreamId, reason: Option<String>) {
-        let active = {
+    /// Ends `run` without you asking, if it's still what `stream` shows.
+    fn end_run(&self, stream: StreamId, run: RunId, reason: String) {
+        let Some(active) = self.take(stream, |st| st.run == run) else { return };
+        let server = active.server;
+        drop(active);
+        (self.sink)(Event::VideoEnded { run, server, stream, reason: Some(reason) });
+    }
+
+    /// The running streams that match.
+    fn runs(&self, matches: impl Fn(&ActiveStream) -> bool) -> Vec<(StreamId, RunId)> {
+        self.streams.lock().unwrap().iter().filter(|(_, st)| matches(st)).map(|(&id, st)| (id, st.run)).collect()
+    }
+
+    /// Registers a stream and asks its server for it, then acts on `news` from its share thread.
+    /// What came before that has waited in the channel. A thread of its own does it: ending the
+    /// run joins the share thread, and the video worker may be busy for seconds opening a camera.
+    /// It ends once the share thread has, which drops the other end, and doesn't keep the engine alive.
+    fn begin(
+        self: &Arc<Self>,
+        stream: StreamId,
+        active: ActiveStream,
+        news: std::sync::mpsc::Receiver<SharerEvent>,
+    ) -> JoinHandle<()> {
+        let run = active.run;
+        {
             let mut streams = self.streams.lock().unwrap();
-            if streams.get(&stream).is_none_or(|st| st.server != server) {
-                return;
-            }
-            streams.remove(&stream)
-        };
-        if let Some(active) = active {
-            if let Some(s) = self.servers.lock().unwrap().get(&server) {
-                let _ = s.control.send(ClientMsg::StopVideo { stream });
-            }
-            drop(active);
+            let _ = active.control.send(ClientMsg::StartVideo { stream, request: active.request });
+            streams.insert(stream, active);
         }
-        (self.sink)(Event::VideoEnded { server, stream, reason });
+        let video = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            for event in news {
+                let Some(video) = video.upgrade() else { return };
+                match event {
+                    SharerEvent::Resized { width, height } => video.resized(stream, run, (width, height)),
+                    SharerEvent::Ended(reason) => video.end_run(stream, run, reason),
+                }
+            }
+        })
+    }
+
+    /// Removes `stream` if it matches and tells its server. Both under the lock, as in
+    /// [`Self::begin`], so this can't reach the server after the start of what replaces it. The
+    /// caller drops the result (which joins the share's thread) outside the lock.
+    fn take(&self, stream: StreamId, matches: impl Fn(&ActiveStream) -> bool) -> Option<ActiveStream> {
+        let mut streams = self.streams.lock().unwrap();
+        if !streams.get(&stream).is_some_and(matches) {
+            return None;
+        }
+        let active = streams.remove(&stream)?;
+        let _ = active.control.send(ClientMsg::StopVideo { stream });
+        Some(active)
     }
 
     /// Shows a camera that isn't on (the camera picker), or turns the preview off with `None`.
@@ -768,6 +815,7 @@ impl Video {
                     .and_then(|s| s.streams.iter().find(|st| st.session == s.session && st.stream == stream))
                     .map_or(0, |st| st.viewers.len());
                 events.push(Event::Sharing(SharingStatus {
+                    run: active.run,
                     server: active.server,
                     stream,
                     stats: active.sharer.stats(),
@@ -853,6 +901,195 @@ mod tests {
 
     fn seqs(ready: &Ready) -> Vec<u32> {
         ready.frames.iter().map(|f| f.header.seq).collect()
+    }
+
+    /// An upload with nobody at the other end.
+    struct Nowhere;
+    impl FrameSink for Nowhere {
+        fn ready(&mut self) -> bool {
+            true
+        }
+        fn send(&mut self, _: EncodedFrame) {}
+    }
+
+    type News = std::sync::mpsc::Receiver<SharerEvent>;
+
+    /// A share for server 1 over connection `conn`, not registered yet. Its thread says `script`
+    /// once it's running.
+    fn sharing(
+        stream: StreamId,
+        conn: usize,
+        script: Vec<SharerEvent>,
+    ) -> (ActiveStream, News, mpsc::UnboundedReceiver<ClientMsg>) {
+        let (control, sent) = mpsc::unbounded_channel();
+        let (say, news) = std::sync::mpsc::channel();
+        let mut script = Some(script);
+        let on_event = move |_| script.take().into_iter().flatten().for_each(|event| drop(say.send(event)));
+        let limits = Limits::default().screen;
+        let config = ShareConfig { fps: 15, resolution: Resolution::P720, limits };
+        let sharer = Sharer::test_pattern(stream, 64, 64, config, Nowhere, on_event);
+        let request = ShareRequest { source: ShareSource::Screen, width: 64, height: 64, fps: 15 };
+        let run = RunId::new();
+        (ActiveStream { run, server: 1, conn, control, sharer, request, accepted: None }, news, sent)
+    }
+
+    /// Starts `stream` on server 1 over connection `conn`, as [`Video::start`] does.
+    fn begin(video: &Arc<Video>, stream: StreamId, conn: usize) -> (RunId, mpsc::UnboundedReceiver<ClientMsg>) {
+        let (active, news, sent) = sharing(stream, conn, Vec::new());
+        let run = active.run;
+        video.begin(stream, active, news);
+        (run, sent)
+    }
+
+    /// A window that changes size, then closes.
+    fn resize_and_end() -> Vec<SharerEvent> {
+        vec![SharerEvent::Resized { width: 32, height: 48 }, SharerEvent::Ended("the window closed".into())]
+    }
+
+    /// The next stream reported ended.
+    fn wait_ended(events: &std::sync::mpsc::Receiver<Event>) -> (RunId, Option<String>) {
+        loop {
+            let event = events.recv_timeout(Duration::from_secs(10)).expect("nothing was reported ended");
+            if let Event::VideoEnded { run, reason, .. } = event {
+                return (run, reason);
+            }
+        }
+    }
+
+    /// The sizes asked for, and `None` for a stop.
+    fn sizes(control: &mut mpsc::UnboundedReceiver<ClientMsg>) -> Vec<Option<(u32, u32)>> {
+        std::iter::from_fn(|| control.try_recv().ok())
+            .map(|msg| match msg {
+                ClientMsg::StartVideo { request, .. } => Some((request.width, request.height)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn wait_finished(what: &str, thread: &JoinHandle<()>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !thread.is_finished() {
+            assert!(Instant::now() < deadline, "{what}: the run's thread is still there");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn sent(control: &mut mpsc::UnboundedReceiver<ClientMsg>) -> Vec<&'static str> {
+        std::iter::from_fn(|| control.try_recv().ok())
+            .map(|msg| match msg {
+                ClientMsg::StartVideo { .. } => "start",
+                ClientMsg::StopVideo { .. } => "stop",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    fn engine() -> (Arc<Video>, std::sync::mpsc::Receiver<Event>) {
+        let (tx, events) = std::sync::mpsc::channel();
+        (Video::new(Arc::new(move |e| drop(tx.send(e)))), events)
+    }
+
+    /// The runs reported ended, and why.
+    fn ended(events: &std::sync::mpsc::Receiver<Event>) -> Vec<(RunId, Option<String>)> {
+        let ended = |e| if let Event::VideoEnded { run, reason, .. } = e { Some((run, reason)) } else { None };
+        events.try_iter().filter_map(ended).collect()
+    }
+
+    #[tokio::test]
+    async fn a_late_failure_leaves_what_replaced_the_stream_alone() {
+        // The screen share, and a camera restarted with new settings.
+        for stream in [video::SCREEN_STREAM, 1] {
+            let (video, events) = engine();
+            let (first, mut old) = begin(&video, stream, 7);
+            video.end_own(stream, Some(1));
+            assert_eq!(sent(&mut old), ["start", "stop"]);
+            let (second, mut new) = begin(&video, stream, 7);
+            video.end_run(stream, first, "the window closed".into());
+            assert_eq!(video.runs(|_| true), [(stream, second)]);
+            assert_eq!(sent(&mut new), ["start"], "the server was told to stop the new one");
+            assert_eq!(ended(&events), []);
+            // Its own failure does end it.
+            video.end_run(stream, second, "gone".into());
+            assert_eq!(video.runs(|_| true), []);
+            assert_eq!(sent(&mut new), ["stop"]);
+            assert_eq!(ended(&events), [(second, Some("gone".into()))]);
+        }
+    }
+
+    #[tokio::test]
+    async fn news_from_before_a_stream_is_registered_is_kept() {
+        let (video, events) = engine();
+        let (active, news, mut told) = sharing(1, 7, resize_and_end());
+        let run = active.run;
+        // Long enough for anything not waiting for the registration to come and go.
+        std::thread::sleep(Duration::from_millis(200));
+        video.begin(1, active, news);
+        assert_eq!(wait_ended(&events), (run, Some("the window closed".into())));
+        assert_eq!(sizes(&mut told), [Some((64, 64)), Some((32, 48)), None], "started, resized, stopped");
+        assert_eq!(video.runs(|_| true), []);
+    }
+
+    #[tokio::test]
+    async fn a_busy_worker_holds_up_no_news() {
+        let (video, events) = engine();
+        // Opening a camera, say.
+        let (release, busy) = std::sync::mpsc::channel::<()>();
+        video.in_order(move || {
+            let _ = busy.recv();
+        });
+        let (active, news, mut resized) = sharing(1, 7, vec![SharerEvent::Resized { width: 32, height: 48 }]);
+        video.begin(1, active, news);
+        let mut asked = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while asked.len() < 2 {
+            assert!(Instant::now() < deadline, "the server wasn't told the new size: {asked:?}");
+            asked.extend(sizes(&mut resized));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(asked, [Some((64, 64)), Some((32, 48))]);
+
+        let (active, news, _told) = sharing(video::SCREEN_STREAM, 7, resize_and_end());
+        let run = active.run;
+        video.begin(video::SCREEN_STREAM, active, news);
+        assert_eq!(wait_ended(&events), (run, Some("the window closed".into())));
+        drop(release);
+    }
+
+    #[tokio::test]
+    async fn no_thread_outlives_its_run() {
+        let (video, events) = engine();
+        let start = |script| {
+            let (active, news, _told) = sharing(1, 7, script);
+            (active.run, video.begin(1, active, news))
+        };
+        let (_, thread) = start(resize_and_end());
+        wait_finished("ended", &thread);
+        let (_, thread) = start(Vec::new());
+        video.end_own(1, Some(1));
+        wait_finished("replaced", &thread);
+        // The connection went away while the capture started.
+        let (run, thread) = start(Vec::new());
+        video.end_run(1, run, "disconnected from the server".into());
+        wait_finished("failed start", &thread);
+        // Given up on before it was registered: the share thread is all there was.
+        let (active, news, _told) = sharing(1, 7, resize_and_end());
+        drop(active);
+        assert!(news.into_iter().count() <= 2, "the share thread is gone, so this ends");
+        let (_, thread) = start(Vec::new());
+        drop((video, events));
+        wait_finished("shut down", &thread);
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_ends_its_own_streams_only() {
+        let (video, events) = engine();
+        // A camera from before a reconnect, and a share started after it.
+        let (camera, mut old) = begin(&video, 1, 7);
+        let (share, mut new) = begin(&video, video::SCREEN_STREAM, 8);
+        video.disconnected(1, 7);
+        assert_eq!(video.runs(|_| true), [(video::SCREEN_STREAM, share)]);
+        assert_eq!((sent(&mut old), sent(&mut new)), (vec!["start", "stop"], vec!["start"]));
+        assert_eq!(ended(&events), [(camera, Some("disconnected from the server".into()))]);
     }
 
     #[test]

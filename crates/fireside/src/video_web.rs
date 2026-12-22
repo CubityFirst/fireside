@@ -17,4 +17,10 @@ impl State {
     pub(crate) fn apply_video_message(&mut self, _server: u64, _msg: &ServerMsg) {}
 
     pub(crate) fn video_disconnected(&mut self, _server: u64) {}
+
+    pub(crate) fn share_disconnected(&mut self, _server: u64) {}
+
+    pub(crate) fn end_share_on(&mut self, _server: u64) -> bool {
+        false
+    }
 }
