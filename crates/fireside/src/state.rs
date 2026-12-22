@@ -100,6 +100,10 @@ pub struct Server {
     /// [`crate::pins`]).
     pub pins: HashMap<ChannelId, Vec<TextMessage>>,
     pub text_channel: Option<ChannelId>,
+    /// Channels showing older messages, with a gap between those loaded and the newest (see
+    /// [`crate::replies`]). New messages aren't added to these; each has the id of the latest that
+    /// arrived since the last page was asked for (0 for none).
+    pub detached: HashMap<ChannelId, MessageId>,
     /// Sessions transmitting voice right now.
     pub speaking: HashSet<SessionId>,
     /// Last non-fatal error from the server.
@@ -178,6 +182,7 @@ impl Server {
             messages: HashMap::new(),
             pins: HashMap::new(),
             text_channel: None,
+            detached: HashMap::new(),
             speaking: HashSet::new(),
             notice: None,
             typing: Default::default(),
@@ -851,6 +856,8 @@ pub struct State {
     pub schedule: crate::schedule::ScheduleUi,
     /// The pinned messages panel.
     pub pins: crate::pins::PinsUi,
+    /// The search panel, and the search over your conversations.
+    pub search: crate::search::SearchUi,
     /// The message being edited in place.
     pub edit: crate::editing::Editing,
 }
@@ -1065,6 +1072,7 @@ impl State {
             who: None,
             schedule: Default::default(),
             pins: Default::default(),
+            search: Default::default(),
             tab_cycle: None,
             replies: Default::default(),
         }
@@ -1398,6 +1406,10 @@ impl State {
     pub fn select_text_channel(&mut self, channel: ChannelId) {
         let Some(server) = self.current_mut() else { return };
         server.text_channel = Some(channel);
+        // A channel opens on its newest messages, whatever was last looked at there.
+        if server.detached.remove(&channel).is_some() {
+            server.messages.remove(&channel);
+        }
         self.stop_editing();
         self.close_pins();
         if self.call_visible() {
@@ -1439,6 +1451,10 @@ impl State {
         }
         let Some(server) = self.current_mut() else { return };
         let Some(channel) = server.text_channel else { return };
+        // The new ones aren't what's showing.
+        if server.detached.contains_key(&channel) {
+            return;
+        }
         server.unread.remove(&channel);
         if server.pings.remove(&channel).is_some() {
             self.sync_taskbar();
@@ -1718,7 +1734,7 @@ impl State {
         true
     }
 
-    fn request_history(&self) {
+    pub(crate) fn request_history(&self) {
         let Some(server) = self.current() else { return };
         if let (Status::Online, Some(channel)) = (&server.status, server.text_channel)
             && !server.messages.contains_key(&channel)
@@ -1842,6 +1858,8 @@ impl State {
                     uids.push(uid);
                 }
                 self.send(ClientMsg::SendText { channel, body, pings: uids, role_pings: pings.roles, reply_to });
+                // Sent from further back: go to where it lands.
+                self.show_latest();
             }
             Some(send_at) => self.send(ClientMsg::ScheduleText {
                 channel,
@@ -2249,6 +2267,9 @@ impl State {
             if event.is_command('r') && !m.alt {
                 self.reload();
                 return true;
+            }
+            if event.is_command('f') && !m.alt && !m.shift {
+                return self.find_key(tx);
             }
             return false;
         };
@@ -2839,7 +2860,12 @@ impl State {
         if react || reply {
             menu = menu.separator();
         }
-        menu = menu.item(PopupItem::new("copy", "Copy text")).item(PopupItem::new("copy-uid", "Copy author UID"));
+        menu = menu.item(PopupItem::new("copy", "Copy text"));
+        let link = self.message_link(channel, message);
+        if link.is_some() {
+            menu = menu.item(PopupItem::new("copy-link", "Copy message link"));
+        }
+        menu = menu.item(PopupItem::new("copy-uid", "Copy author UID"));
         let can_edit = server.can_edit(m) && !self.is_editing(channel, message);
         let can_pin = server.can_pin(channel);
         if can_edit || can_pin || server.can_delete(m) {
@@ -2859,6 +2885,7 @@ impl State {
             Some("react") => s.open_reaction_picker(channel, message, crate::reactions::button_key(message), tx),
             Some("reply") => s.reply_to(channel, message, tx),
             Some("copy") => tx.copy(body.clone()),
+            Some("copy-link") => tx.copy(link.clone().unwrap_or_default()),
             Some("copy-uid") => tx.copy(uid.clone()),
             Some("pin") => s.set_pinned(channel, message, pin),
             Some("edit") => s.start_editing(channel, message, tx),
@@ -3101,11 +3128,16 @@ impl State {
             ServerEvent::Message(msg) => {
                 self.apply_video_message(id, msg);
                 self.replies_saw(index, msg);
+                self.search_saw(index, msg);
                 self.servers[index].pins_saw(msg);
             }
             ServerEvent::Connected { .. } | ServerEvent::Disconnected { .. } => {
                 self.video_disconnected(id);
                 self.replies_reset(id);
+                self.search_reset(id);
+                if let ServerEvent::Connected { channels, .. } = &event {
+                    self.search_channels(id, channels);
+                }
             }
             _ => {}
         }
@@ -3126,7 +3158,8 @@ impl State {
         let watching =
             (self.selected == Some(index) && self.page == Page::Server && self.window_focused && !self.call_visible())
                 .then(|| self.servers[index].text_channel)
-                .flatten();
+                .flatten()
+                .filter(|c| !self.servers[index].detached.contains_key(c));
         // The channel the composer writes to, in case this update takes it away.
         let composing = (self.selected == Some(index))
             .then(|| self.servers[index].text_channel)
@@ -3150,6 +3183,7 @@ impl State {
                     s.users = users;
                     s.roles = roles;
                     s.messages.clear();
+                    s.detached.clear();
                     s.pins.clear();
                     s.speaking.clear();
                     s.typing.clear();
@@ -3222,6 +3256,7 @@ impl State {
                         s.channels = channels;
                         let channels = &s.channels;
                         s.messages.retain(|id, _| channels.iter().any(|c| c.id == *id));
+                        s.detached.retain(|id, _| channels.iter().any(|c| c.id == *id));
                         s.pins.retain(|id, _| channels.iter().any(|c| c.id == *id));
                         let before = s.pings.len();
                         s.pings.retain(|id, _| channels.iter().any(|c| c.id == *id));
@@ -3243,9 +3278,7 @@ impl State {
                             *s.pings.entry(message.channel).or_default() += 1;
                             pinged = true;
                         }
-                        if let Some(list) = s.messages.get_mut(&message.channel) {
-                            list.push(message);
-                        }
+                        s.take_message(message);
                     }
                     ServerMsg::History { channel, messages } => {
                         s.messages.insert(channel, messages);
@@ -3472,19 +3505,26 @@ fn parse_role_pick(pick: &str) -> Option<(RoleId, bool)> {
 /// port is added), and a pasted URL's scheme and path are dropped.
 fn parse_invite(input: &str) -> Result<invite::Invite, String> {
     #[cfg(target_arch = "wasm32")]
-    if !input.trim().starts_with("fireside://") {
-        let input = input.trim();
-        let rest = match input.split_once("://") {
-            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") => rest,
-            _ => input,
-        };
-        let address = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        if address.is_empty() {
-            return Err("enter the server's website address".into());
-        }
-        return Ok(invite::Invite { address: address.to_owned(), fingerprint: None, privilege_key: None });
-    }
+    return parse_site(input);
+    #[cfg(not(target_arch = "wasm32"))]
     invite::parse(input)
+}
+
+/// What the browser takes: a server's website, or an invite link.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn parse_site(input: &str) -> Result<invite::Invite, String> {
+    let input = input.trim();
+    let rest = match input.split_once("://") {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("fireside") => return invite::parse(input),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") => rest,
+        _ => input,
+    };
+    invite::not_a_message_link(input)?;
+    let address = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if address.is_empty() {
+        return Err("enter the server's website address".into());
+    }
+    Ok(invite::Invite { address: address.to_owned(), fingerprint: None, privilege_key: None })
 }
 
 /// Largest side, in pixels, a server icon is scaled down to when it has to be re-encoded to fit
@@ -3510,6 +3550,27 @@ pub fn default_device_label(input: bool) -> &'static str {
 mod tests {
     use super::*;
     use fireside_core::IdentitySummary;
+
+    #[test]
+    fn a_browser_takes_websites_and_invites_but_not_message_links() {
+        for (input, address) in [
+            ("chat.example.com", "chat.example.com"),
+            (" https://chat.example.com:8443/ ", "chat.example.com:8443"),
+            ("HTTP://localhost:7780/app?x=1#y", "localhost:7780"),
+            ("fireside://chat.example.com:7710?key=tok", "chat.example.com:7710"),
+        ] {
+            assert_eq!(parse_site(input).unwrap().address, address);
+        }
+        for input in [
+            "fireside://a.example/message/1/2/?key=tok",
+            "FIRESIDE://a.example/message/1/2/",
+            "a.example/message/1/2",
+            "https://a.example/message/1/2/",
+            "fireside:/a.example/message/1/2",
+        ] {
+            assert!(parse_site(input).is_err(), "{input}");
+        }
+    }
 
     #[test]
     fn the_member_list_toggle_is_saved() {

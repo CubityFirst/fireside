@@ -16,6 +16,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 
 /// How many recent messages `FetchHistory` returns.
 pub const HISTORY_LIMIT: i64 = 50;
+/// How many messages `FetchHistoryAround` returns on each side of the one asked for.
+pub const AROUND: i64 = 25;
 
 /// How [`Db::add_reaction`] went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +267,8 @@ pub struct Pings {
 #[derive(Clone)]
 pub struct Db {
     pub(crate) pool: SqlitePool,
+    /// For searches, which can run long (see [`crate::search`]).
+    pub(crate) search: SqlitePool,
 }
 
 pub fn now() -> i64 {
@@ -285,7 +289,7 @@ impl Db {
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new().max_connections(4).connect_with(options).await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
-        let db = Self { pool };
+        let db = Self { pool, search: crate::search::pool(path) };
         db.seed_channels().await?;
         Ok(db)
     }
@@ -1509,6 +1513,33 @@ impl Db {
             sqlx::query_as(sql).bind(channel).bind(before).bind(HISTORY_LIMIT).fetch_all(&self.pool).await?;
         rows.reverse();
         Ok(rows.into_iter().map(|row| message_from_row(channel, row)).collect())
+    }
+
+    /// Message `id` in a channel (if it's there) and up to [`AROUND`] on each side of it, oldest
+    /// first, and whether that reaches the channel's oldest message and its newest.
+    pub async fn history_around(
+        &self,
+        channel: ChannelId,
+        id: MessageId,
+    ) -> anyhow::Result<(Vec<TextMessage>, bool, bool)> {
+        const { assert!(AROUND + 1 < HISTORY_LIMIT) };
+        let mut messages = self.history_page(channel, id.saturating_add(1)).await?;
+        let extra = messages.len().saturating_sub(AROUND as usize + 1);
+        messages.drain(..extra);
+        let sql = concat!(
+            "SELECT ",
+            message_columns!(),
+            " FROM ",
+            reply_join!(),
+            " WHERE m.channel_id = ? AND m.id > ? ORDER BY m.id LIMIT ?"
+        );
+        // One more than wanted, to tell whether there is one.
+        let mut after: Vec<MessageRow> =
+            sqlx::query_as(sql).bind(channel).bind(id).bind(AROUND + 1).fetch_all(&self.pool).await?;
+        let end = after.len() as i64 <= AROUND;
+        after.truncate(AROUND as usize);
+        messages.extend(after.into_iter().map(|row| message_from_row(channel, row)));
+        Ok((messages, extra == 0, end))
     }
 }
 

@@ -73,6 +73,7 @@ impl State {
                 self.identities.reset_page();
                 // The core sends the new identity's conversations next.
                 self.dms = Default::default();
+                self.search.close_dms();
                 self.identities.notice =
                     Some(format!("You're now {}. Reconnecting to your servers…", self.me.nickname));
                 self.connect_all();

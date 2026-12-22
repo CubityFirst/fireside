@@ -873,6 +873,22 @@ impl Client {
                     }
                 }
             }
+            ClientMsg::SearchMessages { id, query, before } => {
+                self.send(crate::search::answer(&ctx, self.session, id, query, before).await)
+            }
+            ClientMsg::FetchHistoryAround { channel, message } => {
+                // As FetchHistory, but answered either way: whoever followed a link is waiting to
+                // hear. A channel you can't see is as empty as one that isn't there.
+                let (mut messages, mut start, mut end) = (Vec::new(), true, true);
+                if self.channel_access(channel).is_some() {
+                    (messages, start, end) = ctx.db.history_around(channel, message).await?;
+                    self.add_reactions(channel, &mut messages).await?;
+                    if self.channel_access(channel).is_none() {
+                        (messages, start, end) = (Vec::new(), true, true);
+                    }
+                }
+                self.send(ServerMsg::HistoryAround { channel, message, messages, start, end });
+            }
             ClientMsg::React { channel, message, emoji, add } => self.react(channel, message, &emoji, add).await?,
             ClientMsg::SendDm { to, sealed } => {
                 let sender = (self.uid.as_str(), self.public_key);

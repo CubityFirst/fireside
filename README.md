@@ -111,6 +111,8 @@ under the button at the top of the server rail.
   messages only so fast, and of what they've sent since you last wrote to them the newest
   megabyte is kept, so a flood can't fill your disk or push out anything from before your last
   message.
+- **Searching your conversations** looks only through the copy on your device. Neither the messages
+  nor what you search for is sent to a server. (Searching a server's channels is done by that server.)
 
 **Known limitations**
 

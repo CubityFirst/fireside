@@ -27,11 +27,38 @@ pub fn parse(input: &str) -> Result<Invite, String> {
     if input.is_empty() {
         return Err("enter an address or invite link".into());
     }
+    not_a_message_link(input)?;
     let with_scheme = if input.contains("://") { input.to_owned() } else { format!("fireside://{input}") };
     let url = url::Url::parse(&with_scheme).map_err(|e| format!("not a valid address: {e}"))?;
     if url.scheme() != "fireside" {
         return Err(format!("unsupported link type '{}://'", url.scheme()));
     }
+    server(&url)
+}
+
+/// Refuses an address with `message` anywhere in its path, with or without a scheme. Such paths
+/// are kept for [links to messages](crate::message_link), and one that isn't quite a link mustn't
+/// become a server to join.
+pub fn not_a_message_link(input: &str) -> Result<(), String> {
+    let address = input.split(['?', '#']).next().unwrap_or_default();
+    let address = match address.split_once("://") {
+        Some((scheme, rest)) if !scheme.contains('/') => rest,
+        _ => address,
+    };
+    let message = address.split(['/', '\\']).skip(1).any(|segment| {
+        // As a URL parser reads it: without tabs and line breaks, and with `%6d` for an `m`.
+        let segment: String = segment.chars().filter(|c| !matches!(c, '\t' | '\r' | '\n')).collect();
+        let decoded = url::form_urlencoded::parse(segment.as_bytes()).next();
+        decoded.is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("message"))
+    });
+    if message {
+        return Err("that's a link to a message, not an invite; ask whoever sent it for an invite link".into());
+    }
+    Ok(())
+}
+
+/// The server a `fireside://` URL names, whatever its path.
+pub(crate) fn server(url: &url::Url) -> Result<Invite, String> {
     let host = url.host_str().filter(|h| !h.is_empty()).ok_or("the address has no host")?;
     // Non-special URL schemes don't parse IPv4 hosts, so check for IP literals by hand.
     let is_ip = host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok();
@@ -109,6 +136,38 @@ mod tests {
         assert_eq!(invite.address, "10.0.0.2:9000");
         assert_eq!(invite.fingerprint.as_deref(), Some(fp.as_str()));
         assert_eq!(invite.privilege_key.as_deref(), Some("tok"));
+    }
+
+    #[test]
+    fn message_paths_are_never_invites() {
+        for link in [
+            "fireside://a.example/message/1/2",
+            "fireside://a.example/message/1/2/",
+            "fireside://a.example:7710/message/1/2/?key=tok",
+            "fireside://a.example/message/1/2?fp=nothex&key=tok",
+            "fireside://a.example/message/1/2#x",
+            "fireside://me@a.example/message/x/y",
+            "fireside://a.example/message",
+            "fireside://a.example//message/1/2",
+            "fireside://a.example/x/../message/1/2",
+            "fireside://a.example/%6dessage/1/2",
+            "fireside://a.example/mess\nage/1/2",
+            "FIRESIDE://a.example/Message/1/2",
+            "fireside:/a.example/message/1/2",
+            "a.example:7710/message/1/2",
+            "  a.example/message/1/2/?from=x://y",
+        ] {
+            assert!(parse(link).unwrap_err().contains("link to a message"), "{link}");
+        }
+        // Only the path counts.
+        for (link, address) in [
+            ("fireside://message:7710?key=message/1/2", "message:7710"),
+            ("message", "message"),
+            ("message.example/", "message.example"),
+            ("fireside://a.example/messages", "a.example"),
+        ] {
+            assert_eq!(parse(link).unwrap().address, address);
+        }
     }
 
     #[test]

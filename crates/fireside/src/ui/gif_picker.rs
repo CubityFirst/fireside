@@ -326,6 +326,8 @@ impl State {
             reply_to,
         };
         self.command(Command::Send { server, msg });
+        // Sent from further back: go to where it lands.
+        self.show_latest();
         // Like a typed message, it ends the indicator others see.
         self.typing_sent = None;
         if let Some(search) = self.gifs.offers.get(&server).cloned() {
@@ -711,6 +713,29 @@ mod tests {
         };
         assert!(!run(false), "picking a GIF sends it and closes the picker");
         assert!(run(true), "during a slow mode countdown nothing is sent");
+    }
+
+    /// Sent while looking at older messages, a GIF takes you to the latest, where it is.
+    #[test]
+    fn a_gif_sent_from_further_back_shows_the_latest() {
+        let mut s = state_with_offer();
+        s.settings.show_link_images = true;
+        open(&mut s);
+        let seq = s.gifs.picker.as_ref().unwrap().seq;
+        s.gifs_ready(seq, Ok(page(0..2, 1, false)));
+        s.servers[0].detached.insert(1, 0);
+        let (core, mut rx) = fireside_core::CoreHandle::detached();
+        s.core = Some(core);
+        s.send_gif(1, &mut Tx::default());
+        assert!(!s.detached());
+        let sent: Vec<ClientMsg> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|c| match c {
+                Command::Send { msg, .. } => Some(msg),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(sent[0], ClientMsg::SendText { channel: 1, .. }), "{sent:?}");
+        assert_eq!(sent[1..], [ClientMsg::FetchHistory { channel: 1 }]);
     }
 
     #[test]

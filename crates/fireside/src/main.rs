@@ -34,6 +34,7 @@ mod replies;
 mod schedule;
 #[cfg(not(target_arch = "wasm32"))]
 mod screen_share;
+mod search;
 mod slow_mode;
 mod state;
 mod theme;
@@ -119,6 +120,13 @@ const SCENES: &[Scene] = &[
     ("reply-composer", reply_composer),
     ("reply-jump", reply_jump),
     ("dms-reply", dms_reply),
+    ("search", search_results),
+    ("search-filters", search_filters),
+    ("search-none", search_none),
+    ("search-jumped", search_jumped),
+    ("message-link", message_link),
+    ("message-link-refused", message_link_refused),
+    ("dms-search", dms_search),
     ("emoji-suggest", emoji_suggest),
     ("slow-mode", slow_mode),
     ("slow-mode-dialog", slow_mode_dialog),
@@ -1034,6 +1042,106 @@ fn message_pinned(s: &mut State) {
     let list = s.servers[0].messages.get_mut(&1).unwrap();
     list[1].pinned = Some(fireside_proto::Pin { by_uid: "x".into(), by_nickname: "Wren".into(), at: 0 });
     s.hovered_message = Some(2);
+}
+
+/// The search panel after a search over every channel, with more to show.
+fn search_results(s: &mut State) {
+    members(s);
+    s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
+    let id = s.servers[0].bookmark.id;
+    s.search.open = Some(id);
+    s.search.text = rune::TextEdit::new("raid night");
+    s.run_search();
+    let now = state::unix_now();
+    let mut found = vec![
+        chat_message(-5, "Juniper", now - 3 * 3600, "Is raid night still on? I can bring two more", None),
+        chat_message(
+            -12,
+            "ember",
+            now - 12 * 86_400,
+            "**Raid night is Friday, 20:00.** Bring potions, and check the roster first. ||We're doing the lava one||",
+            None,
+        ),
+        chat_message(
+            -40,
+            "Heron",
+            now - 41 * 86_400,
+            "Notes from last week, since a few people asked: the second gate opens on its own after about a minute, so \
+             nobody has to stand on the plate. We lost most of the time to that. Next raid night we split into two \
+             groups of four and try the left side first, then meet at the bridge. Potions are in the shared chest.",
+            None,
+        ),
+    ];
+    found[1].channel =
+        s.servers[0].channels.iter().filter(|c| c.kind == fireside_proto::ChannelKind::Text).nth(1).unwrap().id;
+    s.search_saw(0, &fireside_proto::ServerMsg::SearchResults { id: 1, messages: found, next: Some(-40) });
+}
+
+/// Every filter in use, picking who it's from, and a date that isn't one.
+fn search_filters(s: &mut State) {
+    search_results(s);
+    s.search.channel = Some(1);
+    s.search.from = rune::TextEdit::new("e");
+    s.search.first_day = rune::TextEdit::new("2026-13-01");
+    s.search.last_day = rune::TextEdit::new("yesterday");
+    s.search.author = Some(("Juniper-uid-0000000000000000000".into(), "Juniper".into()));
+    s.run_search();
+    s.search.author = None;
+}
+
+fn search_none(s: &mut State) {
+    search_results(s);
+    s.search.text = rune::TextEdit::new("\"nobody wrote this\"");
+    s.search.author = Some(("Juniper-uid-0000000000000000000".into(), "Juniper".into()));
+    s.run_search();
+    s.search_saw(0, &fireside_proto::ServerMsg::SearchResults { id: 2, messages: Vec::new(), next: None });
+}
+
+/// A result was opened: the messages around it, highlighted, with the way back to the latest.
+fn search_jumped(s: &mut State) {
+    search_results(s);
+    let now = state::unix_now();
+    let lines = [
+        ("Wren", "did the second gate ever open for you?"),
+        ("Rook", "eventually"),
+        ("Heron", "Next raid night we split into two groups of four and try the left side first."),
+        ("Juniper", "left side it is"),
+        ("Wren", "I'll bring the potions"),
+    ];
+    let page = lines
+        .iter()
+        .enumerate()
+        .map(|(i, (who, body))| chat_message(100 + i as i64, who, now - 41 * 86_400 + i as i64 * 400, body, None));
+    s.servers[0].messages.insert(1, page.collect());
+    s.servers[0].detached.insert(1, 0);
+    s.replies.flash = Some((replies::row_key(102), i64::MAX));
+}
+
+/// Links to messages in a chat: here, on another of your servers, and on one you haven't joined.
+fn message_link(s: &mut State) {
+    demo(s);
+    s.select_text_channel(1);
+    let link = |address: &str, channel| format!("fireside://{address}/message/{channel}/1234");
+    let (here, there) = (s.servers[0].bookmark.address.clone(), s.servers[1].bookmark.address.clone());
+    let history = vec![
+        chat_message(1, "Juniper", 0, &format!("the rules are in {}, near the top", link(&here, 1)), None),
+        chat_message(2, "Wren", 60, &format!("and the other half is in {}", link(&there, 1)), None),
+        chat_message(3, "Rook", 120, &format!("mine: <{}>", link("den.example:7710", 4)), None),
+        chat_message(4, "Rook", 130, "not a link: fireside://den.example:7710?fp=ab", None),
+    ];
+    s.servers[0].messages.insert(1, history);
+}
+
+/// Pressing the one for a server you haven't joined.
+fn message_link_refused(s: &mut State) {
+    message_link(s);
+    s.error = s.follow_link("fireside://den.example:7710/message/4/1234").and_then(Result::err);
+}
+
+/// Searching your conversations.
+fn dms_search(s: &mut State) {
+    dms(s);
+    s.search.dm_text = rune::TextEdit::new("the");
 }
 
 /// Typing `@` in the message box.

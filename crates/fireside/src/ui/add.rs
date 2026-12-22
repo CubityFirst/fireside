@@ -1,6 +1,6 @@
 //! Join a server.
 
-use rune::{El, col, row, text};
+use rune::{El, Tx, col, row, text};
 
 use super::widgets::{Kind, button, input, separator};
 use crate::state::State;
@@ -23,15 +23,32 @@ const PROMPT: (&str, &str, &str) = (
     "Enter the address of the server's website, the one you'd open in a browser to use it. Fireside remembers the server's certificate the first time, and warns you if it ever changes.",
 );
 
+/// Joins the server typed in. A link to a message opens it instead, if it's on a server you're
+/// already in; it's never a way into one.
+fn submit(s: &mut State, tx: &mut Tx) {
+    let input = s.add_input.text.clone();
+    if s.open_message_link(&input, tx) {
+        // Not opened: say why here, where it was pasted.
+        s.add_error = s.error.take();
+        if s.add_error.is_none() {
+            s.add_input.clear();
+        }
+    } else {
+        s.submit_add();
+    }
+}
+
 pub fn page(s: &State, p: &Palette) -> El {
     let (label, placeholder, help) = PROMPT;
     let field = input(&s.add_input, INPUT, label, placeholder, p)
         .grow(1.0)
         .h(44.0)
         .on_edit(|s: &mut State| &mut s.add_input)
-        .on_submit(|s: &mut State, _| s.submit_add());
-    let join =
-        button("add/connect", "Join", Kind::Primary, p).h(44.0).px(22.0).on_press(|s: &mut State| s.submit_add());
+        .on_submit(|s: &mut State, tx| submit(s, tx));
+    let join = button("add/connect", "Join", Kind::Primary, p)
+        .h(44.0)
+        .px(22.0)
+        .on_press(|s: &mut State, tx: &mut Tx| submit(s, tx));
 
     let mut card = col()
         .key("add")

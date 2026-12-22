@@ -35,7 +35,10 @@ pub fn page(s: &State, window: (f32, f32), p: &Palette) -> El {
         None => chat(s, server, p),
     };
     let mut page = row().w_full().h_full().child(sidebar(s, server, p)).child(main);
-    if server.status == Status::Online && !in_call && s.settings.show_members {
+    if s.search_open() && !in_call {
+        // In the member list's place.
+        page = page.child(super::search::panel(s, server, p));
+    } else if server.status == Status::Online && !in_call && s.settings.show_members {
         page = page.child(members(s, server, p));
     }
     page
@@ -630,23 +633,28 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
     } else {
         header = header.child(spacer());
     }
-    header = header.children(super::pins::button(s, server, p));
+    header = header.children(super::search::button(s, server, p)).children(super::pins::button(s, server, p));
     // Shows or hides the member list (only there while online), remembered across restarts.
     if server.status == Status::Online {
-        let shown = s.settings.show_members;
+        // Search takes the list's place while it's open.
+        let shown = s.settings.show_members && !s.search_open();
         let help = if shown { "Hide member list" } else { "Show member list" };
         header = header.child(
             icon_button("chat/members-toggle", &icons::PEOPLE, help, if shown { p.text } else { p.muted }, p).on_press(
                 |s: &mut State, tx: &mut Tx| {
                     tx.instant();
-                    s.toggle_members()
+                    let searching = s.search_open();
+                    s.close_search();
+                    if !searching || !s.settings.show_members {
+                        s.toggle_members()
+                    }
                 },
             ),
         );
     }
 
     // No bottom padding: the typing indicator's row sits under the last message.
-    let mut messages = col().w_full().gap(12.0).px(8.0).pt(12.0);
+    let mut messages = col().w_full().gap(12.0).px(8.0).pt(12.0).children(super::search::show_older(s, p));
     // Everyone a mention could name: whoever's online, you included.
     let nicknames: Vec<&str> = server.users.iter().map(|u| u.nickname.as_str()).collect();
     let online = server.status == Status::Online && channel.is_some();
@@ -853,6 +861,7 @@ fn chat(s: &State, server: &Server, p: &Palette) -> El {
                 .scroll_edge_fade(16.0)
                 .child(messages),
         )
+        .children(super::search::detached_bar(s, p))
         .child(crate::typing::indicator(server, p))
         .children(super::schedule::list(s, server, p))
         .child(composer_row);

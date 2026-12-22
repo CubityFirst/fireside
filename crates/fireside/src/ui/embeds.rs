@@ -82,16 +82,16 @@ impl State {
     pub fn scan_link_images(&mut self, server: usize, scan: Scan) {
         match scan {
             Scan::Nothing => {}
-            Scan::Message { channel, id, body } => {
-                // Only if it was kept: messages for channels without loaded history are dropped.
+            Scan::Message { channel, id } => {
+                // Only if it was kept, and as it was kept: messages for channels without loaded
+                // history are dropped, as is one that's already there. It isn't always the last.
                 let kept = self
                     .servers
                     .get(server)
                     .and_then(|s| s.messages.get(&channel))
-                    .and_then(|list| list.last())
-                    .is_some_and(|m| m.id == id);
-                if kept && self.settings.show_link_images {
-                    for link in image_links(&body) {
+                    .and_then(|list| list.binary_search_by_key(&id, |m| m.id).ok().map(|at| &list[at]));
+                if let Some(message) = kept.filter(|_| self.settings.show_link_images) {
+                    for link in image_links(&message.body) {
                         if !self.embeds.images.contains_key(&link.url) {
                             self.request_link_image(&link.url);
                         }
@@ -182,7 +182,6 @@ pub enum Scan {
     Message {
         channel: fireside_proto::ChannelId,
         id: i64,
-        body: String,
     },
     /// Messages were replaced, edited or removed: go over all of them.
     All,
@@ -191,13 +190,12 @@ pub enum Scan {
 /// Decided before the event is applied, since applying it moves it.
 pub fn scan_for(event: &ServerEvent) -> Scan {
     match event {
-        ServerEvent::Message(ServerMsg::Text(m)) => {
-            Scan::Message { channel: m.channel, id: m.id, body: m.body.clone() }
-        }
+        ServerEvent::Message(ServerMsg::Text(m)) => Scan::Message { channel: m.channel, id: m.id },
         // An edit can add links and drop others.
         ServerEvent::Message(
             ServerMsg::History { .. }
             | ServerMsg::HistoryBefore { .. }
+            | ServerMsg::HistoryAround { .. }
             | ServerMsg::ChannelsUpdated(_)
             | ServerMsg::MessageEdited(_),
         )
@@ -415,6 +413,43 @@ mod tests {
         assert!(s.embeds.images.contains_key("https://a.test/new.png"));
         s.apply(text(fireside_proto::TextMessage { channel: 2, ..message(4, "https://a.test/elsewhere.png") }));
         assert!(!s.embeds.images.contains_key("https://a.test/elsewhere.png"));
+
+        // One that arrives after a newer one loads its images too. One that's already there is
+        // dropped, along with whatever else it says now.
+        s.apply(text(message(6, "https://a.test/newer.png")));
+        s.apply(text(message(5, "https://a.test/late.png")));
+        assert_eq!(s.servers[0].messages[&1].iter().map(|m| m.id).collect::<Vec<_>>(), [3, 5, 6]);
+        assert!(s.embeds.images.contains_key("https://a.test/late.png"));
+        for id in [5, 6] {
+            s.apply(text(message(id, "https://a.test/again.png")));
+        }
+        assert!(!s.embeds.images.contains_key("https://a.test/again.png"));
+        // Off, a late one doesn't load either.
+        s.settings.show_link_images = false;
+        s.apply(text(message(4, "https://a.test/off.png")));
+        assert!(!s.embeds.images.contains_key("https://a.test/off.png"));
+        s.settings.show_link_images = true;
+
+        // So do the messages around one you jump to.
+        let far = ServerMsg::HistoryAround {
+            channel: 1,
+            message: 1,
+            messages: vec![message(1, "https://a.test/far.png")],
+            start: true,
+            end: false,
+        };
+        let far = fireside_core::Event::Server { server: 1, event: ServerEvent::Message(far) };
+        s.selected = Some(0);
+        s.servers[0].text_channel = Some(1);
+        s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
+        s.servers[0].channels = {
+            let mut demo = crate::offline_state();
+            crate::demo(&mut demo);
+            demo.servers.remove(0).channels
+        };
+        s.jump_to(1, 1, &mut Tx::default());
+        s.apply(far);
+        assert!(s.embeds.images.contains_key("https://a.test/far.png"));
     }
 
     #[test]
