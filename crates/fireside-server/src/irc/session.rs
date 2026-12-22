@@ -1098,6 +1098,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             // IRC has no pins; the app shows them.
             | ServerMsg::Pins { .. }
             | ServerMsg::PinChanged(_)
+            // Owning the server gives nothing over IRC, which can't edit roles.
+            | ServerMsg::ServerOwner { .. }
             // Browsers only.
             | ServerMsg::Challenge { .. }
             // IRC pages history with CHATHISTORY instead.

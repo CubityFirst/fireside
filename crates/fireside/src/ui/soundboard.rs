@@ -541,12 +541,28 @@ mod tests {
                 rt.frame(0.0);
                 rt.click("roles/save");
                 rt.frame(0.0);
-                std::iter::from_fn(|| rx.try_recv().ok()).find_map(|c| match c {
-                    Command::Send { msg: ClientMsg::Admin(AdminAction::UpdateRole { permissions, .. }), .. } => {
-                        Some(permissions)
-                    }
-                    _ => None,
-                })
+                let mut saved = None;
+                while let Ok(Command::Send { msg, .. }) = rx.try_recv() {
+                    // The server takes it, and answers what's asked after it.
+                    let answer = match msg {
+                        ClientMsg::Admin(AdminAction::UpdateRole { permissions, .. }) => {
+                            saved = Some(permissions);
+                            let mut roles = rt.state.servers[0].roles.clone();
+                            roles.iter_mut().find(|r| r.id == MEMBER).unwrap().permissions = permissions;
+                            ServerMsg::RolesUpdated(roles)
+                        }
+                        ClientMsg::FetchUser { uid } => ServerMsg::UserUnknown { uid },
+                        _ => continue,
+                    };
+                    rt.update(|s, _| {
+                        s.apply(fireside_core::Event::Server {
+                            server: 1,
+                            event: fireside_core::ServerEvent::Message(answer),
+                        })
+                    });
+                    rt.frame(0.0);
+                }
+                saved
             };
             assert_eq!(saves(&mut rt, emoji), Some(P::MANAGE_EMOJI), "{protocol}");
             if both {

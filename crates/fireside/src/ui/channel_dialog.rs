@@ -29,6 +29,10 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
         DialogKind::DeleteMessage(c, m) => Some(current.message(c, m)?),
         _ => None,
     };
+    let new_owner = match kind {
+        DialogKind::TransferOwnership => Some(current.new_owner(&d.new_owner)?),
+        _ => None,
+    };
     let edit_channels = current.can(Permissions::EDIT_CHANNELS);
     let set_topics = current.can(Permissions::SET_TOPICS);
 
@@ -59,6 +63,7 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
             });
             (format!("Permissions for {name}"), "Done", false)
         }
+        DialogKind::TransferOwnership => ("Transfer ownership?".to_owned(), "Transfer ownership", true),
     };
 
     let mut body = col().w_full().gap(16.0);
@@ -118,6 +123,7 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                 .child(preview)
                 .child(text("Tip: hold Shift to skip this.").font(theme::LABEL).color(p.faint));
         }
+        DialogKind::TransferOwnership => body = body.child(super::owner::transfer(s, new_owner?, p)),
         DialogKind::Prune => body = body.child(prune_fields(d.prune, prune_count, p)),
         DialogKind::ChannelPermissions(_) => body = body.child(super::channel_perms::body(s, current, channel?, p)),
         DialogKind::NewCategory | DialogKind::RenameCategory(_) => {

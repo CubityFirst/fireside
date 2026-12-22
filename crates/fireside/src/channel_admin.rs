@@ -26,6 +26,8 @@ pub enum DialogKind {
     Prune,
     /// Per-role overrides for a channel.
     ChannelPermissions(ChannelId),
+    /// Confirm handing the server to [`ChannelDialog::new_owner`] (from the Members settings tab).
+    TransferOwnership,
 }
 
 /// The modal dialog for channel and category changes. One at a time.
@@ -43,6 +45,8 @@ pub struct ChannelDialog {
     pub prune: PruneOptions,
     /// The role whose overrides the channel permissions dialog shows.
     pub override_role: RoleId,
+    /// UID of who would become the server's owner.
+    pub new_owner: String,
 }
 
 impl Default for ChannelDialog {
@@ -56,6 +60,7 @@ impl Default for ChannelDialog {
             slow_mode_secs: 0,
             prune: PruneOptions { days: 30, include_roles: false },
             override_role: EVERYONE_ROLE,
+            new_owner: String::new(),
         }
     }
 }
@@ -523,6 +528,15 @@ impl State {
             }
             DialogKind::DeleteChannel(channel) => AdminAction::DeleteChannel { channel },
             DialogKind::DeleteRole(role) => AdminAction::DeleteRole { role },
+            DialogKind::TransferOwnership => {
+                let uid = d.new_owner.clone();
+                // It may have changed hands since the dialog opened.
+                if self.current().is_none_or(|s| s.new_owner(&uid).is_none()) {
+                    self.close_channel_dialog();
+                    return;
+                }
+                AdminAction::TransferOwnership { uid }
+            }
         };
         self.admin(action);
         self.close_channel_dialog();

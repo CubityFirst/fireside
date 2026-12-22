@@ -5,6 +5,7 @@
 //! fireside-server --data /srv/fireside # run with another data directory
 //! fireside-server token --group admin  # mint a one-time privilege key (or --role <name>)
 //! fireside-server icon logo.png        # set the server icon (or --clear)
+//! fireside-server owner set <UID>      # make someone the server's owner (or show, clear)
 //! fireside-server irc password alice   # make an IRC password for someone (see [irc] in config.toml)
 //! ```
 
@@ -18,6 +19,7 @@ mod hub;
 mod irc;
 mod link;
 mod outbox;
+mod owner;
 mod reactions;
 mod reads;
 mod scheduled;
@@ -69,6 +71,11 @@ enum Command {
         #[arg(long, conflicts_with = "file")]
         clear: bool,
     },
+    /// Choose the server's owner, who can edit every role. Works while the server runs.
+    Owner {
+        #[command(subcommand)]
+        action: owner::OwnerAction,
+    },
     /// Manage IRC passwords, which let someone use the IRC gateway as their identity.
     Irc {
         #[command(subcommand)]
@@ -100,6 +107,9 @@ pub struct Ctx {
     roles: RwLock<Arc<Vec<Role>>>,
     /// Held across a role change, from its checks to the reload, so changes don't interleave.
     pub role_lock: tokio::sync::Mutex<()>,
+    /// The owner clients were last told of (see [`owner`]). Only for telling them of changes:
+    /// checks go through [`Ctx::is_owner`].
+    pub announced_owner: std::sync::Mutex<Option<String>>,
     /// Every channel with its overrides, in sidebar order. A cache of the database for deciding
     /// who hears what, reloaded (under `channel_lock`) after each change.
     channels: RwLock<Arc<Vec<Channel>>>,
@@ -140,6 +150,7 @@ impl Ctx {
             config_path,
             roles: RwLock::new(Arc::new(db.roles().await?)),
             role_lock: Default::default(),
+            announced_owner: std::sync::Mutex::new(db.owner().await?),
             channels: RwLock::new(Arc::new(channels)),
             channel_lock: Default::default(),
             reaction_lock: Default::default(),
@@ -288,6 +299,9 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
     let cli = Cli::parse();
+    if matches!(cli.command, Some(Command::Owner { .. })) {
+        owner::check_data(&cli.data)?;
+    }
     std::fs::create_dir_all(&cli.data).with_context(|| format!("creating {}", cli.data.display()))?;
     let config_path = cli.data.join("config.toml");
     let mut config = Config::load_or_create(&config_path)?;
@@ -329,6 +343,7 @@ async fn main() -> anyhow::Result<()> {
             println!("Server icon updated. Restart the server for connected clients to see it.");
             Ok(())
         }
+        Command::Owner { action } => owner::command(action, &db).await,
         Command::Irc { action } => irc_command(action, &config, &db).await,
         Command::Run => run(cli.data, config_path, config, db).await,
     }
@@ -367,6 +382,7 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
         web::site::spawn(web, ctx.clone(), invite.clone())?;
     }
     tokio::spawn(scheduled::run(ctx.clone()));
+    tokio::spawn(owner::watch(ctx.clone()));
     let mut restart = false;
     loop {
         tokio::select! {

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use fireside_identity::PublicIdentity;
-use fireside_proto::perms::{MANAGE_SOUNDBOARD_SINCE, permission_info};
+use fireside_proto::perms::{MANAGE_SOUNDBOARD_SINCE, OWNER_SINCE, permission_info};
 use fireside_proto::{
     AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, AttachmentId, CategoryId, Channel, ChannelId, ChannelKind,
     ClientMsg, EVERYONE_NAME, Hierarchy, ImageHash, JoinMethod, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS,
@@ -149,6 +149,9 @@ where
     };
     let presence = ctx.db.presence(&uid).await?;
     let entry_sound = ctx.db.entry_sound(&uid).await?;
+    // Everyone here hears of a change on the host now, so all sessions go by the same announcement:
+    // told of one the others weren't, this one would miss it being undone.
+    let owner = ctx.announce_owner().await?;
     let session = ctx.hub.next_session_id();
     let me = UserInfo {
         session,
@@ -191,6 +194,10 @@ where
     if ctx.hub.register_with(me, tx.clone(), Some(link.clone()), max_clients, welcome).is_err() {
         drop(role_guard);
         reject!(RejectReason::ServerFull);
+    }
+    // Under the lock ownership changes are announced under, so a newer one can't be overtaken.
+    if let Some(uid) = owner {
+        let _ = tx.send(ServerMsg::ServerOwner { uid: Some(uid) });
     }
     drop(role_guard);
     // A ban that landed after the check above swept the sessions before this one registered.
@@ -1044,6 +1051,8 @@ impl Client {
                 | AdminAction::AddSound { .. }
                 | AdminAction::RenameSound { .. }
                 | AdminAction::DeleteSound { .. }
+                // Role edits check who the owner is.
+                | AdminAction::TransferOwnership { .. }
         );
         let _guard = if role_change { Some(ctx.role_lock.lock().await) } else { None };
         let roles = ctx.roles();
@@ -1396,9 +1405,9 @@ impl Client {
                 self.roles_changed().await?;
             }
             AdminAction::UpdateRole { role, name, color, permissions, hoist, mentionable } => {
-                check!(self.need(&rank, Permissions::MANAGE_ROLES));
+                let owner = ctx.is_owner(&self.uid).await?;
                 let Some(old) = self.find_role(&roles, role) else { return Ok(()) };
-                check!(self.outranks_role(&rank, old));
+                check!(self.may_edit_role(&rank, old, owner));
                 // @everyone keeps its name, colour, hoist and mentionable; only its permissions change.
                 let (name, color, hoist, mentionable) = if old.is_everyone() {
                     (old.name.clone(), old.color, old.hoist, old.mentionable)
@@ -1416,7 +1425,8 @@ impl Client {
                 // Known bits come from the client; the role's others stay put.
                 let known = self.known_permissions();
                 let permissions = permissions.intersection(known) | old.permissions.difference(known);
-                check!(self.may_grant(&rank, permissions.difference(old.permissions)));
+                let added = permissions.difference(old.permissions);
+                check!(rank.may_add_permissions(added, owner) || self.may_grant(&rank, added));
                 let loses_admin = old.permissions.contains(Permissions::ADMINISTRATOR)
                     && !permissions.contains(Permissions::ADMINISTRATOR);
                 check!(!loses_admin || self.keeps_an_admin(Without { role: Some(role), ..Default::default() }).await?);
@@ -1618,6 +1628,30 @@ impl Client {
                 check!(self.need(&rank, Permissions::ADMINISTRATOR));
                 crate::update::request(&ctx, self.tx.clone(), install);
             }
+            AdminAction::TransferOwnership { uid } => {
+                if !ctx.is_owner(&self.uid).await? {
+                    self.error("only the server's owner can transfer ownership");
+                    return Ok(());
+                }
+                self.permitted();
+                if uid == self.uid {
+                    self.error("you already own this server");
+                    return Ok(());
+                }
+                let Some(member) = ctx.db.member(&uid).await? else {
+                    self.error("nobody with that UID has been here");
+                    return Ok(());
+                };
+                if member.banned {
+                    self.error(format!("{} is banned", member.nickname));
+                    return Ok(());
+                }
+                if ctx.db.transfer_owner(&self.uid, &uid).await? {
+                    ctx.announce_owner().await?;
+                } else {
+                    self.error("only the server's owner can transfer ownership");
+                }
+            }
         }
         Ok(())
     }
@@ -1750,10 +1784,15 @@ impl Client {
         self.me().is_some_and(|u| self.need(&u.hierarchy(&roles), need))
     }
 
+    /// The admin action being handled is one I may do, so it gets its log line.
+    fn permitted(&self) {
+        self.admin_log.permitted.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// True if `rank` includes `need`; otherwise tells the client what's missing.
     fn need(&self, rank: &Hierarchy, need: Permissions) -> bool {
         if rank.perms.has(need) {
-            self.admin_log.permitted.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.permitted();
             return true;
         }
         let label = permission_info(need).map_or("required", |p| p.label);
@@ -1792,6 +1831,16 @@ impl Client {
         false
     }
 
+    /// True if someone ranked `rank`, the server's `owner` or not, may edit `role`; otherwise says
+    /// why not.
+    fn may_edit_role(&self, rank: &Hierarchy, role: &Role, owner: bool) -> bool {
+        if rank.may_edit_role(role, owner) {
+            self.permitted();
+            return true;
+        }
+        self.need(rank, Permissions::MANAGE_ROLES) && self.outranks_role(rank, role)
+    }
+
     /// True if `rank` outranks someone called `name` ranked `theirs`; otherwise says they don't.
     fn outranks_member(&self, rank: &Hierarchy, name: &str, theirs: &Hierarchy) -> bool {
         if rank.outranks_member(theirs) {
@@ -1811,11 +1860,23 @@ impl Client {
     }
 
     /// True unless `without` would leave nobody (connected or not) with `ADMINISTRATOR` when
-    /// somebody has it now. Otherwise explains.
+    /// somebody has it now, or an admin key with no role to grant when nobody has. Otherwise
+    /// explains.
     async fn keeps_an_admin(&self, without: Without<'_>) -> anyhow::Result<bool> {
         let db = &self.ctx.db;
-        if db.admin_count(without).await? > 0 || db.admin_count(Without::default()).await? == 0 {
+        if db.admin_count(without).await? > 0 {
             return Ok(true);
+        }
+        if db.admin_count(Without::default()).await? == 0 {
+            // Nobody has it, so whoever redeems an admin key will: that takes a role to grant.
+            if without.role.is_none() || crate::db::admin_key_role(&self.ctx.roles(), without.role).is_some() {
+                return Ok(true);
+            }
+            self.error(
+                "nobody has the Administrator permission yet, and this is the last role an admin key could give \
+                 them; give it to another role first",
+            );
+            return Ok(false);
         }
         self.error(
             "that would leave nobody with the Administrator permission, and nobody could manage the server; \
@@ -2066,6 +2127,7 @@ fn admin_summary(action: &AdminAction) -> String {
         }
         AdminAction::RenameSound { sound, name } => format!("rename-sound sound={sound} name_len={}", name.len()),
         AdminAction::DeleteSound { sound } => format!("delete-sound sound={sound}"),
+        AdminAction::TransferOwnership { uid } => format!("transfer-ownership uid={}", id_or_len(uid)),
     }
 }
 
@@ -2186,7 +2248,8 @@ fn for_version(mut msg: ServerMsg, version: u32, ctx: &Ctx) -> Option<ServerMsg>
     }
     // These would only be skipped as unknown.
     let unknown = version < reaction::SINCE && matches!(msg, ServerMsg::Reacted { .. })
-        || version < READS_SINCE && matches!(msg, ServerMsg::ReadState(_));
+        || version < READS_SINCE && matches!(msg, ServerMsg::ReadState(_))
+        || version < OWNER_SINCE && matches!(msg, ServerMsg::ServerOwner { .. });
     (!unknown).then_some(msg)
 }
 
@@ -2430,6 +2493,16 @@ pub(crate) mod tests {
         assert_eq!(for_version(state.clone(), READS_SINCE, &s.ctx), Some(state));
         let other = ServerMsg::Error { message: "no".into() };
         assert_eq!(for_version(other.clone(), READS_SINCE - 1, &s.ctx), Some(other));
+    }
+
+    #[tokio::test]
+    async fn older_clients_arent_told_of_the_owner() {
+        let s = server().await;
+        for uid in [None, Some("ash".to_owned())] {
+            let owner = ServerMsg::ServerOwner { uid };
+            assert_eq!(for_version(owner.clone(), OWNER_SINCE - 1, &s.ctx), None);
+            assert_eq!(for_version(owner.clone(), OWNER_SINCE, &s.ctx), Some(owner));
+        }
     }
 
     #[tokio::test]
@@ -2767,6 +2840,7 @@ pub(crate) mod tests {
             AdminAction::PruneMembers { days: u32::MAX, include_roles: false, dry_run: false },
             AdminAction::SetChannelOverwrite { channel: id, role: id, change: bits, allow: bits, deny: bits },
             AdminAction::ServerUpdate { install: false },
+            AdminAction::TransferOwnership { uid: text() },
         ];
         for action in &actions {
             let summary = admin_summary(action);

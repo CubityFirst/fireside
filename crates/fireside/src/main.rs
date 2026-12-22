@@ -27,6 +27,7 @@ mod identities;
 mod keybinds;
 mod mentions;
 mod mic_test;
+mod owner;
 mod picture;
 mod pictures;
 mod pins;
@@ -185,6 +186,16 @@ const SCENES: &[Scene] = &[
     ("sound-keeper", sound_keeper),
     ("roles-emoji-keeper", roles_emoji_keeper),
     ("roles-sound-keeper", roles_sound_keeper),
+    ("roles-top", roles_top),
+    ("roles-top-owner", roles_top_owner),
+    ("roles-top-owner-plain", roles_top_owner_plain),
+    ("roles-lost-owner", roles_lost_owner),
+    ("roles-refused", roles_refused),
+    ("roles-reconnecting", roles_reconnecting),
+    ("members-owner", members_owner),
+    ("members-owner-plain", members_owner_plain),
+    ("owner-transfer", owner_transfer),
+    ("owner-lost", owner_lost),
     ("role-delete", role_delete),
     ("members", members),
     ("members-hidden", members_hidden),
@@ -642,6 +653,111 @@ fn roles_sound_keeper(s: &mut State) {
     keeper(s, Permissions::MANAGE_SOUNDBOARD, ADMIN);
     s.open_server_settings(ServerTab::Roles);
     s.select_role(MEMBER);
+}
+
+/// The top role as one of the administrators holding it: locked.
+fn roles_top(s: &mut State) {
+    demo(s);
+    s.open_server_settings(ServerTab::Roles);
+    s.select_role(ADMIN);
+}
+
+/// The top role for someone holding no roles: the tab isn't there.
+#[cfg(test)]
+fn roles_top_plain(s: &mut State) {
+    demo(s);
+    set_roles(s, demo_roles(), &[]);
+    s.open_server_settings(ServerTab::Roles);
+    s.select_role(ADMIN);
+}
+
+/// The server refused an edit to Moderator, which is unsaved again.
+fn roles_refused(s: &mut State) {
+    roles_edit(s);
+    s.save_role();
+    let message = "that would leave nobody with the Administrator permission, and nobody could manage the server; \
+                   give it to someone else first"
+        .to_owned();
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::Error { message }),
+    });
+}
+
+/// Reconnecting with a role edit unsaved, which has to wait.
+fn roles_reconnecting(s: &mut State) {
+    roles_top_owner(s);
+    s.toggle_role_permission(Permissions::ADMINISTRATOR);
+    s.reconnect_current();
+}
+
+/// An owner who may also manage roles added Ban members, which they lack, then lost the server.
+fn roles_lost_owner(s: &mut State) {
+    roles_mod(s);
+    own_server(s);
+    s.toggle_role_permission(Permissions::BAN_MEMBERS);
+    s.set_role_color(Some(0x7C8CF0));
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::ServerOwner { uid: None }),
+    });
+}
+
+/// An owner with no roles lost the server while handing it on, with a role edit unsaved.
+fn owner_lost(s: &mut State) {
+    roles_top_owner_plain(s);
+    for msg in [
+        fireside_proto::ServerMsg::Error { message: "only the server's owner can transfer ownership".into() },
+        fireside_proto::ServerMsg::ServerOwner { uid: None },
+    ] {
+        s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    }
+}
+
+/// Makes the local user the demo server's owner, as the server would announce it.
+fn own_server(s: &mut State) {
+    let uid = s.servers[0].me().map(|me| me.uid.clone());
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::ServerOwner { uid }),
+    });
+}
+
+/// The same for the server's owner: theirs to edit.
+fn roles_top_owner(s: &mut State) {
+    roles_top(s);
+    own_server(s);
+}
+
+/// The owner with no roles at all, taking Administrator off the top role.
+fn roles_top_owner_plain(s: &mut State) {
+    demo(s);
+    set_roles(s, demo_roles(), &[]);
+    own_server(s);
+    s.open_server_settings(ServerTab::Roles);
+    s.select_role(ADMIN);
+    s.toggle_role_permission(Permissions::ADMINISTRATOR);
+}
+
+/// Server settings → Members with the owner marked.
+fn members_owner(s: &mut State) {
+    members_tab(s);
+    own_server(s);
+}
+
+/// The same for an owner with no roles, who can only hand the server on.
+fn members_owner_plain(s: &mut State) {
+    members_owner(s);
+    set_roles(s, demo_roles(), &[]);
+    if let Some(me) = s.servers[0].members.iter_mut().flatten().next() {
+        me.roles.clear();
+    }
+}
+
+/// Handing the server to someone else.
+fn owner_transfer(s: &mut State) {
+    members_owner(s);
+    s.confirm_transfer("Hazel-uid-0000000000000000000");
 }
 
 fn role_delete(s: &mut State) {

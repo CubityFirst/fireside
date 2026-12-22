@@ -21,6 +21,7 @@ mod leave_dialog;
 pub mod markdown;
 mod members;
 mod mentions;
+mod owner;
 mod pins;
 mod profile_card;
 mod profile_edit;
@@ -100,7 +101,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let mut body = col().grow(1.0).shrink().h_full();
     if let Some(err) = &s.error {
-        body = body.child(error_bar(err, &p));
+        body = body.child(error_bar("error", err, |s| s.error = None, &p));
+    }
+    // Why the server refused a change to its settings, in view however far down the page is.
+    if let (Page::ServerSettings(_), Some(form)) = (s.page, &s.server_form) {
+        if let Some(notice) = &form.notice {
+            body = body.child(error_bar("server-settings/notice", notice, |s| s.form_mut().notice = None, &p));
+        }
+        if let Some(lost) = &form.lost_edits {
+            body = body.child(error_bar("server-settings/lost-edits", lost, |s| s.form_mut().lost_edits = None, &p));
+        }
     }
     // The page gets what the error bar leaves, so its bottom stays on screen.
     body = body.child(col().w_full().grow(1.0).shrink().child(page));
@@ -345,9 +355,9 @@ fn breadcrumbs(s: &State) -> Vec<(String, Option<Crumb>)> {
     }
 }
 
-fn error_bar(message: &str, p: &Palette) -> El {
+fn error_bar(key: &str, message: &str, dismiss: fn(&mut State), p: &Palette) -> El {
     row()
-        .key("error")
+        .key(key.to_owned())
         .w_full()
         .px(16.0)
         .py(8.0)
@@ -355,7 +365,7 @@ fn error_bar(message: &str, p: &Palette) -> El {
         .center_y()
         .fill(rune::oklcha(0.65, 0.20, 25.0, 0.16))
         .child(text(message.to_owned()).font(theme::LABEL).color(p.text).grow(1.0).shrink().wrap())
-        .child(button("error/dismiss", "Dismiss", Kind::Ghost, p).on_press(|s: &mut State| s.error = None))
+        .child(button(&format!("{key}/dismiss"), "Dismiss", Kind::Ghost, p).on_press(dismiss))
 }
 
 // ---------------------------------------------------------------------------------------------

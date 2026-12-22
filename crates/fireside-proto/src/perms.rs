@@ -25,6 +25,15 @@
 //! Roles are ranked by [`Role::position`]: higher outranks lower, `@everyone` is always 0. You can
 //! only manage roles, and moderate members, ranked below you (see [`Hierarchy`]).
 //!
+//! # The server's owner
+//!
+//! A server can have one owner, an identity chosen by whoever runs it on the host (never from a
+//! client, a role or a role's name) and passed on with [`crate::AdminAction::TransferOwnership`].
+//! It isn't a role and has no rank: the owner may edit *any* role
+//! ([`Hierarchy::may_edit_role`]) and grant it anything ([`Hierarchy::may_add_permissions`]), and
+//! is otherwise held to the roles they have. Clients hear who it is in
+//! [`crate::ServerMsg::ServerOwner`].
+//!
 //! # Channel overrides
 //!
 //! A channel can override a few permissions per role (see [`Overwrite`] and
@@ -534,6 +543,10 @@ pub fn upgrade_roles(version: u32, roles: &mut [Role]) {
     }
 }
 
+/// Protocol version that added the server's owner: [`crate::ServerMsg::ServerOwner`] and
+/// [`crate::AdminAction::TransferOwnership`].
+pub const OWNER_SINCE: u32 = 41;
+
 /// One role's override in one channel. A permission in neither set follows the role's
 /// server-wide permissions. Only [`CHANNEL_PERMISSIONS`] bits mean anything; a bit in both sets is
 /// denied.
@@ -638,8 +651,8 @@ impl Hierarchy {
 
     /// May they edit, delete, move, give or take `role`? Only if it's ranked strictly below
     /// their top role, with no exception for administrators: nobody manages a role level with or
-    /// above their own, so the top role of a server can't be changed in the app at all (privilege
-    /// keys still grant it). `@everyone` (position 0) is below anyone holding any role; it's
+    /// above their own, so only the server's owner can edit its top role (see
+    /// [`Self::may_edit_role`]; privilege keys still grant it). `@everyone` (position 0) is below anyone holding any role; it's
     /// never deleted, renamed, moved or assigned — callers enforce that.
     pub fn outranks_role(&self, role: &Role) -> bool {
         role.position < self.top
@@ -654,6 +667,19 @@ impl Hierarchy {
     /// May they hand out `perms` on a role? Only permissions they hold themselves.
     pub fn may_grant(&self, perms: Permissions) -> bool {
         self.perms.contains(Permissions(perms.expand().0 & Permissions::ALL.0))
+    }
+
+    /// May they change `role`'s name, look and permissions? It takes `MANAGE_ROLES` and
+    /// outranking the role, except that the server's `owner` may edit every role, their own
+    /// highest and the server's top one included, whatever roles they hold. Creating, deleting,
+    /// moving and assigning roles have no such exception.
+    pub fn may_edit_role(&self, role: &Role, owner: bool) -> bool {
+        owner || (self.perms.has(Permissions::MANAGE_ROLES) && self.outranks_role(role))
+    }
+
+    /// May they add `perms` to a role they may edit? The server's `owner` may add any.
+    pub fn may_add_permissions(&self, perms: Permissions, owner: bool) -> bool {
+        owner || self.may_grant(perms)
     }
 }
 
@@ -759,6 +785,20 @@ mod tests {
         assert!(!low_admin.outranks_member(&high));
         assert!(modr.may_grant(P::KICK_MEMBERS) && !modr.may_grant(P::BAN_MEMBERS));
         assert!(!modr.may_grant(P::MEMBER_MANAGEMENT));
+
+        // The owner edits every role and grants anything, with any roles or none; that gives them
+        // no rank.
+        let nobody = Hierarchy::of(&roles, &[]);
+        for rank in [admin, modr, member, nobody] {
+            assert!(roles.iter().all(|r| rank.may_edit_role(r, true)) && rank.may_add_permissions(P::ALL, true));
+            assert!(!rank.outranks_role(&roles[3]) && !rank.outranks_member(&admin));
+        }
+        // Everyone else needs the permission and the rank.
+        let edits = |rank: Hierarchy| roles.iter().map(|r| rank.may_edit_role(r, false)).collect::<Vec<_>>();
+        assert_eq!(edits(admin), [true, true, true, false]);
+        assert_eq!(edits(modr), [true, true, false, false]);
+        assert_eq!(edits(member), [false; 4]);
+        assert!(!modr.may_add_permissions(P::BAN_MEMBERS, false) && modr.may_add_permissions(P::KICK_MEMBERS, false));
         assert!(admin.may_grant(P::ADMINISTRATOR));
     }
 

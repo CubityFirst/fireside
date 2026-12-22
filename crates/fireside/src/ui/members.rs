@@ -59,7 +59,11 @@ pub fn page(s: &State, server: &Server, form: &ServerForm, p: &Palette) -> El {
         bulk_bar(selected, p)
     } else {
         row().w_full().h(40.0).center_y().child(
-            text("Give and take roles ranked below your own, even from people who are offline. Tick members to change roles in bulk.")
+            text(if server.can(Permissions::ASSIGN_ROLES) {
+                "Give and take roles ranked below your own, even from people who are offline. Tick members to change roles in bulk."
+            } else {
+                "You own this server. To hand it on, open the menu on someone's row."
+            })
                 .font(theme::LABEL)
                 .color(p.faint)
                 .grow(1.0)
@@ -161,7 +165,13 @@ fn member_row(s: &State, server: &Server, form: &ServerForm, m: &Member, last: b
         let uid = m.uid.clone();
         check.on_press(move |s: &mut State| s.toggle_member_selected(&uid))
     } else {
-        let why = if server.is_my_uid(&m.uid) { "That's you" } else { "Ranked at or above you" };
+        let why = if server.is_my_uid(&m.uid) {
+            "That's you"
+        } else if !server.can(Permissions::ASSIGN_ROLES) {
+            "Changing roles needs the Assign roles permission"
+        } else {
+            "Ranked at or above you"
+        };
         check.disabled(true).dim(0.35).help(why)
     };
 
@@ -176,6 +186,9 @@ fn member_row(s: &State, server: &Server, form: &ServerForm, m: &Member, last: b
         .child(text(m.nickname.clone()).font(theme::BODY).color(color).truncate_fade().help(m.nickname.clone()));
     if server.is_my_uid(&m.uid) {
         name_line = name_line.child(text("you").font(theme::LABEL).color(p.faint).single_line());
+    }
+    if server.is_owner(&m.uid) {
+        name_line = name_line.child(super::owner::badge(p));
     }
     let short_uid: String = m.uid.chars().take(12).collect();
     let name =
