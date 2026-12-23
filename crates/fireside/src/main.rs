@@ -2018,9 +2018,11 @@ fn attachments_drop(s: &mut State) {
 fn attachments_viewer(s: &mut State) {
     attachments(s);
     let item = attach::Item::of_channel(1, &s.servers[0].messages[&1][0]).remove(0);
-    s.open_picture(&item);
+    // A larger one than the scene behind it needs.
+    s.load_picture(&item.source);
     let (key, result) = (item.source.key(), Ok(sunset_png(1600, 900).into()));
     s.apply(fireside_core::Event::File(fireside_core::files::FileEvent::Fetched { key, result }));
+    s.open_picture(&item);
     if let Some(attach::Viewer { shown: attach::Shown::Ready(image), .. }) = &s.attach.viewer {
         let _ = image.wait();
     }

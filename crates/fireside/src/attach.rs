@@ -7,6 +7,8 @@
 //! Pictures load by themselves once they scroll into view, from the server their message is on,
 //! so nobody else learns you looked. They're decoded within the same limits as linked images
 //! ([`crate::ui::embeds::DECODE_LIMITS`]), at the size they're drawn, and only so many are kept.
+//! The files they came from are kept too, in memory and within [`MAX_ORIGINAL_BYTES`], so opening
+//! or saving one doesn't download it again.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -37,6 +39,11 @@ const MAX_HELD_BYTES: u64 = 256 * 1024 * 1024;
 /// Most pictures kept decoded, and the memory they may take, besides those on screen.
 const MAX_PICTURES: usize = 200;
 const MAX_PICTURE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Most memory the files of the pictures in chat may take, besides the decoded pictures. Room for at
+/// least eight that loaded by themselves, or dozens of ordinary screenshots, for half of what the
+/// decoded ones may take.
+const MAX_ORIGINAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// The largest a picture opened from the chat is decoded, in points, and pixels to the point.
 const VIEWER_SIZE: [f32; 2] = [1600.0, 1000.0];
@@ -105,11 +112,14 @@ pub enum Shown {
 struct Picture {
     source: Source,
     shown: Shown,
+    /// The file as it was downloaded, for opening or saving it. See [`State::original`].
+    original: Option<Arc<[u8]>>,
     /// It was in sight when last heard of. See [`Attach::on_screen`].
     seen: bool,
     /// The view pass that last drew it.
     drawn: Cell<u64>,
-    /// When it last came into sight or left it, by [`Attach::clock`].
+    /// When it last came into sight or left it, arrived, or was opened or saved, by
+    /// [`Attach::clock`].
     used: u64,
 }
 
@@ -257,6 +267,28 @@ impl Attach {
             let hidden = self.pictures.iter().filter(|(_, p)| !self.on_screen(p) && !matches!(p.shown, Shown::Loading));
             let Some(oldest) = hidden.min_by_key(|(_, p)| p.used).map(|(k, _)| k.clone()) else { return };
             self.pictures.remove(&oldest);
+        }
+    }
+
+    /// Keeps the file a picture came from, letting go of others if they take too much together:
+    /// those off screen first, then the ones used longest ago.
+    fn keep_original(&mut self, key: &FileKey, bytes: &Arc<[u8]>) {
+        if bytes.len() > MAX_ORIGINAL_BYTES {
+            return;
+        }
+        let Some(p) = self.pictures.get_mut(key) else { return };
+        self.clock += 1;
+        (p.original, p.used) = (Some(bytes.clone()), self.clock);
+        loop {
+            let held = self.pictures.iter().filter_map(|(k, p)| Some((k, p, p.original.as_ref()?.len())));
+            if held.clone().map(|(.., len)| len).sum::<usize>() <= MAX_ORIGINAL_BYTES {
+                return;
+            }
+            let oldest = held.filter(|(k, ..)| *k != key).min_by_key(|(_, p, _)| (self.on_screen(p), p.used));
+            let Some(oldest) = oldest.map(|(k, ..)| k.clone()) else { return };
+            if let Some(p) = self.pictures.get_mut(&oldest) {
+                p.original = None;
+            }
         }
     }
 }
@@ -739,6 +771,10 @@ impl State {
         let mut again = Vec::new();
         let view = self.attach.view.get();
         self.attach.pictures.retain(|key, p| {
+            // What you may see there can have changed, so the server is asked again.
+            if key.place == Place::Server(server) {
+                p.original = None;
+            }
             let on_screen = p.seen && p.drawn.get() == view;
             let place = matches!(&key.place, Place::Server(s) if *s == server) || matches!(key.place, Place::Dm(_));
             if place && matches!(p.shown, Shown::Failed(_)) {
@@ -862,6 +898,7 @@ impl State {
         let picture = Picture {
             source: source.clone(),
             shown: Shown::Loading,
+            original: None,
             seen: true,
             drawn: self.attach.view.clone(),
             used: self.attach.clock,
@@ -870,11 +907,31 @@ impl State {
         self.command(Command::File(FileCommand::Fetch(source.clone())));
     }
 
+    /// The file of a picture in chat, if it's still held and could be downloaded again now: not
+    /// while its server, or every one you share with the person, is out of reach.
+    fn original(&mut self, source: &Source) -> Option<Arc<[u8]>> {
+        let reachable = match source {
+            Source::Channel { server, .. } => {
+                self.servers.iter().any(|s| s.bookmark.id == *server && s.status == Status::Online)
+            }
+            Source::Dm { peer, .. } => self.dm_servers(peer).any(|s| s.supports(attachment::SINCE)),
+        };
+        // The same id with another key or size is another file.
+        let p = self.attach.pictures.get_mut(&source.key()).filter(|p| reachable && p.source == *source)?;
+        let bytes = p.original.clone()?;
+        self.attach.clock += 1;
+        p.used = self.attach.clock;
+        Some(bytes)
+    }
+
     /// Opens a picture as large as fits.
     pub fn open_picture(&mut self, item: &Item) {
-        self.attach.viewer =
-            Some(Viewer { source: item.source.clone(), name: item.name.clone(), shown: Shown::Loading });
-        self.command(Command::File(FileCommand::Fetch(item.source.clone())));
+        let held = self.original(&item.source);
+        let shown = held.as_ref().map_or(Shown::Loading, |bytes| self.decode(bytes, VIEWER_SIZE, VIEWER_SCALE));
+        self.attach.viewer = Some(Viewer { source: item.source.clone(), name: item.name.clone(), shown });
+        if held.is_none() {
+            self.command(Command::File(FileCommand::Fetch(item.source.clone())));
+        }
     }
 
     pub fn close_picture(&mut self) {
@@ -884,8 +941,8 @@ impl State {
         }
     }
 
-    /// Asks where to save a file, then downloads it there. Nothing is written until all of it is
-    /// here and checked.
+    /// Asks where to save a file, then downloads it there unless it's here already. Nothing is
+    /// written until all of it is here and checked.
     pub fn save_attachment(&mut self, item: &Item, tx: &mut Tx) {
         let source = item.source.clone();
         let options = FileDialogOptions {
@@ -900,6 +957,9 @@ impl State {
             Ok(Some(to)) => {
                 let key = source.key();
                 s.attach.saved.remove(&key);
+                if let Some(bytes) = s.original(&source) {
+                    return s.write_saved(key, to, &bytes);
+                }
                 s.attach.saving.insert(key, Saving { to, received: 0 });
                 s.command(Command::File(FileCommand::Fetch(source)));
             }
@@ -918,6 +978,11 @@ impl State {
         }
     }
 
+    fn write_saved(&mut self, key: FileKey, to: FileHandle, bytes: &[u8]) {
+        let identity = self.attach.identity;
+        self.write_download(to, bytes.to_vec(), move |s, written| s.saved(identity, key, written));
+    }
+
     /// How writing a file went that `identity` saved, which may not be in use any more.
     fn saved(&mut self, identity: u64, key: FileKey, written: Result<String, String>) {
         match written {
@@ -929,27 +994,30 @@ impl State {
         }
     }
 
-    fn fetched(&mut self, key: FileKey, result: Result<Arc<[u8]>, String>) {
-        if let Some(saving) = self.attach.saving.remove(&key) {
-            match &result {
-                Ok(bytes) => {
-                    let (done, identity) = (key.clone(), self.attach.identity);
-                    self.write_download(saving.to, bytes.to_vec(), move |s, written| s.saved(identity, done, written));
-                }
-                Err(why) => self.error = Some(format!("Couldn't download the file: {why}.")),
-            }
-        }
-        let decode = |size: [f32; 2], scale: f32| match (&result, &self.image_cache) {
-            (Ok(bytes), Some(cache)) if sniff(bytes).is_some() => Shown::Ready(cache.load_resized_with_limits(
+    fn decode(&self, bytes: &Arc<[u8]>, size: [f32; 2], scale: f32) -> Shown {
+        match &self.image_cache {
+            Some(cache) if sniff(bytes).is_some() => Shown::Ready(cache.load_resized_with_limits(
                 bytes.clone(),
                 size,
                 scale,
                 SurfaceFit::Fit,
                 embeds::DECODE_LIMITS,
             )),
-            (Ok(_), Some(_)) => Shown::Failed("it isn't a picture".into()),
-            (Ok(_), None) => Shown::Failed("pictures aren't available yet".into()),
-            (Err(why), _) => Shown::Failed(why.clone()),
+            Some(_) => Shown::Failed("it isn't a picture".into()),
+            None => Shown::Failed("pictures aren't available yet".into()),
+        }
+    }
+
+    fn fetched(&mut self, key: FileKey, result: Result<Arc<[u8]>, String>) {
+        if let Some(saving) = self.attach.saving.remove(&key) {
+            match &result {
+                Ok(bytes) => self.write_saved(key.clone(), saving.to, bytes),
+                Err(why) => self.error = Some(format!("Couldn't download the file: {why}.")),
+            }
+        }
+        let decode = |size: [f32; 2], scale: f32| match &result {
+            Ok(bytes) => self.decode(bytes, size, scale),
+            Err(why) => Shown::Failed(why.clone()),
         };
         let small = self
             .attach
@@ -963,6 +1031,16 @@ impl State {
             .as_ref()
             .filter(|v| v.source.key() == key && matches!(v.shown, Shown::Loading))
             .map(|_| decode(VIEWER_SIZE, VIEWER_SCALE));
+        // Asked for by the picture in chat, or by opening it once its file had been let go of.
+        let theirs = |p: &Picture| {
+            small.is_some() || large.is_some() && self.attach.viewer.as_ref().is_some_and(|v| v.source == p.source)
+        };
+        if let Ok(bytes) = &result
+            && sniff(bytes).is_some()
+            && self.attach.pictures.get(&key).is_some_and(theirs)
+        {
+            self.attach.keep_original(&key, bytes);
+        }
         if let (Some(shown), Some(p)) = (small, self.attach.pictures.get_mut(&key)) {
             p.shown = shown;
         }
@@ -1849,6 +1927,182 @@ mod tests {
             mark.push(":Zone.Identifier");
             assert!(std::fs::read_to_string(mark).unwrap().contains("ZoneId=3"));
         }
+    }
+
+    fn picture_of(server: u64, n: u8) -> Item {
+        let source = Source::Channel { server, id: fireside_proto::AttachmentId([n; 16]), size: 40 };
+        Item { source, name: "a.png".into(), media_type: "image/png".into() }
+    }
+
+    /// A picture with something after its end, which only the file as it was sent still has.
+    fn original_png() -> Vec<u8> {
+        let mut png = crate::sunset_png(16, 9);
+        png.extend(b"the rest of the file");
+        png
+    }
+
+    /// A channel with picture 1 on message 1, loaded, and what's asked of the core after that.
+    fn loaded_picture() -> (Runtime<State>, Item, impl FnMut() -> Vec<Command>) {
+        let mut rt = app(chat);
+        let s = &mut rt.state;
+        let mut m = crate::chat_message(1, "Moss", 0, "look", None);
+        m.attachments = vec![crate::demo_attachment(1, "a.png", "image/png", 40)];
+        apply(s, ServerMsg::History { channel: 1, messages: vec![m] });
+        let item = picture_of(1, 1);
+        crate::load_demo_picture(s, item.source.clone(), Ok(original_png()));
+        let mut asked = commands(s);
+        asked();
+        (rt, item, asked)
+    }
+
+    /// Whether opening `item` downloads it. Closes it again.
+    fn open_downloads(s: &mut State, item: &Item, asked: &mut impl FnMut() -> Vec<Command>) -> bool {
+        asked();
+        s.open_picture(item);
+        let fetch = asked().iter().any(|c| matches!(c, Command::File(FileCommand::Fetch(f)) if *f == item.source));
+        let loading = matches!(s.attach.viewer.as_ref().unwrap().shown, Shown::Loading);
+        assert_eq!(fetch, loading, "it's shown at once or it's on its way");
+        s.close_picture();
+        fetch
+    }
+
+    #[test]
+    fn a_loaded_picture_opens_and_saves_without_downloading_it_again() {
+        let dir = Scratch::new("held");
+        let (mut rt, item, mut asked) = loaded_picture();
+        assert!(!open_downloads(&mut rt.state, &item, &mut asked));
+
+        let to = dir.0.join("a.png");
+        draw(&mut rt, 0.1);
+        rt.click("msg-1/file-0/save");
+        draw(&mut rt, 0.2);
+        rt.resolve_file_dialog(Some(to.clone())).unwrap();
+        draw(&mut rt, 0.3);
+        assert!(!asked().iter().any(|c| matches!(c, Command::File(FileCommand::Fetch(_)))));
+        assert_eq!(std::fs::read(&to).unwrap(), original_png(), "the file itself, not the picture made of it");
+        assert!(rt.state.attach.is_saved(&item.source.key()) && rt.state.attach.saving.is_empty());
+
+        // Deleted while the dialog was open: its server is asked, and says it's gone.
+        let late = dir.0.join("late.png");
+        rt.click("msg-1/file-0/save");
+        draw(&mut rt, 0.4);
+        apply(&mut rt.state, ServerMsg::MessageDeleted { channel: 1, message: 1 });
+        rt.resolve_file_dialog(Some(late.clone())).unwrap();
+        draw(&mut rt, 0.5);
+        assert!(asked().iter().any(|c| matches!(c, Command::File(FileCommand::Fetch(_)))));
+        assert!(!late.exists());
+    }
+
+    #[test]
+    fn a_picture_you_may_not_have_any_more_isnt_opened_from_memory() {
+        let event = |s: &mut State, event| s.apply(Event::Server { server: 1, event });
+        type Lose = fn(&mut State);
+        let lost: [(&str, Lose); 4] = [
+            ("deleted", |s| apply(s, ServerMsg::MessageDeleted { channel: 1, message: 1 })),
+            ("hidden channel", |s| apply(s, ServerMsg::ChannelsUpdated(Vec::new()))),
+            ("left server", |s| s.remove_server(1)),
+            ("other identity", |s| s.apply(Event::IdentitySwitched)),
+        ];
+        for (why, lose) in lost {
+            let (mut rt, item, mut asked) = loaded_picture();
+            lose(&mut rt.state);
+            assert!(rt.state.attach.pictures.is_empty(), "{why}");
+            assert!(open_downloads(&mut rt.state, &item, &mut asked), "{why}");
+            // One that was on its way all the same isn't kept.
+            let result = Ok(original_png().into());
+            rt.state.apply(Event::File(FileEvent::Fetched { key: item.source.key(), result }));
+            assert!(open_downloads(&mut rt.state, &item, &mut asked), "{why}");
+        }
+
+        // Out of reach it can't be downloaded, so it isn't opened either; and what you may see can
+        // be different once you're back.
+        let (mut rt, item, mut asked) = loaded_picture();
+        let s = &mut rt.state;
+        let (info, channels) = (s.servers[0].info.clone().unwrap(), s.servers[0].channels.clone());
+        event(s, ServerEvent::Disconnected { reason: "lost".into() });
+        assert!(open_downloads(s, &item, &mut asked));
+        let (roles, users, categories) = Default::default();
+        let version = fireside_proto::PROTOCOL_VERSION;
+        event(s, ServerEvent::Connected { version, session: 1, info, roles, channels, users, categories });
+        assert_eq!(s.servers[0].status, Status::Online);
+        assert!(open_downloads(s, &item, &mut asked));
+    }
+
+    #[test]
+    fn a_held_picture_is_only_ever_the_file_asked_for() {
+        // Another server's with the same id.
+        let (mut rt, item, mut asked) = loaded_picture();
+        let s = &mut rt.state;
+        assert!(open_downloads(s, &picture_of(2, 1), &mut asked));
+        assert!(!open_downloads(s, &item, &mut asked));
+
+        // Or a direct message's, or another one from the same person.
+        let mut rt = app(crate::dms);
+        let s = &mut rt.state;
+        let mut asked = commands(s);
+        let dm = |key: u8| {
+            let (id, name) = (fireside_proto::AttachmentId([1; 16]), "a.png".to_owned());
+            let media_type = "image/png".to_owned();
+            let file = fireside_proto::dm::DmAttachment { id, key: [key; 32], name, media_type, size: 40 };
+            let source = Source::Dm { peer: "Juniper-uid-0000000000000000000".into(), file };
+            Item { source, ..picture_of(1, 1) }
+        };
+        crate::load_demo_picture(s, dm(1).source, Ok(original_png()));
+        assert!(!open_downloads(s, &dm(1), &mut asked));
+        assert!(open_downloads(s, &dm(2), &mut asked));
+        assert!(open_downloads(s, &item, &mut asked));
+        // No server you share is connected.
+        s.servers.iter_mut().for_each(|s| s.status = Status::Offline);
+        assert!(open_downloads(s, &dm(1), &mut asked));
+    }
+
+    #[test]
+    fn a_picture_that_isnt_held_is_downloaded_and_then_is() {
+        let (mut rt, item, mut asked) = loaded_picture();
+        let s = &mut rt.state;
+        let key = item.source.key();
+        let fetched = |s: &mut State, result| s.apply(Event::File(FileEvent::Fetched { key: key.clone(), result }));
+        s.attach.pictures.get_mut(&key).unwrap().original = None;
+        assert!(open_downloads(s, &item, &mut asked));
+        // It fails, or it's closed before it's here.
+        s.open_picture(&item);
+        fetched(s, Err("the connection to the server was lost".into()));
+        assert!(matches!(s.attach.viewer.as_ref().unwrap().shown, Shown::Failed(_)));
+        assert!(open_downloads(s, &item, &mut asked));
+        fetched(s, Ok(original_png().into()));
+        assert!(open_downloads(s, &item, &mut asked), "closed: nobody asked for it any more");
+        s.open_picture(&item);
+        fetched(s, Ok(original_png().into()));
+        assert!(!open_downloads(s, &item, &mut asked), "saving it from there doesn't download it either");
+        // Loading it in chat again starts over.
+        s.load_picture(&item.source);
+        assert!(open_downloads(s, &item, &mut asked));
+        fetched(s, Ok(b"not a picture"[..].into()));
+        assert!(s.attach.pictures[&key].original.is_none());
+    }
+
+    #[test]
+    fn original_files_stay_within_their_limit() {
+        let mut s = crate::offline_state();
+        let mut keys = Vec::new();
+        for n in 0..5 {
+            let source = picture_of(1, n).source;
+            keys.push(source.key());
+            s.load_picture(&source);
+        }
+        // Only the first is on screen.
+        keys[1..].iter().for_each(|key| s.attach.pictures.get_mut(key).unwrap().seen = false);
+        let held = |s: &State| -> Vec<bool> { keys.iter().map(|k| s.attach.pictures[k].original.is_some()).collect() };
+        let quarter: Arc<[u8]> = vec![0; MAX_ORIGINAL_BYTES / 4].into();
+        keys[..4].iter().for_each(|key| s.attach.keep_original(key, &quarter));
+        assert_eq!(held(&s), [true, true, true, true, false], "exactly the limit fits");
+        s.attach.keep_original(&keys[4], &quarter);
+        assert_eq!(held(&s), [true, false, true, true, true], "the oldest off screen goes");
+        // One that would never fit pushes nothing out.
+        s.attach.keep_original(&keys[1], &vec![0; MAX_ORIGINAL_BYTES + 1].into());
+        assert_eq!(held(&s), [true, false, true, true, true]);
+        s.attach.keep_original(&keys[1], &vec![0; MAX_ORIGINAL_BYTES].into());
+        assert_eq!(held(&s), [false, true, false, false, false]);
     }
 
     #[test]
