@@ -338,6 +338,9 @@ instead.
   from the frames already being sent. It works with nobody watching and never counts as a viewer.
 - **Codec:** H.264 through OpenH264, compiled from source by the `openh264` crate. That needs
   only a C compiler, so every platform the release workflow builds can both encode and decode.
+  On x86_64, install [NASM](https://www.nasm.us) too: without it OpenH264 silently builds without
+  its assembly, and encoding takes about twice as long. If you had already built Fireside, run
+  `cargo clean -p openh264-sys2` (add `--release` for release builds) so it's built again.
 - **Transport:** one QUIC stream per frame. A lost packet is retransmitted inside its own frame
   without holding up the others. A frame that's still unacknowledged after a while is abandoned.
   A viewer who falls behind skips to the next keyframe. Viewers ask for a keyframe when they join

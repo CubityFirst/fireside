@@ -113,15 +113,41 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          # "nasm": Cargo doesn't rebuild OpenH264 when NASM appears, so caches from before it was
+          # installed must not be restored.
+          key: ${{ matrix.target }}-nasm
 
-      # The client's audio (cpal) links ALSA on Linux. Opus is pure Rust, so nothing else is needed.
-      - name: Install Linux audio headers
+      # The client's audio (cpal) links ALSA on Linux. Opus is pure Rust. OpenH264 needs NASM for its
+      # x86_64 assembly (ARM's is built by the C compiler); the Windows image already has it.
+      - name: Install Linux build packages
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config nasm
 
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p fireside -p fireside-server
+
+      # Without a working NASM, OpenH264 silently builds plain C++, which takes about twice as long to
+      # encode video. Only a build with the assembly has these names in its libraries.
+      - name: Check OpenH264 has its assembly
+        if: startsWith(matrix.target, 'x86_64-')
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          for part in common processing decoder encoder; do
+            libs=$(find "target/$TARGET/release/build" -name "*openh264_$part.lib" -o -name "*openh264_$part.a")
+            if [ -z "$libs" ]; then
+              echo "::error::no openh264_$part library found to check"
+              exit 1
+            fi
+            while IFS= read -r lib; do
+              if ! grep -aq '_sse2' "$lib"; then
+                echo "::error::$lib was built without its assembly. Is NASM installed?"
+                exit 1
+              fi
+              echo "$lib has its assembly"
+            done <<< "$libs"
+          done
 
       - name: Package
         shell: bash
