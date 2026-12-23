@@ -240,8 +240,9 @@ struct Upload {
 }
 
 /// The longest a packet nobody heard is kept, and the most sound sent at once from those.
-/// Receivers' jitter buffers hold no more, and would cut the start off.
-const HELD_FOR: Duration = Duration::from_millis(100);
+/// Receivers' jitter buffers cut the start off past 100 ms, and the next packet can come before
+/// they play any.
+const HELD_FOR: Duration = Duration::from_millis(80);
 
 impl Upload {
     /// Takes the microphone's next packet. The ones that aren't sent use up their sequence numbers
@@ -994,12 +995,12 @@ pub(crate) mod tests {
 
         let mut jitter = JitterBuffer::new();
         let sent = voice.stats().unwrap().voice_sent.packets;
-        assert_eq!(sent, 5 + 10);
+        assert_eq!(sent, 4 + 10);
         for n in 0..sent {
             let packet = server.read_datagram().await.unwrap();
             let (seq, opus) = fireside_proto::voice::decode_outgoing(&packet).unwrap();
-            // The first five came at once, the rest as they're played.
-            if n >= 5 {
+            // The first four come at once, the next before any is played, the rest as they are.
+            if n > 4 {
                 jitter.pop();
             }
             jitter.push(seq, opus.to_vec());
