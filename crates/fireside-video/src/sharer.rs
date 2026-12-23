@@ -591,7 +591,7 @@ mod tests {
 
     impl FrameSink for Limited {
         fn ready(&mut self) -> bool {
-            self.tries.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+            self.tries.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
         }
         fn send(&mut self, frame: EncodedFrame) {
             let _ = self.tx.send(frame);
