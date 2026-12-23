@@ -625,6 +625,8 @@ pub(crate) mod tests {
         let asked = sent();
         let place = |wanted: &ClientMsg| asked.iter().position(|m| m == wanted).expect("asked for");
         assert!(place(&ClientMsg::FetchReadState) < place(&ClientMsg::FetchHistory { channel: 1 }));
+        // The messages on screen don't wait for the member list, which can be long.
+        assert!(place(&ClientMsg::FetchHistory { channel: 1 }) < place(&ClientMsg::FetchMembers));
         assert_eq!(counts(&s, 2), (1, 0), "as before, until the server says");
         // Until then nobody knows where the unread ones begin.
         apply(&mut s, history(1, 60..=109));
