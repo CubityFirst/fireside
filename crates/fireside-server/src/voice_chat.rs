@@ -70,6 +70,7 @@ pub fn for_older_client(mut msg: ServerMsg, channels: &[Channel]) -> Option<Serv
         | ServerMsg::BanAdded(_)
         | ServerMsg::BanLifted { .. }
         | ServerMsg::RolesUpdated(_)
+        | ServerMsg::RoleUpdateDone { .. }
         | ServerMsg::ServerUpdated(_)
         | ServerMsg::ServerOwner { .. }
         | ServerMsg::ServerUpdate(_)

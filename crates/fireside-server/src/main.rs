@@ -26,6 +26,7 @@ mod outbox;
 mod owner;
 mod reactions;
 mod reads;
+mod role_icons;
 mod scheduled;
 mod search;
 mod slow_mode;
@@ -150,6 +151,9 @@ pub struct Ctx {
 impl Ctx {
     pub async fn new(config: Config, config_path: PathBuf, db: Db) -> anyhow::Result<Self> {
         let channels = db.channels().await?;
+        // Any whose emoji went without the server hearing of it: config.toml can be edited by hand.
+        let emoji: Vec<_> = config.custom_emoji().iter().map(|e| e.id).collect();
+        db.drop_lost_role_icons(&emoji).await?;
         let slow_mode = slow_mode::SlowMode::default();
         slow_mode.set_channels(&channels);
         let data = config_path.parent().unwrap_or(std::path::Path::new(""));

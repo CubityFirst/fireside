@@ -240,7 +240,7 @@ impl Welcome {
     ) -> anyhow::Result<(VoiceGuard, Internal)> {
         let Welcome { version, session, info, roles, channels, users, categories } = self;
         let (internal_tx, internal_rx) = mpsc::unbounded_channel::<ClientMsg>();
-        let hashes = server_images(&info).chain(users.iter().filter_map(|u| u.avatar));
+        let hashes = server_images(&info).chain(role_images(&roles)).chain(users.iter().filter_map(|u| u.avatar));
         let mut fetches: Vec<ClientMsg> = hashes.filter_map(|h| shared.images.want(h, &internal_tx)).collect();
         // Soundboard clips up front, so a sound plays as soon as someone plays it.
         fetches.extend(shared.audio.fetch_sounds(&info.sounds));
@@ -497,6 +497,7 @@ fn want_pictures(images: &Images, msg: &ServerMsg, out: &mpsc::UnboundedSender<C
         ServerMsg::UserJoined(user) | ServerMsg::UserUpdated(user) => want(user.avatar),
         ServerMsg::KnownUser(user) => want(user.avatar),
         ServerMsg::ServerUpdated(info) => server_images(info).for_each(|h| want(Some(h))),
+        ServerMsg::RolesUpdated(roles) => role_images(roles).for_each(|h| want(Some(h))),
         // The members list shows offline people's pictures too.
         ServerMsg::Members(members) => members.iter().for_each(|m| want(m.avatar)),
         ServerMsg::MemberUpdated(member) => want(member.avatar),
@@ -511,6 +512,11 @@ fn want_pictures(images: &Images, msg: &ServerMsg, out: &mpsc::UnboundedSender<C
 /// The server icon and custom emoji.
 fn server_images(info: &fireside_proto::ServerInfo) -> impl Iterator<Item = fireside_proto::ImageHash> + '_ {
     info.icon.into_iter().chain(info.emoji.iter().map(|e| e.image))
+}
+
+/// Pictures uploaded as role icons. The rest are custom emoji.
+fn role_images(roles: &[fireside_proto::Role]) -> impl Iterator<Item = fireside_proto::ImageHash> + '_ {
+    roles.iter().filter_map(|r| r.icon?.image(&[]))
 }
 
 #[cfg(test)]

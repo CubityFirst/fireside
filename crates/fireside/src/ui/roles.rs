@@ -5,6 +5,7 @@ use fireside_proto::perms::{GROUPS, Hierarchy, PermissionInfo};
 use fireside_proto::{MAX_ROLE_NAME_CHARS, MAX_ROLES, PERMISSIONS, Permissions, Role, RoleColor};
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
 
+use super::role_icon;
 use super::settings::card;
 use super::widgets::{Kind, button, field, icon_button, input, separator, switch};
 use crate::icons;
@@ -39,10 +40,10 @@ const PERMISSIONS_W: f32 = 400.0;
 /// The most room the save bar's message takes; a longer one scrolls.
 const MESSAGE_MAX_H: f32 = 100.0;
 
-pub fn page(server: &Server, form: &ServerForm, p: &Palette) -> El {
+pub fn page(s: &State, server: &Server, form: &ServerForm, p: &Palette) -> El {
     let hierarchy = server.hierarchy();
     let editor = match form.role.as_ref().and_then(|r| server.role(r.id).map(|role| (r, role))) {
-        Some((editor, role)) => role_editor(server, &hierarchy, role, editor, p),
+        Some((editor, role)) => role_editor(s, server, &hierarchy, role, editor, p),
         None => card(p).child(text("Pick a role to edit it.").font(theme::BODY).color(p.faint)),
     };
     columns(role_list(server, &hierarchy, form, p), editor).key("roles")
@@ -146,7 +147,7 @@ fn role_list(server: &Server, hierarchy: &Hierarchy, form: &ServerForm, p: &Pale
 // ---------------------------------------------------------------------------------------------
 // Editor
 
-fn role_editor(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleEditor, p: &Palette) -> El {
+fn role_editor(s: &State, server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleEditor, p: &Palette) -> El {
     let editable = server.may_edit_role(role);
     let everyone = role.is_everyone();
     let mut details = col()
@@ -155,7 +156,7 @@ fn role_editor(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleE
         .shrink()
         .flex_basis(DETAILS_W)
         .gap(16.0)
-        .child(header(server, hierarchy, role, form, p));
+        .child(header(s, server, hierarchy, role, form, p));
     if !editable {
         details = details.child(notice(
             &icons::LOCK,
@@ -165,7 +166,7 @@ fn role_editor(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleE
         ));
     }
     if !everyone {
-        details = details.child(display(form, editable, p));
+        details = details.child(display(s, server, form, editable, p));
     }
     // Permissions go under the details when they don't fit beside them.
     let permissions =
@@ -189,8 +190,8 @@ fn notice(glyph: &'static rune::Icon, message: &str, color: Color, p: &Palette) 
         .child(text(message.to_owned()).font(theme::LABEL).color(color).grow(1.0).shrink().wrap())
 }
 
-/// Name, colour and member count, with reorder and delete.
-fn header(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleEditor, p: &Palette) -> El {
+/// Name, colour, icon and member count, with reorder and delete.
+fn header(s: &State, server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleEditor, p: &Palette) -> El {
     let id = role.id;
     let everyone = role.is_everyone();
     let members =
@@ -200,16 +201,15 @@ fn header(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleEditor
     } else {
         format!("{members} online with this role{}", if role.hoist { " · shown separately" } else { "" })
     };
-    // Live preview of the colour being edited.
+    // Live preview of the colour and icon being edited.
     let color = form.parsed_color().unwrap_or(role.color);
+    let name = text(role.name.clone()).font(theme::HEADING).color(color.map_or(p.text, Color::srgb)).wrap_anywhere();
     let title = row().grow(1.0).shrink().flex_basis(220.0).gap(12.0).center_y().child(dot(color, 18.0, p)).child(
         col()
             .grow(1.0)
             .shrink()
             .gap(2.0)
-            .child(
-                text(role.name.clone()).font(theme::HEADING).color(color.map_or(p.text, Color::srgb)).wrap_anywhere(),
-            )
+            .child(role_icon::after(name, role_icon::preview(s, server, form)))
             .child(text(detail).font(theme::LABEL).color(p.faint).wrap()),
     );
     // The buttons take a line of their own where the name would get too little room.
@@ -238,7 +238,7 @@ fn header(server: &Server, hierarchy: &Hierarchy, role: &Role, form: &RoleEditor
     card(p).child(head)
 }
 
-fn display(form: &RoleEditor, editable: bool, p: &Palette) -> El {
+fn display(s: &State, server: &Server, form: &RoleEditor, editable: bool, p: &Palette) -> El {
     let mut name = input(&form.name, "roles/name", "Role name", "Role name", p);
     name = if editable { name.on_edit(|s: &mut State| &mut s.role_mut().name) } else { name.disabled(true) };
     let name_ok = fireside_proto::clean_name(&form.name.text, MAX_ROLE_NAME_CHARS).is_some();
@@ -311,11 +311,16 @@ fn display(form: &RoleEditor, editable: bool, p: &Palette) -> El {
     let mention =
         if editable { mention.on_press(|s: &mut State| s.toggle_role_mentionable()) } else { mention.disabled(true) };
 
-    let body = card(p)
-        .child(field("Role name", name_hint.as_deref(), name, p))
-        .child(field("Colour", Some("Members show in the colour of their highest coloured role."), colour, p))
-        .child(hoist)
-        .child(mention);
+    let mut body = card(p).child(field("Role name", name_hint.as_deref(), name, p)).child(field(
+        "Colour",
+        Some("Members show in the colour of their highest coloured role."),
+        colour,
+        p,
+    ));
+    if server.supports(fireside_proto::role_icon::SINCE) {
+        body = body.child(role_icon::editor(s, server, form, editable, p));
+    }
+    let body = body.child(hoist).child(mention);
     if editable { body } else { body.dim(0.6) }
 }
 

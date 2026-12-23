@@ -14,8 +14,8 @@ use fireside_proto::perms::{self, Hierarchy};
 use fireside_proto::{
     AdminAction, Category, CategoryId, Channel, ChannelId, ChannelKind, ClientMsg, EVERYONE_ROLE, ImageHash,
     JoinMethod, MEMBER_LIST_VERSION, MassMention, Member, MessageId, PRESENCE_VERSION, Permissions, Presence,
-    RejectReason, Role, RoleColor, RoleId, ServerInfo, ServerMsg, ServerUpdateState, SessionId, TextMessage, UserInfo,
-    VoiceSettings,
+    RejectReason, Role, RoleColor, RoleIcon, RoleId, ServerInfo, ServerMsg, ServerUpdateState, SessionId, TextMessage,
+    UserInfo, VoiceSettings, role_icon,
 };
 use rune::{
     AppHandle, Color, FileDialogOptions, ImageCache, Key, KeyEvent, PointerPress, PopupAnchor, PopupItem, PopupMenu,
@@ -733,6 +733,9 @@ pub struct RoleEditor {
     pub permissions: Permissions,
     pub hoist: bool,
     pub mentionable: bool,
+    pub icon: Option<RoleIcon>,
+    /// Choosing one of the server's emoji for the icon (see [`crate::ui::role_icon`]).
+    pub picking_icon: bool,
     /// The role without the unsaved edits, for Reset and for telling whether there are any: what
     /// the server last said, or while a save of it is on its way, what was sent.
     pub base: Role,
@@ -741,24 +744,28 @@ pub struct RoleEditor {
 /// A role save the server may not have handled yet. Kept with the server, so it's still known
 /// when the editor it came from is gone.
 ///
-/// Nothing the server says names the save it answers: a refusal is an error like any other, and
-/// an accepted save is a role list like those other people's changes bring, which may not hold
-/// all that was sent. So a question goes out right after it (see [`State::save_role`]). A server
-/// handles a connection's requests one at a time and answers this one whatever became of the
-/// save, so with the answer the save is over and its outcome is in the role list. Without one, the
-/// connection was lost, and the next one brings the list.
+/// A refusal is an error like any other, and an accepted save is a role list like those other
+/// people's changes bring, which may not hold all that was sent. What says it's over, with its
+/// outcome in the role list, is [`ServerMsg::RoleUpdateDone`]. Without one, the connection was
+/// lost, and the next one brings the list.
+///
+/// Servers before [`role_icon::SINCE`] don't send that, so a question goes out right after the
+/// save (see [`State::save_role`]). They handle a connection's requests one at a time and answer
+/// this one whatever became of the save.
 pub struct RoleSave {
     pub sent: Role,
     /// The role before it.
     before: Role,
-    /// The question: a UID nobody has, which the answer repeats.
-    pub end: String,
+    /// The question for an older server: a UID nobody has, which the answer repeats.
+    pub end: Option<String>,
 }
 
 impl RoleSave {
-    fn new(sent: Role, before: Role) -> Self {
+    fn new(sent: Role, before: Role, server: &Server) -> Self {
         static SAVES: AtomicU64 = AtomicU64::new(0);
-        Self { sent, before, end: format!("role-save-{}", SAVES.fetch_add(1, Ordering::Relaxed)) }
+        let asks = !server.supports(role_icon::SINCE);
+        let end = asks.then(|| format!("role-save-{}", SAVES.fetch_add(1, Ordering::Relaxed)));
+        Self { sent, before, end }
     }
 }
 
@@ -771,14 +778,17 @@ impl RoleEditor {
             permissions: role.permissions,
             hoist: role.hoist,
             mentionable: role.mentionable,
+            icon: role.icon,
+            picking_icon: false,
             base: role.clone(),
         }
     }
 
     /// The server's `role` is this now. Fields you haven't changed follow it, permission by
     /// permission, so saving your own edits doesn't undo someone else's. `over` is the save of it
-    /// that just ended, if one did. `unsupported` permissions are always the server's.
-    fn follow(&mut self, role: &Role, over: Option<RoleSave>, unsupported: Permissions) {
+    /// that just ended, if one did. `unsupported` permissions are always the server's, and without
+    /// `icons` so is the icon.
+    fn follow(&mut self, role: &Role, over: Option<RoleSave>, unsupported: Permissions, icons: bool) {
         let mut from = self.base.clone();
         if let Some(RoleSave { sent, before, .. }) = over {
             from = before;
@@ -798,6 +808,9 @@ impl RoleEditor {
             if role.mentionable == sent.mentionable {
                 from.mentionable = sent.mentionable;
             }
+            if role.icon == sent.icon {
+                from.icon = sent.icon;
+            }
         }
         if self.name.text == from.name && role.name != from.name {
             self.name = TextEdit::new(&role.name);
@@ -812,6 +825,9 @@ impl RoleEditor {
         }
         if self.mentionable == from.mentionable {
             self.mentionable = role.mentionable;
+        }
+        if self.icon == from.icon || !icons {
+            self.icon = role.icon;
         }
         self.base = role.clone();
     }
@@ -833,6 +849,7 @@ impl RoleEditor {
             || self.permissions != saved.permissions
             || self.hoist != saved.hoist
             || self.mentionable != saved.mentionable
+            || self.icon != saved.icon
     }
 }
 
@@ -2749,23 +2766,25 @@ impl State {
     }
 
     pub fn pick_server_icon(&mut self, tx: &mut Tx) {
-        self.pick_server_image(tx, "Choose a server icon", |s, hash| {
+        let limits = (fireside_proto::MAX_IMAGE_BYTES, ICON_SIDE);
+        self.pick_server_image(tx, "Choose a server icon", limits, |s, hash| {
             if let Some(form) = &mut s.server_form {
                 form.icon = Some(hash);
             }
         });
     }
 
-    /// Asks for a picture the server will keep, and hands `then` its hash once it's ready to be
-    /// uploaded.
+    /// Asks for a picture the server will keep, shrunk if it has to be to at most `max_bytes` and
+    /// `max_side` pixels, and hands `then` its hash once it's ready to be uploaded.
     pub(crate) fn pick_server_image(
         &mut self,
         tx: &mut Tx,
         title: &str,
+        (max_bytes, max_side): (usize, u32),
         then: impl FnOnce(&mut State, ImageHash) + Send + 'static,
     ) {
-        self.pick_file(tx, image_dialog(title), |s, picked| {
-            let Some(bytes) = s.check_picked_image(picked, fireside_proto::MAX_IMAGE_BYTES, ICON_SIDE) else { return };
+        self.pick_file(tx, image_dialog(title), move |s, picked| {
+            let Some(bytes) = s.check_picked_image(picked, max_bytes, max_side) else { return };
             let Ok(hash) = fireside_proto::image::validate(&bytes) else { return };
             if let Some(cache) = &s.image_cache {
                 s.images.load(cache, hash, bytes.as_slice());
@@ -3200,7 +3219,7 @@ impl State {
     // -----------------------------------------------------------------------------------------
     // Roles
 
-    fn role_form(&mut self) -> Option<&mut RoleEditor> {
+    pub(crate) fn role_form(&mut self) -> Option<&mut RoleEditor> {
         self.server_form.as_mut().and_then(|f| f.role.as_mut())
     }
 
@@ -3215,6 +3234,7 @@ impl State {
                 position: 0,
                 hoist: false,
                 mentionable: false,
+                icon: None,
             })
         })
     }
@@ -3306,6 +3326,7 @@ impl State {
             permissions: r.permissions.difference(unsupported),
             hoist: r.hoist,
             mentionable: r.mentionable,
+            icon: r.icon,
         };
         // Shown as saved until it's over (see `RoleEditor::follow`).
         let before = r.base.clone();
@@ -3315,18 +3336,21 @@ impl State {
             permissions: r.permissions,
             hoist: r.hoist,
             mentionable: r.mentionable,
+            icon: r.icon,
             ..before.clone()
         };
+        let save = RoleSave::new(sent.clone(), before, server);
         if let Some(r) = self.role_form() {
             *r = RoleEditor::of(&sent);
         }
-        let save = RoleSave::new(sent, before);
         let end = save.end.clone();
         if let Some(server) = self.current_mut() {
             server.role_save = Some(save);
         }
         self.admin(action);
-        self.send(ClientMsg::FetchUser { uid: end });
+        if let Some(uid) = end {
+            self.send(ClientMsg::FetchUser { uid });
+        }
     }
 
     /// Asks before deleting, in the same dialog as channel deletes.
@@ -3744,7 +3768,10 @@ impl State {
                         answered = true;
                     }
                     ServerMsg::UserUnknown { uid } => {
-                        save_over = s.role_save.take_if(|save| save.end == uid);
+                        save_over = s.role_save.take_if(|save| save.end.as_ref() == Some(&uid));
+                    }
+                    ServerMsg::RoleUpdateDone { role } => {
+                        save_over = s.role_save.take_if(|save| save.sent.id == role);
                     }
                     // Not your own typing, from this device or another.
                     ServerMsg::Typing { channel, session }
@@ -3903,7 +3930,7 @@ impl State {
             Some(role) if server.role_save.as_ref().is_some_and(|s| s.sent.id == role.id) => {}
             Some(role) => {
                 let over = save_over.filter(|s| s.sent.id == role.id);
-                editor.follow(role, over, server.unsupported_permissions());
+                editor.follow(role, over, server.unsupported_permissions(), server.supports(role_icon::SINCE));
             }
             None => {
                 let roles = server.sorted_roles();
@@ -3974,7 +4001,7 @@ fn parse_site(input: &str) -> Result<invite::Invite, String> {
 
 /// Largest side, in pixels, a server icon is scaled down to when it has to be re-encoded to fit
 /// [`fireside_proto::MAX_IMAGE_BYTES`]. Avatars go through the cropper (`ui::cropper`) instead.
-const ICON_SIDE: u32 = 512;
+pub(crate) const ICON_SIDE: u32 = 512;
 
 fn image_dialog(title: &str) -> FileDialogOptions {
     let mut options = FileDialogOptions::new().filter("Images", &["png", "jpg", "jpeg", "webp", "gif"]);
@@ -4112,7 +4139,8 @@ mod tests {
     }
 
     fn role(id: RoleId, position: i32, permissions: Permissions) -> Role {
-        Role { id, name: format!("r{id}"), color: None, permissions, position, hoist: false, mentionable: false }
+        let name = format!("r{id}");
+        Role { id, name, color: None, permissions, position, hoist: false, mentionable: false, icon: None }
     }
 
     fn user(session: SessionId, roles: &[RoleId]) -> UserInfo {

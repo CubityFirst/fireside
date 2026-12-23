@@ -219,6 +219,12 @@ const SCENES: &[Scene] = &[
     ("dms-empty", dms_empty),
     ("roles", roles),
     ("roles-edit", roles_edit),
+    ("role-icon-none", role_icon_none),
+    ("role-icon-emoji", role_icon_emoji),
+    ("role-icon-picker", role_icon_picker),
+    ("role-icon-upload", role_icon_upload),
+    ("role-icon-refused", role_icon_refused),
+    ("role-icon-names", role_icon_names),
     ("roles-mod", roles_mod),
     ("emoji-keeper", emoji_keeper),
     ("sound-keeper", sound_keeper),
@@ -648,6 +654,7 @@ fn demo_roles() -> Vec<Role> {
         hoist,
         // Members can ping Moderators for help.
         mentionable: id == MODERATOR,
+        icon: None,
     };
     vec![
         role(EVERYONE_ROLE, EVERYONE_NAME, None, Permissions::DEFAULT_EVERYONE, 0, false),
@@ -681,6 +688,88 @@ fn roles(s: &mut State) {
     demo(s);
     s.open_server_settings(ServerTab::Roles);
     s.select_role(MODERATOR);
+}
+
+/// The demo with icons on its roles: Admin has one of the server's emoji, Moderator an uploaded
+/// picture and Member another emoji.
+fn role_icons(s: &mut State) {
+    use fireside_proto::RoleIcon;
+    demo(s);
+    demo_custom_emoji(s);
+    let upload = demo_picture(s, &sunset_png(96, 96));
+    let mut roles = demo_roles();
+    roles[1].icon = Some(RoleIcon::Emoji(3));
+    roles[2].icon = Some(RoleIcon::Image(upload));
+    roles[3].icon = Some(RoleIcon::Emoji(2));
+    set_roles(s, roles, &[ADMIN, MEMBER]);
+}
+
+/// The Roles tab on a role whose icon is one of the server's emoji.
+fn role_icon_emoji(s: &mut State) {
+    role_icons(s);
+    s.open_server_settings(ServerTab::Roles);
+    s.select_role(MEMBER);
+}
+
+/// The same with the emoji to choose from open.
+fn role_icon_picker(s: &mut State) {
+    role_icon_emoji(s);
+    s.toggle_role_icon_picker();
+}
+
+/// One with an uploaded picture.
+fn role_icon_upload(s: &mut State) {
+    role_icon_emoji(s);
+    s.select_role(MODERATOR);
+}
+
+/// One with no icon.
+fn role_icon_none(s: &mut State) {
+    role_icon_upload(s);
+    let mut roles = s.servers[0].roles.clone();
+    roles[2].icon = None;
+    set_roles(s, roles, &[ADMIN, MEMBER]);
+}
+
+/// The server refused a new icon, which is unsaved again.
+fn role_icon_refused(s: &mut State) {
+    role_icon_none(s);
+    s.set_role_icon(Some(fireside_proto::RoleIcon::Emoji(1)));
+    s.save_role();
+    for msg in [
+        fireside_proto::ServerMsg::Error {
+            message: "that emoji isn't on this server, so it can't be a role's icon".into(),
+        },
+        fireside_proto::ServerMsg::RoleUpdateDone { role: MODERATOR },
+    ] {
+        s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    }
+}
+
+/// Icons after names in chat and the member list, on and offline: short names, names as long as
+/// they go, and people without one.
+fn role_icon_names(s: &mut State) {
+    role_icons(s);
+    let long = [("Wren", "Wintersong of the Northern Reach"), ("Bramble", "InternationalTournamentOrganizer")];
+    let server = &mut s.servers[0];
+    for (from, to) in long {
+        let user = server.users.iter_mut().find(|u| u.nickname == from).expect("demo user");
+        user.nickname = to.into();
+    }
+    let mut list = server.messages[&1].clone();
+    let last = list.last().expect("demo messages").clone();
+    for (id, uid, body) in
+        [(6, "Wren", "back"), (7, "Wren", "level 23 now, let me in"), (8, "Bramble", "nice, see you in Lounge")]
+    {
+        let author_uid = format!("{uid}-uid-0000000000000000000");
+        list.push(TextMessage { id, author_uid, author_nickname: uid.into(), body: body.into(), ..last.clone() });
+    }
+    server.messages.insert(1, list);
+    s.select_text_channel(1);
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::Members(demo_members())),
+    });
 }
 
 /// Unsaved edits to Moderator: a new colour and Ban members, so the save bar shows.
@@ -799,6 +888,8 @@ fn roles_long(s: &mut State) {
     let mut roles = demo_roles();
     roles[1].name = "Community Administrators & Hosts".into();
     roles[2].name = "InternationalTournamentOrganizer".into();
+    demo_custom_emoji(s);
+    roles[2].icon = Some(fireside_proto::RoleIcon::Emoji(1));
     set_roles(s, roles, &[ADMIN]);
     own_server(s);
     s.open_server_settings(ServerTab::Roles);
@@ -996,6 +1087,7 @@ fn channel_perms_many(s: &mut State) {
             position,
             hoist: false,
             mentionable: false,
+            icon: None,
         });
         announcements.overwrites.push(Overwrite {
             role: id,
@@ -2696,25 +2788,26 @@ fn slow_mode_dialog(s: &mut State) {
 
 /// Gives the demo server three emoji of its own, drawn here, with their images loaded.
 fn demo_custom_emoji(s: &mut State) {
-    if s.image_cache.is_none() {
-        s.image_cache = Some(ImageCache::new(std::sync::Arc::new(|| {})));
-    }
     let mut list = Vec::new();
     for (name, shape) in [("ember_blob", 0), ("campfire", 1), ("gold_star", 2), ("wide_logs", 3)] {
         let (w, h) = if shape == 3 { (128, 64) } else { (64, 64) };
-        let png = emoji_png(shape, w, h);
-        let hash = fireside_proto::image::hash(&png);
-        if let Some(cache) = &s.image_cache {
-            s.images.load(cache, hash, png.as_slice());
-            if let Some(image) = s.images.get(&hash) {
-                let _ = image.wait();
-            }
-        }
-        list.push(fireside_proto::CustomEmoji { id: list.len() as u32 + 1, name: name.into(), image: hash });
+        let image = demo_picture(s, &emoji_png(shape, w, h));
+        list.push(fireside_proto::CustomEmoji { id: list.len() as u32 + 1, name: name.into(), image });
     }
     if let Some(info) = &mut s.servers[0].info {
         info.emoji = list;
     }
+}
+
+/// Loads a picture as if the core had handed it over.
+fn demo_picture(s: &mut State, png: &[u8]) -> fireside_proto::ImageHash {
+    let cache = s.image_cache.get_or_insert_with(|| ImageCache::new(std::sync::Arc::new(|| {})));
+    let hash = fireside_proto::image::hash(png);
+    s.images.load(cache, hash, png);
+    if let Some(image) = s.images.get(&hash) {
+        let _ = image.wait();
+    }
+    hash
 }
 
 /// A made-up emoji: 0 a smiling orange blob, 1 a flame, 2 a star, 3 two crossed logs (wide).

@@ -31,6 +31,7 @@ mod profile_card;
 mod profile_edit;
 mod reactions;
 mod reply;
+mod role_icon;
 mod roles;
 mod schedule;
 #[cfg(not(target_arch = "wasm32"))]
@@ -130,6 +131,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(card) = profile_card::overlay(s, &p) {
         root = root.child(card);
     }
+    root = root.children(role_icon::picker(s, &p));
     if let Some(dialog) = channel_dialog::overlay(s, cx.window_size().1, &p) {
         root = root.child(dialog);
     }

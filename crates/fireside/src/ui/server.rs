@@ -16,7 +16,7 @@ use rune::{
 use super::widgets::{
     self, Kind, button, icon_button, ping_badge, section, separator, user_picture, user_picture_presence, voice_badges,
 };
-use super::{attachments, channel_links, emoji, emoji_picker, gif_picker, integrations, markdown, reply};
+use super::{attachments, channel_links, emoji, emoji_picker, gif_picker, integrations, markdown, reply, role_icon};
 use crate::attach::Item;
 use crate::channel_admin::{CategoryDrag, ChannelDrag, DialogKind, Dragged, DropSlot};
 use crate::compose::{self, Target};
@@ -808,6 +808,11 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
                         .color(p.faint)
                         .single_line()
                         .help(super::timestamp::full(m.sent_at));
+                    // Goes by what they hold now, like the name's colour: neither shows for someone offline.
+                    let icon = author.and_then(|u| {
+                        role_icon::of(s, server, &u.roles, role_icon::CHAT_SIZE, format!("msg-{}/role-icon", m.id))
+                    });
+                    let name = role_icon::after(name, icon);
                     let heading = row().w_full().gap(8.0).center_y().child(name).children(badge).child(sent);
                     (pic, col().grow(1.0).shrink().gap(3.0).child(heading))
                 };
@@ -1485,6 +1490,9 @@ fn offline_members(s: &State, server: &Server, mut list: El, p: &Palette) -> El 
 fn offline_row(s: &State, server: &Server, m: &Member, now: i64, p: &Palette) -> El {
     let color = fireside_proto::perms::display_color(&server.roles, &m.roles).map_or(p.text, Color::srgb);
     let key = format!("member-offline-{}", m.uid);
+    let name = text(m.nickname.clone()).font(theme::BODY).color(color).single_line().truncate_fade().dim(0.45);
+    let icon =
+        role_icon::of(s, server, &m.roles, role_icon::MEMBER_SIZE, format!("{key}/role-icon")).map(|i| i.dim(0.45));
     let (uid, nickname, anchor) = (m.uid.clone(), m.nickname.clone(), key.clone());
     let menu_uid = uid.clone();
     row()
@@ -1500,7 +1508,7 @@ fn offline_row(s: &State, server: &Server, m: &Member, now: i64, p: &Palette) ->
         .hover_fill(p.hover)
         .help(format!("Last seen {}", super::members::ago(now - m.last_seen)))
         .child(widgets::picture(s, m.avatar, &m.nickname, &m.uid, 32.0, false, p).dim(0.45))
-        .child(text(m.nickname.clone()).font(theme::BODY).color(color).single_line().grow(1.0).shrink().dim(0.45))
+        .child(role_icon::after(name, icon).grow(1.0).shrink())
         .on_press(move |s: &mut State, tx: &mut Tx| {
             tx.instant();
             s.open_offline_card(uid.clone(), nickname.clone(), anchor.clone(), Side::Left)
@@ -1513,8 +1521,8 @@ fn member_row(s: &State, server: &Server, u: &UserInfo, p: &Palette) -> El {
         .font(theme::BODY)
         .color(server.user_color(u).unwrap_or(p.text))
         .single_line()
-        .grow(1.0)
-        .shrink();
+        .truncate_fade();
+    let icon = role_icon::of(s, server, &u.roles, role_icon::MEMBER_SIZE, format!("member-{}/role-icon", u.session));
     let mut r = row()
         .key(format!("member-{}", u.session))
         .w_full()
@@ -1527,7 +1535,7 @@ fn member_row(s: &State, server: &Server, u: &UserInfo, p: &Palette) -> El {
         .help(format!("UID {}", u.uid))
         // No speaking ring here: the voice tree in the sidebar already shows who's talking.
         .child(user_picture_presence(s, u, 32.0, false, p.sidebar, p))
-        .child(name);
+        .child(role_icon::after(name, icon).grow(1.0).shrink());
     if let Some(badges) = voice_badges(u.voice, server.may_speak(u), p) {
         r = r.child(badges);
     }

@@ -10,7 +10,7 @@ use fireside_proto::reaction;
 use fireside_proto::{
     AttachmentId, Category, CategoryId, Channel, ChannelId, ChannelKind, CustomEmoji, EVERYONE_ROLE, Hierarchy,
     ImageHash, JOIN_KEY_PREFIX, JoinMethod, KnownUser, MAX_PINS, MassMention, Member, MessageId, Original, Overwrite,
-    Permissions, Pin, Presence, Reaction, Reply, Role, RoleColor, RoleId, SoundId, TextMessage, UserProfile,
+    Permissions, Pin, Presence, Reaction, Reply, Role, RoleColor, RoleIcon, RoleId, SoundId, TextMessage, UserProfile,
     VoiceCodec, VoiceSettings,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous};
@@ -37,7 +37,8 @@ pub enum Reacting {
 pub const ADMIN_GROUP: &str = fireside_proto::ADMIN_GROUP;
 
 type ChannelRow = (i64, String, String, i64, String, i64, String, Option<i64>, i64);
-type RoleRow = (i64, String, Option<i64>, i64, i64, i64, i64);
+/// Select it with [`ROLES_QUERY`].
+type RoleRow = (i64, String, Option<i64>, i64, i64, i64, i64, Option<i64>, Option<Vec<u8>>);
 /// id, author uid, author nickname, body, sent at, pings (space-separated UIDs), mass mention,
 /// role pings (space-separated ids), edited at, [`PinColumns`], then [`ReplyColumns`]. Select it
 /// with `message_columns!`.
@@ -170,10 +171,12 @@ pub struct Connected {
 }
 
 /// Every role, lowest position first.
-const ROLES_QUERY: &str =
-    "SELECT id, name, color, permissions, position, hoist, mentionable FROM roles ORDER BY position, id";
+const ROLES_QUERY: &str = "SELECT id, name, color, permissions, position, hoist, mentionable, icon_emoji, icon_image
+     FROM roles ORDER BY position, id";
 
-fn role_from_row((id, name, color, permissions, position, hoist, mentionable): RoleRow) -> Role {
+fn role_from_row(row: RoleRow) -> Role {
+    let (id, name, color, permissions, position, hoist, mentionable, emoji, image) = row;
+    let image = image.and_then(|hash| ImageHash::try_from(hash.as_slice()).ok());
     Role {
         id,
         name,
@@ -182,6 +185,7 @@ fn role_from_row((id, name, color, permissions, position, hoist, mentionable): R
         position: position as i32,
         hoist: hoist != 0,
         mentionable: mentionable != 0,
+        icon: emoji.and_then(|id| id.try_into().ok()).map(RoleIcon::Emoji).or(image.map(RoleIcon::Image)),
     }
 }
 
@@ -918,25 +922,26 @@ impl Db {
         Ok(id)
     }
 
-    /// Changes everything about a role but its position.
-    pub async fn update_role(
-        &self,
-        id: RoleId,
-        name: &str,
-        color: Option<RoleColor>,
-        permissions: Permissions,
-        hoist: bool,
-        mentionable: bool,
-    ) -> anyhow::Result<bool> {
+    /// Makes the role with `role`'s id into it, all but its position.
+    pub async fn update_role(&self, role: &Role) -> anyhow::Result<bool> {
+        let (emoji, image) = match &role.icon {
+            Some(RoleIcon::Emoji(id)) => (Some(i64::from(*id)), None),
+            Some(RoleIcon::Image(hash)) => (None, Some(&hash[..])),
+            None => (None, None),
+        };
         let done = sqlx::query(
-            "UPDATE roles SET name = ?, color = ?, permissions = ?, hoist = ?, mentionable = ? WHERE id = ?",
+            "UPDATE roles SET name = ?, color = ?, permissions = ?, hoist = ?, mentionable = ?,
+                              icon_emoji = ?, icon_image = ?
+             WHERE id = ?",
         )
-        .bind(name)
-        .bind(color.map(i64::from))
-        .bind(permissions.0 as i64)
-        .bind(hoist)
-        .bind(mentionable)
-        .bind(id)
+        .bind(&role.name)
+        .bind(role.color.map(i64::from))
+        .bind(role.permissions.0 as i64)
+        .bind(role.hoist)
+        .bind(role.mentionable)
+        .bind(emoji)
+        .bind(image)
+        .bind(role.id)
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)
@@ -1815,7 +1820,12 @@ mod tests {
         assert!(!db.delete_role(b).await.unwrap());
 
         // Updates keep the position.
-        assert!(db.update_role(a, "A2", Some(0xABCDEF), Permissions::BAN_MEMBERS, true, true).await.unwrap());
+        let mut changed = db.roles().await.unwrap().into_iter().find(|r| r.id == a).unwrap();
+        changed.name = "A2".into();
+        changed.color = Some(0xABCDEF);
+        changed.permissions = Permissions::BAN_MEMBERS;
+        (changed.hoist, changed.mentionable) = (true, true);
+        assert!(db.update_role(&changed).await.unwrap());
         let a2 = db.roles().await.unwrap().into_iter().find(|r| r.id == a).unwrap();
         assert_eq!(
             (a2.name.as_str(), a2.color, a2.permissions, a2.position, a2.hoist, a2.mentionable),
@@ -1862,7 +1872,8 @@ mod tests {
         db.ban("alice", "x").await.unwrap();
         assert_eq!(count(role(1)).await, 0);
         // An administrator @everyone makes everyone unbanned an administrator.
-        db.update_role(EVERYONE_ROLE, "@everyone", None, Permissions::ADMINISTRATOR, false, false).await.unwrap();
+        let everyone = db.roles().await.unwrap().remove(0);
+        db.update_role(&Role { permissions: Permissions::ADMINISTRATOR, ..everyone }).await.unwrap();
         assert_eq!(count(Without { role: Some(1), grant: Some(("bob", 1)), member: None }).await, 1);
         assert_eq!(count(Without { member: Some("bob"), ..Default::default() }).await, 0);
         assert_eq!(count(role(EVERYONE_ROLE)).await, 1);
@@ -1890,7 +1901,8 @@ mod tests {
         db.ban("bob", "x").await.unwrap();
         assert_eq!(lowest("alice").await, Some(("carol".into(), 20)));
         // With an administrator @everyone, that's everyone who isn't banned.
-        db.update_role(EVERYONE_ROLE, "@everyone", None, Permissions::ADMINISTRATOR, false, false).await.unwrap();
+        let everyone = db.roles().await.unwrap().remove(0);
+        db.update_role(&Role { permissions: Permissions::ADMINISTRATOR, ..everyone }).await.unwrap();
         assert_eq!(lowest("alice").await, Some(("dave".into(), 9)));
     }
 
@@ -2374,8 +2386,8 @@ mod tests {
 
         // Either one taken away stays away the next time the server starts.
         for (name, perms) in [("Emoji", P::MANAGE_EMOJI), ("Too", P::MANAGE_SOUNDBOARD)] {
-            let id = roles.iter().find(|r| r.name == name).unwrap().id;
-            db.update_role(id, name, None, perms, false, false).await.unwrap();
+            let role = roles.iter().find(|r| r.name == name).unwrap().clone();
+            db.update_role(&Role { permissions: perms, ..role }).await.unwrap();
         }
         db.pool.close().await;
         let db = Db::open(&guard.0).await.unwrap();

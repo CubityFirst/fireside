@@ -42,6 +42,9 @@ impl Server {
         if !self.role(draft.id).is_some_and(|r| self.may_edit_role(r)) {
             return Some("You can't change this role any more, so these changes can't be saved.".to_owned());
         }
+        if draft.icon != draft.base.icon && draft.icon.is_some_and(|i| self.icon_image(i).is_none()) {
+            return Some("The emoji you picked as the icon was deleted. Pick another or remove it to save.".to_owned());
+        }
         let added = draft.permissions.difference(draft.base.permissions);
         let lacking: Vec<&str> = PERMISSIONS
             .iter()
@@ -235,27 +238,36 @@ mod tests {
     fn saved(commands: Vec<Command>) -> Role {
         let mut actions = admin_actions(commands);
         assert_eq!(actions.len(), 1, "{actions:?}");
-        let Some(AdminAction::UpdateRole { role: id, name, color, permissions, hoist, mentionable }) = actions.pop()
+        let Some(AdminAction::UpdateRole { role: id, name, color, permissions, hoist, mentionable, icon }) =
+            actions.pop()
         else {
             panic!("not a role update")
         };
-        Role { id, name, color, permissions, position: 0, hoist, mentionable }
+        Role { id, name, color, permissions, position: 0, hoist, mentionable, icon }
     }
 
-    /// Saves the open role with the button: what was sent, and the question that ends it.
+    /// Saves the open role with the button: what was sent, and what ends it, for [`over`]: the
+    /// question an older server is asked, or the role.
     fn save(rt: &mut Runtime<State>, sent: &mut impl FnMut() -> Vec<Command>) -> (Role, String) {
         sent();
         click(rt, "roles/save");
         let mut commands = sent();
-        let Some(Command::Send { msg: ClientMsg::FetchUser { uid }, .. }) = commands.pop() else {
-            panic!("nothing asked after the save")
-        };
-        (saved(commands), uid)
+        let asks = !rt.state.current().unwrap().supports(fireside_proto::role_icon::SINCE);
+        let question = commands.pop_if(|_| asks).map(|c| match c {
+            Command::Send { msg: ClientMsg::FetchUser { uid }, .. } => uid,
+            _ => panic!("nothing asked after the save"),
+        });
+        let role = saved(commands);
+        let end = question.unwrap_or_else(|| role.id.to_string());
+        (role, end)
     }
 
-    /// The server answers the question sent after a save.
+    /// The server says a save is over.
     fn over(rt: &mut Runtime<State>, end: &str) {
-        let event = ServerEvent::Message(ServerMsg::UserUnknown { uid: end.to_owned() });
+        let event = ServerEvent::Message(match end.parse() {
+            Ok(role) => ServerMsg::RoleUpdateDone { role },
+            Err(_) => ServerMsg::UserUnknown { uid: end.to_owned() },
+        });
         rt.update(|s, _| s.apply(Event::Server { server: 1, event }));
         rt.frame(1.0);
         assert!(rt.state.known_users.is_empty());
@@ -627,12 +639,12 @@ mod tests {
             ("said nothing about", true, |rt, _, end| over(rt, end)),
             ("connection lost on the way there", true, |rt, _, _| {
                 let roles = rt.state.servers[0].roles.clone();
-                reconnect(rt, PROTOCOL_VERSION, roles);
+                reconnect(rt, rt.state.servers[0].protocol, roles);
                 owner_is(rt, Some(ME));
             }),
             ("connection lost on the way back", false, |rt, role, _| {
                 let roles = changed(rt, 1, |r| r.permissions = role.permissions);
-                reconnect(rt, PROTOCOL_VERSION, roles);
+                reconnect(rt, rt.state.servers[0].protocol, roles);
                 owner_is(rt, Some(ME));
             }),
             ("role not yours to edit any more", true, |rt, _, end| {
@@ -649,24 +661,33 @@ mod tests {
                 over(rt, end);
             }),
         ];
+        // From a server that says when a save is over, and from one that has to be asked.
         for (how, unsaved, end) in ends {
-            let (mut rt, mut sent) = window(crate::roles_top_owner_plain);
-            rt.update(|s, _| {
-                s.reset_role();
-                s.toggle_role_permission(Permissions::BAN_MEMBERS);
-            });
-            let (role, question) = save(&mut rt, &mut sent);
-            // Somebody else's lookup doesn't end it.
-            let event = ServerEvent::Message(ServerMsg::UserUnknown { uid: HAZEL.into() });
-            rt.update(|s, _| s.apply(Event::Server { server: 1, event }));
-            assert!(saving(&rt));
-            end(&mut rt, &role, &question);
-            assert!(!saving(&rt), "{how}");
-            assert_eq!(draft(&rt).dirty(), unsaved, "{how}");
-            save_works(&mut rt, &mut sent);
-            // An answer to the first doesn't end the next.
-            over(&mut rt, &question);
-            assert!(saving(&rt), "{how}");
+            for protocol in [PROTOCOL_VERSION, fireside_proto::role_icon::SINCE - 1] {
+                let how = format!("{how}, {protocol}");
+                let (mut rt, mut sent) = window(crate::roles_top_owner_plain);
+                rt.update(|s, _| {
+                    s.servers[0].protocol = protocol;
+                    s.reset_role();
+                    s.toggle_role_permission(Permissions::BAN_MEMBERS);
+                });
+                let (role, question) = save(&mut rt, &mut sent);
+                // Somebody else's lookup or another role's save doesn't end it.
+                for msg in [ServerMsg::UserUnknown { uid: HAZEL.into() }, ServerMsg::RoleUpdateDone { role: 2 }] {
+                    let event = ServerEvent::Message(msg);
+                    rt.update(|s, _| s.apply(Event::Server { server: 1, event }));
+                }
+                assert!(saving(&rt), "{how}");
+                end(&mut rt, &role, &question);
+                assert!(!saving(&rt), "{how}");
+                assert_eq!(draft(&rt).dirty(), unsaved, "{how}");
+                save_works(&mut rt, &mut sent);
+                // An answer to the first question doesn't end the next. Done comes once a save.
+                if protocol != PROTOCOL_VERSION {
+                    over(&mut rt, &question);
+                    assert!(saving(&rt), "{how}");
+                }
+            }
         }
     }
 

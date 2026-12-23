@@ -104,6 +104,7 @@ impl Client {
             permissions: admin.permissions,
             hoist: admin.hoist,
             mentionable: admin.mentionable,
+            icon: admin.icon,
         });
         self.next(5, |m| match m {
             ServerMsg::RolesUpdated(roles) if roles.iter().any(|r| r.name == name) => Some(true),

@@ -444,7 +444,8 @@ impl State {
     }
 
     pub fn pick_integration_avatar(&mut self, tx: &mut Tx) {
-        self.pick_server_image(tx, "Choose a picture", |s, hash| {
+        let limits = (fireside_proto::MAX_IMAGE_BYTES, crate::state::ICON_SIDE);
+        self.pick_server_image(tx, "Choose a picture", limits, |s, hash| {
             if let Some(form) = &mut s.integrations.form {
                 form.avatar = Some(hash);
             }

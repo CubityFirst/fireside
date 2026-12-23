@@ -582,6 +582,7 @@ mod tests {
             position: 0,
             hoist: false,
             mentionable: true,
+            icon: None,
         };
         ServerEvent::Connected {
             version,
