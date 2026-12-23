@@ -779,15 +779,17 @@ mod tests {
                 assert!(px[1] > 100 && px[0] < 60, "the green one, not the red one: {px:?}");
             }
             // The red one is shown once it's sent, which takes more tries, or once nobody's watching.
+            let mut shown = Vec::new();
             if leave {
                 sharer.set_watched(false);
-            }
-            tries.store(100_000, Ordering::Relaxed);
-            if !leave {
+                shown.push(pictures.recv_timeout(Duration::from_secs(5)).unwrap());
+                tries.store(100_000, Ordering::Relaxed);
+            } else {
+                tries.store(100_000, Ordering::Relaxed);
                 assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap().header.captured_us, 3);
             }
             std::thread::sleep(Duration::from_millis(500));
-            let shown: Vec<_> = pictures.try_iter().collect();
+            shown.extend(pictures.try_iter());
             assert_eq!(shown.iter().map(|p| p.captured_us).collect::<Vec<_>>(), [3], "stream {stream}, early {early}");
             let px = &shown[0].rgba[..4];
             assert!(px[0] > 100 && px[1] < 60, "the red one, not the green one: {px:?}");
