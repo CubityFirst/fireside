@@ -402,7 +402,7 @@ renderer where there's none). Build it into a folder and point the server's `sit
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.130 --locked   # the version in Cargo.lock
-tools/build-web.sh /srv/fireside-web                         # needs python3 (3.11+)
+tools/build-web.sh /srv/fireside-web                         # needs python3 (3.11+), and brotli to compress
 ```
 
 ```toml
@@ -422,7 +422,11 @@ A relative `site_dir` is inside the data directory. A server updated from *Serve
 replaces the build in `site_dir` with the new release's, so the account the server runs as needs
 write access to the folder (see [Releases and updates](#releases-and-updates)).
 
-The download is about 10 MB compressed; Cloudflare compresses it on the way. Opening the site
+The download is about 8 MB: the build has Brotli copies of its files (`*.br`), made when the
+`brotli` command is installed, and the server sends those to browsers that take them. Browsers
+keep the app until there's a new build, and only ask whether the page and the few files without a
+content hash in their URL changed. The proxy should leave the server's `Cache-Control` and
+`Content-Encoding` as they are. Opening the site
 connects to that server. Others can be added by their **site** address (`chat.example.com`, or
 `localhost:7780` while testing), not their UDP address. The identity, bookmarks, settings and
 direct messages live in the site's `localStorage`, so each site the app is opened from keeps its

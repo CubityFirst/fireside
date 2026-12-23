@@ -315,7 +315,9 @@ mod tests {
         let first = archive(&[
             ("index.html", &page("1")),
             ("spell.aaaa.wasm", b"spell 1"),
+            ("spell.aaaa.wasm.1111.2222.br", b"packed spell 1"),
             ("snippets/rune-1111/inline0.js", b"snippet 1"),
+            ("snippets/rune-1111/inline0.js.3333.4444.br", b"packed snippet 1"),
         ]);
         stage(&site.0, &first).unwrap().commit().unwrap();
         site.write("robots.txt", b"mine");
@@ -329,6 +331,7 @@ mod tests {
         stage(&site.0, &second).unwrap().commit().unwrap();
         assert_eq!(site.read("spell.bbbb.wasm").as_deref(), Some("spell 2"));
         assert_eq!(site.read("spell.aaaa.wasm"), None);
+        assert_eq!(site.read("spell.aaaa.wasm.1111.2222.br"), None);
         assert!(!site.0.join("snippets/rune-1111").exists(), "the emptied folder goes too");
         assert_eq!(site.read("robots.txt").as_deref(), Some("mine"));
         assert_eq!(site.read("snippets/mine.js").as_deref(), Some("mine too"));
