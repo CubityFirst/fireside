@@ -218,11 +218,16 @@ impl Voice {
         let change = if peak > self.loudness { LOUDER_DB } else { -QUIETER_DB };
         self.loudness = (self.loudness * 10f32.powf(change / 20.0)).clamp(LOUD / MOST_RAISED, LOUD);
         self.raised.rotate_right(1);
-        // Never so far that it clips.
+        // What it goes by, which isn't what comes out. A voice is hardly ever louder down there than
+        // elsewhere: what is would be a hum or a knock on the desk, and drown it out.
+        let most = lost.iter().fold(0.0f32, |most, s| most.max(s.abs()));
+        let share = (peak.max(self.loudness) / most.max(f32::MIN_POSITIVE)).min(1.0);
+        let whole: [f32; BLOCK] = std::array::from_fn(|i| sound(heard[i] + lost[i] * share));
+        // Never so far that either clips.
+        let peak = whole.iter().fold(peak, |most, s| most.max(s.abs()));
         self.raised[0] = (LOUD / self.loudness).min(LOUDEST / peak.max(LOUDEST / MOST_RAISED));
         let heard = heard.map(|s| s * self.raised[0]);
-        // What it goes by, which isn't what comes out.
-        let whole: [f32; BLOCK] = std::array::from_fn(|i| sound(heard[i] + lost[i] * self.raised[0]));
+        let whole = whole.map(|s| sound(s * self.raised[0]));
         let limit = 10f32.powf(-LIMIT_DB / 20.0);
         // Once it's been quiet for a while the model stops altogether, with the last it heard
         // still inside, and that would come out whenever it goes on: long after it was said, and
@@ -430,6 +435,27 @@ pub(crate) mod tests {
             strong.process(&[[0.0; BLOCK]], &[sound(block)], &mut out).unwrap();
             assert_eq!(peak(&out[0]), 0.0, "block {block}");
         }
+    }
+
+    /// Hum and knocks that echo cancellation took out don't take a quiet voice with them.
+    #[test]
+    fn a_loud_rumble_leaves_a_quiet_voice() {
+        let mut strong = ready(1);
+        let (mut said, mut out) = (Vec::new(), Vec::new());
+        for block in 0..500 {
+            let quiet = sound(block).map(|s| s * 0.04);
+            let rumble = std::array::from_fn(|i| {
+                0.2 * (std::f32::consts::TAU * 50.0 * (block * BLOCK + i) as f32 / crate::SAMPLE_RATE as f32).sin()
+            });
+            let mut cleaned = [[0.0; BLOCK]];
+            strong.process(&[quiet], &[rumble], &mut cleaned).unwrap();
+            said.extend(quiet);
+            out.extend(cleaned[0]);
+        }
+        let power = |audio: &[f32]| audio.iter().map(|s| s * s).sum::<f32>();
+        let kept = 10.0 * (power(&out[200 * BLOCK..]) / power(&said[200 * BLOCK..])).log10();
+        println!("{kept:+.1} dB");
+        assert!(kept.abs() < 3.0, "{kept:+.1} dB");
     }
 
     /// Whatever a device delivers.

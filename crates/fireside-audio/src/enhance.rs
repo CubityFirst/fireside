@@ -350,7 +350,11 @@ impl Enhancer {
         let mut lost = [[0.0; BLOCK]; 2];
         if echo != Mix::Skip {
             for ((lows, plane), lost) in self.lows.iter_mut().zip(&*audio).zip(&mut lost) {
-                *lost = lows.of(plane);
+                let low = lows.of(plane);
+                // Until it's heard, nothing is lost.
+                if echo.is_heard() {
+                    *lost = low;
+                }
             }
             let (mut played, mut unused) = ([0.0; BLOCK], [0.0; BLOCK]);
             self.reference.next(&mut played);
@@ -409,13 +413,16 @@ struct Lows([f32; 2]);
 impl Lows {
     fn of(&mut self, audio: &[f32; BLOCK]) -> [f32; BLOCK] {
         let by = std::f32::consts::TAU * LOST_BELOW / SAMPLE_RATE as f32;
-        let [first, second] = &mut self.0;
-        audio.map(|s| {
+        // In silence they'd get ever smaller, and the smallest numbers are slow to work with.
+        let [mut first, mut second] = self.0.map(|s| if s.abs() < 1e-15 { 0.0 } else { s });
+        let lows = audio.map(|s| {
             // One bad sample would stay in there forever.
-            *first += (if s.is_finite() { s } else { 0.0 } - *first) * by;
-            *second += (*first - *second) * by;
-            *second
-        })
+            first += (if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 } - first) * by;
+            second += (first - second) * by;
+            second
+        });
+        self.0 = [first, second];
+        lows
     }
 }
 
@@ -452,6 +459,26 @@ mod tests {
     use super::*;
     use crate::mixer::Mixer;
     use crate::strong::tests::ready;
+
+    #[test]
+    fn lows_recover_from_anything() {
+        let mut lows = Lows::default();
+        for bad in [f32::NAN, f32::INFINITY, f32::MAX, -f32::MAX] {
+            lows.of(&std::array::from_fn(|i| if i % 2 == 0 { bad } else { -bad }));
+        }
+        lows.of(&[1.0; BLOCK]);
+        // Silence leaves nothing in there, not even something tiny.
+        (0..20).for_each(|_| _ = lows.of(&[0.0; BLOCK]));
+        assert_eq!(lows.0, [0.0; 2]);
+        // What's low goes through, and what isn't doesn't.
+        let tone = |hz: f32| {
+            let mut lows = Lows::default();
+            let wave = |i: usize| (std::f32::consts::TAU * hz * i as f32 / SAMPLE_RATE as f32).sin();
+            let blocks = (0..20).map(|b| lows.of(&std::array::from_fn(|i| wave(b * BLOCK + i))));
+            blocks.last().unwrap().iter().fold(0.0f32, |most, s| most.max(s.abs()))
+        };
+        assert!(tone(50.0) > 0.7 && tone(1000.0) < 0.02, "{} {}", tone(50.0), tone(1000.0));
+    }
 
     #[test]
     fn a_stage_warms_up_unheard_and_fades() {

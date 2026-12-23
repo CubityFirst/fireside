@@ -388,7 +388,7 @@ mod tests {
     #[test]
     fn echo_cancellation_doesnt_try_strong_again() {
         let (mut s, mut told) = told(strong());
-        too_slow(&mut s);
+        assert_eq!(told(&mut s, too_slow), [(true, Standard)]);
         assert_eq!(told(&mut s, State::toggle_echo_cancellation), [(false, Standard)]);
         assert_eq!(told(&mut s, State::toggle_echo_cancellation), [(true, Standard)]);
         assert!(s.strong_stopped.is_some() && s.settings.strong_noise_suppression);
@@ -421,7 +421,7 @@ mod tests {
     #[test]
     fn standard_or_off_clears_the_note() {
         let (mut s, mut told) = told(strong());
-        too_slow(&mut s);
+        assert_eq!(told(&mut s, too_slow), [(true, Standard)]);
         assert_eq!(told(&mut s, |s| s.choose_strong_suppression(false)), [(true, Standard)]);
         assert!(s.strong_stopped.is_none() && s.error.is_none());
 
