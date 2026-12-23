@@ -62,6 +62,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod attachment;
+pub mod bans;
 pub mod bulk;
 pub mod dm;
 pub mod emoji;
@@ -84,7 +85,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = bulk::SINCE;
+pub const PROTOCOL_VERSION: u32 = bans::SINCE;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -906,6 +907,13 @@ pub enum ClientMsg {
         /// What was typed after it, at most [`integration::MAX_ARGUMENTS`] bytes.
         arguments: String,
     },
+    /// Ask for the ban list (see [`bans`]). Needs `BAN_MEMBERS`. Answered with
+    /// [`ServerMsg::Bans`]; for the next page, ask again with `after` as that answer's `next`.
+    /// Since [`bans::SINCE`].
+    FetchBans {
+        #[serde(default)]
+        after: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -956,17 +964,34 @@ pub enum AdminAction {
     },
     /// Disconnect someone: every session of their identity. They can come back.
     ///
-    /// Needs `KICK_MEMBERS` and to outrank them.
+    /// Needs `KICK_MEMBERS` and to outrank them. Not the server's owner. The reason goes to them
+    /// alone, cleaned with [`bans::clean_reason`].
     Kick {
         session: SessionId,
         reason: String,
     },
     /// Disconnect every session of someone's identity and refuse it from now on.
     ///
-    /// Needs `BAN_MEMBERS` and to outrank them.
+    /// The same as [`Self::BanMember`], for servers before [`bans::SINCE`].
     Ban {
         session: SessionId,
         reason: String,
+    },
+    /// Refuse someone's identity from now on, and disconnect every session of it. They needn't be
+    /// connected, but must have been here before.
+    ///
+    /// Needs `BAN_MEMBERS` and to outrank them. Not the server's owner, nor the last person with
+    /// `ADMINISTRATOR`. People with `BAN_MEMBERS` get [`ServerMsg::BanAdded`]. Since
+    /// [`bans::SINCE`].
+    BanMember {
+        uid: String,
+        reason: String,
+    },
+    /// Lift someone's ban: they may connect again, with the roles they had. Needs `BAN_MEMBERS`
+    /// and to outrank them. People with `BAN_MEMBERS` get [`ServerMsg::BanLifted`]. Since
+    /// [`bans::SINCE`].
+    Unban {
+        uid: String,
     },
     /// Added after the last category.
     ///
@@ -1177,6 +1202,7 @@ impl std::fmt::Display for RejectReason {
                 write!(f, "security level {have} is below the server's minimum of {required}")
             }
             Self::InvalidNickname => f.write_str("nickname is empty or too long"),
+            Self::Banned { reason } if reason.is_empty() => f.write_str("banned"),
             Self::Banned { reason } => write!(f, "banned: {reason}"),
             Self::ServerFull => f.write_str("server is full"),
         }
@@ -1227,7 +1253,8 @@ pub enum ServerMsg {
     /// The channels you can see, after any channel was created, changed or deleted, or what you
     /// can see changed (roles or overrides).
     ChannelsUpdated(Vec<Channel>),
-    /// You were removed by an admin. The connection closes right after.
+    /// You were removed by an admin. The connection closes right after. `reason` may be empty
+    /// (see [`bans::given`]).
     Kicked {
         reason: String,
         banned: bool,
@@ -1313,8 +1340,8 @@ pub enum ServerMsg {
     /// recently seen first. Banned identities are left out.
     Members(Vec<Member>),
     /// A member's roles changed (or they were banned: then `banned` is set and clients drop
-    /// them from any member list). Sent to everyone; online members also get
-    /// [`ServerMsg::UserUpdated`].
+    /// them from any member list, until another without it says their ban was lifted). Sent to
+    /// everyone; online members also get [`ServerMsg::UserUpdated`].
     MemberUpdated(Member),
     /// Answer to [`AdminAction::PruneMembers`]: how many were (or, for a dry run, would be)
     /// removed.
@@ -1473,6 +1500,22 @@ pub enum ServerMsg {
         /// The app said something, which came before this as a [`ServerMsg::Text`].
         posted: bool,
         error: Option<String>,
+    },
+    /// Answer to [`ClientMsg::FetchBans`] with the same `after`: up to [`bans::BANS_PAGE`] bans, by
+    /// UID.
+    Bans {
+        #[serde(default)]
+        after: Option<String>,
+        bans: Vec<bans::Ban>,
+        /// There may be more: ask again with this as `after`.
+        #[serde(default)]
+        next: Option<String>,
+    },
+    /// Someone was banned. Only for people with `BAN_MEMBERS`, from [`bans::SINCE`].
+    BanAdded(bans::Ban),
+    /// A ban was lifted. Only for people with `BAN_MEMBERS`, from [`bans::SINCE`].
+    BanLifted {
+        uid: String,
     },
 }
 

@@ -511,6 +511,7 @@ mod tests {
     use rune::{Env, Runtime};
 
     use super::*;
+    use crate::bans::Removed;
     use crate::state::{Page, Status};
 
     /// The commands the app sent the core.
@@ -1239,13 +1240,13 @@ mod tests {
         // Its own kick counts.
         on(&mut s, 1, ServerEvent::Message(ServerMsg::Kicked { reason: "bye".into(), banned: false }));
         on(&mut s, 1, ServerEvent::Disconnected { reason: "connection lost".into() });
-        assert_eq!(s.servers[0].status, Status::Failed("Kicked: bye".into()));
+        assert_eq!(s.servers[0].removed, Some(Removed::new(false, "bye")));
         assert_eq!(s.servers[0].retry.seconds_left(now_ms()), None);
         // So does being refused, which comes before there's a session.
         s.connect(0);
         assert_eq!((&s.servers[0].status, s.servers[0].session), (&Status::Connecting, None));
         on(&mut s, 1, ServerEvent::Rejected(fireside_proto::RejectReason::Banned { reason: "spam".into() }));
-        assert!(matches!(&s.servers[0].status, Status::Failed(why) if why.contains("spam")));
+        assert_eq!(s.servers[0].removed, Some(Removed::new(true, "spam")));
     }
 
     #[test]

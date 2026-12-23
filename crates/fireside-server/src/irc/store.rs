@@ -113,22 +113,6 @@ impl Db {
             .await?)
     }
 
-    /// Banned identities, as `(uid, nickname, reason)`.
-    pub async fn banned(&self) -> anyhow::Result<Vec<(String, String, String)>> {
-        Ok(sqlx::query_as("SELECT uid, nickname, ban_reason FROM users WHERE ban_reason IS NOT NULL ORDER BY nickname")
-            .fetch_all(&self.pool)
-            .await?)
-    }
-
-    /// Lifts a ban. False if the identity wasn't banned.
-    pub async fn unban(&self, uid: &str) -> anyhow::Result<bool> {
-        let done = sqlx::query("UPDATE users SET ban_reason = NULL WHERE uid = ? AND ban_reason IS NOT NULL")
-            .bind(uid)
-            .execute(&self.pool)
-            .await?;
-        Ok(done.rows_affected() > 0)
-    }
-
     /// When a channel message was sent, in milliseconds (see migration 0008), if it's in that
     /// channel.
     pub async fn message_ms(&self, channel: ChannelId, id: i64) -> anyhow::Result<Option<i64>> {

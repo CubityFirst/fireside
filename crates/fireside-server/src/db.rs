@@ -753,14 +753,7 @@ impl Db {
         }))
     }
 
-    pub async fn ban(&self, uid: &str, reason: &str) -> anyhow::Result<()> {
-        sqlx::query("UPDATE users SET ban_reason = ? WHERE uid = ?").bind(reason).bind(uid).execute(&self.pool).await?;
-        // What they left waiting for people goes too, so it neither arrives nor takes up room.
-        self.drop_dms_from(uid).await?;
-        self.drop_scheduled(uid).await
-    }
-
-    /// Why the identity is banned, or `None` if it isn't.
+    /// Why the identity is banned (empty if nobody said), or `None` if it isn't.
     pub async fn ban_reason(&self, uid: &str) -> anyhow::Result<Option<String>> {
         let row: Option<(Option<String>,)> =
             sqlx::query_as("SELECT ban_reason FROM users WHERE uid = ?").bind(uid).fetch_optional(&self.pool).await?;
@@ -768,7 +761,8 @@ impl Db {
     }
 
     /// Records a connection: nickname, last seen and security level. A newcomer's row starts
-    /// out as joined by invite; see [`Self::record_join_key`].
+    /// out as joined by invite; see [`Self::record_join_key`]. Someone banned stays as they were,
+    /// so knocking with another nickname doesn't rename them in the ban list.
     pub async fn upsert_user(
         &self,
         uid: &str,
@@ -793,13 +787,15 @@ impl Db {
         .await?
         .rows_affected();
         if inserted == 0 {
-            sqlx::query("UPDATE users SET nickname = ?, last_seen = ?, security_level = ? WHERE uid = ?")
-                .bind(nickname)
-                .bind(t)
-                .bind(security_level as i64)
-                .bind(uid)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE users SET nickname = ?, last_seen = ?, security_level = ? WHERE uid = ? AND ban_reason IS NULL",
+            )
+            .bind(nickname)
+            .bind(t)
+            .bind(security_level as i64)
+            .bind(uid)
+            .execute(&mut *tx)
+            .await?;
         } else {
             crate::reads::start(&mut tx, uid).await?;
         }

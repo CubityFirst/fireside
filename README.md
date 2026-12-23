@@ -243,10 +243,12 @@ UID.
 
 Owning the server only covers editing roles: name, colour, options and permissions. Creating,
 deleting, reordering and giving out roles, kicking, banning and everything else still go by the
-roles the owner holds, and an administrator ranked above them can still kick or ban them. The
-owner can't take the Administrator permission from the last people who have it either, nor, before
-anyone has it, from the last role an admin key could give. Ownership isn't a role, so it stays with
-the identity through role changes, pruning and restarts.
+roles the owner holds. Nobody can kick or ban the owner, whatever their rank, from the app or over
+IRC. If the owner is the one who has to go, run `owner clear`, or `owner set` with someone else's
+UID, and then kick or ban them like anyone else. The owner can't take the Administrator permission
+from the last people who have it either, nor, before anyone has it, from the last role an admin key
+could give. Ownership isn't a role, so it stays with the identity through role changes, pruning and
+restarts.
 
 ### GIF search (optional)
 
@@ -309,7 +311,10 @@ Over IRC:
   `Ash_Ketchum|KPLu`); `/nick` and `/setname` change your Fireside nickname
 - people with the Administrator permission show as `@`; setting topics, KICK (from the whole
   server, like Fireside) and banning or unbanning with `MODE #channel +b/-b` (`*!*@<UID>` names an
-  identity) need the Set topics, Kick members and Ban members permissions
+  identity, connected or not) need the Set topics, Kick members and Ban members permissions, and
+  follow the app's rules
+- `KICK #channel nick :reason` and `MODE #channel +b <mask> :reason` give the person a reason, and
+  `MODE #channel b` lists the bans with who made each, when and why
 - `nick: hi` and `@nick` ping that person in the app, and `@Role` pings a role, as they would
   from the app
 - markdown becomes IRC formatting and back; images are links. Control characters typed in the app
@@ -762,6 +767,19 @@ what you haven't read all go for it.
   when you close its chat.
 - **Older versions:** apps and servers from before version 43 of the protocol don't have these
   chats, and older apps aren't told about them.
+
+**Kick** and **Ban** are in the right-click menu on someone's name, on their profile card and in
+their row's menu in Server settings → Members. Both ask first, with room for a reason of up to 200
+characters, which the person is shown. A kick disconnects someone from every device, and they can
+come straight back. A ban also keeps their identity out, by any way in, until it's lifted, and works
+on people who aren't connected. Neither works on yourself, on the server's owner, or on anyone
+ranked level with or above you, and the last person with the Administrator permission can't be
+banned. Webhooks and apps can't be kicked or banned; those of someone banned are paused until the ban
+is lifted. People with the Ban members permission get Server settings → Bans, which lists who is
+banned, why, when and by whom, and lifts bans. Lifting one takes outranking the person, because they
+get back the roles they had. Nobody else but the person themselves is told why someone was banned.
+A ban made before protocol 46 is listed without when and by whom. Servers before then have no ban
+list in the app, and there it can only ban people who are connected.
 
 While someone types in a channel, everyone else viewing it sees "Juniper is typing…" above
 the message box, until their message arrives or eight seconds after their last keystroke.

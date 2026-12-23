@@ -263,6 +263,11 @@ pub fn from_irc(text: &str) -> String {
     out
 }
 
+/// IRC text with its formatting gone, for what's shown as plain text in the app.
+pub fn plain(text: &str) -> String {
+    from_irc(&text.replace([BOLD, ITALIC, STRIKE, MONOSPACE], ""))
+}
+
 fn skip_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, max: usize) {
     for _ in 0..max {
         if !chars.peek().is_some_and(char::is_ascii_digit) {

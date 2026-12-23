@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use fireside_identity::PublicIdentity;
+use fireside_proto::bans::{BANS_PAGE, SINCE as BANS_SINCE};
 use fireside_proto::perms::{MANAGE_SOUNDBOARD_SINCE, OWNER_SINCE, permission_info};
 use fireside_proto::{
     AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, AttachmentId, CategoryId, Channel, ChannelId, ChannelKind,
@@ -23,6 +24,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::Ctx;
+use crate::bans;
 use crate::db::{Pings, Reacting, Redeemed, Without};
 use crate::integrations::Refusal;
 use crate::link::Link;
@@ -108,12 +110,18 @@ where
     let uid = identity.uid().to_string();
     let connected = ctx.db.upsert_user(&uid, &public_key, &nickname, level).await?;
     if let Some(reason) = connected.ban {
-        reject!(RejectReason::Banned { reason });
+        reject!(RejectReason::Banned { reason: bans::reason_for(reason, true, version) });
     }
     let first_seen = connected.first_seen;
     // Held until the session is registered, so a role change can't land between a key granting a
     // role, reading their roles, and the hub knowing about them.
     let role_guard = ctx.role_lock.lock().await;
+    // Nor can a ban, which holds it too: one that landed since the check above is seen here, before
+    // a key is used up, and a later one finds the session registered and ends it.
+    if let Some(reason) = ctx.db.ban_reason(&uid).await? {
+        drop(role_guard);
+        reject!(RejectReason::Banned { reason: bans::reason_for(reason, true, version) });
+    }
     if let Some(token) = privilege_key.filter(|t| !t.trim().is_empty()) {
         let redeemed = ctx.db.redeem_privilege_key(&token, &uid).await?;
         match &redeemed {
@@ -202,15 +210,6 @@ where
         let _ = tx.send(ServerMsg::ServerOwner { uid: Some(uid) });
     }
     drop(role_guard);
-    // A ban that landed after the check above swept the sessions before this one registered.
-    // Nothing has been written yet, so it's refused like any banned connection.
-    let banned = ctx.db.ban_reason(&uid).await;
-    if !matches!(banned, Ok(None)) {
-        ctx.hub.remove(session);
-        if let Some(reason) = banned? {
-            reject!(RejectReason::Banned { reason });
-        }
-    }
     // A channel change between reading the snapshot and registering reached neither the welcome
     // nor this session's broadcasts, so it's sent now. Later changes arrive by broadcast.
     let categories = ctx.db.categories().await?;
@@ -539,7 +538,8 @@ impl Client {
     /// Sets this identity's status to what `choose` makes of the stored one, on every device
     /// (going invisible reads as leaving to everyone else), and returns the one before. One
     /// change at a time, under `role_lock` (which registration holds while reading the status),
-    /// so the database and the hub agree on which came last.
+    /// so the database and the hub agree on which came last. Nothing changes for someone who was
+    /// just kicked or banned, which that lock is held for too.
     pub(crate) async fn set_presence_with(
         &self,
         choose: impl FnOnce(Presence) -> Presence,
@@ -547,7 +547,7 @@ impl Client {
         let _guard = self.ctx.role_lock.lock().await;
         let current = self.ctx.db.presence(&self.uid).await?;
         let wanted = choose(current);
-        if wanted != current {
+        if wanted != current && self.me().is_some() {
             self.ctx.db.set_presence(&self.uid, wanted).await?;
             self.update_identity(|u| u.presence = wanted);
         }
@@ -598,6 +598,10 @@ impl Client {
 
     pub(crate) async fn handle(&mut self, msg: ClientMsg, queue: &mut VecDeque<ClientMsg>) -> anyhow::Result<()> {
         let ctx = self.ctx.clone();
+        // Kicked or banned, with the connection about to close (see `crate::bans`).
+        if self.me().is_none() {
+            return Ok(());
+        }
         match msg {
             ClientMsg::Hello { .. } | ClientMsg::Challenge => self.error("already authenticated"),
             ClientMsg::JoinVoice { channel } => match self.channel_access(channel) {
@@ -796,6 +800,15 @@ impl Client {
                 let session = self.session;
                 let run = crate::integrations::Run { id, session, channel, app, command, arguments };
                 crate::integrations::start(&ctx, self.tx.clone(), run).await;
+            }
+            ClientMsg::FetchBans { after } => {
+                // Bans change under this lock, so none can be told of before a page read earlier.
+                let _guard = ctx.role_lock.lock().await;
+                if self.require(Permissions::BAN_MEMBERS) {
+                    let bans = ctx.db.bans(after.as_deref(), BANS_PAGE).await?;
+                    let next = bans.get(BANS_PAGE - 1).map(|b| b.uid.clone());
+                    self.send(ServerMsg::Bans { after, bans, next });
+                }
             }
             ClientMsg::FetchMembers => {
                 // Anyone may list members (the sidebar shows who's offline); how each joined is
@@ -1093,8 +1106,11 @@ impl Client {
                 | AdminAction::DeleteRole { .. }
                 | AdminAction::MoveRole { .. }
                 | AdminAction::SetMemberRole { .. }
-                // Bans run the last-administrator check, so they serialise with role changes.
+                // These go by rank and by who owns the server (see `crate::bans`).
+                | AdminAction::Kick { .. }
                 | AdminAction::Ban { .. }
+                | AdminAction::BanMember { .. }
+                | AdminAction::Unban { .. }
                 // So is a prune, which also reads members' roles.
                 | AdminAction::PruneMembers { .. }
                 // Overrides too: each merges into the stored one, so they mustn't interleave.
@@ -1239,8 +1255,15 @@ impl Client {
                 ctx.db.set_server_voice(&target.uid, server_mute, server_deaf).await?;
                 ctx.hub.set_server_voice(&target.uid, server_mute, server_deaf);
             }
-            AdminAction::Kick { session, reason } => self.remove_user(&rank, &roles, session, reason, false).await?,
-            AdminAction::Ban { session, reason } => self.remove_user(&rank, &roles, session, reason, true).await?,
+            AdminAction::Kick { session, reason } => self.remove_session(session, &reason, false).await?,
+            AdminAction::Ban { session, reason } => self.remove_session(session, &reason, true).await?,
+            AdminAction::BanMember { uid, reason } => {
+                self.settle(ctx.remove_member(self.session, &uid, &reason, true).await?)
+            }
+            AdminAction::Unban { uid } => {
+                let lifted = ctx.lift_ban(self.session, &uid).await?;
+                self.settle(lifted.and_then(|name| name.ok_or_else(|| "They aren't banned.".to_owned())));
+            }
             AdminAction::CreateCategory { name } => {
                 check!(self.need(&rank, Permissions::MANAGE_CATEGORIES));
                 let Some(name) = clean_name(&name, MAX_CATEGORY_NAME_CHARS) else {
@@ -2045,52 +2068,21 @@ impl Client {
         }
     }
 
-    /// Kicks or bans a person `rank` outranks: every session of the identity `target` belongs
-    /// to, since the member list shows each person once however many devices they're on.
-    async fn remove_user(
-        &self,
-        rank: &Hierarchy,
-        roles: &[Role],
-        target: SessionId,
-        reason: String,
-        ban: bool,
-    ) -> anyhow::Result<()> {
-        if !self.need(rank, if ban { Permissions::BAN_MEMBERS } else { Permissions::KICK_MEMBERS }) {
-            return Ok(());
-        }
-        let Some(info) = self.ctx.hub.user(target) else {
-            self.error("that user has left");
-            return Ok(());
-        };
-        if info.uid == self.uid {
-            self.error("you can't remove yourself");
-            return Ok(());
-        }
-        if !self.outranks_member(rank, &info.nickname, &info.hierarchy(roles)) {
-            return Ok(());
-        }
-        if ban && !self.keeps_an_admin(Without { member: Some(&info.uid), ..Default::default() }).await? {
-            return Ok(());
-        }
-        let reason = match reason.trim() {
-            "" => if ban { "banned by an admin" } else { "kicked by an admin" }.to_owned(),
-            r => r.chars().take(200).collect(),
-        };
-        // Banned first, so a device reconnecting meanwhile is refused.
-        if ban {
-            self.ctx.db.ban(&info.uid, &reason).await?;
-            // What they sent people privately goes, as the messages do.
-            self.ctx.attachments.sweep_soon();
-            // Tells member lists to drop them.
-            if let Some(member) = self.ctx.db.member(&info.uid).await? {
-                self.ctx.hub.broadcast(&ServerMsg::MemberUpdated(member), None);
-            }
-        }
-        for session in self.ctx.hub.sessions_of(&info.uid) {
-            let _ = session.tx.send(ServerMsg::Kicked { reason: reason.clone(), banned: ban });
-            close_soon(session.conn, b"removed by an admin");
+    /// Kicks or bans whoever is on session `target`: the person, so every session they have.
+    async fn remove_session(&self, target: SessionId, reason: &str, ban: bool) -> anyhow::Result<()> {
+        match self.ctx.hub.user(target) {
+            Some(user) => self.settle(self.ctx.remove_member(self.session, &user.uid, reason, ban).await?),
+            None => self.error("They've already left."),
         }
         Ok(())
+    }
+
+    /// Notes what came of an admin action checked elsewhere, and tells the client if it was refused.
+    fn settle<T>(&self, outcome: Result<T, String>) {
+        match outcome {
+            Ok(_) => self.permitted(),
+            Err(why) => self.error(why),
+        }
     }
 
     async fn broadcast_categories(&self) -> anyhow::Result<()> {
@@ -2178,6 +2170,10 @@ fn admin_summary(action: &AdminAction) -> String {
         }
         AdminAction::Kick { session, reason } => format!("kick session={session} reason_len={}", reason.len()),
         AdminAction::Ban { session, reason } => format!("ban session={session} reason_len={}", reason.len()),
+        AdminAction::BanMember { uid, reason } => {
+            format!("ban-member uid={} reason_len={}", id_or_len(uid), reason.len())
+        }
+        AdminAction::Unban { uid } => format!("unban uid={}", id_or_len(uid)),
         AdminAction::CreateCategory { name } => format!("create-category name_len={}", name.len()),
         AdminAction::RenameCategory { category, name } => {
             format!("rename-category category={category} name_len={}", name.len())
@@ -2357,10 +2353,14 @@ fn for_version(mut msg: ServerMsg, version: u32, ctx: &Ctx) -> Option<ServerMsg>
     if version < VOICE_CHAT_SINCE {
         msg = crate::voice_chat::for_older_client(msg, &ctx.channels())?;
     }
+    if let ServerMsg::Kicked { reason, banned } = &mut msg {
+        *reason = bans::reason_for(std::mem::take(reason), *banned, version);
+    }
     // These would only be skipped as unknown.
     let unknown = version < reaction::SINCE && matches!(msg, ServerMsg::Reacted { .. })
         || version < READS_SINCE && matches!(msg, ServerMsg::ReadState(_))
-        || version < OWNER_SINCE && matches!(msg, ServerMsg::ServerOwner { .. });
+        || version < OWNER_SINCE && matches!(msg, ServerMsg::ServerOwner { .. })
+        || version < BANS_SINCE && matches!(msg, ServerMsg::BanAdded(_) | ServerMsg::BanLifted { .. });
     if unknown {
         return None;
     }
@@ -2942,6 +2942,8 @@ pub(crate) mod tests {
             AdminAction::SetUserVoice { session, server_mute: false, server_deaf: false },
             AdminAction::Kick { session, reason: text() },
             AdminAction::Ban { session, reason: text() },
+            AdminAction::BanMember { uid: text(), reason: text() },
+            AdminAction::Unban { uid: text() },
             AdminAction::CreateCategory { name: text() },
             AdminAction::RenameCategory { category: id, name: text() },
             AdminAction::DeleteCategory { category: id },

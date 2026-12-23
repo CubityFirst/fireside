@@ -30,6 +30,9 @@ pub(super) const BESIDE: f32 = 72.0 + 248.0;
 
 pub fn page(s: &State, window: (f32, f32), p: &Palette) -> El {
     let Some(server) = s.current() else { return el() };
+    if let Some(removed) = &server.removed {
+        return row().w_full().h_full().child(sidebar(s, server, p)).child(super::bans::removed(server, removed, p));
+    }
     // The call view takes the chat's place, and the member list's room. It shares with its own chat,
     // or with what was opened from there.
     let beside = s.call_chat_open().then(|| {
@@ -130,6 +133,7 @@ fn sidebar(s: &State, server: &Server, p: &Palette) -> El {
         let msg = match &server.status {
             Status::Connecting if server.retry.retrying() => "Reconnecting…".to_owned(),
             Status::Connecting => "Connecting…".to_owned(),
+            Status::Failed(reason) if server.removed.is_some() => reason.clone(),
             Status::Failed(reason) => format!("Couldn't connect: {reason}"),
             _ => "Offline".to_owned(),
         };
@@ -140,7 +144,8 @@ fn sidebar(s: &State, server: &Server, p: &Palette) -> El {
             let when = if secs == 0 { "Trying again now…".to_owned() } else { format!("Trying again in {secs}s.") };
             list = list.child(text(when).font(theme::LABEL).color(p.faint).w_full().wrap().px(8.0).pb(8.0));
         }
-        if !matches!(server.status, Status::Connecting) {
+        // Once you're removed, the page beside this has the button.
+        if !matches!(server.status, Status::Connecting) && server.removed.is_none() {
             list = list.child(
                 button("sidebar/reconnect", "Reconnect", Kind::Secondary, p)
                     .mx(8.0)
@@ -1459,11 +1464,13 @@ fn offline_members(s: &State, server: &Server, mut list: El, p: &Palette) -> El 
     list
 }
 
-/// Someone offline: picture and name, faded, and their card (what the server remembers) on click.
+/// Someone offline: picture and name, faded, their card (what the server remembers) on click, and
+/// their menu on right-click.
 fn offline_row(s: &State, server: &Server, m: &Member, now: i64, p: &Palette) -> El {
     let color = fireside_proto::perms::display_color(&server.roles, &m.roles).map_or(p.text, Color::srgb);
     let key = format!("member-offline-{}", m.uid);
     let (uid, nickname, anchor) = (m.uid.clone(), m.nickname.clone(), key.clone());
+    let menu_uid = uid.clone();
     row()
         .key(key)
         .role("button")
@@ -1482,6 +1489,7 @@ fn offline_row(s: &State, server: &Server, m: &Member, now: i64, p: &Palette) ->
             tx.instant();
             s.open_offline_card(uid.clone(), nickname.clone(), anchor.clone(), Side::Left)
         })
+        .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| s.member_menu(menu_uid.clone(), at, tx))
 }
 
 fn member_row(s: &State, server: &Server, u: &UserInfo, p: &Palette) -> El {

@@ -51,7 +51,7 @@ impl Db {
     }
 
     /// Makes `uid` the owner, or nobody. For the host only.
-    async fn set_owner(&self, uid: Option<&str>) -> anyhow::Result<()> {
+    pub(crate) async fn set_owner(&self, uid: Option<&str>) -> anyhow::Result<()> {
         let query = match uid {
             Some(uid) => sqlx::query("INSERT OR REPLACE INTO server_owner (id, uid) VALUES (1, ?)").bind(uid),
             None => sqlx::query("DELETE FROM server_owner"),
@@ -162,7 +162,7 @@ async fn describe(db: &Db, uid: Option<String>) -> anyhow::Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use fireside_proto::{
         AdminAction, ClientMsg, EVERYONE_NAME, EVERYONE_ROLE, PERMISSIONS, Permissions, Role, RoleId, ServerMsg,
     };
@@ -401,10 +401,7 @@ mod tests {
         let roles = s.ctx.db.roles().await.unwrap();
         let pool = &s.ctx.db.pool;
         sqlx::query("DROP TABLE server_owner").execute(pool).await.unwrap();
-        sqlx::query("DELETE FROM _sqlx_migrations WHERE version >= 31").execute(pool).await.unwrap();
-        let (latest,): (i64,) =
-            sqlx::query_as("SELECT MAX(version) FROM _sqlx_migrations").fetch_one(pool).await.unwrap();
-        assert_eq!(latest, 29);
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 31").execute(pool).await.unwrap();
         s.restart().await;
         assert_eq!(s.ctx.db.owner().await.unwrap(), None);
         assert_eq!(s.ctx.db.roles().await.unwrap(), roles);
@@ -515,9 +512,13 @@ mod tests {
         }
     }
 
-    /// Signs in over the network as a new identity, and says who it was told owns the server.
-    /// The connection stays up as long as what's returned.
-    async fn join(s: &Server) -> (quinn::Connection, quinn::SendStream, quinn::RecvStream, Option<String>) {
+    /// Connects over the network and asks to sign in as `identity`. The connection stays up as
+    /// long as what's returned.
+    pub(crate) async fn knock(
+        s: &Server,
+        identity: &fireside_identity::Identity,
+        privilege_key: Option<String>,
+    ) -> (quinn::Connection, quinn::SendStream, quinn::RecvStream) {
         let made = rcgen::generate_simple_self_signed(vec![fireside_proto::TLS_SERVER_NAME.to_owned()]).unwrap();
         let tls = crate::tls::ServerTls {
             cert: made.cert.der().clone(),
@@ -544,8 +545,7 @@ mod tests {
         let conn = client.connect_with(config, address, fireside_proto::TLS_SERVER_NAME).unwrap().await.unwrap();
         let mut keying = [0; fireside_proto::AUTH_EXPORTER_LEN];
         conn.export_keying_material(&mut keying, fireside_proto::AUTH_EXPORTER_LABEL, b"").unwrap();
-        let identity = fireside_identity::Identity::generate("newcomer").unwrap();
-        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let (mut send, recv) = conn.open_bi().await.unwrap();
         let hello = ClientMsg::Hello {
             version: fireside_proto::PROTOCOL_VERSION,
             public_key: identity.public_key(),
@@ -553,10 +553,17 @@ mod tests {
             nickname: "newcomer".into(),
             avatar: None,
             signature: identity.sign_session(&keying).to_vec(),
-            privilege_key: None,
+            privilege_key,
             profile: Default::default(),
         };
         fireside_proto::write_frame(&mut send, &hello).await.unwrap();
+        (conn, send, recv)
+    }
+
+    /// Signs in as a new identity, and says who it was told owns the server.
+    async fn join(s: &Server) -> (quinn::Connection, quinn::SendStream, quinn::RecvStream, Option<String>) {
+        let identity = fireside_identity::Identity::generate("newcomer").unwrap();
+        let (conn, send, mut recv) = knock(s, &identity, None).await;
         let mut owner = None;
         loop {
             match fireside_proto::read_frame(&mut recv).await.unwrap() {

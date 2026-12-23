@@ -30,9 +30,9 @@
 //! A server can have one owner, an identity chosen by whoever runs it on the host (never from a
 //! client, a role or a role's name) and passed on with [`crate::AdminAction::TransferOwnership`].
 //! It isn't a role and has no rank: the owner may edit *any* role
-//! ([`Hierarchy::may_edit_role`]) and grant it anything ([`Hierarchy::may_add_permissions`]), and
-//! is otherwise held to the roles they have. Clients hear who it is in
-//! [`crate::ServerMsg::ServerOwner`].
+//! ([`Hierarchy::may_edit_role`]) and grant it anything ([`Hierarchy::may_add_permissions`]),
+//! nobody can kick or ban them (see [`crate::bans`]), and they're otherwise held to the roles they
+//! have. Clients hear who it is in [`crate::ServerMsg::ServerOwner`].
 //!
 //! # Channel overrides
 //!
@@ -459,7 +459,7 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
         P::BAN_MEMBERS,
         "ban_members",
         "Ban members",
-        "Disconnect people ranked below them and refuse their identity.",
+        "Disconnect people ranked below them and refuse their identity, see the ban list and lift bans.",
         Some(P::MEMBER_MANAGEMENT),
         false,
     ),

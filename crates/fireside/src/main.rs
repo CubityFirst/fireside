@@ -15,6 +15,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod attach;
+mod bans;
 #[cfg(not(target_arch = "wasm32"))]
 mod camera;
 mod channel_admin;
@@ -246,6 +247,21 @@ const SCENES: &[Scene] = &[
     ("members-mod", members_mod),
     ("members-bulk", members_bulk),
     ("members-prune", members_prune),
+    ("kick-dialog", kick_dialog),
+    ("ban-offline-card", ban_offline_card),
+    ("ban-dialog", ban_dialog),
+    ("ban-dialog-long", ban_dialog_long),
+    ("ban-dialog-refused", ban_dialog_refused),
+    ("unban-dialog", unban_dialog),
+    ("bans", ban_list),
+    ("bans-empty", ban_list_empty),
+    ("bans-loading", ban_list_loading),
+    ("bans-many", ban_list_many),
+    ("bans-no-match", ban_list_no_match),
+    ("kicked", kicked),
+    ("banned", banned),
+    ("banned-long", banned_long),
+    ("banned-elsewhere", banned_elsewhere),
     ("server-update", server_update),
     ("message-delete", message_delete),
     ("message-hover", message_hover),
@@ -1161,6 +1177,172 @@ fn members_prune(s: &mut State) {
             event: ServerEvent::Message(fireside_proto::ServerMsg::PruneResult { count, dry_run: true }),
         });
     }
+}
+
+/// The demo server's word on something.
+fn demo_says(s: &mut State, msg: ServerMsg) {
+    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+}
+
+fn demo_uid(nick: &str) -> String {
+    format!("{nick}-uid-0000000000000000000")
+}
+
+/// Everyone who's been here, on a server that takes bans by identity.
+fn moderating(s: &mut State) {
+    members_offline(s);
+    s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
+}
+
+/// Kicking someone, from any of the menus, with a reason typed in.
+fn kick_dialog(s: &mut State) {
+    moderating(s);
+    s.open_moderation(bans::Action::Kick, &demo_uid("Juniper"));
+    s.moderation_reason = rune::TextEdit::new("Take a breather and come back tomorrow");
+}
+
+/// Banning someone who isn't connected.
+fn ban_dialog(s: &mut State) {
+    moderating(s);
+    s.open_moderation(bans::Action::Ban, &demo_uid("Rook"));
+}
+
+/// The longest name, and more of a reason than fits.
+fn ban_dialog_long(s: &mut State) {
+    moderating(s);
+    s.open_moderation(bans::Action::Ban, &demo_uid("Elderberry Wintersong of the Northern Reaches"));
+    s.moderation_reason = rune::TextEdit::new("Posting the same link in every channel, again. ".repeat(5));
+}
+
+/// They were promoted while the dialog was open.
+fn ban_dialog_refused(s: &mut State) {
+    moderating(s);
+    s.open_moderation(bans::Action::Ban, &demo_uid("Rook"));
+    s.moderation_reason = rune::TextEdit::new("spam");
+    let mut rook = demo_members().into_iter().find(|m| m.nickname == "Rook").expect("a demo member");
+    rook.roles = vec![ADMIN];
+    demo_says(s, ServerMsg::MemberUpdated(rook));
+}
+
+/// Server settings → Bans: every mix of what's known about a ban.
+fn demo_bans() -> Vec<fireside_proto::bans::Ban> {
+    use fireside_proto::bans::{Ban, BannedBy, MAX_REASON_CHARS};
+    let now = state::unix_now();
+    let ban = |nick: &str, roles: &[RoleId], reason: &str, ago: Option<i64>, by: Option<&str>| Ban {
+        uid: demo_uid(nick),
+        nickname: nick.into(),
+        avatar: None,
+        roles: roles.to_vec(),
+        reason: reason.into(),
+        at: ago.map(|ago| now - ago),
+        by: by.map(|by| BannedBy { uid: demo_uid(by), nickname: by.into() }),
+    };
+    let long =
+        "Posted **the same link** in every channel after being asked to stop twice, then pinged @everyone about it. ";
+    let long: String = long.repeat(3).chars().take(MAX_REASON_CHARS).collect();
+    vec![
+        ban("Magpie", &[MEMBER], "Spam", Some(2 * 3600), Some("Juniper")),
+        ban("Shrike of the Unreasonably Long Name", &[MODERATOR, MEMBER], &long, Some(9 * 86_400), Some("ember")),
+        ban("Cuckoo", &[], "", Some(70 * 86_400), Some("Wren")),
+        ban("Jackdaw", &[ADMIN], "Handed out admin keys", Some(200 * 86_400), Some("Hazel")),
+        ban("Starling", &[], "Raided us in the spring", None, None),
+        ban("Crow", &[], "", None, None),
+    ]
+}
+
+fn show_bans(s: &mut State, bans: Vec<fireside_proto::bans::Ban>) {
+    moderating(s);
+    s.open_server_settings(ServerTab::Bans);
+    demo_says(s, ServerMsg::Bans { after: None, bans, next: None });
+}
+
+fn ban_list(s: &mut State) {
+    show_bans(s, demo_bans());
+}
+
+fn ban_list_empty(s: &mut State) {
+    show_bans(s, Vec::new());
+}
+
+fn ban_list_loading(s: &mut State) {
+    moderating(s);
+    s.open_server_settings(ServerTab::Bans);
+}
+
+/// More bans than are drawn at once.
+fn ban_list_many(s: &mut State) {
+    let bans = (0..180).flat_map(|i| {
+        demo_bans().into_iter().take(1).map(move |b| fireside_proto::bans::Ban {
+            uid: demo_uid(&format!("Magpie{i}")),
+            nickname: format!("Magpie{i}"),
+            at: b.at.map(|at| at - i * 40_000),
+            ..b
+        })
+    });
+    show_bans(s, bans.collect());
+}
+
+fn ban_list_no_match(s: &mut State) {
+    ban_list(s);
+    s.form_mut().ban_filter = rune::TextEdit::new("penguin");
+}
+
+/// Lifting a ban says which roles come back.
+fn unban_dialog(s: &mut State) {
+    ban_list(s);
+    s.open_moderation(bans::Action::Unban, &demo_uid("Shrike of the Unreasonably Long Name"));
+}
+
+fn demo_disconnects(s: &mut State) {
+    let event = ServerEvent::Disconnected { reason: "removed by an admin".into() };
+    s.apply(fireside_core::Event::Server { server: 1, event });
+}
+
+fn demo_removes(s: &mut State, reason: &str, banned: bool) {
+    demo_says(s, ServerMsg::Kicked { reason: reason.into(), banned });
+    demo_disconnects(s);
+}
+
+/// The card of someone who isn't connected, who can still be banned.
+fn ban_offline_card(s: &mut State) {
+    moderating(s);
+    s.open_offline_card(
+        demo_uid("Alder"),
+        "Alder".into(),
+        format!("member-offline-{}", demo_uid("Alder")),
+        rune::Side::Left,
+    );
+}
+
+/// Kicked with a reason: what and why, in the chat's place.
+fn kicked(s: &mut State) {
+    moderating(s);
+    demo_removes(s, "Take a breather and come back tomorrow", false);
+}
+
+/// Banned with no reason given.
+fn banned(s: &mut State) {
+    moderating(s);
+    demo_removes(s, "", true);
+}
+
+/// Turned away when connecting, with the longest reason, from a server with a long name.
+fn banned_long(s: &mut State) {
+    moderating(s);
+    s.servers[0].bookmark.name = "The Northern Reaches Birdwatching and Raid Planning Society".into();
+    let reason = demo_bans().swap_remove(1).reason;
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Rejected(fireside_proto::RejectReason::Banned { reason }),
+    });
+    demo_disconnects(s);
+}
+
+/// Banned from one server while looking at another.
+fn banned_elsewhere(s: &mut State) {
+    moderating(s);
+    s.select(2);
+    demo_removes(s, "Spam", true);
 }
 
 /// Deleting someone else's message asks first, with a preview.

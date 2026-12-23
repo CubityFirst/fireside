@@ -9,6 +9,9 @@
 //! Manage webhooks and sight of its channels. That's looked up each time it's used, so nothing has
 //! to notice when it changes, and it works again if they get their access back. Someone else takes
 //! it over by giving it a new secret, so whoever answers for one is always who last saw its secret.
+//!
+//! A ban holds [`Integrations::hold`] while it's made, so nothing that was let through just before
+//! it is posted after it: not theirs, and not the answer to a command they ran.
 
 mod command;
 mod request;
@@ -113,6 +116,22 @@ impl Integrations {
         let known = Known { webhooks: db.webhooks().await?, apps: db.apps().await? };
         *self.known.write().unwrap() = Arc::new(known);
         Ok(())
+    }
+
+    /// While this is held nothing is posted by any of them, nor are they changed. Taken after
+    /// `role_lock` and before `channel_lock`.
+    pub async fn hold(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lock.lock().await
+    }
+
+    /// Whoever has the settings open should look again if `uid` answers for any of them: they were
+    /// just paused by a ban, or work again. The app does when it's told what's available.
+    pub async fn ban_changed(&self, ctx: &Ctx, uid: &str) {
+        let known = self.known();
+        if known.webhooks.iter().any(|w| w.owner == uid) || known.apps.iter().any(|a| a.owner == uid) {
+            let _channels = ctx.channel_lock.lock().await;
+            ctx.hub.send_each(None, |u| ServerMsg::Available(self.available(ctx, u)));
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -510,7 +529,11 @@ pub fn for_older_client(mut msg: ServerMsg) -> Option<ServerMsg> {
         ServerMsg::Available(_)
         | ServerMsg::Integrations(_)
         | ServerMsg::IntegrationDone { .. }
-        | ServerMsg::CommandDone { .. } => return None,
+        | ServerMsg::CommandDone { .. }
+        // Newer still (see `crate::bans`).
+        | ServerMsg::Bans { .. }
+        | ServerMsg::BanAdded(_)
+        | ServerMsg::BanLifted { .. } => return None,
         ServerMsg::Text(m) | ServerMsg::MessageEdited(m) | ServerMsg::PinChanged(m) => std::slice::from_mut(m),
         ServerMsg::History { messages, .. }
         | ServerMsg::HistoryBefore { messages, .. }

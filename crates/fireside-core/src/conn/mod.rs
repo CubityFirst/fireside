@@ -500,6 +500,8 @@ fn want_pictures(images: &Images, msg: &ServerMsg, out: &mpsc::UnboundedSender<C
         // The members list shows offline people's pictures too.
         ServerMsg::Members(members) => members.iter().for_each(|m| want(m.avatar)),
         ServerMsg::MemberUpdated(member) => want(member.avatar),
+        ServerMsg::Bans { bans, .. } => bans.iter().for_each(|b| want(b.avatar)),
+        ServerMsg::BanAdded(ban) => want(ban.avatar),
         // Those of webhooks and apps.
         ServerMsg::Available(available) => available.avatars.iter().for_each(|(_, hash)| want(Some(*hash))),
         _ => {}
