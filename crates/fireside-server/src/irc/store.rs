@@ -228,7 +228,7 @@ impl Db {
     /// has it as read. Markers never move back. Returns the marker now stored, and whether this
     /// moved it.
     pub async fn set_read_marker(&self, uid: &str, target: &str, ms: i64) -> anyhow::Result<(i64, bool)> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.reads.begin().await?;
         let done = sqlx::query(
             "INSERT INTO read_markers (uid, target, read_ms) VALUES (?, ?, ?)
              ON CONFLICT(uid, target) DO UPDATE SET read_ms = excluded.read_ms WHERE excluded.read_ms > read_ms",
@@ -247,6 +247,7 @@ impl Db {
             .fetch_one(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.reads_flush.soon();
         Ok((stored, done.rows_affected() > 0))
     }
 }

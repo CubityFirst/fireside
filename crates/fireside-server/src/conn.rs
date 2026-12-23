@@ -2409,7 +2409,7 @@ pub(crate) mod tests {
     /// A server with a fresh database in a temp file, removed when the guard drops.
     pub(crate) struct Server {
         pub(crate) ctx: Arc<Ctx>,
-        path: std::path::PathBuf,
+        pub(crate) path: std::path::PathBuf,
     }
 
     impl Drop for Server {
