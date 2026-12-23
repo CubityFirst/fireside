@@ -59,3 +59,11 @@ fn transfers_and_video_leave_voice_as_it_was() {
         }
     }
 }
+
+#[test]
+fn another_connection_keeps_its_share_of_the_link() {
+    let rtt = Duration::from_millis(40);
+    let s = Scenario { link: 1_000_000, load: Load::Rival, rtt, speakers: 2, ..Scenario::default() };
+    let [before, after] = both(s);
+    assert!(after.load_rate() > before.load_rate() * 0.9, "{} then {}", before.load_rate(), after.load_rate());
+}
