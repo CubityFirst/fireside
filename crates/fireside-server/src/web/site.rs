@@ -6,23 +6,31 @@
 //! - `/icon`: the server icon.
 //! - `/api/webhooks/…`: where programs post messages (see [`crate::integrations::webhook`]).
 //! - anything else: a file from `web.site_dir` (paths without one fall back to `index.html`), or
-//!   a built-in status page when there's no client build.
+//!   a built-in status page when there's no client build. See [`static_file`] for how browsers
+//!   keep them.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
+use std::fs::{File, Metadata};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context as _;
 use bytes::Bytes;
-use http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
-use http::{Method, Request, Response, StatusCode};
+use http::header::{
+    ACCEPT_ENCODING, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, ETAG, HeaderValue,
+    IF_NONE_MATCH, VARY,
+};
+use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use http_body_util::Full;
 use hyper::body::{Frame, Incoming, SizeHint};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::certs::WebCerts;
@@ -39,6 +47,7 @@ struct Site {
     certs: WebCerts,
     invite: String,
     dir: Option<PathBuf>,
+    hashes: Hashes,
 }
 
 /// Binds the site's port and serves it in the background. Fails if the port can't be bound.
@@ -57,7 +66,7 @@ pub fn spawn(certs: &WebCerts, ctx: Arc<Ctx>, invite: String) -> anyhow::Result<
     };
     tracing::info!("serving {what} on http://{} for https://{}/", web.http_bind, web.domain);
     tracing::info!("browsers connect over WebTransport to {}", ctx.config().webtransport_url());
-    let site = Arc::new(Site { ctx, certs: certs.clone(), invite, dir });
+    let site = Arc::new(Site { ctx, certs: certs.clone(), invite, dir, hashes: Hashes::default() });
 
     tokio::spawn(async move {
         loop {
@@ -141,7 +150,19 @@ async fn respond(req: Request<Incoming>, site: Arc<Site>) -> Result<Reply, Infal
         "/api/info" => info(&site),
         "/icon" => icon(&site).await,
         _ => match &site.dir {
-            Some(dir) => static_file(dir, path).await,
+            Some(_) => {
+                let (uri, headers) = (req.uri().clone(), req.headers().clone());
+                let site = site.clone();
+                // Reading and hashing the app's 28 MB would hold up everything else on this thread.
+                tokio::task::spawn_blocking(move || {
+                    let dir = site.dir.as_deref()?;
+                    Some(static_file(dir, &site.hashes, &uri, &headers))
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| plain(StatusCode::INTERNAL_SERVER_ERROR, "couldn't read that"))
+            }
             None if path == "/" => page(&site),
             None => plain(StatusCode::NOT_FOUND, "not found"),
         },
@@ -195,33 +216,158 @@ async fn icon(site: &Site) -> Reply {
     reply
 }
 
-async fn static_file(dir: &Path, path: &str) -> Reply {
-    let Some(rel) = safe_relative(path) else {
+/// How much of a SHA-256, in hex digits, a URL or a file name has to give to stand for a file's
+/// contents. Rune's build puts 16 in the page's URLs and 12 in file names.
+const MIN_HASH: usize = 12;
+/// How much of one names a compressed copy (see `tools/compress-web.py`).
+const COPY_HASH: usize = 16;
+
+/// The SHA-256, in hex, of files as they were when last read, so that checking whether a browser's
+/// copy is current doesn't take reading the file.
+#[derive(Default)]
+struct Hashes(Mutex<HashMap<PathBuf, (SystemTime, u64, String)>>);
+
+impl Hashes {
+    fn get(&self, path: &Path, meta: &Metadata) -> Option<String> {
+        let hashes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (modified, len, hash) = hashes.get(path)?;
+        (*len == meta.len() && meta.modified().is_ok_and(|m| m == *modified)).then(|| hash.clone())
+    }
+
+    fn put(&self, path: &Path, meta: &Metadata, hash: &str) {
+        let Ok(modified) = meta.modified() else { return };
+        let mut hashes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        hashes.insert(path.to_owned(), (modified, meta.len(), hash.to_owned()));
+    }
+}
+
+fn hash(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// The file in `dir` that `uri` asks for.
+///
+/// Browsers may keep it for good if the URL has the hash of its contents, as those in a build's
+/// page do, and otherwise have to ask each time whether it changed. The hash is checked against
+/// what's sent: during an update, or from a tab that's still on the old build, a URL can ask for a
+/// build that's no longer there. It then gets the current file, but not to keep.
+///
+/// A build comes with compressed copies of its files, which go to whoever takes Brotli. A copy's
+/// name has the hashes of the file it's of and of itself, so one that isn't of the current file, or
+/// isn't all there yet, is passed over.
+fn static_file(dir: &Path, hashes: &Hashes, uri: &Uri, headers: &HeaderMap) -> Reply {
+    let Some(rel) = safe_relative(uri.path()) else {
         return plain(StatusCode::NOT_FOUND, "not found");
     };
-    let mut file = dir.join(&rel);
-    if tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_dir()) {
-        file = file.join("index.html");
+    let mut path = dir.join(&rel);
+    if path.is_dir() {
+        path = path.join("index.html");
     }
-    let bytes = match tokio::fs::read(&file).await {
-        Ok(bytes) => bytes,
+    let file = match File::open(&path) {
         // Client-side routes (no file extension) get the app; missing assets get a 404.
         Err(_) if !rel.rsplit('/').next().unwrap_or_default().contains('.') => {
-            file = dir.join("index.html");
-            match tokio::fs::read(&file).await {
-                Ok(bytes) => bytes,
-                Err(_) => return plain(StatusCode::NOT_FOUND, "not found"),
-            }
+            path = dir.join("index.html");
+            File::open(&path)
         }
-        Err(_) => return plain(StatusCode::NOT_FOUND, "not found"),
+        file => file,
     };
-    let mime = mime_type(&file);
-    let mut reply = Response::new(Full::new(Bytes::from(bytes)));
-    reply.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(mime));
-    // Pages always revalidate; the client build stamps its asset URLs with content hashes.
-    let cache = if mime.starts_with("text/html") { "no-cache" } else { "public, max-age=3600" };
+    file.and_then(|file| answer_with(&path, file, hashes, uri, headers))
+        .unwrap_or_else(|_| plain(StatusCode::NOT_FOUND, "not found"))
+}
+
+/// [`static_file`], once it has found and opened the file.
+fn answer_with(path: &Path, mut file: File, hashes: &Hashes, uri: &Uri, headers: &HeaderMap) -> std::io::Result<Reply> {
+    // Of the open file: by now, an update may have put another at `path`.
+    let meta = file.metadata()?;
+    let mut read = || {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let hash = hash(&bytes);
+        hashes.put(path, &meta, &hash);
+        std::io::Result::Ok((hash, bytes))
+    };
+    let (mut current, mut bytes) = match hashes.get(path, &meta) {
+        Some(hash) => (hash, None),
+        None => read().map(|(hash, bytes)| (hash, Some(bytes)))?,
+    };
+
+    let mut reply = Response::new(Full::default());
+    if has_current(headers, &current) {
+        *reply.status_mut() = StatusCode::NOT_MODIFIED;
+    } else {
+        let copy = if takes_brotli(headers) { brotli_copy(path, &current) } else { None };
+        let body = if let Some(copy) = copy {
+            reply.headers_mut().insert(CONTENT_ENCODING, HeaderValue::from_static("br"));
+            copy
+        } else if let Some(bytes) = bytes.take() {
+            bytes
+        } else {
+            // Hashed again, so that the hash it goes out under is surely its own.
+            let (hash, bytes) = read()?;
+            current = hash;
+            bytes
+        };
+        *reply.body_mut() = Full::new(body.into());
+        reply.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(mime_type(path)));
+    }
+    let keep = !mime_type(path).starts_with("text/html") && names_contents(path, uri, &current);
+    let cache = if keep { "public, max-age=31536000, immutable" } else { "no-cache" };
     reply.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static(cache));
-    reply
+    reply.headers_mut().insert(VARY, HeaderValue::from_static("accept-encoding"));
+    if let Ok(tag) = HeaderValue::from_str(&etag(&current)) {
+        reply.headers_mut().insert(ETAG, tag);
+    }
+    Ok(reply)
+}
+
+/// A weak one, since it's the same however the file is compressed on the way.
+fn etag(hash: &str) -> String {
+    format!("W/\"{}\"", &hash[..32])
+}
+
+/// Whether the browser already has the file with this hash.
+fn has_current(headers: &HeaderMap, hash: &str) -> bool {
+    let etag = etag(hash);
+    let ours = etag.trim_start_matches("W/");
+    let mut tags = headers.get_all(IF_NONE_MATCH).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(','));
+    tags.any(|tag| matches!(tag.trim(), "*") || tag.trim().trim_start_matches("W/") == ours)
+}
+
+/// Whether the URL or the file's name has this hash, so that it can only ever mean these contents.
+fn names_contents(path: &Path, uri: &Uri, hash: &str) -> bool {
+    let is_ours = |part: &str| part.len() >= MIN_HASH && hash.starts_with(part);
+    let mut query = uri.query().unwrap_or_default().split('&');
+    match query.find_map(|pair| pair.strip_prefix("v=")) {
+        Some(version) => is_ours(version),
+        None => path.file_name().and_then(|n| n.to_str()).is_some_and(|name| name.split('.').any(is_ours)),
+    }
+}
+
+/// Whether the request's `Accept-Encoding` allows Brotli.
+fn takes_brotli(headers: &HeaderMap) -> bool {
+    let mut accepted =
+        headers.get_all(ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(','));
+    accepted.any(|coding| {
+        let mut parts = coding.split(';').map(str::trim);
+        let named = parts.next().is_some_and(|name| name.eq_ignore_ascii_case("br"));
+        let refused = parts.any(|p| {
+            let weight = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q="));
+            weight.is_some_and(|q| q.trim().parse::<f32>().map_or(true, |q| q <= 0.0))
+        });
+        named && !refused
+    })
+}
+
+/// The compressed copy of the file at `path` whose contents have `hash`, if there is one:
+/// `<file>.<its hash>.<the copy's hash>.br`.
+fn brotli_copy(path: &Path, hash_of_file: &str) -> Option<Vec<u8>> {
+    let start = format!("{}.{}.", path.file_name()?.to_str()?, &hash_of_file[..COPY_HASH]);
+    std::fs::read_dir(path.parent()?).ok()?.flatten().find_map(|entry| {
+        let name = entry.file_name();
+        let of_copy = name.to_str()?.strip_prefix(&start)?.strip_suffix(".br")?;
+        let copy = std::fs::read(entry.path()).ok()?;
+        (of_copy.len() == COPY_HASH && hash(&copy).starts_with(of_copy)).then_some(copy)
+    })
 }
 
 /// A URL path as a path relative to the site folder, or `None` if it tries to leave it.
@@ -317,6 +463,7 @@ mod tests {
     use tokio::time::{Instant, sleep, timeout};
 
     use super::*;
+    use crate::web::install::TempDir;
 
     const LIMIT: Duration = Duration::from_millis(600);
 
@@ -417,6 +564,133 @@ mod tests {
         for bad in ["/../x", "/a/../../x", "/a//b", "/C:/x", "/a\\..\\x", "/%2e%2e/x", "/.env", "/./x"] {
             assert_eq!(safe_relative(bad), None, "{bad}");
         }
+    }
+
+    /// Asks for `url` from the files in `dir`, with these request headers.
+    fn get(dir: &TempDir, hashes: &Hashes, url: &str, headers: &[(http::HeaderName, &str)]) -> Response<Vec<u8>> {
+        let headers = headers.iter().map(|(name, value)| (name.clone(), value.parse().unwrap())).collect();
+        let (head, body) = static_file(&dir.0, hashes, &url.parse().unwrap(), &headers).into_parts();
+        let body = futures_util::FutureExt::now_or_never(body.collect()).unwrap().unwrap().to_bytes();
+        Response::from_parts(head, body.into())
+    }
+
+    fn header(reply: &Response<Vec<u8>>, name: http::HeaderName) -> Option<&str> {
+        reply.headers().get(name).map(|v| v.to_str().unwrap())
+    }
+
+    /// Writes `packed` as a compressed copy of a file `rel` that holds `raw`.
+    fn write_copy(dir: &TempDir, rel: &str, raw: &[u8], packed: &[u8]) {
+        dir.write(&format!("{rel}.{}.{}.br", &hash(raw)[..16], &hash(packed)[..16]), packed);
+    }
+
+    const FOR_GOOD: Option<&str> = Some("public, max-age=31536000, immutable");
+    const ASK_FIRST: Option<&str> = Some("no-cache");
+
+    #[test]
+    fn only_urls_with_the_hash_of_what_they_get_are_kept_for_good() {
+        let (dir, hashes) = (TempDir::new(), Hashes::default());
+        let (old, new) = (hash(b"old build"), hash(b"new build"));
+        let spell = format!("/spell.{}.wasm", &hash(b"spell")[..12]);
+        dir.write("app.js", b"old build");
+        dir.write("index.html", b"page");
+        dir.write(&spell[1..], b"spell");
+        let cache = |url: &str| {
+            // The second time, the hash is one it remembers.
+            let [first, second] = [(); 2].map(|()| get(&dir, &hashes, url, &[]));
+            assert_eq!(first.body(), second.body(), "{url}");
+            assert_eq!(header(&first, CACHE_CONTROL), header(&second, CACHE_CONTROL), "{url}");
+            (header(&first, CACHE_CONTROL).map(str::to_owned), first.into_body())
+        };
+        let (kept, asks) = (FOR_GOOD.map(str::to_owned), ASK_FIRST.map(str::to_owned));
+
+        assert_eq!(cache(&format!("/app.js?v={}", &old[..16])), (kept.clone(), b"old build".to_vec()));
+        assert_eq!(cache(&spell), (kept.clone(), b"spell".to_vec()));
+        for url in ["/app.js", "/app.js?v=", "/app.js?v=1", &format!("/app.js?v={}", &old[..8])] {
+            assert_eq!(cache(url), (asks.clone(), b"old build".to_vec()), "{url}");
+        }
+        // Pages never are, by whatever URL.
+        for url in ["/".to_owned(), "/some/route".to_owned(), format!("/index.html?v={}", &hash(b"page")[..16])] {
+            assert_eq!(cache(&url), (asks.clone(), b"page".to_vec()), "{url}");
+        }
+
+        // The new page can ask before its files are there, and an old one after they've gone.
+        assert_eq!(cache(&format!("/app.js?v={}", &new[..16])), (asks.clone(), b"old build".to_vec()));
+        dir.write("app.js", b"new build, longer");
+        assert_eq!(cache(&format!("/app.js?v={}", &old[..16])), (asks, b"new build, longer".to_vec()));
+        let now = hash(b"new build, longer");
+        assert_eq!(cache(&format!("/app.js?v={}", &now[..16])), (kept, b"new build, longer".to_vec()));
+    }
+
+    #[test]
+    fn a_remembered_hash_that_went_stale_does_no_harm() {
+        let (dir, hashes) = (TempDir::new(), Hashes::default());
+        dir.write("app.js", b"new");
+        // As if the file had been replaced by one of the same size and time.
+        let path = dir.0.join("app.js");
+        hashes.put(&path, &std::fs::metadata(&path).unwrap(), &hash(b"old"));
+        let reply = get(&dir, &hashes, &format!("/app.js?v={}", &hash(b"old")[..16]), &[]);
+        assert_eq!((header(&reply, CACHE_CONTROL), reply.body().as_slice()), (ASK_FIRST, b"new".as_slice()));
+        assert_eq!(header(&reply, ETAG), Some(etag(&hash(b"new")).as_str()));
+    }
+
+    #[test]
+    fn files_a_browser_already_has_are_not_sent_again() {
+        let (dir, hashes) = (TempDir::new(), Hashes::default());
+        dir.write("font.ttf", b"font");
+        let first = get(&dir, &hashes, "/font.ttf", &[]);
+        assert_eq!((first.status(), first.body().as_slice()), (StatusCode::OK, b"font".as_slice()));
+        let tag = header(&first, ETAG).unwrap();
+
+        for tags in [tag, tag.trim_start_matches("W/"), &format!("\"other\", {tag}"), "*"] {
+            let again = get(&dir, &hashes, "/font.ttf", &[(IF_NONE_MATCH, tags)]);
+            assert_eq!((again.status(), again.body().len()), (StatusCode::NOT_MODIFIED, 0), "{tags}");
+            assert_eq!(header(&again, ETAG), Some(tag));
+            assert_eq!(header(&again, CACHE_CONTROL), ASK_FIRST);
+            assert_eq!(header(&again, VARY), Some("accept-encoding"));
+        }
+        dir.write("font.ttf", b"another font");
+        let changed = get(&dir, &hashes, "/font.ttf", &[(IF_NONE_MATCH, tag)]);
+        assert_eq!((changed.status(), changed.body().as_slice()), (StatusCode::OK, b"another font".as_slice()));
+    }
+
+    #[test]
+    fn compressed_copies_go_to_browsers_that_take_them() {
+        let (dir, hashes) = (TempDir::new(), Hashes::default());
+        dir.write("app_bg.wasm", b"the app");
+        write_copy(&dir, "app_bg.wasm", b"the app", b"packed");
+        let url = format!("/app_bg.wasm?v={}", &hash(b"the app")[..16]);
+
+        for (accepts, packed) in [
+            ("gzip, deflate, br, zstd", true),
+            ("BR;q=0.5", true),
+            ("gzip", false),
+            ("br;q=0, gzip", false),
+            ("br; q=0.000", false),
+            ("", false),
+        ] {
+            let reply = get(&dir, &hashes, &url, &[(ACCEPT_ENCODING, accepts)]);
+            let body: &[u8] = if packed { b"packed" } else { b"the app" };
+            assert_eq!(reply.body(), body, "{accepts}");
+            assert_eq!(header(&reply, CONTENT_ENCODING), packed.then_some("br"), "{accepts}");
+            assert_eq!(header(&reply, CONTENT_TYPE), Some("application/wasm"));
+            assert_eq!(header(&reply, VARY), Some("accept-encoding"));
+            assert_eq!(header(&reply, CACHE_CONTROL), FOR_GOOD);
+        }
+    }
+
+    #[test]
+    fn copies_of_another_build_or_half_written_are_passed_over() {
+        let (dir, hashes) = (TempDir::new(), Hashes::default());
+        dir.write("app.js", b"new");
+        write_copy(&dir, "app.js", b"old", b"packed old");
+        let ask = || get(&dir, &hashes, "/app.js", &[(ACCEPT_ENCODING, "br")]);
+        assert_eq!((ask().body().as_slice(), header(&ask(), CONTENT_ENCODING)), (b"new".as_slice(), None));
+
+        let copy = format!("app.js.{}.{}.br", &hash(b"new")[..16], &hash(b"packed new")[..16]);
+        dir.write(&copy, b"packed");
+        assert_eq!((ask().body().as_slice(), header(&ask(), CONTENT_ENCODING)), (b"new".as_slice(), None));
+        dir.write(&copy, b"packed new");
+        assert_eq!((ask().body().as_slice(), header(&ask(), CONTENT_ENCODING)), (b"packed new".as_slice(), Some("br")));
     }
 
     #[test]
