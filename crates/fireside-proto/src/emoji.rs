@@ -91,7 +91,7 @@ pub fn tag(body: &str, list: &[CustomEmoji]) -> String {
     if list.is_empty() {
         return body.to_owned();
     }
-    outside_code(body, |rest| {
+    outside_code(body, |_, rest| {
         if let Some((len, ..)) = token_at(rest) {
             return Some((len, rest[..len].to_owned()));
         }
@@ -108,7 +108,7 @@ pub fn tag(body: &str, list: &[CustomEmoji]) -> String {
 /// Back to what people type: each [`token`] outside code becomes `:name:`, with the emoji's
 /// current name, or the one it was sent with if it's gone. For IRC, and copying a message.
 pub fn untag(body: &str, list: &[CustomEmoji]) -> String {
-    outside_code(body, |rest| {
+    outside_code(body, |_, rest| {
         let (len, name, id) = token_at(rest)?;
         let name = list.iter().find(|e| e.id == id).map_or(name, |e| e.name.as_str());
         Some((len, format!(":{name}:")))
@@ -120,10 +120,10 @@ fn is_name_char(c: char) -> bool {
 }
 
 /// `text` with `replace` given a chance at each spot outside code (a run of backticks to the next
-/// run of exactly as many, as clients render them): `Some((bytes taken, replacement))` or `None`
-/// to keep the character. A backslash before punctuation escapes it there too (`` \` `` opens
-/// no code, and `\:name:` stays text).
-fn outside_code(text: &str, mut replace: impl FnMut(&str) -> Option<(usize, String)>) -> String {
+/// run of exactly as many, as clients render them), told what's before it and what starts there:
+/// `Some((bytes taken, replacement))` or `None` to keep the character. A backslash before
+/// punctuation escapes it there too (`` \` `` opens no code, and `\:name:` stays text).
+pub(crate) fn outside_code(text: &str, mut replace: impl FnMut(&str, &str) -> Option<(usize, String)>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
@@ -135,7 +135,7 @@ fn outside_code(text: &str, mut replace: impl FnMut(&str) -> Option<(usize, Stri
             let end = find_ticks(rest, ticks, ticks).map_or(ticks, |close| close + ticks);
             out.push_str(&rest[..end]);
             rest = &rest[end..];
-        } else if let Some((len, with)) = replace(rest) {
+        } else if let Some((len, with)) = replace(&text[..text.len() - rest.len()], rest) {
             out.push_str(&with);
             rest = &rest[len..];
         } else {

@@ -57,6 +57,7 @@ fn snippet(s: &State, server: Option<u64>, snippet: &str, images: u8, p: &Palett
     let Some(server) = server.and_then(|id| s.servers.iter().find(|x| x.bookmark.id == id)) else {
         return with_picture(text(snippet.to_owned()).font(theme::LABEL).color(p.muted).truncate_fade().shrink());
     };
+    let snippet = &*server.links().readable(snippet);
     // The server's emoji as `:name:` with their images (an older server sends names: tag them).
     let list = custom_emoji::of(s, server.bookmark.id);
     let tagged = if server.supports(fireside_proto::emoji::TOKENS_SINCE) {

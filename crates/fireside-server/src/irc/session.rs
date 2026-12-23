@@ -10,9 +10,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use fireside_proto::integration::author_kind;
 use fireside_proto::{
-    AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, IDLE_AFTER_SECS, MAX_NICKNAME_CHARS, MessageId,
-    Permissions, Presence, Reply, Role, ServerInfo, ServerMsg, SessionId, TextLimit, TextMessage, UserInfo, VoiceState,
-    mention,
+    AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, IDLE_AFTER_SECS, MAX_NICKNAME_CHARS, MAX_TEXT_LEN,
+    MessageId, Permissions, Presence, Reply, Role, ServerInfo, ServerMsg, SessionId, TextLimit, TextMessage, UserInfo,
+    VoiceState, channel_link, mention,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
@@ -36,6 +36,10 @@ const TIMEOUT_AFTER: Duration = Duration::from_secs(240);
 /// has its own bound in bytes too (see [`crate::outbox`]), which cuts it off the same way.
 const MAX_SENDQ: usize = 4096;
 const MAX_SASL_FAILURES: u32 = 3;
+/// How much a message may grow as its links become names, whatever its emoji grew by. It's split into
+/// lines, so it may be longer than one that's sent, and this is more than the [`text::MAX_LINES`]
+/// that are shown. It keeps one that's nothing but links from growing without end.
+const MAX_READABLE: usize = 4 * MAX_TEXT_LEN;
 /// Flood control: lines a client may send at once, and how fast that allowance comes back.
 /// Past it, its lines are held back ("fake lag") rather than dropped.
 const FLOOD_BURST: f64 = 20.0;
@@ -860,6 +864,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         self.ctx.hub.user(self.session).is_some_and(|u| self.ctx.can_view(&u, id))
     }
 
+    /// How a link to channel `id` reads here: `#name` as IRC knows it, or just the name of a voice
+    /// channel, which IRC doesn't have. No `#` there, which clients would make a link to nowhere.
+    fn channel_link(&self, id: ChannelId) -> String {
+        match (self.chan_names.get(&id), self.channel(id)) {
+            (Some(name), _) if self.sees(id) => name.clone(),
+            (None, Some(channel)) if self.sees(id) => format!("{} (voice)", channel.name),
+            _ => channel_link::UNKNOWN.to_owned(),
+        }
+    }
+
+    /// `body` with a link for each `#name` that IRC knows a channel by. The server links the names
+    /// the app shows. One that was just hidden stays as typed, like any name that's no channel's.
+    fn link_channels(&self, body: &str) -> String {
+        let seen = self.chan_names.iter().filter(|(id, _)| self.sees(**id));
+        channel_link::tag(body, seen.filter_map(|(id, name)| Some((name.strip_prefix('#')?, *id))))
+    }
+
+    /// `body`, stored text, with the server's emoji as `:name:`, by the name they have now, and
+    /// links to channels as [`Self::channel_link`] says.
+    fn readable(&self, body: &str) -> String {
+        let body = fireside_proto::emoji::untag(body, &self.ctx.config().custom_emoji());
+        channel_link::untag(&body, |id| self.channel_link(id), body.len() + MAX_READABLE)
+    }
+
     /// The UID of whoever has this IRC nickname.
     fn uid_by_nick(&self, nick: &str) -> Option<String> {
         let nick = fold(nick);
@@ -1456,9 +1484,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     /// IRC has no way to show files, so it names them.
     fn irc_lines(&self, message: &TextMessage, chan: &str, most: usize) -> Vec<String> {
         let budget = self.line_budget(message, chan);
-        // The server's emoji as `:name:`, by the name they have now.
-        let body = fireside_proto::emoji::untag(&message.body, &self.ctx.config().custom_emoji());
-        text::lines(&Self::with_files(body, message), budget, most)
+        text::lines(&Self::with_files(self.readable(&message.body), message), budget, most)
     }
 
     /// A Fireside message as PRIVMSG lines, sent at `ms`, in `batch` if given. Every line gets a
@@ -1548,7 +1574,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         let ago = text::ago(crate::db::now() - message.sent_at);
         let notice = format!(
             "{nick} edited a message from {ago}: {}",
-            text::to_irc(&Self::with_files(message.body.clone(), message)).join(" ")
+            text::to_irc(&Self::with_files(self.readable(&message.body), message)).join(" ")
         );
         let budget = line::MAX_OUTPUT.saturating_sub(self.server.len() + chan.len() + 14);
         for chunk in text::split(&notice, budget) {
@@ -1636,7 +1662,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             1 => "[image]".to_owned(),
             n => format!("[{n} images]"),
         };
-        let snippet = fireside_proto::emoji::untag(&original.snippet, &self.ctx.config().custom_emoji());
+        let snippet = self.readable(&original.snippet);
         let said = [snippet.as_str(), images.as_str()].join(" ");
         format!("> {nick}: {}", said.trim())
     }
@@ -1718,7 +1744,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                         }
                     }
                     Some(id) => {
-                        let (body, pings, role_pings) = self.pings(&body);
+                        let (body, pings, role_pings) = self.pings(&self.link_channels(&body));
                         // `+draft/reply=<msgid>`: a later line of a long message stands for it.
                         let reply_to =
                             msg.tags.iter().find(|(k, _)| k == "+draft/reply").and_then(|(_, v)| message_id(v));
@@ -1805,7 +1831,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             self.fail("EDIT", "INVALID_EDIT", &[&target, &msgid], "Invalid edit text");
             return Ok(());
         };
-        let (body, pings, role_pings) = self.pings(&body);
+        // What it linked to and still names, as IRC showed it, then what was typed.
+        let body = channel_link::retag(&body, &message.body, |id| self.channel_link(id));
+        let (body, pings, role_pings) = self.pings(&self.link_channels(&body));
         self.fireside(ClientMsg::EditMessage { channel, message: message.id, body, pings, role_pings }).await
     }
 
@@ -3151,6 +3179,164 @@ mod tests {
         assert_eq!(got.len(), text::MAX_LINES, "{got:#?}");
         assert!(got[0].starts_with("> misty: ACTION is an admin now more"), "{got:#?}");
         assert_eq!(got[text::MAX_LINES - 1], "(86 more lines in the Fireside app)");
+    }
+
+    #[tokio::test]
+    async fn links_to_channels_go_by_the_names_irc_has() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        let raids = s.ctx.db.create_channel("Raid Night", ChannelKind::Text, None).await.unwrap();
+        let party = s.ctx.db.create_channel("Party", ChannelKind::Voice, None).await.unwrap();
+        let staff = s.ctx.db.create_channel("staff", ChannelKind::Text, None).await.unwrap();
+        let (role, deny) = (fireside_proto::EVERYONE_ROLE, Permissions::VIEW_CHANNELS);
+        let hide = fireside_proto::Overwrite { role, allow: Permissions::NONE, deny };
+        s.ctx.db.set_overwrite(staff, hide).await.unwrap();
+        s.ctx.channels_changed(None).await.unwrap();
+        let caps = "message-tags echo-message draft/message-edit";
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", caps).await;
+        let (mut plain, _) = Client::connect(&s.ctx, "plain", "").await;
+        let last = async || s.ctx.db.history(general).await.unwrap().pop().unwrap();
+
+        // Typed as IRC knows a channel, or as the app shows it. A hidden one stays as typed.
+        ash.ask("PRIVMSG #general :to #raid-night, #Raid Night, #party or #staff #1").await;
+        let sent = last().await;
+        assert_eq!(sent.body, format!("to #!{raids}, #!{raids}, #!{party} or #staff #1"));
+        assert_eq!(bodies(&plain.sync().await), ["to #raid-night, #raid-night, Party (voice) or #staff #1"]);
+
+        // A hidden channel and one that's gone read the same, in a message, a quote and an edit.
+        let body = format!("#!{staff} #!999 `#!{raids}`");
+        let hidden = s.ctx.db.insert_message(general, "ash", "ash", &body, Default::default(), None).await.unwrap();
+        s.ctx.hub.broadcast(&ServerMsg::Text(hidden.clone()), None);
+        let shown = "unknown channel unknown channel";
+        let got = bodies(&plain.until(|l| l.contains(shown)).await);
+        assert_eq!(got, [format!("{shown} \u{11}#!{raids}\u{11}")]);
+        ash.ask(&format!("@+draft/reply={} PRIVMSG #general :hm", hidden.id)).await;
+        let got = bodies(&plain.sync().await);
+        assert!(got[0].starts_with(&format!("> ash: {shown}")) && got[1] == "hm", "{got:?}");
+
+        // An edit in IRC keeps what the message linked to.
+        let edit = format!("@draft/target-msgid={};draft/edit-text=", hidden.id);
+        ash.ask(&format!("{edit}{}\\sor\\s#general EDIT #general", shown.replace(' ', "\\s"))).await;
+        let edited = s.ctx.db.message(general, hidden.id).await.unwrap().unwrap();
+        assert_eq!(edited.body, format!("#!{staff} #!999 or #!{general}"));
+        let got = plain.until(|l| l.contains(" NOTICE #general ")).await;
+        assert!(got.iter().any(|l| l.ends_with(&format!(": {shown} or #general"))), "{got:#?}");
+        let edit = format!("@draft/target-msgid={};draft/edit-text=", sent.id);
+        ash.ask(&format!("{edit}Party\\sin\\sParty\\s(voice) EDIT #general")).await;
+        let edited = s.ctx.db.message(general, sent.id).await.unwrap().unwrap();
+        assert_eq!(edited.body, format!("Party in #!{party}"));
+
+        // The name is the channel's now, whatever it was when it was linked.
+        ash.ask("PRIVMSG #general :see #raid-night").await;
+        s.ctx.db.update_channel(raids, "Dungeons", Default::default(), "", 0).await.unwrap();
+        s.ctx.channels_changed(None).await.unwrap();
+        let (_, welcome) = Client::connect(&s.ctx, "late", "server-time").await;
+        assert_eq!(bodies(&welcome).last().unwrap(), "see #dungeons");
+    }
+
+    #[tokio::test]
+    async fn a_channel_hidden_a_moment_ago_isnt_linked() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        let staff = s.ctx.db.create_channel("staff", ChannelKind::Text, None).await.unwrap();
+        s.ctx.channels_changed(None).await.unwrap();
+        let caps = "message-tags echo-message draft/message-edit";
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", caps).await;
+        let (mut plain, _) = Client::connect(&s.ctx, "plain", "").await;
+        ash.ask("PRIVMSG #general :one").await;
+        ash.ask("PRIVMSG #general :see #staff").await;
+        let said = s.ctx.db.history(general).await.unwrap();
+        assert_eq!(said[1].body, format!("see #!{staff}"));
+        plain.sync().await;
+
+        // Hidden, but nobody has been sent their new channel list yet.
+        let (role, deny) = (fireside_proto::EVERYONE_ROLE, Permissions::VIEW_CHANNELS);
+        let hide = fireside_proto::Overwrite { role, allow: Permissions::NONE, deny };
+        s.ctx.db.set_overwrite(staff, hide).await.unwrap();
+        *s.ctx.channels.write().unwrap() = Arc::new(s.ctx.db.channels().await.unwrap());
+
+        ash.send("PRIVMSG #general :ask in #staff").await;
+        for client in [&mut ash, &mut plain] {
+            let got = bodies(&client.until(|l| l.contains(" PRIVMSG #general :ask")).await);
+            assert_eq!(got.last().unwrap(), "ask in #staff");
+        }
+        // A new edit, and one of a message that linked to it before.
+        for message in &said {
+            ash.send(&format!("@draft/target-msgid={};draft/edit-text=or\\s#staff EDIT #general", message.id)).await;
+            let echo = ash.until(|l| l.contains("draft/edit-text=")).await;
+            assert!(echo.iter().any(|l| l.contains("draft/edit-text=or\\s#staff ")), "{echo:#?}");
+            let got = plain.until(|l| l.contains(" NOTICE #general ")).await;
+            assert!(got.iter().any(|l| l.ends_with(": or #staff")), "{got:#?}");
+        }
+        let stored: Vec<String> = s.ctx.db.history(general).await.unwrap().into_iter().map(|m| m.body).collect();
+        assert_eq!(stored, ["or #staff", "or #staff", "ask in #staff"]);
+        // It was only waiting: the list still has it until the update comes.
+        assert!(plain.ask("LIST").await.iter().any(|l| l.contains(" #staff ")));
+        s.ctx.channels_changed(None).await.unwrap();
+        // It can come after the answer to a command sent since.
+        let mut lists = 0;
+        while plain.ask("LIST").await.iter().any(|l| l.contains(" #staff ")) {
+            lists += 1;
+            assert!(lists < 20, "the update never came");
+        }
+    }
+
+    #[tokio::test]
+    async fn links_in_long_messages_are_names_too() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        let raids = s.ctx.db.create_channel("Raid Night", ChannelKind::Text, None).await.unwrap();
+        let long = "x".repeat(fireside_proto::MAX_CHANNEL_NAME_CHARS);
+        let long_id = s.ctx.db.create_channel(&long, ChannelKind::Text, None).await.unwrap();
+        let staff = s.ctx.db.create_channel("staff", ChannelKind::Text, None).await.unwrap();
+        let (role, deny) = (fireside_proto::EVERYONE_ROLE, Permissions::VIEW_CHANNELS);
+        let hide = fireside_proto::Overwrite { role, allow: Permissions::NONE, deny };
+        s.ctx.db.set_overwrite(staff, hide).await.unwrap();
+        s.ctx.channels_changed(None).await.unwrap();
+        let (mut plain, _) = Client::connect(&s.ctx, "plain", "").await;
+
+        let links = format!("#!{raids} #!{staff}");
+        let mut full = format!("{links} {}", "word ".repeat(MAX_TEXT_LEN));
+        full.truncate(MAX_TEXT_LEN - 1 - links.len());
+        let full = format!("{full} {links}");
+        let only_links = format!("#!{long_id} ").repeat(MAX_TEXT_LEN / format!("#!{long_id} ").len());
+        for body in [&full, &only_links] {
+            assert!((MAX_TEXT_LEN - 10..=MAX_TEXT_LEN).contains(&body.len()), "{}", body.len());
+            let m = s.ctx.db.insert_message(general, "ash", "ash", body, Default::default(), None).await.unwrap();
+            s.ctx.hub.broadcast(&ServerMsg::Text(m), None);
+        }
+        let got = bodies(&plain.until(|l| l.contains(" more lines in the Fireside app)")).await);
+        assert!(!got.concat().contains("#!"), "{got:#?}");
+        let end = got.iter().position(|l| l.starts_with("#xxx")).unwrap();
+        let (full, only_links) = got.split_at(end);
+        let shown = "#raid-night unknown channel";
+        assert!(full[0].starts_with(shown) && full.last().unwrap().ends_with(shown), "{full:#?}");
+        assert_eq!(only_links.len(), text::MAX_LINES);
+    }
+
+    #[tokio::test]
+    async fn emoji_with_longer_names_now_leave_room_for_links() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        let raids = s.ctx.db.create_channel("Raid Night", ChannelKind::Text, None).await.unwrap();
+        s.ctx.channels_changed(None).await.unwrap();
+        let long = "x".repeat(fireside_proto::emoji::MAX_NAME_CHARS);
+        s.ctx
+            .update_config(|c| {
+                let id = c.new_emoji_id();
+                c.emoji.insert(long, crate::config::Emoji { id, image: "ab".repeat(32) });
+            })
+            .unwrap();
+        let (mut plain, _) = Client::connect(&s.ctx, "plain", "").await;
+
+        // Written when it was called `ab`.
+        let emoji = format!("<:ab:{}>", s.ctx.config().custom_emoji()[0].id);
+        let link = format!("#!{raids} ");
+        let body = format!("{link}{}", emoji.repeat((MAX_TEXT_LEN - link.len()) / emoji.len()));
+        let m = s.ctx.db.insert_message(general, "ash", "ash", &body, Default::default(), None).await.unwrap();
+        s.ctx.hub.broadcast(&ServerMsg::Text(m), None);
+        let got = bodies(&plain.until(|l| l.contains(" more lines in the Fireside app)")).await);
+        assert!(got[0].starts_with("#raid-night"), "{got:#?}");
     }
 
     #[tokio::test]

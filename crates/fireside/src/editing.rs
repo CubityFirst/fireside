@@ -18,8 +18,8 @@ pub struct Editing {
     /// (server bookmark id, channel, message).
     pub target: Option<(u64, ChannelId, MessageId)>,
     pub field: TextEdit,
-    /// The text it opened with. Saved as it is, nothing changes, even if one of its emoji was
-    /// renamed meanwhile (the old `:name:` would no longer be that emoji).
+    /// The text it opened with, links to channels by id. Saved as it is, nothing changes, even if
+    /// one of its emoji was renamed meanwhile (the old `:name:` would no longer be that emoji).
     pub opened: String,
 }
 
@@ -61,7 +61,7 @@ impl State {
         let Some(m) = server.message(channel, message).filter(|m| server.can_edit(m)) else { return };
         // The server's emoji as `:name:`, as they were typed.
         let text = fireside_proto::emoji::untag(&m.body, crate::ui::custom_emoji::of(self, server.bookmark.id));
-        let field = TextEdit::new(&text);
+        let field = server.links().field(&text);
         self.edit = Editing { target: Some((server.bookmark.id, channel, message)), field, opened: text };
         tx.focus(FIELD, false);
         tx.scroll_into_view(format!("msg-{message}"));
@@ -109,10 +109,11 @@ impl State {
     pub fn save_edit(&mut self, tx: &mut Tx) {
         let Some((server_id, channel, id)) = self.edit.target else { return };
         let custom = crate::ui::custom_emoji::current(self);
-        let body = crate::ui::emoji::replace_shortcodes(self.edit.field.text.trim(), |name| {
+        let Some(server) = self.current().filter(|s| s.bookmark.id == server_id) else { return };
+        let links = server.links();
+        let body = crate::ui::emoji::replace_shortcodes(links.message(&self.edit.field).trim(), |name| {
             crate::ui::custom_emoji::find(custom, name).is_some()
         });
-        let Some(server) = self.current().filter(|s| s.bookmark.id == server_id) else { return };
         let Some(message) = server.message(channel, id) else {
             self.cancel_edit(tx);
             return;
@@ -124,7 +125,7 @@ impl State {
             return;
         }
         let untagged = fireside_proto::emoji::untag(&message.body, crate::ui::custom_emoji::of(self, server_id));
-        if self.edit.field.text == self.edit.opened || body == untagged {
+        if links.typed(&self.edit.field) == self.edit.opened || body == untagged {
             self.cancel_edit(tx);
             return;
         }

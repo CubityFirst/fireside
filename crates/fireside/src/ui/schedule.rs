@@ -204,23 +204,23 @@ pub fn list(s: &State, server: &Server, p: &Palette) -> Option<El> {
         // About five rows, then it scrolls, so a long list can't push the composer away.
         let mut rows = col().w_full().max_h(240.0).scroll(ScrollSpec::default()).px(4.0).pb(4.0).gap(2.0);
         for m in &waiting {
-            rows = rows.child(entry(m, &now, p));
+            rows = rows.child(entry(m, &server.links().readable(&m.body), &now, p));
         }
         card = card.child(widgets::separator(p)).child(rows);
     }
     Some(el().w_full().px(16.0).pb(8.0).child(card))
 }
 
-/// One scheduled message: when (or why it didn't go), the start of it, Edit and Cancel.
-fn entry(m: &ScheduledText, now: &Zoned, p: &Palette) -> El {
+/// One scheduled message: when (or why it didn't go), the start of its `body`, Edit and Cancel.
+fn entry(m: &ScheduledText, body: &str, now: &Zoned, p: &Palette) -> El {
     let id = m.id;
     let (when, color) = match m.failed {
         Some(why) => (format!("Not sent: {why}"), p.danger),
         None => (schedule::describe_capitalized(&schedule::local(m.send_at), now), p.muted),
     };
-    let first_line = m.body.lines().next().unwrap_or_default();
+    let first_line = body.lines().next().unwrap_or_default();
     let mut preview: String = first_line.chars().take(PREVIEW_CHARS).collect();
-    if preview.len() < m.body.trim_end().len() {
+    if preview.len() < body.trim_end().len() {
         preview.push('\u{2026}');
     }
     let edit = widgets::icon_button(

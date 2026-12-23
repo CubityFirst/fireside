@@ -12,6 +12,7 @@
 mod attachments;
 mod bans;
 mod bulk;
+mod channel_links;
 mod config;
 mod conn;
 mod db;

@@ -143,7 +143,7 @@ fn suggestions(s: &State) -> Option<Suggestions> {
     }
     let (colon, query) = emoji::shortcode_query(&draft.text, draft.focus)?;
     let key = format!("{colon}:{query}");
-    if s.chat.dismissed.as_deref() == Some(key.as_str()) {
+    if s.chat.dismissed.as_deref() == Some(key.as_str()) || s.in_chip(colon) {
         return None;
     }
     let found = emoji::suggest(query, custom_emoji::current(s), SUGGESTIONS);
@@ -301,6 +301,9 @@ impl State {
             return false;
         }
         let Some((colon, query)) = emoji::closing_shortcode(&self.draft.text, caret) else { return false };
+        if self.in_chip(colon) {
+            return false;
+        }
         // Like sending, which turns `:Fire:` into 🔥 too.
         let name = query.to_ascii_lowercase();
         let choice = match custom_emoji::find(custom_emoji::current(self), &name) {

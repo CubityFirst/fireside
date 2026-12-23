@@ -1032,29 +1032,30 @@ pub struct State {
     pub voice_messages: crate::voice_messages::VoiceMessages,
 }
 
-/// One row of the `@` list.
+/// One row of the `@` or `#` list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pick {
     Person { uid: String, nickname: String },
     Role { id: RoleId, name: String },
     Mass(MassMention),
+    Channel { id: ChannelId, name: String },
 }
 
 impl Pick {
-    /// What goes after the `@`.
+    /// What goes after the `@` or `#`.
     pub fn word(&self) -> &str {
         match self {
             Pick::Person { nickname, .. } => nickname,
-            Pick::Role { name, .. } => name,
+            Pick::Role { name, .. } | Pick::Channel { name, .. } => name,
             Pick::Mass(m) => m.word(),
         }
     }
 }
 
-/// What the `@` list above the message box shows.
+/// What the `@` or `#` list above the message box shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Suggestions {
-    /// Byte of the `@` being completed.
+    /// Byte of the `@` or `#` being completed.
     pub at: usize,
     pub query: String,
     pub items: Vec<Pick>,
@@ -1791,16 +1792,21 @@ impl State {
         });
     }
 
+    /// The list for the draft, of whichever of `@` and `#` is nearer before the caret.
+    pub fn suggestions(&self) -> Option<Suggestions> {
+        [self.mention_suggestions(), self.channel_suggestions()].into_iter().flatten().max_by_key(|list| list.at)
+    }
+
     /// The `@` list for the draft: people online here (not you) whose nickname starts with what
     /// follows the `@` before the caret, each listed even when names repeat, then roles you may
     /// ping, then `@everyone` and `@here` if you may use them. `None` when it shouldn't show.
-    pub fn suggestions(&self) -> Option<Suggestions> {
+    fn mention_suggestions(&self) -> Option<Suggestions> {
         let server = self.current().filter(|s| s.status == Status::Online && s.text_channel.is_some())?;
         if !self.draft.focused || self.who_picker().is_some() {
             return None;
         }
         let (at, query) = compose::at_query(&self.draft.text, self.draft.focus)?;
-        if self.mention_dismissed == Some(at) {
+        if self.mention_dismissed == Some(at) || self.in_chip(at) {
             return None;
         }
         let starts = |name: &str| mention::strip_prefix_ignore_case(name, query).is_some();
@@ -1901,18 +1907,23 @@ impl State {
         self.chosen_pings.retain(|(name, _)| mention::mentions(&rest, name));
     }
 
-    /// Swaps the `@query` before the caret for `@name `, remembering who was picked.
+    /// Swaps the `@query` before the caret for `@name `, remembering who was picked, or the
+    /// `#query` for a link to the channel.
     pub fn accept_mention(&mut self, at: usize, pick: &Pick) {
         let caret = self.draft.focus;
         // Picks for a name the rest of the draft no longer mentions were deleted with it.
         let rest = format!("{}{}", &self.draft.text[..at], &self.draft.text[caret..]);
         self.chosen_pings.retain(|(name, _)| mention::mentions(&rest, name));
-        self.draft.set_selection(at, caret);
-        self.draft.insert(&format!("@{} ", pick.word()));
+        if let Pick::Channel { id, name } = pick {
+            self.insert_channel_link(at, *id, name);
+        } else {
+            self.draft.set_selection(at, caret);
+            self.draft.insert(&format!("@{} ", pick.word()));
+        }
         match pick {
             Pick::Person { uid, nickname } => self.chosen_pings.push((nickname.clone(), Target::Person(uid.clone()))),
             Pick::Role { id, name } => self.chosen_pings.push((name.clone(), Target::Role(*id))),
-            Pick::Mass(_) => {}
+            Pick::Mass(_) | Pick::Channel { .. } => {}
         }
         self.mention_pick = None;
         self.tab_cycle = None;
@@ -1947,6 +1958,9 @@ impl State {
                 let Some((start, word)) = compose::word_before(&self.draft.text, caret) else { return false };
                 if word.is_empty() {
                     return false;
+                }
+                if self.in_chip(start) {
+                    return true;
                 }
                 let (at, prefix) = match word.strip_prefix('@') {
                     Some(rest) => (true, rest),
@@ -2033,7 +2047,9 @@ impl State {
         // `:fire:` → 🔥 as it's sent (the server's own emoji stay `:name:`); the body stays plain
         // text on the wire.
         let custom = crate::ui::custom_emoji::current(self);
-        let body = crate::ui::emoji::replace_shortcodes(self.draft.text.trim(), |name| {
+        // Channels go by id, so a link's length and what it might ping don't depend on a name.
+        let typed = self.current().map_or_else(|| self.draft.text.clone(), |s| s.links().message(&self.draft));
+        let body = crate::ui::emoji::replace_shortcodes(typed.trim(), |name| {
             crate::ui::custom_emoji::find(custom, name).is_some()
         });
         let spot = self.channel_spot();
@@ -3109,7 +3125,9 @@ impl State {
         let Some(server) = self.current() else { return };
         let Some(m) = server.messages.get(&channel).and_then(|l| l.iter().find(|m| m.id == message)) else { return };
         // The server's emoji as `:name:`, which pastes back in as the same emoji.
-        let body = fireside_proto::emoji::untag(&m.body, crate::ui::custom_emoji::current(self));
+        // Links to channels are their names, for the same reason.
+        let body = server.links().readable(&m.body);
+        let body = fireside_proto::emoji::untag(&body, crate::ui::custom_emoji::current(self));
         let uid = m.author_uid.clone();
         let pin = m.pinned.is_none();
         let mut menu = PopupMenu::new();
@@ -3792,6 +3810,9 @@ impl State {
         let roles_moved = !connected && self.servers[index].me().is_some_and(|me| Some(&me.roles) != my_roles.as_ref());
         if roles_moved {
             self.servers[index].reads.recount();
+        }
+        if channels_changed {
+            self.relabel_found(index);
         }
         if connected || channels_changed || roles_moved {
             let channels = self.servers[index].channels.clone();

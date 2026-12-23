@@ -1428,3 +1428,46 @@ async fn a_webhook_cant_be_banned() {
     }
     assert!(s.ctx.db.bans(None, 10).await.unwrap().is_empty() && s.ctx.hub.user(misty.session()).is_some());
 }
+
+/// What a program posts isn't searched for the names of channels: someone who can have a program
+/// repeat a name would learn from "unknown channel" that there's one they can't see. Links by id
+/// say nothing of the kind.
+#[tokio::test]
+async fn webhooks_and_apps_link_to_channels_only_by_id() {
+    let s = server().await;
+    let port = serve(&s);
+    let general = text_channel(&s.ctx).await;
+    let bots = manager_role(&s.ctx).await;
+    let ops = hidden_channel(&s.ctx, bots).await;
+    let before = fireside_proto::channel_link::SINCE - 1;
+    let mut admin = Device::connect(&s.ctx, "admin", true).await;
+    let mut ash = Device::connect(&s.ctx, "ash", false).await;
+    let mut old_ash = Device::connect(&s.ctx, "ash", false).await.speaking(before);
+    let mut old_admin = Device::connect(&s.ctx, "admin", true).await.speaking(before);
+
+    let said = format!("#general #ops #nope #!{general} #!{ops} #!999");
+    let (_, url) = made(&mut admin, general, "CI bot").await;
+    assert_eq!(say(port, &url, &said).await, 200);
+    let body = serde_json::json!({ "text": said }).to_string();
+    let (address, mut got) = app(move || reply(200, &body)).await;
+    allow(&s.ctx, &[address]);
+    let (id, _) = added(&mut admin, setup(&[general], &format!("http://{address}/"), &["echo"])).await;
+    let (msgs, error) = ran(&mut ash, run(general, id, "echo", &said)).await;
+    assert_eq!(error, None);
+
+    // The app gets what was typed, and both post what they said.
+    let request: serde_json::Value = serde_json::from_slice(&got.recv().await.unwrap().body).unwrap();
+    assert_eq!(request["arguments"], said.as_str());
+    assert_eq!(texts(&msgs).pop().unwrap().body, format!("> ash used /echo\n{said}"));
+    let stored = s.ctx.db.history(general).await.unwrap();
+    assert!(stored.len() == 2 && stored.iter().all(|m| m.body.ends_with(&said)), "{stored:?}");
+
+    // An older app gets names for the links, by what its person can see.
+    let unseen = "#general #ops #nope #general unknown channel unknown channel";
+    let seen = "#general #ops #nope #general #ops unknown channel";
+    for (device, reads) in [(&mut old_ash, unseen), (&mut old_admin, seen)] {
+        let got = texts(&device.received());
+        assert!(got.len() == 2 && got.iter().all(|m| m.body.ends_with(reads)), "{got:?}");
+        assert_eq!(got[0].author_nickname, "CI bot");
+    }
+}

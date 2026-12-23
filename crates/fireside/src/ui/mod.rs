@@ -10,6 +10,7 @@ mod call;
 mod call;
 mod call_stats;
 mod channel_dialog;
+mod channel_links;
 mod channel_perms;
 pub(crate) mod cropper;
 pub mod custom_emoji;

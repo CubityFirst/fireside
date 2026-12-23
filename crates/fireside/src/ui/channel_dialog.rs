@@ -97,6 +97,8 @@ pub fn overlay(s: &State, window_h: f32, p: &Palette) -> Option<El> {
             };
             let name = author.map_or(m.author_nickname.clone(), |u| u.nickname.clone());
             let color = author.and_then(|u| current.user_color(u)).unwrap_or(p.text);
+            let said = current.links().readable(&m.body);
+            let said = fireside_proto::emoji::untag(&said, super::custom_emoji::current(s));
             let preview = row()
                 .key("dialog/message-preview")
                 .w_full()
@@ -116,13 +118,7 @@ pub fn overlay(s: &State, window_h: f32, p: &Palette) -> Option<El> {
                             &m.author_uid,
                             p,
                         ))
-                        .child(
-                            text(clip(&fireside_proto::emoji::untag(&m.body, super::custom_emoji::current(s)), 280))
-                                .font(theme::BODY)
-                                .color(p.text)
-                                .w_full()
-                                .wrap(),
-                        ),
+                        .child(text(clip(&said, 280)).font(theme::BODY).color(p.text).w_full().wrap()),
                 );
             body = body
                 .child(text(what).font(theme::BODY).color(p.muted).w_full().wrap())

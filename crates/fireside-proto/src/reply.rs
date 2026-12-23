@@ -71,6 +71,11 @@ pub fn snippet(body: &str) -> (String, u8) {
     if let Some((range, ..)) = crate::emoji::tokens(&line).into_iter().find(|(r, ..)| r.start < cut && cut < r.end) {
         cut = range.start;
     }
+    // Nor a link to a channel, which would lead to another one.
+    if let Some((range, _)) = crate::channel_link::tokens(&line).into_iter().find(|(r, _)| r.start < cut && cut < r.end)
+    {
+        cut = range.start;
+    }
     (format!("{}…", line[..cut].trim_end()), images)
 }
 
@@ -110,6 +115,9 @@ mod tests {
         // A server emoji across the cut goes whole.
         let (cut, _) = snippet(&format!("{} <:parrot:1> end", "x".repeat(SNIPPET_CHARS - 5)));
         assert!(cut.ends_with(&format!("{}…", "x".repeat(SNIPPET_CHARS - 5))), "{cut}");
+        // So does a link to a channel: `#!12` is another one than `#!123456`.
+        let (cut, _) = snippet(&format!("{} #!123456 end", "x".repeat(SNIPPET_CHARS - 6)));
+        assert!(cut.ends_with("x…"), "{cut}");
     }
 
     #[test]

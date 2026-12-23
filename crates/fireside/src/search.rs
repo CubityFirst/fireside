@@ -22,6 +22,7 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use rune::{PopupItem, PopupMenu, TextEdit, Tx};
 
+use crate::channel_links::Links;
 use crate::state::{Page, Server, State, Status};
 use crate::voice_chat;
 
@@ -72,7 +73,7 @@ struct Waiting {
 
 pub struct Results {
     /// What they answer.
-    query: SearchQuery,
+    pub(crate) query: SearchQuery,
     /// Newest first.
     pub found: Vec<Found>,
     /// Where the next page starts, if there is one.
@@ -260,10 +261,16 @@ fn excerpt(text: &str, wanted: &[String], words: bool) -> Excerpt {
 }
 
 impl Found {
-    pub fn new(message: TextMessage, query: &SearchQuery) -> Self {
+    pub fn new(message: TextMessage, query: &SearchQuery, links: Links) -> Self {
+        let mut found = Self { message, excerpt: Excerpt { text: String::new(), matches: Vec::new() } };
+        found.relabel(query, links);
+        found
+    }
+
+    /// Makes the excerpt again, with the names channels have now.
+    pub fn relabel(&mut self, query: &SearchQuery, links: Links) {
         let wanted: Vec<String> = search::terms(&query.text).iter().map(|t| plain(&t.text)).collect();
-        let excerpt = excerpt(&crate::ui::markdown::plain(&message.body), &wanted, true);
-        Self { message, excerpt }
+        self.excerpt = excerpt(&crate::ui::markdown::plain(&self.message.body, links), &wanted, true);
     }
 }
 
@@ -490,11 +497,13 @@ impl State {
                     Some(results) => {
                         // Pages run on downwards; anything else isn't the page that was asked for.
                         let last = results.found.last().map_or(MessageId::MAX, |f| f.message.id);
-                        results.found.extend(page.filter(|m| m.id < last).map(|m| Found::new(m, &query)));
+                        results
+                            .found
+                            .extend(page.filter(|m| m.id < last).map(|m| Found::new(m, &query, server.links())));
                         results.next = *next;
                     }
                     None => {
-                        let found = page.map(|m| Found::new(m, &query)).collect();
+                        let found = page.map(|m| Found::new(m, &query, server.links())).collect();
                         ui.results = Some(Results { query, found, next: *next });
                     }
                 }
@@ -513,7 +522,7 @@ impl State {
                 if let Some(Results { query, found, .. }) = &mut ui.results
                     && let Some(f) = found.iter_mut().find(|f| f.message.id == edited.id)
                 {
-                    *f = Found::new(edited.clone(), query);
+                    *f = Found::new(edited.clone(), query, server.links());
                 }
             }
             ServerMsg::ChannelsUpdated(channels) => {
@@ -902,6 +911,7 @@ mod tests {
         let hidden = Found::new(
             message(1, 1, "**the** ||raid boss|| <:owl:3> see fireside://a.example/message/1/2"),
             &SearchQuery { text: "the raid".into(), ..Default::default() },
+            crate::reads::tests::connected().0.servers[0].links(),
         );
         assert_eq!(hidden.excerpt.text, "the [spoiler] :owl: see [message link]");
     }
