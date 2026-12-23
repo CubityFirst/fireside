@@ -140,6 +140,7 @@ impl Client {
             hoist: role.hoist,
             mentionable: role.mentionable,
             icon,
+            color_end: role.color_end,
         });
         self.until(
             &format!("the server is done with {icon:?}"),

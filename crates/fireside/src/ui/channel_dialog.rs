@@ -5,8 +5,8 @@
 use fireside_proto::{ChannelKind, MAX_TOPIC_CHARS, Permissions, VoiceSettings, slow_mode};
 use rune::{Color, El, TextEdit, Tx, col, el, row, spacer, text};
 
-use super::integrations;
 use super::widgets::{Kind, button, dropdown, field, input, segment, segments, toggle, user_picture};
+use super::{integrations, names};
 use crate::channel_admin::DialogKind;
 use crate::state::{PruneOptions, State};
 use crate::theme::{self, Palette};
@@ -96,7 +96,7 @@ pub fn overlay(s: &State, window_h: f32, p: &Palette) -> Option<El> {
                 None => integrations::author_picture(s, current, &m.author_uid, &m.author_nickname, 32.0, p),
             };
             let name = author.map_or(m.author_nickname.clone(), |u| u.nickname.clone());
-            let color = author.and_then(|u| current.user_color(u)).unwrap_or(p.text);
+            let color = author.and_then(|u| current.name_color(&u.roles));
             let said = current.links().readable(&m.body);
             let said = fireside_proto::emoji::untag(&said, super::custom_emoji::current(s));
             let preview = row()
@@ -114,7 +114,7 @@ pub fn overlay(s: &State, window_h: f32, p: &Palette) -> Option<El> {
                         .shrink()
                         .gap(3.0)
                         .child(integrations::badged(
-                            text(name).font(theme::TITLE).color(color).single_line(),
+                            names::colored(text(name).font(theme::TITLE), color, p.text).single_line(),
                             &m.author_uid,
                             p,
                         ))

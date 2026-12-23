@@ -26,6 +26,8 @@ mod outbox;
 mod owner;
 mod reactions;
 mod reads;
+#[cfg(test)]
+mod role_gradients;
 mod role_icons;
 mod scheduled;
 mod search;

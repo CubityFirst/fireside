@@ -382,6 +382,7 @@ mod tests {
                 hoist: false,
                 mentionable: false,
                 icon: None,
+                color_end: None,
             }))
             .await;
         admin.received();

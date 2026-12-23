@@ -16,7 +16,9 @@ use rune::{
 use super::widgets::{
     self, Kind, button, icon_button, ping_badge, section, separator, user_picture, user_picture_presence, voice_badges,
 };
-use super::{attachments, channel_links, emoji, emoji_picker, gif_picker, integrations, markdown, reply, role_icon};
+use super::{
+    attachments, channel_links, emoji, emoji_picker, gif_picker, integrations, markdown, names, reply, role_icon,
+};
 use crate::attach::Item;
 use crate::channel_admin::{CategoryDrag, ChannelDrag, DialogKind, Dragged, DropSlot};
 use crate::compose::{self, Target};
@@ -435,9 +437,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
                 .hover_fill(p.hover)
                 .child(user_picture_presence(s, u, 22.0, speaking(s, server, u), p.sidebar, p))
                 .child(
-                    text(u.nickname.clone())
-                        .font(theme::LABEL)
-                        .color(server.user_color(u).unwrap_or(p.muted))
+                    names::colored(text(u.nickname.clone()).font(theme::LABEL), server.name_color(&u.roles), p.muted)
                         .single_line()
                         .grow(1.0)
                         .shrink(),
@@ -786,9 +786,9 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
                         Some(u) => user_picture(s, u, 38.0, false, p),
                         None => integrations::author_picture(s, server, &m.author_uid, &m.author_nickname, 38.0, p),
                     };
-                    let mut name = text(author.map_or(m.author_nickname.clone(), |u| u.nickname.clone()))
-                        .font(theme::TITLE)
-                        .color(author.and_then(|u| server.user_color(u)).unwrap_or(p.text))
+                    let name =
+                        text(author.map_or(m.author_nickname.clone(), |u| u.nickname.clone())).font(theme::TITLE);
+                    let mut name = names::colored(name, author.and_then(|u| server.name_color(&u.roles)), p.text)
                         .single_line()
                         .truncate_fade()
                         .shrink();
@@ -1125,9 +1125,7 @@ fn person_row(
         item = item.child(user_picture(s, u, 26.0, false, p));
     }
     item.child(
-        text(name.to_owned())
-            .font(theme::BODY)
-            .color(user.and_then(|u| server.user_color(u)).unwrap_or(p.text))
+        names::colored(text(name.to_owned()).font(theme::BODY), user.and_then(|u| server.name_color(&u.roles)), p.text)
             .single_line()
             .grow(1.0)
             .shrink(),
@@ -1139,7 +1137,8 @@ fn person_row(
 fn role_row(server: &Server, key: String, id: RoleId, picked: bool, p: &Palette) -> El {
     let role = server.role(id);
     let name = role.map_or("deleted role", |r| r.name.as_str());
-    let color = role.and_then(|r| r.color).map(Color::srgb);
+    let color = role.and_then(|r| r.name_color());
+    let first = color.map(|c| Color::srgb(c.first()));
     let online = server.people().iter().filter(|u| u.roles.contains(&id)).count();
     row()
         .key(key)
@@ -1156,12 +1155,12 @@ fn role_row(server: &Server, key: String, id: RoleId, picked: bool, p: &Palette)
         .child(
             el().size(26.0, 26.0)
                 .radius(13.0)
-                .fill(color.map_or(p.raised, |c| c.alpha(0.22)))
+                .fill(first.map_or(p.raised, |c| c.alpha(0.22)))
                 .center()
-                .child(text("@").font(theme::TITLE).color(color.unwrap_or(p.muted))),
+                .child(text("@").font(theme::TITLE).color(first.unwrap_or(p.muted))),
         )
         .child(
-            text(format!("@{name}")).font(theme::BODY).color(color.unwrap_or(p.text)).single_line().grow(1.0).shrink(),
+            names::colored(text(format!("@{name}")).font(theme::BODY), color, p.text).single_line().grow(1.0).shrink(),
         )
         .child(
             text(if online == 1 { "Role · 1 online".to_owned() } else { format!("Role · {online} online") })
@@ -1488,9 +1487,9 @@ fn offline_members(s: &State, server: &Server, mut list: El, p: &Palette) -> El 
 /// Someone offline: picture and name, faded, their card (what the server remembers) on click, and
 /// their menu on right-click.
 fn offline_row(s: &State, server: &Server, m: &Member, now: i64, p: &Palette) -> El {
-    let color = fireside_proto::perms::display_color(&server.roles, &m.roles).map_or(p.text, Color::srgb);
     let key = format!("member-offline-{}", m.uid);
-    let name = text(m.nickname.clone()).font(theme::BODY).color(color).single_line().truncate_fade().dim(0.45);
+    let name = text(m.nickname.clone()).font(theme::BODY);
+    let name = names::colored(name, server.name_color(&m.roles), p.text).single_line().truncate_fade().dim(0.45);
     let icon =
         role_icon::of(s, server, &m.roles, role_icon::MEMBER_SIZE, format!("{key}/role-icon")).map(|i| i.dim(0.45));
     let (uid, nickname, anchor) = (m.uid.clone(), m.nickname.clone(), key.clone());
@@ -1517,11 +1516,8 @@ fn offline_row(s: &State, server: &Server, m: &Member, now: i64, p: &Palette) ->
 }
 
 fn member_row(s: &State, server: &Server, u: &UserInfo, p: &Palette) -> El {
-    let name = text(u.nickname.clone())
-        .font(theme::BODY)
-        .color(server.user_color(u).unwrap_or(p.text))
-        .single_line()
-        .truncate_fade();
+    let name = text(u.nickname.clone()).font(theme::BODY);
+    let name = names::colored(name, server.name_color(&u.roles), p.text).single_line().truncate_fade();
     let icon = role_icon::of(s, server, &u.roles, role_icon::MEMBER_SIZE, format!("member-{}/role-icon", u.session));
     let mut r = row()
         .key(format!("member-{}", u.session))

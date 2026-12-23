@@ -800,7 +800,17 @@ pub(crate) mod tests {
 
     fn role(id: RoleId, permissions: Permissions) -> Role {
         let (name, position) = (format!("role {id}"), i32::from(id != EVERYONE_ROLE));
-        Role { id, name, color: None, permissions, position, hoist: false, mentionable: false, icon: None }
+        Role {
+            id,
+            name,
+            color: None,
+            permissions,
+            position,
+            hoist: false,
+            mentionable: false,
+            icon: None,
+            color_end: None,
+        }
     }
 
     fn lounge() -> Channel {

@@ -5,11 +5,11 @@
 use fireside_core::dm::{Conversation, DmMessage};
 use fireside_proto::dm::DmReply;
 use fireside_proto::integration::author_kind;
-use fireside_proto::{Reply, TextMessage};
-use rune::{Color, El, Span, Tx, el, icon, rich, row, text};
+use fireside_proto::{NameColor, Reply, TextMessage};
+use rune::{El, Span, Tx, el, icon, rich, row, text};
 
 use super::widgets::{self, icon_button, user_picture};
-use super::{custom_emoji, integrations};
+use super::{custom_emoji, integrations, names};
 use crate::icons;
 use crate::state::{Server, State};
 use crate::theme::{self, Palette};
@@ -40,8 +40,9 @@ fn line(key: String, label: &str, p: &Palette) -> El {
 }
 
 /// Who wrote the original: a small picture and `@name`.
-fn author(pic: El, name: &str, color: Color) -> [El; 2] {
-    [pic, text(format!("@{name}")).font(theme::LABEL_STRONG).color(color).single_line()]
+fn author(pic: El, name: &str, color: Option<NameColor>, p: &Palette) -> [El; 2] {
+    let name = text(format!("@{name}")).font(theme::LABEL_STRONG);
+    [pic, names::colored(name, color, p.text).single_line()]
 }
 
 /// The original's text on one line (with the server's emoji), or "Click to see attachment" when
@@ -104,10 +105,10 @@ pub fn channel_preview(s: &State, server: &Server, m: &TextMessage, reply: &Repl
         }
     };
     let name = online.map_or(original.author_nickname.as_str(), |u| u.nickname.as_str());
-    let color = online.and_then(|u| server.user_color(u)).unwrap_or(p.text);
+    let color = online.and_then(|u| server.name_color(&u.roles));
     let (channel, to) = (m.channel, reply.to);
     line(key, &format!("Replying to {name}. Show their message"), p)
-        .children(author(pic, name, color))
+        .children(author(pic, name, color, p))
         .children(integrations::badge(&original.author_uid, p))
         .children(snippet(s, Some(server.bookmark.id), &original.snippet, original.images, p))
         .on_press(move |s: &mut State, tx: &mut Tx| s.jump_to(channel, to, tx))
@@ -137,7 +138,7 @@ pub fn dm_preview(s: &State, c: &Conversation, m: &DmMessage, reply: &DmReply, p
     let pic = widgets::picture(s, avatar, name, uid, SMALL_PICTURE, false, p);
     let to = reply.id;
     line(key, &format!("Replying to {name}. Show their message"), p)
-        .children(author(pic, name, p.text))
+        .children(author(pic, name, None, p))
         .children(snippet(s, None, &text, images, p))
         .on_press(move |s: &mut State, tx: &mut Tx| s.dm_jump_to(to, tx))
 }

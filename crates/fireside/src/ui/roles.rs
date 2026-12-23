@@ -2,12 +2,12 @@
 //! The editor puts the role's details beside its permissions where there's room for both.
 
 use fireside_proto::perms::{GROUPS, Hierarchy, PermissionInfo};
-use fireside_proto::{MAX_ROLE_NAME_CHARS, MAX_ROLES, PERMISSIONS, Permissions, Role, RoleColor};
+use fireside_proto::{MAX_ROLE_NAME_CHARS, MAX_ROLES, PERMISSIONS, Permissions, Role, RoleColor, role_color};
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
 
-use super::role_icon;
 use super::settings::card;
 use super::widgets::{Kind, button, field, icon_button, input, separator, switch};
+use super::{names, role_icon};
 use crate::icons;
 use crate::state::{RoleEditor, Server, ServerForm, State};
 use crate::theme::{self, Palette};
@@ -40,6 +40,23 @@ const PERMISSIONS_W: f32 = 400.0;
 /// The most room the save bar's message takes; a longer one scrolls.
 const MESSAGE_MAX_H: f32 = 100.0;
 
+impl State {
+    /// Gives the role being edited a second colour to go on from, easy to tell from the first, and
+    /// a first if it has none.
+    fn start_role_gradient(&mut self) {
+        let Some(start) = self.role_form().map(|r| r.parsed_color().flatten()) else { return };
+        let start = start.unwrap_or(SWATCHES[0]);
+        let i = (0..SWATCHES.len()).min_by_key(|&i| distance(SWATCHES[i], start)).unwrap_or(0);
+        self.set_role_color(Some(start));
+        self.set_role_color_end(Some(SWATCHES[(i + 4) % SWATCHES.len()]));
+    }
+}
+
+/// How different two colours are: the square of how far apart they are.
+fn distance(a: RoleColor, b: RoleColor) -> u32 {
+    a.to_be_bytes().iter().zip(b.to_be_bytes()).map(|(a, b)| u32::from(a.abs_diff(b)).pow(2)).sum()
+}
+
 pub fn page(s: &State, server: &Server, form: &ServerForm, p: &Palette) -> El {
     let hierarchy = server.hierarchy();
     let editor = match form.role.as_ref().and_then(|r| server.role(r.id).map(|role| (r, role))) {
@@ -53,15 +70,6 @@ pub fn page(s: &State, server: &Server, form: &ServerForm, p: &Palette) -> El {
 fn columns(list: El, editor: El) -> El {
     let list = list.flex_basis(LIST_W).min_w(LIST_MIN_W).shrink().px(8.0);
     row().w_full().gap(16.0).child(list).child(col().grow(1.0).shrink().flex_basis(500.0).child(editor))
-}
-
-/// A role's colour as a dot, or a hollow ring when it has none.
-fn dot(color: Option<RoleColor>, size: f32, p: &Palette) -> El {
-    let d = el().size(size, size).radius(size / 2.0);
-    match color {
-        Some(c) => d.fill(Color::srgb(c)),
-        None => d.border(1.5, p.faint),
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -123,7 +131,7 @@ fn role_list(server: &Server, hierarchy: &Hierarchy, form: &ServerForm, p: &Pale
             .radius(6.0)
             .fill(if is_selected { p.selected } else { Color::TRANSPARENT })
             .hover_fill(if is_selected { p.selected } else { p.hover })
-            .child(dot(role.color, 12.0, p))
+            .child(names::dot(role.name_color(), 12.0, p))
             .child(
                 text(role.name.clone())
                     .font(theme::BODY)
@@ -202,9 +210,12 @@ fn header(s: &State, server: &Server, hierarchy: &Hierarchy, role: &Role, form: 
         format!("{members} online with this role{}", if role.hoist { " · shown separately" } else { "" })
     };
     // Live preview of the colour and icon being edited.
-    let color = form.parsed_color().unwrap_or(role.color);
-    let name = text(role.name.clone()).font(theme::HEADING).color(color.map_or(p.text, Color::srgb)).wrap_anywhere();
-    let title = row().grow(1.0).shrink().flex_basis(220.0).gap(12.0).center_y().child(dot(color, 18.0, p)).child(
+    let color = form.name_color().unwrap_or(role.name_color());
+    // It wraps, and a gradient goes across all its lines.
+    let name = names::painted(text(role.name.clone()).font(theme::HEADING), color, p.text).wrap_anywhere();
+    let name = row().child(name.shrink());
+    let dot = names::dot(color, 18.0, p);
+    let title = row().grow(1.0).shrink().flex_basis(220.0).gap(12.0).center_y().child(dot).child(
         col()
             .grow(1.0)
             .shrink()
@@ -244,22 +255,7 @@ fn display(s: &State, server: &Server, form: &RoleEditor, editable: bool, p: &Pa
     let name_ok = fireside_proto::clean_name(&form.name.text, MAX_ROLE_NAME_CHARS).is_some();
     let name_hint = (!name_ok).then(|| format!("1 to {MAX_ROLE_NAME_CHARS} characters."));
 
-    let current = form.parsed_color();
-    let mut swatches = row().w_full().flex_wrap().gap(6.0).child(swatch(None, current == Some(None), editable, p));
-    for c in SWATCHES {
-        swatches = swatches.child(swatch(Some(c), current == Some(Some(c)), editable, p));
-    }
-    let mut hex = input(&form.color, "roles/color", "Colour", "#RRGGBB", p).w(120.0);
-    hex = if editable { hex.on_edit(|s: &mut State| &mut s.role_mut().color) } else { hex.disabled(true) };
-    let hex_row = row().w_full().gap(10.0).center_y().child(hex).child(
-        text(if current.is_some() { "Or any hex colour." } else { "Use #RRGGBB, or leave it blank." })
-            .font(theme::LABEL)
-            .color(if current.is_some() { p.faint } else { p.danger })
-            .grow(1.0)
-            .shrink()
-            .wrap(),
-    );
-    let colour = col().w_full().gap(10.0).child(swatches).child(hex_row);
+    let colour = colour(server, form, editable, p);
 
     let hoist = row()
         .key("roles/hoist")
@@ -324,10 +320,63 @@ fn display(s: &State, server: &Server, form: &RoleEditor, editable: bool, p: &Pa
     if editable { body } else { body.dim(0.6) }
 }
 
-fn swatch(color: Option<RoleColor>, selected: bool, editable: bool, p: &Palette) -> El {
+/// The role's colour, and the second one of a gradient or the button that adds it.
+fn colour(server: &Server, form: &RoleEditor, editable: bool, p: &Palette) -> El {
+    let start = colour_picker(&form.color, false, form.color_end.is_some(), editable, p);
+    let mut body = col().w_full().gap(10.0).child(start);
+    if !server.supports(role_color::SINCE) {
+        return body;
+    }
+    if let Some(end) = &form.color_end {
+        let solid = button("roles/gradient-remove", "Use one colour", Kind::Ghost, p);
+        let solid =
+            if editable { solid.on_press(|s: &mut State| s.set_role_color_end(None)) } else { solid.disabled(true) };
+        let title = text("Fades to").font(theme::BODY).color(p.text).single_line().grow(1.0).shrink();
+        body = body
+            .child(row().w_full().gap(10.0).center_y().child(title).child(solid))
+            .child(colour_picker(end, true, true, editable, p));
+    } else {
+        let add = button("roles/gradient-add", "Make it a gradient", Kind::Secondary, p);
+        let add = if editable { add.on_press(|s: &mut State| s.start_role_gradient()) } else { add.disabled(true) };
+        body = body.child(row().w_full().child(add));
+    }
+    body
+}
+
+/// Swatches and a field for one of the role's colours: the second if `end`. The first can be none,
+/// which a `gradient` goes back to the default with.
+fn colour_picker(edit: &rune::TextEdit, end: bool, gradient: bool, editable: bool, p: &Palette) -> El {
+    let current = crate::state::parse_color(&edit.text);
+    let mut swatches = row().w_full().flex_wrap().gap(6.0);
+    if !end {
+        swatches = swatches.child(swatch(None, false, current == Some(None) && !gradient, editable, p));
+    }
+    for c in SWATCHES {
+        swatches = swatches.child(swatch(Some(c), end, current == Some(Some(c)), editable, p));
+    }
+    let (key, label) = if end { ("roles/color-end", "Second colour") } else { ("roles/color", "Colour") };
+    let mut hex = input(edit, key, label, "#RRGGBB", p).w(120.0);
+    hex = match (editable, end) {
+        (false, _) => hex.disabled(true),
+        (true, false) => hex.on_edit(|s: &mut State| &mut s.role_mut().color),
+        (true, true) => hex.on_edit(|s: &mut State| s.role_mut().color_end.get_or_insert_default()),
+    };
+    let ok = current.is_some_and(|c| c.is_some() || !gradient);
+    let hint = match (ok, gradient) {
+        (true, _) => "Or any hex colour.",
+        (false, true) => "A gradient needs two colours. Use #RRGGBB.",
+        (false, false) => "Use #RRGGBB, or leave it blank.",
+    };
+    let hint = text(hint).font(theme::LABEL).color(if ok { p.faint } else { p.danger }).grow(1.0).shrink().wrap();
+    col().w_full().gap(10.0).child(swatches).child(row().w_full().gap(10.0).center_y().child(hex).child(hint))
+}
+
+/// One preset, for the second colour if `end`.
+fn swatch(color: Option<RoleColor>, end: bool, selected: bool, editable: bool, p: &Palette) -> El {
     let label = color.map_or("No colour".to_owned(), crate::state::color_hex);
+    let group = if end { "roles/swatch-end" } else { "roles/swatch" };
     let mut s = el()
-        .key(format!("roles/swatch-{}", color.map_or("none".into(), crate::state::color_hex)))
+        .key(format!("{group}-{}", color.map_or("none".into(), crate::state::color_hex)))
         .role("radio")
         .label(label.clone())
         .help(label)
@@ -343,7 +392,13 @@ fn swatch(color: Option<RoleColor>, selected: bool, editable: bool, p: &Palette)
     if selected {
         s = s.outline(2.0, 2.0, p.text);
     }
-    if editable { s.on_press(move |st: &mut State| st.set_role_color(color)) } else { s.disabled(true) }
+    if !editable {
+        s.disabled(true)
+    } else if end {
+        s.on_press(move |st: &mut State| st.set_role_color_end(color))
+    } else {
+        s.on_press(move |st: &mut State| st.set_role_color(color))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -491,7 +546,7 @@ pub fn save_bar(server: &Server, form: &ServerForm, p: &Palette) -> Option<El> {
     let refused = server.refuses(form);
     let valid = refused.is_none()
         && server.role_save.is_none()
-        && form.parsed_color().is_some()
+        && form.name_color().is_some()
         && (form.base.is_everyone() || fireside_proto::clean_name(&form.name.text, MAX_ROLE_NAME_CHARS).is_some());
     let color = if refused.is_some() { p.warn } else { p.text };
     let mut save = button("roles/save", "Save changes", Kind::Primary, p);

@@ -365,7 +365,7 @@ mod tests {
         };
         let color = |rt: &Runtime<State>| {
             let s = &rt.state.servers[0];
-            s.user_color(s.users.iter().find(|u| u.session == 2).unwrap())
+            s.name_color(&s.users.iter().find(|u| u.session == 2).unwrap().roles)
         };
         let icon_of = |id: RoleId, icon: Option<RoleIcon>| {
             move |roles: &mut Vec<Role>| roles.iter_mut().find(|r| r.id == id).unwrap().icon = icon

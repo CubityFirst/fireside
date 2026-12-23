@@ -1,8 +1,9 @@
 //! The profile card: a popover anchored to whoever was clicked, like Discord's.
 
-use fireside_proto::{ImageHash, Permissions, Presence, Role, RoleId, UserInfo, UserProfile, VoiceState};
+use fireside_proto::{ImageHash, NameColor, Permissions, Presence, Role, RoleId, UserInfo, UserProfile, VoiceState};
 use rune::{Align, Color, Drag, El, Icon, Phase, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 
+use super::names;
 use super::widgets::{self, Kind, button, toggle};
 use crate::bans::Action;
 use crate::icons;
@@ -240,13 +241,13 @@ fn heading(label: &str, p: &Palette) -> El {
     text(label.to_uppercase()).font(theme::SECTION).color(p.muted)
 }
 
-fn badge(label: &str, color: Color, p: &Palette) -> El {
+fn badge(label: &str, color: Option<NameColor>, p: &Palette) -> El {
     el().px(5.0)
         .h(16.0)
         .radius(4.0)
         .center()
         .fill(p.surface)
-        .child(text(label.to_uppercase()).font(theme::SECTION).color(color).single_line())
+        .child(names::colored(text(label.to_uppercase()).font(theme::SECTION), color, p.muted).single_line())
 }
 
 /// Banner, picture, name, UID, bio, links and voice: everything but the actions. Shared with
@@ -276,7 +277,7 @@ pub fn card_body(s: &State, data: &CardData, copied: bool, p: &Palette) -> El {
         let mut held: Vec<&Role> = data.roles.iter().filter_map(|id| server.role(*id)).collect();
         held.sort_by_key(|r| std::cmp::Reverse(r.position));
         for role in held.into_iter().take(3) {
-            name = name.child(badge(&role.name, role.color.map_or(p.muted, Color::srgb), p));
+            name = name.child(badge(&role.name, role.name_color(), p));
         }
     }
 

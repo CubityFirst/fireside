@@ -5,6 +5,7 @@
 use fireside_proto::{JoinMethod, Member, Permissions, Role};
 use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
 
+use super::names;
 use super::settings::card;
 use super::widgets::{self, Kind, button, date, dropdown, input, picture};
 use crate::icons;
@@ -157,7 +158,6 @@ fn member_row(s: &State, server: &Server, form: &ServerForm, m: &Member, last: b
     let online = server.online(&m.uid);
     let manageable = server.can_assign_to(&m.uid, &m.roles);
     let ticked = manageable && form.member_selection.contains(&m.uid);
-    let color = fireside_proto::perms::display_color(&server.roles, &m.roles).map_or(p.text, Color::srgb);
 
     let check_label = format!("Select {}", m.nickname);
     let mut check = checkbox(&format!("members/{}/select", m.uid), &check_label, ticked.into(), p);
@@ -179,11 +179,8 @@ fn member_row(s: &State, server: &Server, form: &ServerForm, m: &Member, last: b
     let presence = server.person(&m.uid).filter(|_| online).map(|u| (u.shown_presence(), widgets::presence_words(u)));
     let avatar =
         widgets::with_presence(picture(s, m.avatar, &m.nickname, &m.uid, 32.0, false, p), 32.0, presence, p.sidebar, p);
-    let mut name_line = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(text(m.nickname.clone()).font(theme::BODY).color(color).truncate_fade().help(m.nickname.clone()));
+    let name = names::colored(text(m.nickname.clone()).font(theme::BODY), server.name_color(&m.roles), p.text);
+    let mut name_line = row().w_full().gap(6.0).center_y().child(name.truncate_fade().help(m.nickname.clone()));
     if server.is_my_uid(&m.uid) {
         name_line = name_line.child(text("you").font(theme::LABEL).color(p.faint).single_line());
     }
@@ -315,11 +312,6 @@ fn roles_cell(server: &Server, m: &Member, p: &Palette) -> El {
 
 /// A role pill: colour dot and name.
 fn chip(role: &Role, p: &Palette) -> El {
-    let dot = el().size(8.0, 8.0).radius(4.0);
-    let dot = match role.color {
-        Some(c) => dot.fill(Color::srgb(c)),
-        None => dot.border(1.0, p.faint),
-    };
     row()
         .shrink()
         .h(22.0)
@@ -330,7 +322,7 @@ fn chip(role: &Role, p: &Palette) -> El {
         .radius(11.0)
         .fill(p.surface)
         .help(role.name.clone())
-        .child(dot)
+        .child(names::dot(role.name_color(), 8.0, p))
         .child(text(role.name.clone()).font(theme::LABEL).color(p.text).truncate_fade())
 }
 

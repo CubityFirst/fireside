@@ -14,10 +14,10 @@ use fireside_proto::{
     ClientMsg, EVERYONE_NAME, FrameError, Hierarchy, ImageHash, JoinMethod, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS,
     MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS, MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PINS, MAX_PRUNE_DAYS,
     MAX_ROLE_NAME_CHARS, MAX_ROLES, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member,
-    MessageId, Overwrite, PROTOCOL_VERSION, Permissions, Presence, READS_SINCE, RejectReason, Reply, Role, RoleIcon,
-    RoleId, ServerMsg, SessionId, TextMessage, UserInfo, UserProfile, VOICE_CHAT_SINCE, VoiceState, attachment,
-    channel_link, clean_color, clean_name, clean_nickname, clean_topic, emoji, image, integration, mention, profile,
-    reaction, read_frame, role_icon, sound, stream_sound, voice, write_frame,
+    MessageId, NameColor, Overwrite, PROTOCOL_VERSION, Permissions, Presence, READS_SINCE, RejectReason, Reply, Role,
+    RoleIcon, RoleId, ServerMsg, SessionId, TextMessage, UserInfo, UserProfile, VOICE_CHAT_SINCE, VoiceState,
+    attachment, channel_link, clean_color, clean_name, clean_nickname, clean_topic, emoji, image, integration, mention,
+    profile, reaction, read_frame, role_color, role_icon, sound, stream_sound, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -1548,25 +1548,30 @@ impl Client {
                 tracing::info!(uid = %self.uid, role = id, "created role '{name}'");
                 self.roles_changed().await?;
             }
-            AdminAction::UpdateRole { role, name, color, permissions, hoist, mentionable, icon } => {
+            AdminAction::UpdateRole { role, name, color, permissions, hoist, mentionable, icon, color_end } => {
                 let owner = ctx.is_owner(&self.uid).await?;
                 let Some(old) = self.find_role(&roles, role) else { return Ok(()) };
                 check!(self.may_edit_role(&rank, old, owner));
                 // @everyone keeps all but its permissions.
-                let (name, color, hoist, mentionable, icon) = if old.is_everyone() {
-                    (old.name.clone(), old.color, old.hoist, old.mentionable, old.icon)
+                let (name, look, hoist, mentionable, icon) = if old.is_everyone() {
+                    (old.name.clone(), old.name_color(), old.hoist, old.mentionable, old.icon)
                 } else {
                     let Some(name) = clean_name(&name, MAX_ROLE_NAME_CHARS) else {
                         self.error("role name is empty or too long");
                         return Ok(());
                     };
-                    let Some(color) = clean_color(color) else {
-                        self.error("that isn't a valid colour");
+                    // Nor does an older app know of a gradient. It was shown the first colour, and
+                    // keeps the second by leaving that one alone.
+                    let kept = self.version < role_color::SINCE && color == old.color;
+                    let Some(look) = role_color::clean(color, if kept { old.color_end } else { color_end }) else {
+                        let why =
+                            if color.is_none() { "a gradient needs two colours" } else { "that isn't a valid colour" };
+                        self.error(why);
                         return Ok(());
                     };
                     // An older app doesn't know of the icon, so leaving it out means nothing.
                     let icon = if self.version < role_icon::SINCE { old.icon } else { icon };
-                    (name, color, hoist, mentionable, icon)
+                    (name, look, hoist, mentionable, icon)
                 };
                 // Known bits come from the client; the role's others stay put.
                 let known = self.known_permissions();
@@ -1579,7 +1584,17 @@ impl Client {
                 // As with SetProfile.
                 self.forget_role_update(role);
                 check!(icon == old.icon || self.role_icon_ok(icon, msg).await?);
-                let new = Role { id: role, name, color, permissions, position: old.position, hoist, mentionable, icon };
+                let new = Role {
+                    id: role,
+                    name,
+                    color: look.map(NameColor::first),
+                    permissions,
+                    position: old.position,
+                    hoist,
+                    mentionable,
+                    icon,
+                    color_end: look.and_then(NameColor::end),
+                };
                 if ctx.db.update_role(&new).await? {
                     tracing::info!(uid = %self.uid, role, "updated role '{}'", new.name);
                     self.roles_changed().await?;
@@ -2272,7 +2287,7 @@ fn admin_summary(action: &AdminAction) -> String {
             name.len(),
             permissions.0
         ),
-        AdminAction::UpdateRole { role, name, color: _, permissions, hoist, mentionable, icon } => {
+        AdminAction::UpdateRole { role, name, color: _, permissions, hoist, mentionable, icon, color_end: _ } => {
             let icon = match icon {
                 None => "none".to_owned(),
                 Some(RoleIcon::Emoji(id)) => format!("emoji-{id}"),
@@ -3067,6 +3082,7 @@ pub(crate) mod tests {
                 hoist: false,
                 mentionable: false,
                 icon: None,
+                color_end: None,
             },
             AdminAction::DisconnectVoice { session },
             AdminAction::AddEmoji { name: text(), image: [0xAB; 32] },
@@ -3538,6 +3554,7 @@ pub(crate) mod tests {
             hoist: false,
             mentionable: false,
             icon: None,
+            color_end: None,
         })
     }
 
@@ -4137,6 +4154,7 @@ pub(crate) mod tests {
             hoist: false,
             mentionable: false,
             icon: None,
+            color_end: None,
         })
     }
 

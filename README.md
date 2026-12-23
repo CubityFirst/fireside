@@ -803,6 +803,10 @@ A role's icon is one of the server's own emoji or an uploaded picture (PNG, JPEG
 256 KB). It shows right after members' names in chat and the member list. Someone with several roles
 gets the icon of the highest one that has one, whichever role their name's colour comes from.
 
+A role's colour can also be a gradient of two, which runs across members' names from left to right.
+Someone with several roles gets the colour or gradient of the highest one that has either. Apps from
+before gradients show the first of the two colours.
+
 Every voice channel has a text chat too. During a call, the chat button at the top of the call view
 opens it beside the people and streams. The speech bubble on the channel's row opens it without
 joining, and has a dot while there's something new. It works as in a text channel: replies, files,

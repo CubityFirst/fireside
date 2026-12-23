@@ -69,6 +69,7 @@ mod tests {
             hoist: false,
             mentionable: false,
             icon,
+            color_end: None,
         }
     }
 
@@ -84,7 +85,8 @@ mod tests {
         ];
         let shown = |held: &[RoleId]| display_icon(&roles, held, &emoji).map(|(r, image)| (r.id, image));
         assert_eq!(shown(&[1, 2, 3]), Some((2, [7; 32])));
-        assert_eq!(crate::perms::display_color(&roles, &[1, 2, 3]), Some(0x112233));
+        let color = crate::role_color::display_color(&roles, &[1, 2, 3]);
+        assert_eq!(color, Some(crate::NameColor::Solid(0x112233)));
         assert_eq!(shown(&[2, 1]), Some((2, [7; 32])), "in any order");
         assert_eq!(shown(&[1]), Some((1, [1; 32])));
         // An emoji that's gone is no icon, so it doesn't hide the next one.

@@ -5,7 +5,7 @@ use fireside_proto::{MAX_PINS, TextMessage};
 use rune::{Align, Color, El, ScrollSpec, Side, Tx, col, el, icon, row, spacer, text};
 
 use super::widgets::{self, Kind, icon_button, user_picture};
-use super::{attachments, emoji, integrations, markdown};
+use super::{attachments, emoji, integrations, markdown, names};
 use crate::attach::Item;
 use crate::icons;
 use crate::pins::BUTTON;
@@ -138,7 +138,7 @@ fn card(
         None => integrations::author_picture(s, server, &m.author_uid, &m.author_nickname, 28.0, p),
     };
     let name = author.map_or(m.author_nickname.clone(), |u| u.nickname.clone());
-    let color = author.and_then(|u| server.user_color(u)).unwrap_or(p.text);
+    let color = author.and_then(|u| server.name_color(&u.roles));
     let sent = schedule::describe_capitalized(&schedule::local(m.sent_at), now);
 
     let mut top = row()
@@ -151,7 +151,7 @@ fn card(
                 .grow(1.0)
                 .shrink()
                 .child(integrations::badged(
-                    text(name.clone()).font(theme::TITLE).color(color).single_line(),
+                    names::colored(text(name.clone()).font(theme::TITLE), color, p.text).single_line(),
                     &m.author_uid,
                     p,
                 ))

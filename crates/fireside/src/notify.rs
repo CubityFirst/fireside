@@ -583,6 +583,7 @@ mod tests {
             hoist: false,
             mentionable: true,
             icon: None,
+            color_end: None,
         };
         ServerEvent::Connected {
             version,
