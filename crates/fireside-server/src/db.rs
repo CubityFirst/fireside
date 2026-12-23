@@ -38,7 +38,7 @@ pub const ADMIN_GROUP: &str = fireside_proto::ADMIN_GROUP;
 
 type ChannelRow = (i64, String, String, i64, String, i64, String, Option<i64>, i64);
 /// Select it with [`ROLES_QUERY`].
-type RoleRow = (i64, String, Option<i64>, i64, i64, i64, i64, Option<i64>, Option<Vec<u8>>);
+type RoleRow = (i64, String, Option<i64>, i64, i64, i64, i64, Option<i64>, Option<Vec<u8>>, Option<i64>);
 /// id, author uid, author nickname, body, sent at, pings (space-separated UIDs), mass mention,
 /// role pings (space-separated ids), edited at, [`PinColumns`], then [`ReplyColumns`]. Select it
 /// with `message_columns!`.
@@ -171,11 +171,12 @@ pub struct Connected {
 }
 
 /// Every role, lowest position first.
-const ROLES_QUERY: &str = "SELECT id, name, color, permissions, position, hoist, mentionable, icon_emoji, icon_image
+const ROLES_QUERY: &str = "SELECT id, name, color, permissions, position, hoist, mentionable, icon_emoji, icon_image,
+            color_end
      FROM roles ORDER BY position, id";
 
 fn role_from_row(row: RoleRow) -> Role {
-    let (id, name, color, permissions, position, hoist, mentionable, emoji, image) = row;
+    let (id, name, color, permissions, position, hoist, mentionable, emoji, image, color_end) = row;
     let image = image.and_then(|hash| ImageHash::try_from(hash.as_slice()).ok());
     Role {
         id,
@@ -186,6 +187,7 @@ fn role_from_row(row: RoleRow) -> Role {
         hoist: hoist != 0,
         mentionable: mentionable != 0,
         icon: emoji.and_then(|id| id.try_into().ok()).map(RoleIcon::Emoji).or(image.map(RoleIcon::Image)),
+        color_end: color_end.map(|c| c as RoleColor),
     }
 }
 
@@ -931,7 +933,7 @@ impl Db {
         };
         let done = sqlx::query(
             "UPDATE roles SET name = ?, color = ?, permissions = ?, hoist = ?, mentionable = ?,
-                              icon_emoji = ?, icon_image = ?
+                              icon_emoji = ?, icon_image = ?, color_end = ?
              WHERE id = ?",
         )
         .bind(&role.name)
@@ -941,6 +943,7 @@ impl Db {
         .bind(role.mentionable)
         .bind(emoji)
         .bind(image)
+        .bind(role.color_end.map(i64::from))
         .bind(role.id)
         .execute(&self.pool)
         .await?;

@@ -3,9 +3,10 @@
 //! Deny, Inherit or Allow. Changes apply as they're made.
 
 use fireside_proto::perms::{channel_permissions_for, permission_info};
-use fireside_proto::{Channel, ChannelKind, EVERYONE_ROLE, Permissions, Role, RoleColor};
+use fireside_proto::{Channel, ChannelKind, EVERYONE_ROLE, Permissions, Role};
 use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, text};
 
+use super::names;
 use super::widgets::{Kind, button, dropdown, segment, segments, separator, switch};
 use crate::channel_admin::{OVERRIDE_MENU, OverrideState};
 use crate::icons;
@@ -112,15 +113,6 @@ fn private_switch(server: &Server, channel: &Channel, p: &Palette) -> El {
     r
 }
 
-/// A role's colour as a dot, or a hollow ring when it has none.
-fn dot(color: Option<RoleColor>, p: &Palette) -> El {
-    let d = el().size(10.0, 10.0).radius(5.0);
-    match color {
-        Some(c) => d.fill(Color::srgb(c)),
-        None => d.border(1.5, p.faint),
-    }
-}
-
 /// Tallest the list of roles grows before it scrolls: about eight roles.
 const ROLE_LIST_MAX_H: f32 = 8.0 * 34.0;
 
@@ -142,7 +134,7 @@ fn role_list(server: &Server, channel: &Channel, selected: fireside_proto::RoleI
             .radius(6.0)
             .fill(if is_selected { p.selected } else { Color::TRANSPARENT })
             .hover_fill(if is_selected { p.selected } else { p.hover })
-            .child(dot(role.color, p))
+            .child(names::dot(role.name_color(), 10.0, p))
             .child(
                 text(role.name.clone())
                     .font(theme::BODY)
@@ -183,7 +175,7 @@ fn role_overrides(server: &Server, channel: &Channel, selected: fireside_proto::
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(dot(role.color, p))
+        .child(names::dot(role.name_color(), 10.0, p))
         .child(text(role.name.clone()).font(theme::TITLE).color(p.text).single_line().grow(1.0).shrink());
     if o.is_some_and(|o| !o.is_empty()) && server.can_override(role.id) {
         let (channel_id, role_id) = (channel.id, role.id);

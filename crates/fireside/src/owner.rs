@@ -238,12 +238,12 @@ mod tests {
     fn saved(commands: Vec<Command>) -> Role {
         let mut actions = admin_actions(commands);
         assert_eq!(actions.len(), 1, "{actions:?}");
-        let Some(AdminAction::UpdateRole { role: id, name, color, permissions, hoist, mentionable, icon }) =
+        let Some(AdminAction::UpdateRole { role: id, name, color, permissions, hoist, mentionable, icon, color_end }) =
             actions.pop()
         else {
             panic!("not a role update")
         };
-        Role { id, name, color, permissions, position: 0, hoist, mentionable, icon }
+        Role { id, name, color, permissions, position: 0, hoist, mentionable, icon, color_end }
     }
 
     /// Saves the open role with the button: what was sent, and what ends it, for [`over`]: the

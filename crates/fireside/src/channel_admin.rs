@@ -697,6 +697,7 @@ mod tests {
                 hoist: false,
                 mentionable: false,
                 icon: None,
+                color_end: None,
             },
             fireside_proto::Role {
                 id: 1,
@@ -707,6 +708,7 @@ mod tests {
                 hoist: false,
                 mentionable: false,
                 icon: None,
+                color_end: None,
             },
         ];
         s.session = Some(1);

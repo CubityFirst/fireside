@@ -13,13 +13,13 @@ use fireside_proto::mention;
 use fireside_proto::perms::{self, Hierarchy};
 use fireside_proto::{
     AdminAction, Category, CategoryId, Channel, ChannelId, ChannelKind, ClientMsg, EVERYONE_ROLE, ImageHash,
-    JoinMethod, MEMBER_LIST_VERSION, MassMention, Member, MessageId, PRESENCE_VERSION, Permissions, Presence,
-    RejectReason, Role, RoleColor, RoleIcon, RoleId, ServerInfo, ServerMsg, ServerUpdateState, SessionId, TextMessage,
-    UserInfo, VoiceSettings, role_icon,
+    JoinMethod, MEMBER_LIST_VERSION, MassMention, Member, MessageId, NameColor, PRESENCE_VERSION, Permissions,
+    Presence, RejectReason, Role, RoleColor, RoleIcon, RoleId, ServerInfo, ServerMsg, ServerUpdateState, SessionId,
+    TextMessage, UserInfo, VoiceSettings, role_color, role_icon,
 };
 use rune::{
-    AppHandle, Color, FileDialogOptions, ImageCache, Key, KeyEvent, PointerPress, PopupAnchor, PopupItem, PopupMenu,
-    Shortcut, ShortcutId, Taskbar, TextEdit, Tx, WindowHandle,
+    AppHandle, FileDialogOptions, ImageCache, Key, KeyEvent, PointerPress, PopupAnchor, PopupItem, PopupMenu, Shortcut,
+    ShortcutId, Taskbar, TextEdit, Tx, WindowHandle,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use rune::{GlobalShortcutEvent, ShortcutPhase};
@@ -307,9 +307,9 @@ impl Server {
         self.me().is_some_and(|me| me.uid != user.uid) && self.hierarchy().outranks_member(&user.hierarchy(&self.roles))
     }
 
-    /// Name colour from someone's highest coloured role, or `None` for the default.
-    pub fn user_color(&self, user: &UserInfo) -> Option<Color> {
-        perms::display_color(&self.roles, &user.roles).map(Color::srgb)
+    /// How the name of someone holding `roles` is coloured, or `None` for the default.
+    pub fn name_color(&self, roles: &[RoleId]) -> Option<NameColor> {
+        role_color::display_color(&self.roles, roles)
     }
 
     pub fn role(&self, id: RoleId) -> Option<&Role> {
@@ -730,6 +730,8 @@ pub struct RoleEditor {
     pub name: TextEdit,
     /// `#RRGGBB`, or empty for no colour. The swatches write here too.
     pub color: TextEdit,
+    /// The same for the second colour, if it's a gradient.
+    pub color_end: Option<TextEdit>,
     pub permissions: Permissions,
     pub hoist: bool,
     pub mentionable: bool,
@@ -774,7 +776,8 @@ impl RoleEditor {
         Self {
             id: role.id,
             name: TextEdit::new(&role.name),
-            color: TextEdit::new(role.color.map(color_hex).unwrap_or_default()),
+            color: color_field(role.color),
+            color_end: role.name_color().and_then(NameColor::end).map(|c| color_field(Some(c))),
             permissions: role.permissions,
             hoist: role.hoist,
             mentionable: role.mentionable,
@@ -786,19 +789,19 @@ impl RoleEditor {
 
     /// The server's `role` is this now. Fields you haven't changed follow it, permission by
     /// permission, so saving your own edits doesn't undo someone else's. `over` is the save of it
-    /// that just ended, if one did. `unsupported` permissions are always the server's, and without
-    /// `icons` so is the icon.
-    fn follow(&mut self, role: &Role, over: Option<RoleSave>, unsupported: Permissions, icons: bool) {
+    /// that just ended, if one did. What `server` is too old for is always as it has it.
+    fn follow(&mut self, role: &Role, over: Option<RoleSave>, server: &Server) {
+        let unsupported = server.unsupported_permissions();
         let mut from = self.base.clone();
         if let Some(RoleSave { sent, before, .. }) = over {
             from = before;
             // What the role has of the save was saved; what you've changed since is unsaved. The
             // rest wasn't, and is unsaved again.
             if role.name == sent.name {
-                from.name = sent.name;
+                from.name.clone_from(&sent.name);
             }
-            if role.color == sent.color {
-                from.color = sent.color;
+            if role.name_color() == sent.name_color() {
+                (from.color, from.color_end) = (sent.color, sent.color_end);
             }
             let landed = !(role.permissions.0 ^ sent.permissions.0);
             from.permissions = Permissions((sent.permissions.0 & landed) | (from.permissions.0 & !landed));
@@ -815,8 +818,12 @@ impl RoleEditor {
         if self.name.text == from.name && role.name != from.name {
             self.name = TextEdit::new(&role.name);
         }
-        if self.parsed_color() == Some(from.color) && role.color != from.color {
-            self.color = TextEdit::new(role.color.map(color_hex).unwrap_or_default());
+        if self.name_color() == Some(from.name_color()) && role.name_color() != from.name_color() {
+            let Self { color, color_end, .. } = Self::of(role);
+            (self.color, self.color_end) = (color, color_end);
+        }
+        if !server.supports(role_color::SINCE) {
+            self.color_end = None;
         }
         let flipped = (self.permissions.0 ^ from.permissions.0) & !unsupported.0;
         self.permissions = Permissions((role.permissions.0 & !flipped) | (self.permissions.0 & flipped));
@@ -826,7 +833,7 @@ impl RoleEditor {
         if self.mentionable == from.mentionable {
             self.mentionable = role.mentionable;
         }
-        if self.icon == from.icon || !icons {
+        if self.icon == from.icon || !server.supports(role_icon::SINCE) {
             self.icon = role.icon;
         }
         self.base = role.clone();
@@ -837,6 +844,14 @@ impl RoleEditor {
         parse_color(&self.color.text)
     }
 
+    /// The colour or gradient as edited: `Some(None)` for the default, `None` when a field that
+    /// needs a colour doesn't have one.
+    pub fn name_color(&self) -> Option<Option<NameColor>> {
+        let color = self.parsed_color()?;
+        let Some(end) = &self.color_end else { return Some(NameColor::new(color, None)) };
+        Some(Some(NameColor::Gradient(color?, parse_color(&end.text)??)))
+    }
+
     /// Has `perm`'s switch been flipped?
     pub fn flipped(&self, perm: Permissions) -> bool {
         self.permissions.contains(perm) != self.base.permissions.contains(perm)
@@ -845,12 +860,16 @@ impl RoleEditor {
     pub fn dirty(&self) -> bool {
         let saved = &self.base;
         self.name.text != saved.name
-            || self.parsed_color() != Some(saved.color)
+            || self.name_color() != Some(saved.name_color())
             || self.permissions != saved.permissions
             || self.hoist != saved.hoist
             || self.mentionable != saved.mentionable
             || self.icon != saved.icon
     }
+}
+
+fn color_field(color: Option<RoleColor>) -> TextEdit {
+    TextEdit::new(color.map(color_hex).unwrap_or_default())
 }
 
 /// `0xRRGGBB` as `#RRGGBB`.
@@ -3227,6 +3246,7 @@ impl State {
                 hoist: false,
                 mentionable: false,
                 icon: None,
+                color_end: None,
             })
         })
     }
@@ -3275,9 +3295,20 @@ impl State {
         }
     }
 
+    /// The one colour, or a gradient's first. `None` goes back to the default, from a gradient too.
     pub fn set_role_color(&mut self, color: Option<RoleColor>) {
         if let Some(r) = self.role_form() {
-            r.color = TextEdit::new(color.map(color_hex).unwrap_or_default());
+            r.color = color_field(color);
+            if color.is_none() {
+                r.color_end = None;
+            }
+        }
+    }
+
+    /// A gradient's second colour. `None` goes back to the first alone.
+    pub fn set_role_color_end(&mut self, color: Option<RoleColor>) {
+        if let Some(r) = self.role_form() {
+            r.color_end = color.map(|c| color_field(Some(c)));
         }
     }
 
@@ -3295,10 +3326,11 @@ impl State {
             return;
         }
         let unsupported = server.unsupported_permissions();
-        let Some(color) = r.parsed_color() else {
+        let Some(look) = r.name_color() else {
             self.error = Some("Role colours look like #E8B04B. Leave it blank for none.".into());
             return;
         };
+        let (color, color_end) = (look.map(NameColor::first), look.and_then(NameColor::end));
         let name = if r.base.is_everyone() {
             r.base.name.clone()
         } else {
@@ -3319,6 +3351,7 @@ impl State {
             hoist: r.hoist,
             mentionable: r.mentionable,
             icon: r.icon,
+            color_end,
         };
         // Shown as saved until it's over (see `RoleEditor::follow`).
         let before = r.base.clone();
@@ -3329,6 +3362,7 @@ impl State {
             hoist: r.hoist,
             mentionable: r.mentionable,
             icon: r.icon,
+            color_end,
             ..before.clone()
         };
         let save = RoleSave::new(sent.clone(), before, server);
@@ -3924,7 +3958,7 @@ impl State {
             Some(role) if server.role_save.as_ref().is_some_and(|s| s.sent.id == role.id) => {}
             Some(role) => {
                 let over = save_over.filter(|s| s.sent.id == role.id);
-                editor.follow(role, over, server.unsupported_permissions(), server.supports(role_icon::SINCE));
+                editor.follow(role, over, server);
             }
             None => {
                 let roles = server.sorted_roles();
@@ -4134,7 +4168,17 @@ mod tests {
 
     fn role(id: RoleId, position: i32, permissions: Permissions) -> Role {
         let name = format!("r{id}");
-        Role { id, name, color: None, permissions, position, hoist: false, mentionable: false, icon: None }
+        Role {
+            id,
+            name,
+            color: None,
+            permissions,
+            position,
+            hoist: false,
+            mentionable: false,
+            icon: None,
+            color_end: None,
+        }
     }
 
     fn user(session: SessionId, roles: &[RoleId]) -> UserInfo {

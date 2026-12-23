@@ -21,6 +21,7 @@ mod camera;
 mod channel_admin;
 mod channel_links;
 mod compose;
+mod demo_role_gradients;
 mod demo_voice_messages;
 mod dms;
 mod editing;
@@ -229,6 +230,14 @@ const SCENES: &[Scene] = &[
     ("role-icon-upload", role_icon_upload),
     ("role-icon-refused", role_icon_refused),
     ("role-icon-names", role_icon_names),
+    ("role-gradient-none", demo_role_gradients::none),
+    ("role-gradient-solid", demo_role_gradients::solid),
+    ("role-gradient", demo_role_gradients::gradient),
+    ("role-gradient-edited", demo_role_gradients::edited),
+    ("role-gradient-refused", demo_role_gradients::refused),
+    ("role-gradient-locked", demo_role_gradients::locked),
+    ("role-gradient-names", demo_role_gradients::names),
+    ("role-gradient-crowd", demo_role_gradients::crowd),
     ("roles-mod", roles_mod),
     ("emoji-keeper", emoji_keeper),
     ("sound-keeper", sound_keeper),
@@ -660,6 +669,7 @@ fn demo_roles() -> Vec<Role> {
         // Members can ping Moderators for help.
         mentionable: id == MODERATOR,
         icon: None,
+        color_end: None,
     };
     vec![
         role(EVERYONE_ROLE, EVERYONE_NAME, None, Permissions::DEFAULT_EVERYONE, 0, false),
@@ -1093,6 +1103,7 @@ fn channel_perms_many(s: &mut State) {
             hoist: false,
             mentionable: false,
             icon: None,
+            color_end: None,
         });
         announcements.overwrites.push(Overwrite {
             role: id,

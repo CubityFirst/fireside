@@ -77,6 +77,7 @@ pub mod profile;
 pub mod reaction;
 pub mod reads;
 pub mod reply;
+pub mod role_color;
 pub mod role_icon;
 pub mod scheduled;
 pub mod search;
@@ -88,7 +89,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = role_icon::SINCE;
+pub const PROTOCOL_VERSION: u32 = role_color::SINCE;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -173,6 +174,7 @@ pub use profile::{KnownUser, ProfileLink, UserProfile};
 pub use reaction::Reaction;
 pub use reads::{ChannelRead, READS_SINCE};
 pub use reply::{Original, Reply};
+pub use role_color::NameColor;
 pub use role_icon::RoleIcon;
 pub use scheduled::{ScheduleFailure, ScheduledId, ScheduledText};
 pub use search::{SEARCH_SINCE, SearchQuery};
@@ -1057,6 +1059,11 @@ pub enum AdminAction {
         /// [`ServerMsg::NeedImage`] first.
         #[serde(default)]
         icon: Option<RoleIcon>,
+        /// The second colour of a gradient that starts with `color`, which it needs. `None` makes it
+        /// solid, except from clients before [`role_color::SINCE`], which don't know of it: it stays
+        /// if they leave `color` as it is.
+        #[serde(default)]
+        color_end: Option<RoleColor>,
     },
     /// Take someone (any session of their identity) out of their voice channel. They stay
     /// connected and can join again.

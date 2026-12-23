@@ -631,7 +631,8 @@ pub type RoleColor = u32;
 pub struct Role {
     pub id: RoleId,
     pub name: String,
-    /// Name colour for members whose highest coloured role this is. `None` leaves it default.
+    /// Name colour for members whose highest coloured role this is. `None` leaves it default. With
+    /// `color_end`, the first of two (see [`crate::role_color`]).
     pub color: Option<RoleColor>,
     /// Raw bits as granted. Expand with [`Permissions::expand`] before checking.
     pub permissions: Permissions,
@@ -646,6 +647,10 @@ pub struct Role {
     /// before [`crate::role_icon::SINCE`]. Never set on `@everyone`.
     #[serde(default)]
     pub icon: Option<crate::RoleIcon>,
+    /// Makes the name colour a gradient, from `color` to this. `None` from servers before
+    /// [`crate::role_color::SINCE`]. Never set without `color`, nor on `@everyone`.
+    #[serde(default)]
+    pub color_end: Option<RoleColor>,
 }
 
 impl Role {
@@ -713,16 +718,6 @@ impl Hierarchy {
     }
 }
 
-/// The role that decides someone's name colour: their highest-ranked role with a colour.
-pub fn display_color(roles: &[Role], member_roles: &[RoleId]) -> Option<RoleColor> {
-    roles
-        .iter()
-        .filter(|r| !r.is_everyone() && member_roles.contains(&r.id))
-        .filter(|r| r.color.is_some())
-        .max_by_key(|r| r.position)
-        .and_then(|r| r.color)
-}
-
 /// The hoisted role someone is listed under in the member list: their highest hoisted role.
 pub fn hoisted_role<'a>(roles: &'a [Role], member_roles: &[RoleId]) -> Option<&'a Role> {
     roles.iter().filter(|r| !r.is_everyone() && r.hoist && member_roles.contains(&r.id)).max_by_key(|r| r.position)
@@ -734,7 +729,17 @@ mod tests {
 
     fn role(id: RoleId, position: i32, permissions: Permissions) -> Role {
         let name = format!("r{id}");
-        Role { id, name, color: None, permissions, position, hoist: false, mentionable: false, icon: None }
+        Role {
+            id,
+            name,
+            color: None,
+            permissions,
+            position,
+            hoist: false,
+            mentionable: false,
+            icon: None,
+            color_end: None,
+        }
     }
 
     #[test]
@@ -899,12 +904,13 @@ mod tests {
 
     #[test]
     fn colours_and_hoist_pick_the_top_role() {
+        use crate::role_color::{NameColor, display_color};
         let mut roles =
             vec![role(EVERYONE_ROLE, 0, P::NONE), role(1, 1, P::NONE), role(2, 2, P::NONE), role(3, 3, P::NONE)];
         roles[1].color = Some(0x112233);
         roles[2].color = Some(0x445566);
         roles[1].hoist = true;
-        assert_eq!(display_color(&roles, &[1, 2, 3]), Some(0x445566));
+        assert_eq!(display_color(&roles, &[1, 2, 3]), Some(NameColor::Solid(0x445566)));
         assert_eq!(display_color(&roles, &[]), None);
         assert_eq!(hoisted_role(&roles, &[1, 2]).map(|r| r.id), Some(1));
     }

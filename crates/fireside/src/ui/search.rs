@@ -5,8 +5,8 @@ use fireside_proto::TextMessage;
 use fireside_proto::attachment::{self, MAX_PER_MESSAGE};
 use rune::{Align, Color, El, ScrollSpec, Span, Tx, col, el, icon, rich, row, spacer, text};
 
-use super::integrations;
 use super::widgets::{Kind, button as push_button, dropdown, icon_button, input, separator, user_picture};
+use super::{integrations, names};
 use crate::icons;
 use crate::schedule;
 use crate::search::{CHANNEL_MENU, DM_INPUT, DmHit, DmHits, Excerpt, Found, INPUT};
@@ -168,7 +168,8 @@ fn small_input(edit: &rune::TextEdit, key: &str, label: &str, placeholder: &str,
 fn person(server: &Server, uid: String, name: String, p: &Palette) -> El {
     // Two people can have the same name.
     let aside = uid.chars().take(8).collect::<String>();
-    let color = server.user_by_uid(&uid).and_then(|u| server.user_color(u)).unwrap_or(p.text);
+    let color = server.user_by_uid(&uid).and_then(|u| server.name_color(&u.roles));
+    let shown = names::colored(text(name.clone()).font(theme::BODY), color, p.text);
     row()
         .key(format!("search/person-{uid}"))
         .role("button")
@@ -180,7 +181,7 @@ fn person(server: &Server, uid: String, name: String, p: &Palette) -> El {
         .center_y()
         .radius(6.0)
         .hover_fill(p.hover)
-        .child(text(name.clone()).font(theme::BODY).color(color).single_line().truncate_fade().grow(1.0).shrink())
+        .child(shown.single_line().truncate_fade().grow(1.0).shrink())
         .child(text(aside).font(theme::MONO).color(p.faint).single_line())
         .on_press(move |s: &mut State, _: &mut Tx| s.set_search_author(Some((uid.clone(), name.clone()))))
 }
@@ -290,11 +291,13 @@ pub fn card(s: &State, server: &Server, f: &Found, key: &str, mark: Option<El>, 
                         .grow(1.0)
                         .shrink()
                         .child(integrations::badged(
-                            text(name.clone())
-                                .font(theme::TITLE)
-                                .color(author.and_then(|u| server.user_color(u)).unwrap_or(p.text))
-                                .single_line()
-                                .truncate_fade(),
+                            names::colored(
+                                text(name.clone()).font(theme::TITLE),
+                                author.and_then(|u| server.name_color(&u.roles)),
+                                p.text,
+                            )
+                            .single_line()
+                            .truncate_fade(),
                             &m.author_uid,
                             p,
                         ))

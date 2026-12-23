@@ -180,8 +180,18 @@ pub(crate) mod tests {
     }
 
     fn update(role: Role) -> ClientMsg {
-        let Role { id, name, color, permissions, hoist, mentionable, icon, .. } = role;
-        ClientMsg::Admin(AdminAction::UpdateRole { role: id, name, color, permissions, hoist, mentionable, icon })
+        let Role { id, name, color, permissions, hoist, mentionable, icon, color_end, .. } = role;
+        let role = id;
+        ClientMsg::Admin(AdminAction::UpdateRole {
+            role,
+            name,
+            color,
+            permissions,
+            hoist,
+            mentionable,
+            icon,
+            color_end,
+        })
     }
 
     fn transfer(uid: &str) -> ClientMsg {

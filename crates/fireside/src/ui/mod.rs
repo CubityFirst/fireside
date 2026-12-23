@@ -21,6 +21,7 @@ mod live;
 pub mod markdown;
 mod members;
 mod mentions;
+mod names;
 mod notifications;
 mod owner;
 mod pins;

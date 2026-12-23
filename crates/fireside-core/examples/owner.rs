@@ -105,6 +105,7 @@ impl Client {
             hoist: admin.hoist,
             mentionable: admin.mentionable,
             icon: admin.icon,
+            color_end: admin.color_end,
         });
         self.next(5, |m| match m {
             ServerMsg::RolesUpdated(roles) if roles.iter().any(|r| r.name == name) => Some(true),
