@@ -69,6 +69,13 @@ pub fn watching(s: &mut State) {
     s.toggle_call_chat();
 }
 
+/// The same with a stream that has sound.
+pub fn watching_sound(s: &mut State) {
+    crate::watching_sound(s);
+    with_messages(s);
+    s.toggle_call_chat();
+}
+
 /// The same with your own screen shared and everyone's cameras on: more than fits under it.
 pub fn watching_cameras(s: &mut State) {
     crate::watching_in_a_full_call(s);

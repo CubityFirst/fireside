@@ -13,6 +13,11 @@
 //!   decoder chokes on, means waiting for a keyframe and asking the sender for one. A keyframe
 //!   past a gap is jumped to straight away: the server skips to keyframes when a viewer falls
 //!   behind.
+//! - **Sound:** a shared window can come with its application's sound (see
+//!   [`fireside_audio::app_sound`]), if you asked for it when you started and the server accepted
+//!   it. It's captured only while the server says someone watches, and goes in datagrams beside
+//!   voice.
+//!   Sound you receive is played in step with its pictures (see [`fireside_audio::stream_sound`]).
 //! - **Self-view:** your own cameras are shown from captured frames (see [`Preview`]) and your own
 //!   screen share from the frames given to the encoder (see [`SharePreview`]), never decoded from
 //!   what you send or asked of the server.
@@ -23,6 +28,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use fireside_audio::app_sound::{AppSound, AppSoundSource, AppSoundState};
+use fireside_audio::stream_sound::{StreamSound, StreamSounds};
+use fireside_proto::stream_sound::{self, SoundPacket};
 use fireside_proto::video::{self, Frame, Limits, ShareRequest, ShareSource, StreamId, VideoStream};
 use fireside_proto::{ClientMsg, ServerMsg, SessionId};
 use fireside_video::{
@@ -32,26 +40,22 @@ use fireside_video::{
 use tokio::sync::mpsc;
 
 pub use fireside_video::{
-    CAMERA_FRAME_RATES, CameraDevice, CameraId, CaptureSource, FRAME_RATES, Picture, Resolution, ShareStats, SourceId,
-    Thumbnail,
+    CAMERA_FRAME_RATES, CameraDevice, CameraId, CaptureSource, FRAME_RATES, Resolution, ShareStats, SourceId, Thumbnail,
 };
 
+pub use fireside_audio::stream_sound::SoundStats;
+
+pub use crate::watch::{Picture, VideoOutput, WatchStats};
+
+use crate::store::LocalUser;
+use crate::voice::local_user;
+use crate::watch::{FRAME_TIMEOUT, Key, Reorder, STATS_EVERY};
 use crate::{Event, ServerId, Sink};
 
-/// A gap in a stream's frames that hasn't filled after this is a loss: wait for a keyframe.
-const GAP_TIMEOUT: Duration = Duration::from_millis(250);
-/// Frames held back waiting for a gap to fill before giving up on it.
-const MAX_PENDING: usize = 90;
-/// A viewer asks for a keyframe at most this often.
-const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
-/// Longest a relayed frame stream may take to arrive.
-const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 /// Uploads still unacknowledged after this are abandoned.
 const UPLOAD_STALE: Duration = Duration::from_millis(1500);
 /// Encoding pauses while the oldest unacknowledged upload is older than this (or 2 RTTs).
 const UPLOAD_BACKLOG: Duration = Duration::from_millis(200);
-/// How often stats events go out.
-const STATS_EVERY: Duration = Duration::from_secs(1);
 /// The camera picker's preview fits this box: small, so it opens fast.
 const PREVIEW_SIZE: (u32, u32) = (640, 360);
 
@@ -81,6 +85,41 @@ impl VideoTarget {
             Self::Camera(_) | Self::TestPattern { camera: true, .. } => ShareSource::Camera,
         }
     }
+
+    /// What its sound would be. A monitor has none: that would be everything playing.
+    fn sound(&self) -> Option<AppSoundSource> {
+        match *self {
+            Self::Screen { source: SourceId::Window(window), .. } => Some(AppSoundSource::Window(window)),
+            Self::TestPattern { camera: false, .. } => Some(AppSoundSource::Tone),
+            _ => None,
+        }
+    }
+}
+
+/// Whether the sound of the application behind a window can be shared right now, or why not.
+/// Takes a few milliseconds.
+pub fn check_sound(source: SourceId) -> Result<(), String> {
+    match source {
+        SourceId::Window(window) => fireside_audio::app_sound::check(window),
+        SourceId::Monitor(_) => Err("choose a window to share its application's sound".into()),
+    }
+}
+
+/// The sound of one of your streams.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ShareSound {
+    /// You didn't ask for it, or turned it off.
+    #[default]
+    Off,
+    Starting,
+    /// It's ready, and is captured once someone could hear it.
+    Waiting,
+    /// It's being sent. `quiet` while the application plays nothing.
+    On {
+        quiet: bool,
+    },
+    /// You asked for it, but there is none, and why.
+    Failed(String),
 }
 
 /// One start of one of your streams, picked by whoever sends [`Command::StartVideo`]. Stream ids
@@ -99,17 +138,6 @@ impl RunId {
     }
 }
 
-/// Where decoded pictures of a watched stream go, called on the decoder thread. Return a spent
-/// buffer to have it reused.
-#[derive(Clone)]
-pub struct VideoOutput(pub Arc<dyn Fn(Picture) -> Option<Vec<u8>> + Send + Sync>);
-
-impl std::fmt::Debug for VideoOutput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("VideoOutput")
-    }
-}
-
 /// One of your streams, once a second while it runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharingStatus {
@@ -120,146 +148,7 @@ pub struct SharingStatus {
     /// What the server accepted, once it has.
     pub accepted: Option<ShareRequest>,
     pub viewers: usize,
-}
-
-/// A stream you watch, once a second.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct WatchStats {
-    pub width: u32,
-    pub height: u32,
-    /// Pictures shown per second.
-    pub fps: f32,
-    /// Bits per second received.
-    pub bitrate: u32,
-    /// Capture-to-screen delay. Only right when both clocks agree (same machine, or both synced).
-    pub latency_ms: Option<f32>,
-    pub frames: u64,
-    pub keyframe_requests: u64,
-}
-
-// ---------------------------------------------------------------------------------------------
-// Ordering
-
-/// Puts one stream's frames back in sequence and decides when a keyframe is needed.
-#[derive(Debug)]
-pub(crate) struct Reorder {
-    /// Sequence number expected next. `None` until the first keyframe.
-    next: Option<u32>,
-    /// Frames that arrived ahead of `next`.
-    pending: Vec<Frame>,
-    /// When the current gap opened.
-    gap_since: Option<Instant>,
-    /// Waiting for a keyframe: nothing can be decoded until one arrives.
-    waiting_key: bool,
-    last_request: Option<Instant>,
-}
-
-/// What [`Reorder`] wants done.
-#[derive(Debug, Default)]
-pub(crate) struct Ready {
-    /// Frames to decode, in order.
-    pub frames: Vec<Frame>,
-    pub request_keyframe: bool,
-}
-
-/// How far `seq` is past `next`, allowing for wrapping. Negative means older.
-fn ahead(seq: u32, next: u32) -> i32 {
-    seq.wrapping_sub(next) as i32
-}
-
-impl Reorder {
-    pub fn new() -> Self {
-        Self { next: None, pending: Vec::new(), gap_since: None, waiting_key: true, last_request: None }
-    }
-
-    pub fn push(&mut self, frame: Frame, now: Instant) -> Ready {
-        let mut ready = Ready::default();
-        let seq = frame.header.seq;
-        let offset = self.next.map(|next| ahead(seq, next));
-        if frame.header.keyframe && offset.is_none_or(|a| a >= 0) {
-            // A keyframe at or past where we are: (re)start from it, dropping anything older.
-            self.jump(frame, &mut ready);
-        } else if offset.is_some_and(|a| a < 0) {
-            // Late or duplicate.
-        } else if offset == Some(0) && !self.waiting_key {
-            ready.frames.push(frame);
-            self.next = Some(seq.wrapping_add(1));
-            self.drain(&mut ready, now);
-        } else {
-            // Ahead of a gap, or useless until a keyframe shows up. Hold it in case the frames
-            // before it (or the keyframe it follows) are still on their way.
-            if !self.pending.iter().any(|f| f.header.seq == seq) {
-                self.pending.push(frame);
-            }
-            if !self.waiting_key && self.next.is_some() {
-                self.gap_since.get_or_insert(now);
-            }
-            if self.pending.len() > MAX_PENDING {
-                self.lose();
-            }
-        }
-        ready.request_keyframe = self.should_request(now);
-        ready
-    }
-
-    /// Call regularly: a gap that didn't fill in time means waiting for a keyframe.
-    pub fn tick(&mut self, now: Instant) -> Ready {
-        let mut ready = Ready::default();
-        if self.gap_since.is_some_and(|t| now.duration_since(t) >= GAP_TIMEOUT) {
-            self.lose();
-        }
-        ready.request_keyframe = self.should_request(now);
-        ready
-    }
-
-    /// The decoder lost track: wait for a keyframe. Returns whether to ask for one now.
-    pub fn decoder_failed(&mut self, now: Instant) -> bool {
-        self.waiting_key = true;
-        self.pending.clear();
-        self.gap_since = None;
-        self.should_request(now)
-    }
-
-    fn jump(&mut self, key: Frame, ready: &mut Ready) {
-        let seq = key.header.seq;
-        self.pending.retain(|f| ahead(f.header.seq, seq) > 0);
-        ready.frames.push(key);
-        self.next = Some(seq.wrapping_add(1));
-        self.waiting_key = false;
-        self.gap_since = None;
-        self.drain(ready, Instant::now());
-    }
-
-    /// Moves frames that are now in sequence from `pending` to `ready`.
-    fn drain(&mut self, ready: &mut Ready, now: Instant) {
-        let Some(mut next) = self.next else { return };
-        while let Some(i) = self.pending.iter().position(|f| f.header.seq == next) {
-            ready.frames.push(self.pending.swap_remove(i));
-            next = next.wrapping_add(1);
-        }
-        self.next = Some(next);
-        self.pending.retain(|f| ahead(f.header.seq, next) > 0);
-        self.gap_since = if self.pending.is_empty() { None } else { Some(self.gap_since.unwrap_or(now)) };
-    }
-
-    /// Gives up on the gap and waits for a keyframe. (Held frames are never keyframes: `push`
-    /// jumps to each one as it arrives.)
-    fn lose(&mut self) {
-        self.gap_since = None;
-        self.waiting_key = true;
-        self.pending.clear();
-    }
-
-    fn should_request(&mut self, now: Instant) -> bool {
-        if !self.waiting_key {
-            return false;
-        }
-        let due = self.last_request.is_none_or(|t| now.duration_since(t) >= KEYFRAME_RETRY);
-        if due {
-            self.last_request = Some(now);
-        }
-        due
-    }
+    pub sound: ShareSound,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -366,6 +255,17 @@ struct Watch {
     reorder: Reorder,
     player: Player,
     counters: Arc<WatchCounters>,
+    sound: Option<Arc<StreamSound>>,
+}
+
+impl Watch {
+    /// Decodes and shows frames, once their sound has caught up.
+    fn play(&self, frames: Vec<Frame>) {
+        for f in frames {
+            let hold = self.sound.as_ref().map_or(Duration::ZERO, |s| s.hold());
+            self.player.push_later(f.payload, f.header.keyframe, f.header.captured_us, hold);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -381,9 +281,6 @@ struct WatchCounters {
     /// The decoder asked for a keyframe; handled on the next tick.
     decoder_failed: AtomicBool,
 }
-
-/// A stream, as `(sender, stream id)`.
-type Key = (SessionId, StreamId);
 
 struct ServerVideo {
     conn: quinn::Connection,
@@ -403,9 +300,52 @@ struct ActiveStream {
     /// The connection it's sent on ([`quinn::Connection::stable_id`]), and its control messages.
     conn: usize,
     control: mpsc::UnboundedSender<ClientMsg>,
+    /// Before `sharer`, so it's dropped first: a capture can take seconds to close on a busy
+    /// machine, and the sound mustn't carry on meanwhile.
+    sound: OwnSound,
+    /// Whether anyone may be watching, for the sound. Unlike the picture (see [`Sharer::set_watched`]),
+    /// which starts with a frame for whoever comes, that waits until the server has said so.
+    watched: Arc<AtomicBool>,
     sharer: Sharer,
     request: ShareRequest,
     accepted: Option<ShareRequest>,
+}
+
+/// The sound of a stream you send.
+enum OwnSound {
+    Off,
+    /// Asked for; starts once the server accepts it.
+    Asked(Box<dyn FnOnce() -> AppSound + Send>),
+    Running(AppSound),
+    /// The server accepted the stream without it.
+    Refused,
+}
+
+impl OwnSound {
+    fn status(&self) -> ShareSound {
+        match self {
+            Self::Off => ShareSound::Off,
+            Self::Asked(_) => ShareSound::Starting,
+            Self::Refused => ShareSound::Failed("you aren't allowed to send sound in this channel".into()),
+            Self::Running(sound) => match sound.state() {
+                AppSoundState::Starting => ShareSound::Starting,
+                AppSoundState::Waiting => ShareSound::Waiting,
+                AppSoundState::On { quiet } => ShareSound::On { quiet },
+                AppSoundState::Failed(why) => ShareSound::Failed(why),
+            },
+        }
+    }
+
+    /// The server's answer. Returns what to drop, which joins a thread.
+    fn accepted(&mut self, on: bool) -> Option<Self> {
+        match std::mem::replace(self, Self::Refused) {
+            Self::Asked(start) if on => *self = Self::Running(start()),
+            Self::Running(sound) if !on => return Some(Self::Running(sound)),
+            Self::Asked(_) => {}
+            same => *self = same,
+        }
+        None
+    }
 }
 
 /// The camera picker's preview of a camera that isn't on.
@@ -420,13 +360,17 @@ pub(crate) struct Video {
     streams: Mutex<HashMap<StreamId, ActiveStream>>,
     preview: Mutex<Option<ActivePreview>>,
     sink: Sink,
+    /// Where the sounds of streams you watch play.
+    sounds: StreamSounds,
+    /// Whether the server passes on the sound you send (see [`crate::voice::Voice::passed_on`]).
+    passed_on: Arc<AtomicBool>,
     /// Starting, stopping, watching and unwatching block (capture setup, joining threads), so
     /// they run on one worker, in the order they were asked for.
     jobs: std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>,
 }
 
 impl Video {
-    pub fn new(sink: Sink) -> Arc<Self> {
+    pub fn new(sink: Sink, sounds: StreamSounds, passed_on: Arc<AtomicBool>) -> Arc<Self> {
         let (jobs, queue) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
         let runtime = tokio::runtime::Handle::current();
         std::thread::Builder::new()
@@ -443,6 +387,8 @@ impl Video {
             streams: Mutex::default(),
             preview: Mutex::default(),
             sink,
+            sounds,
+            passed_on,
             jobs,
         });
         // One ticker for gap timeouts and stats; it ends with the engine.
@@ -480,18 +426,25 @@ impl Video {
     ) -> VideoGuard {
         let id = conn.stable_id();
         let entry = ServerVideo { conn, session, control, limits: None, streams: Vec::new(), watching: HashMap::new() };
-        self.servers.lock().unwrap().insert(server, entry);
+        let replaced = self.servers.lock().unwrap().insert(server, entry);
+        let_go(replaced);
         VideoGuard { video: self.clone(), server, conn: id }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_connected(&self, server: ServerId) -> bool {
+        self.servers.lock().unwrap().contains_key(&server)
+    }
+
     fn disconnected(&self, server: ServerId, conn: usize) {
-        {
+        let gone = {
             let mut servers = self.servers.lock().unwrap();
             // Unless it has been replaced already.
-            if servers.get(&server).is_some_and(|s| s.conn.stable_id() == conn) {
-                servers.remove(&server);
-            }
-        }
+            let current = servers.get(&server).is_some_and(|s| s.conn.stable_id() == conn);
+            current.then(|| servers.remove(&server))
+        };
+        // Joins its players' threads; outside the lock.
+        drop(gone);
         // Its own streams only: one started since on a new connection stays.
         for (stream, run) in self.runs(|st| st.conn == conn) {
             self.end_run(stream, run, "disconnected from the server".into());
@@ -511,12 +464,17 @@ impl Video {
                 let Some(s) = servers.get_mut(&server) else { return };
                 s.streams = list.clone();
                 // Streams that ended take their players with them.
-                s.watching.retain(|key, _| list.iter().any(|st| (st.session, st.stream) == *key));
+                let over = |key: &Key| !list.iter().any(|st| (st.session, st.stream) == *key);
+                let ended: Vec<Watch> = s.watching.extract_if(|key, _| over(key)).map(|(_, watch)| watch).collect();
                 for (&stream, active) in self.streams.lock().unwrap().iter() {
                     if active.conn == s.conn.stable_id() {
-                        active.sharer.set_watched(!unwatched(list, (s.session, stream)));
+                        let watched = !unwatched(list, (s.session, stream));
+                        active.sharer.set_watched(watched);
+                        active.watched.store(watched, Ordering::Relaxed);
                     }
                 }
+                drop(servers);
+                let_go((!ended.is_empty()).then_some(ended));
             }
             ServerMsg::VideoAccepted { stream, request, limits } => {
                 let mut streams = self.streams.lock().unwrap();
@@ -526,6 +484,9 @@ impl Video {
                     config.limits = *limits;
                     config.fps = request.fps;
                     active.sharer.set_config(config);
+                    if let Some(over) = active.sound.accepted(request.sound) {
+                        std::thread::spawn(move || drop(over));
+                    }
                 }
             }
             ServerMsg::KeyframeRequested { stream } => {
@@ -547,7 +508,8 @@ impl Video {
     // Sending
 
     /// Starts sending `target` as `stream` on `server`, replacing whatever that stream showed.
-    /// Streams on other servers end: you can only be in voice on one.
+    /// Streams on other servers end: you can only be in voice on one. `sound` sends its
+    /// application's sound too, where it has one and the server takes it.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         self: &Arc<Self>,
@@ -558,6 +520,7 @@ impl Video {
         fps: u32,
         resolution: Resolution,
         preview: Option<VideoOutput>,
+        sound: bool,
     ) -> Result<(), String> {
         for (id, other) in self.runs(|st| st.server != server) {
             self.end_run(id, other, "you started video on another server".into());
@@ -572,10 +535,11 @@ impl Video {
             }
         }
         let kind = target.kind();
-        let (conn, control, limits) = {
+        let (conn, control, limits, sound_bitrate) = {
             let servers = self.servers.lock().unwrap();
             let s = servers.get(&server).ok_or("not connected to that server")?;
-            (s.conn.clone(), s.control.clone(), s.limits.unwrap_or_default().for_source(kind))
+            let limits = s.limits.unwrap_or_default();
+            (s.conn.clone(), s.control.clone(), limits.for_source(kind), limits.max_sound_bitrate)
         };
         let config = ShareConfig { fps: fps.clamp(1, limits.max_fps.max(1)), resolution, limits };
         let planned = match &target {
@@ -584,8 +548,24 @@ impl Video {
             VideoTarget::TestPattern { width, height, .. } => (*width, *height),
         };
         let (width, height) = fireside_video::output_size(planned.0, planned.1, resolution, &limits);
-        let request = ShareRequest { source: kind, width, height, fps: config.fps };
+        // An older server would take the sound for voice, so it's never sent there.
+        let sound = target.sound().filter(|_| sound && sound_bitrate > 0);
+        let sound_bitrate = sound_bitrate.clamp(*stream_sound::BITRATES.start(), *stream_sound::BITRATES.end());
+        let request = ShareRequest { source: kind, width, height, fps: config.fps, sound: sound.is_some() };
         let conn_id = conn.stable_id();
+        let watched = Arc::new(AtomicBool::new(false));
+        let sound = sound.map_or(OwnSound::Off, |source| {
+            let (conn, passed_on, watched) = (conn.clone(), self.passed_on.clone(), watched.clone());
+            let heard = move || passed_on.load(Ordering::Relaxed) && watched.load(Ordering::Relaxed);
+            OwnSound::Asked(Box::new(move || {
+                AppSound::start(source, sound_bitrate, heard.clone(), move |seq, captured_us, opus| {
+                    // Fire and forget, like voice.
+                    if heard() {
+                        let _ = conn.send_datagram(SoundPacket { seq, stream, captured_us, opus }.encode().into());
+                    }
+                })
+            }))
+        });
         let uploader = Uploader::start(conn, &tokio::runtime::Handle::current());
         let (say, news) = std::sync::mpsc::channel();
         let on_event = move |event| drop(say.send(event));
@@ -604,7 +584,8 @@ impl Video {
             }
         }
         // Registered before asking, so the server's answer always finds it.
-        let active = ActiveStream { run, server, conn: conn_id, control, sharer, request, accepted: None };
+        let active =
+            ActiveStream { run, server, conn: conn_id, control, sharer, request, accepted: None, sound, watched };
         self.begin(stream, active, news);
         // Disconnected (or reconnected) while the capture started: nothing would end it otherwise.
         let live = self.servers.lock().unwrap().get(&server).is_some_and(|s| s.conn.stable_id() == conn_id);
@@ -625,6 +606,20 @@ impl Video {
         active.request.height = height;
         // Under the lock, like every start and stop: see `take`.
         let _ = active.control.send(ClientMsg::StartVideo { stream, request: active.request });
+    }
+
+    /// Stops sending a stream's sound and carries on with its picture.
+    pub fn stop_sound(&self, stream: StreamId) {
+        let sound = {
+            let mut streams = self.streams.lock().unwrap();
+            let Some(active) = streams.get_mut(&stream) else { return };
+            active.request.sound = false;
+            // Under the lock, like every start and stop: see `take`.
+            let _ = active.control.send(ClientMsg::StartVideo { stream, request: active.request });
+            std::mem::replace(&mut active.sound, OwnSound::Off)
+        };
+        // Joins its thread; outside the lock.
+        drop(sound);
     }
 
     /// Stops one of your streams, if it's running, and tells its server.
@@ -729,13 +724,18 @@ impl Video {
     // -----------------------------------------------------------------------------------------
     // Watching
 
-    pub fn watch(&self, server: ServerId, key: Key, output: VideoOutput) {
+    pub fn watch(&self, server: ServerId, key: Key, output: VideoOutput, volume: LocalUser) {
         let mut servers = self.servers.lock().unwrap();
         let Some(s) = servers.get_mut(&server) else { return };
         let counters = Arc::new(WatchCounters::default());
-        let player = Player::new(Output { output, counters: counters.clone() });
-        s.watching.insert(key, Watch { reorder: Reorder::new(), player, counters });
-        let _ = s.control.send(ClientMsg::WatchVideo { session: key.0, stream: key.1 });
+        let camera = s.streams.iter().any(|st| (st.session, st.stream) == key && st.source.is_camera());
+        let sound = (!camera).then(|| Arc::new(self.sounds.open(local_user(volume))));
+        let player = Player::new(Output { output, counters: counters.clone(), sound: sound.clone() });
+        let _ = s.control.send(ClientMsg::WatchVideo { session: key.0, stream: key.1, sound: sound.is_some() });
+        let replaced = s.watching.insert(key, Watch { reorder: Reorder::new(), player, counters, sound });
+        drop(servers);
+        // Joins its decoder thread; outside the lock.
+        drop(replaced);
     }
 
     pub fn unwatch(&self, server: ServerId, key: Key) {
@@ -749,6 +749,25 @@ impl Video {
         drop(watch);
     }
 
+    /// Your volume for a stream you're watching.
+    pub fn set_volume(&self, server: ServerId, key: Key, volume: LocalUser) {
+        let servers = self.servers.lock().unwrap();
+        if let Some(sound) = servers.get(&server).and_then(|s| s.watching.get(&key)?.sound.as_ref()) {
+            sound.set_volume(local_user(volume));
+        }
+    }
+
+    /// A packet of a stream's sound arrived. Dropped unless you're watching it.
+    pub fn sound(&self, server: ServerId, sender: SessionId, packet: SoundPacket<'_>) {
+        let sound = {
+            let servers = self.servers.lock().unwrap();
+            servers.get(&server).and_then(|s| s.watching.get(&(sender, packet.stream))?.sound.clone())
+        };
+        if let Some(sound) = sound {
+            sound.push(packet.seq, packet.captured_us, packet.opus);
+        }
+    }
+
     /// A relayed frame arrived.
     fn frame(&self, server: ServerId, sender: SessionId, frame: Frame) {
         let now = Instant::now();
@@ -759,9 +778,7 @@ impl Video {
         w.counters.frames.fetch_add(1, Ordering::Relaxed);
         w.counters.bytes.fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
         let ready = w.reorder.push(frame, now);
-        for f in ready.frames {
-            w.player.push(f.payload, f.header.keyframe, f.header.captured_us);
-        }
+        w.play(ready.frames);
         if ready.request_keyframe {
             w.counters.keyframe_requests.fetch_add(1, Ordering::Relaxed);
             let _ = s.control.send(ClientMsg::RequestKeyframe { session: key.0, stream: key.1 });
@@ -777,9 +794,7 @@ impl Video {
                     w.reorder.decoder_failed(now)
                 } else {
                     let ready = w.reorder.tick(now);
-                    for f in ready.frames {
-                        w.player.push(f.payload, f.header.keyframe, f.header.captured_us);
-                    }
+                    w.play(ready.frames);
                     ready.request_keyframe
                 };
                 if request {
@@ -809,6 +824,7 @@ impl Video {
                         latency_ms: (latency > 0).then(|| (latency - 1) as f32 / 1000.0),
                         frames: c.frames.load(Ordering::Relaxed),
                         keyframe_requests: c.keyframe_requests.load(Ordering::Relaxed),
+                        sound: w.sound.as_ref().map(|s| s.stats()),
                     };
                     seen.push((server, key));
                     events.push(Event::WatchStats { server, session: key.0, stream: key.1, stats });
@@ -827,12 +843,21 @@ impl Video {
                     stats: active.sharer.stats(),
                     accepted: active.accepted,
                     viewers,
+                    sound: active.sound.status(),
                 }));
             }
         }
         for event in events {
             (self.sink)(event);
         }
+    }
+}
+
+/// Drops something whose threads have to be waited for, on a thread of its own: the async runtime
+/// mustn't wait, nor anyone who needs a lock.
+fn let_go(what: Option<impl Send + 'static>) {
+    if let Some(what) = what {
+        std::thread::spawn(move || drop(what));
     }
 }
 
@@ -862,6 +887,8 @@ impl Drop for VideoGuard {
 struct Output {
     output: VideoOutput,
     counters: Arc<WatchCounters>,
+    /// Waits for the pictures.
+    sound: Option<Arc<StreamSound>>,
 }
 
 impl PictureSink for Output {
@@ -873,6 +900,9 @@ impl PictureSink for Output {
         let now = fireside_video::capture::now_us();
         if picture.captured_us > 0 && now >= picture.captured_us {
             c.latency_us.store(now - picture.captured_us + 1, Ordering::Relaxed);
+        }
+        if let Some(sound) = self.sound.as_ref().filter(|_| picture.captured_us > 0) {
+            sound.picture_shown(picture.captured_us);
         }
         (self.output.0)(picture)
     }
@@ -903,6 +933,7 @@ mod tests {
     use fireside_proto::video::FrameHeader;
 
     use super::*;
+    use crate::watch::{GAP_TIMEOUT, KEYFRAME_RETRY, Ready};
 
     fn frame(seq: u32, keyframe: bool) -> Frame {
         Frame {
@@ -940,9 +971,23 @@ mod tests {
         let limits = Limits::default().screen;
         let config = ShareConfig { fps: 15, resolution: Resolution::P720, limits };
         let sharer = Sharer::test_pattern(stream, 64, 64, config, Nowhere, on_event);
-        let request = ShareRequest { source: ShareSource::Screen, width: 64, height: 64, fps: 15 };
+        let request = ShareRequest { source: ShareSource::Screen, width: 64, height: 64, fps: 15, sound: false };
         let run = RunId::new();
-        (ActiveStream { run, server: 1, conn, control, sharer, request, accepted: None }, news, sent)
+        (
+            ActiveStream {
+                run,
+                server: 1,
+                conn,
+                control,
+                sharer,
+                request,
+                accepted: None,
+                sound: OwnSound::Off,
+                watched: Arc::default(),
+            },
+            news,
+            sent,
+        )
     }
 
     /// Starts `stream` on server 1 over connection `conn`, as [`Video::start`] does.
@@ -998,7 +1043,7 @@ mod tests {
 
     fn engine() -> (Arc<Video>, std::sync::mpsc::Receiver<Event>) {
         let (tx, events) = std::sync::mpsc::channel();
-        (Video::new(Arc::new(move |e| drop(tx.send(e)))), events)
+        (Video::new(Arc::new(move |e| drop(tx.send(e))), StreamSounds::default(), Arc::default()), events)
     }
 
     /// The runs reported ended, and why.
@@ -1115,12 +1160,172 @@ mod tests {
             height: 64,
             fps: 30,
             viewers,
+            sound: false,
         };
         let list = [stream(1, 0, vec![]), stream(1, 1, vec![2]), stream(2, 1, vec![])];
         assert!(unwatched(&list, (1, 0)));
         assert!(!unwatched(&list, (1, 1)));
         assert!(!unwatched(&list, (1, 2)), "not listed (yet)");
         assert!(!unwatched(&[], (1, 0)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sound_is_only_sent_while_someone_may_hear_it() {
+        let passed_on = Arc::new(AtomicBool::new(true));
+        let video = Video::new(Arc::new(|_| {}), StreamSounds::default(), passed_on.clone());
+        let (link, server, _endpoints) = crate::voice::tests::link_and_far_end().await;
+        let (control, mut asked) = mpsc::unbounded_channel();
+        let _connected = video.connected(1, link, 7, control);
+        let stream = video::SCREEN_STREAM;
+        let limits = Limits { max_sound_bitrate: 64_000, ..Default::default() };
+        video.message(1, &ServerMsg::VideoLimits(limits));
+        let target = VideoTarget::TestPattern { width: 64, height: 64, camera: false };
+        video.start(RunId::new(), 1, stream, target, 15, Resolution::P720, None, true).unwrap();
+        let Some(ClientMsg::StartVideo { request, .. }) = asked.recv().await else { panic!("not asked for") };
+        assert!(request.sound);
+        video.message(1, &ServerMsg::VideoAccepted { stream, request, limits: limits.screen });
+
+        let listed = |viewers| {
+            let ShareRequest { source, width, height, fps, sound } = request;
+            let listed = VideoStream { session: 7, stream, channel: 3, source, width, height, fps, viewers, sound };
+            video.message(1, &ServerMsg::VideoStreams(vec![listed]));
+        };
+        // What arrives in half a second, once what was on its way has.
+        let arriving = async || {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            while tokio::time::timeout(Duration::ZERO, server.read_datagram()).await.is_ok() {}
+            let mut count = 0;
+            let until = tokio::time::Instant::now() + Duration::from_millis(500);
+            while tokio::time::timeout_at(until, server.read_datagram()).await.is_ok() {
+                count += 1;
+            }
+            count
+        };
+        let state = || video.streams.lock().unwrap()[&stream].sound.status();
+        assert_eq!(arriving().await, 0, "before the server has said who watches");
+        listed(vec![]);
+        assert_eq!(arriving().await, 0, "nobody watches");
+        assert_eq!(state(), ShareSound::Waiting);
+        listed(vec![8]);
+        assert!(arriving().await > 5, "someone came");
+        assert_eq!(state(), ShareSound::On { quiet: false });
+        listed(vec![]);
+        assert_eq!(arriving().await, 0, "they left");
+        assert_eq!(state(), ShareSound::Waiting);
+        listed(vec![8]);
+        assert!(arriving().await > 5, "someone came again");
+        passed_on.store(false, Ordering::Relaxed);
+        assert_eq!(arriving().await, 0, "a moderator muted you");
+        assert_eq!(state(), ShareSound::Waiting);
+    }
+
+    /// A slow decoder mustn't hold up the control messages of every server.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ending_a_watch_holds_nothing_up() {
+        /// Is busy until the other end of the channel says.
+        struct Busy(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+        impl PictureSink for Busy {
+            fn show(&mut self, _: Picture) -> Option<Vec<u8>> {
+                let _ = self.0.send(());
+                let _ = self.1.recv_timeout(Duration::from_secs(20));
+                None
+            }
+            fn need_keyframe(&mut self) {}
+        }
+        struct Tap(std::sync::mpsc::Sender<Vec<u8>>);
+        impl FrameSink for Tap {
+            fn ready(&mut self) -> bool {
+                true
+            }
+            fn send(&mut self, frame: EncodedFrame) {
+                let _ = self.0.send(frame.data);
+            }
+        }
+        let (tap, frames) = std::sync::mpsc::channel();
+        let config = ShareConfig { fps: 15, resolution: Resolution::P720, limits: Limits::default().screen };
+        let sharer = Sharer::test_pattern(0, 64, 64, config, Tap(tap), |_| {});
+        let keyframe = frames.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(sharer);
+        let video = Video::new(Arc::new(|_| {}), StreamSounds::default(), Arc::default());
+        let (link, _server, _endpoints) = crate::voice::tests::link_and_far_end().await;
+        let (control, _asked) = mpsc::unbounded_channel();
+        let _connected = video.connected(1, link.clone(), 7, control.clone());
+        let watching = || {
+            let ((busy, is_busy), (done, until)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+            let sound = Some(Arc::new(video.sounds.open(Default::default())));
+            let player = Player::new(Busy(busy, until));
+            player.push(keyframe.clone(), true, 1);
+            is_busy.recv_timeout(Duration::from_secs(10)).unwrap();
+            let watch = Watch { reorder: Reorder::new(), player, counters: Arc::default(), sound };
+            video.servers.lock().unwrap().get_mut(&1).unwrap().watching.insert((8, 0), watch);
+            done
+        };
+        // The stream ends, or the connection is replaced.
+        let _busy = watching();
+        let began = Instant::now();
+        video.message(1, &ServerMsg::VideoStreams(Vec::new()));
+        assert!(video.servers.lock().unwrap()[&1].watching.is_empty());
+        let _busy_too = watching();
+        let _replaced = video.connected(1, link, 7, control);
+        assert!(video.servers.lock().unwrap()[&1].watching.is_empty());
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn sound_starts_and_stops_as_the_server_says() {
+        let (tx, packets) = std::sync::mpsc::channel();
+        let asked = || {
+            let tx = tx.clone();
+            OwnSound::Asked(Box::new(move || {
+                AppSound::start(
+                    AppSoundSource::Tone,
+                    64_000,
+                    || true,
+                    move |seq, _, _| {
+                        let _ = tx.send(seq);
+                    },
+                )
+            }))
+        };
+        // Nothing is captured before the answer, or without its consent.
+        let mut refused = asked();
+        assert_eq!(refused.status(), ShareSound::Starting);
+        assert!(refused.accepted(false).is_none());
+        assert!(matches!(refused.status(), ShareSound::Failed(_)));
+        assert!(refused.accepted(true).is_none(), "a later yes doesn't start what was given up on");
+        assert!(matches!(refused.status(), ShareSound::Failed(_)));
+        assert!(packets.recv_timeout(Duration::from_millis(100)).is_err());
+        // A stream that never asked doesn't start either.
+        let mut off = OwnSound::Off;
+        assert!(off.accepted(true).is_none());
+        assert_eq!(off.status(), ShareSound::Off);
+
+        let mut sound = asked();
+        assert!(sound.accepted(true).is_none());
+        packets.recv_timeout(Duration::from_secs(5)).expect("no sound");
+        // The same answer again (after a resize) leaves it running.
+        assert!(sound.accepted(true).is_none());
+        // Taken back: dropping what's left joins the capture's thread.
+        drop(sound.accepted(false).expect("still running"));
+        assert!(matches!(sound.status(), ShareSound::Failed(_)));
+        packets.try_iter().count();
+        assert!(packets.recv_timeout(Duration::from_millis(100)).is_err(), "still sending");
+    }
+
+    #[test]
+    fn a_browsers_queue_holds_only_so_much_and_starts_again_at_a_keyframe() {
+        let (queue, mut rx) = crate::watch::Queue::new(3);
+        let push = |seq, keyframe| queue.push(frame(seq, keyframe), Instant::now());
+        let mut waiting = || std::iter::from_fn(|| rx.try_recv().ok()).map(|(f, _)| f.header.seq).collect::<Vec<_>>();
+        assert!(push(0, true) && push(1, false) && push(2, false));
+        assert!(!push(3, false), "there was no room");
+        // Useless without the one that was dropped, and there's nothing more to ask for.
+        assert!(push(4, false));
+        assert_eq!(waiting(), [0, 1, 2]);
+        assert!(push(5, false));
+        assert_eq!(waiting(), Vec::<u32>::new());
+        assert!(push(6, true) && push(7, false));
+        assert_eq!(waiting(), [6, 7]);
     }
 
     #[test]

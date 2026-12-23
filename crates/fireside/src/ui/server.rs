@@ -443,7 +443,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
                         .shrink(),
                 );
             r = super::call::voice_user(s, server, u.session, r, p);
-            r = super::screen_share::voice_user(s, server, u.session, r, p);
+            r = super::live::voice_user(s, server, u.session, r, p);
             if let Some(badges) = voice_badges(u.voice, server.may_speak(u), p) {
                 r = r.child(badges);
             }

@@ -27,7 +27,16 @@ fn a_failed_start_is_only_reported_for_that_start() {
         let run = RunId::new();
         let target = VideoTarget::TestPattern { width: 64, height: 64, camera };
         let resolution = Resolution::P720;
-        core.send(Command::StartVideo { run, server: 1, stream, target, fps: 15, resolution, preview: None });
+        core.send(Command::StartVideo {
+            run,
+            server: 1,
+            stream,
+            target,
+            fps: 15,
+            resolution,
+            preview: None,
+            sound: true,
+        });
         run
     });
     let mut ended = Vec::new();

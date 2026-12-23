@@ -19,6 +19,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
+use fireside_proto::video::read_relayed;
 use fireside_proto::{ClientMsg, ServerMsg, read_frame, web_auth_material, write_frame};
 use futures_util::FutureExt;
 use js_sys::{Object, Reflect, Uint8Array};
@@ -68,6 +69,9 @@ extern "C" {
 
     #[wasm_bindgen(method, getter)]
     fn closed(this: &WebTransport) -> js_sys::Promise;
+
+    #[wasm_bindgen(method, getter, js_name = incomingUnidirectionalStreams)]
+    fn incoming_unidirectional_streams(this: &WebTransport) -> web_sys::ReadableStream;
 
     #[wasm_bindgen(method, js_name = createBidirectionalStream)]
     fn create_bidirectional_stream(this: &WebTransport) -> js_sys::Promise;
@@ -261,24 +265,21 @@ async fn session(
     let voice = VoiceLink { id: link, writer: datagrams.datagrams_writable().get_writer().map_err(js_error)? };
     let version = welcome.version;
     let (voice, internal) = welcome.start(&mut send, shared, server, voice, uid, stage, None).await?;
+    let video = stage.if_wanted(|| shared.video.connected(server, link, internal.0.control.clone()));
+    let frames: ReadableStreamDefaultReader =
+        transport.0.incoming_unidirectional_streams().get_reader().unchecked_into();
+    let video_rx = super::AbortOnDrop(rt::spawn(receive_video(frames, shared.clone(), server)));
     let dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: link };
     // Voice packets: played by the audio engine, and they drive the speaking indicators.
     let reader: ReadableStreamDefaultReader = datagrams.datagrams_readable().get_reader().unchecked_into();
     let next = move || {
         let read = JsFuture::from(reader.read());
-        async move {
-            let result = read.await.ok()?;
-            if Reflect::get(&result, &"done".into()).ok().and_then(|d| d.as_bool()).unwrap_or(false) {
-                return None;
-            }
-            let value = Reflect::get(&result, &"value".into()).ok()?;
-            Some(value.dyn_into::<Uint8Array>().ok()?.to_vec())
-        }
+        async move { Some(chunk(read.await.ok()?)?.dyn_into::<Uint8Array>().ok()?.to_vec()) }
     };
     let voice_rx = super::AbortOnDrop(rt::spawn(super::receive_voice(next, shared.clone(), server)));
     match super::run(&mut send, recv, shared, server, version, uid, rx, internal).await? {
         End::Closed => {
-            drop((voice, dms, voice_rx));
+            drop((voice_rx, video_rx, voice, dms, video));
             // As natively: what's still on its way would be lost, so the server hangs up first.
             let _ = rt::timeout(super::LAST_WORDS, async {
                 let _ = send.shutdown().await;
@@ -288,6 +289,32 @@ async fn session(
             Ok("disconnected".to_owned())
         }
         End::Lost(reason) => Ok(reason),
+    }
+}
+
+/// What a stream's reader read, or `None` at its end.
+fn chunk(read: JsValue) -> Option<JsValue> {
+    let done = Reflect::get(&read, &"done".into()).ok().and_then(|d| d.as_bool()).unwrap_or(false);
+    if done { None } else { Reflect::get(&read, &"value".into()).ok() }
+}
+
+/// Reads the frames of the streams you watch: each comes on a stream of its own.
+async fn receive_video(streams: ReadableStreamDefaultReader, shared: Arc<Shared>, server: crate::ServerId) {
+    while let Some(stream) = JsFuture::from(streams.read()).await.ok().and_then(chunk) {
+        let stream: web_sys::ReadableStream = stream.unchecked_into();
+        let shared = shared.clone();
+        rt::spawn(async move {
+            let mut recv = StreamReader::new(stream.get_reader().unchecked_into());
+            match rt::timeout(crate::watch::FRAME_TIMEOUT, read_relayed(&mut recv)).await {
+                Ok(Ok((sender, frame))) => shared.video.frame(server, sender, frame),
+                refused => {
+                    if let Ok(Err(e)) = refused {
+                        tracing::debug!("dropped a video stream: {e}");
+                    }
+                    let _ = JsFuture::from(recv.reader.cancel()).await;
+                }
+            }
+        });
     }
 }
 

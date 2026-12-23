@@ -1,17 +1,16 @@
-//! Screen sharing: the picker, LIVE badges in the channel list, and your share's numbers in the
-//! voice panel. Watching a share is in `ui::call`.
+//! Screen sharing: the picker, and your share's numbers in the voice panel. Watching a share is in
+//! `ui::call`, and the LIVE badges are in `ui::live`.
 
-use fireside_core::video::{CaptureSource, FRAME_RATES, Resolution, SourceId};
+use fireside_core::video::{CaptureSource, FRAME_RATES, Resolution, ShareSound, SourceId};
 use fireside_proto::video::ShareSource;
-use fireside_proto::{Permissions, SessionId};
 use rune::{Color, El, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text};
 
-use super::widgets::{Kind, button, icon_button, segment, segments, wide_button};
+use super::live::bitrate;
+use super::widgets::{Kind, button, icon_button, segment, segments, toggle, wide_button};
 use crate::icons;
 use crate::screen_share::{MyShare, Picker};
-use crate::state::{Server, State};
+use crate::state::State;
 use crate::theme::{self, Palette};
-use crate::video::noun;
 
 /// Thumbnail tiles in the picker.
 const TILE_W: f32 = 212.0;
@@ -104,63 +103,70 @@ pub fn sharing_row(s: &State, p: &Palette) -> Option<El> {
             frame.center().fill(p.sidebar).child(icon(&icons::SCREEN_SHARE, 22.0).color(p.faint))
         }
     });
-    Some(col().w_full().gap(6.0).children(picture).child(status))
+    Some(col().w_full().gap(6.0).children(picture).child(status).children(sound_row(s, share, p)))
+}
+
+/// Your share's sound, for as long as it was asked for: what's happening with it, and a button
+/// to turn it off.
+fn sound_row(s: &State, share: &MyShare, p: &Palette) -> Option<El> {
+    let server = s.servers.iter().find(|sv| sv.bookmark.id == share.server);
+    let blocked = server.and_then(|sv| Some((sv, sv.me()?))).and_then(|(sv, me)| {
+        if me.voice.server_mute || me.voice.server_deaf {
+            Some("A moderator has muted you here, so nobody hears what you share either")
+        } else {
+            (!sv.may_speak(me)).then_some("You can't speak in this channel, so nobody hears what you share either")
+        }
+    });
+    let (line, help, color) = match share.sound() {
+        ShareSound::Off => return None,
+        ShareSound::Failed(why) => ("Its sound isn't shared".to_owned(), format!("No sound: {why}"), p.warn),
+        ShareSound::Starting => ("Starting its sound…".into(), "Starting to share its sound".into(), p.muted),
+        ShareSound::Waiting | ShareSound::On { .. } if blocked.is_some() => {
+            ("Its sound is blocked".into(), blocked.unwrap_or_default().into(), p.warn)
+        }
+        ShareSound::Waiting => (
+            "Its sound is ready".into(),
+            format!("It starts when someone watches. Until then nothing {} plays is captured", share.name),
+            p.live,
+        ),
+        ShareSound::On { quiet } => (
+            if quiet { "Sharing its sound (quiet)" } else { "Sharing its sound" }.into(),
+            format!(
+                "People watching hear everything {} plays, even while you're muted{}",
+                share.name,
+                if quiet { ". It isn't playing anything right now" } else { "" }
+            ),
+            p.live,
+        ),
+    };
+    let failed = matches!(share.sound(), ShareSound::Failed(_));
+    let mut said = col().grow(1.0).shrink().child(text(line).font(theme::LABEL).color(color).truncate_fade());
+    if failed {
+        said = said.child(text(help.clone()).font(theme::LABEL).color(p.faint).wrap());
+    }
+    let off = if failed { "Dismiss" } else { "Stop sharing its sound" };
+    let glyph = if failed { &icons::CLOSE } else { &icons::SPEAKER_OFF };
+    Some(
+        row()
+            .key("me/share-sound")
+            .w_full()
+            .px(6.0)
+            .gap(8.0)
+            .center_y()
+            .help(help)
+            .child(icon(&icons::SPEAKER, 18.0).color(color))
+            .child(said)
+            .child(
+                icon_button("me/stop-share-sound", glyph, off, p.muted, p)
+                    .on_press(|s: &mut State| s.stop_share_sound()),
+            ),
+    )
 }
 
 /// Your share's latest picture, whole, in `frame`.
 pub fn my_share_picture(frame: El, share: &MyShare) -> El {
     let frame = frame.role("img").label("What you're sharing").fill(super::call::stage_fill());
     frame.pixels_fit(&share.preview, SurfaceFit::Fit)
-}
-
-// ---------------------------------------------------------------------------------------------
-// Channel list
-
-/// Adds a LIVE badge to a voice user's row when they're sharing. Pressing the badge opens
-/// their stream (the row itself opens their profile card).
-pub fn voice_user(s: &State, server: &Server, session: SessionId, r: El, p: &Palette) -> El {
-    let Some(share) = s.video.share_of(server.bookmark.id, session) else { return r };
-    if server.session == Some(session) {
-        return r.child(live_badge(p).help("You're sharing your screen"));
-    }
-    // Watching would join voice here, which ends the call (and the share) on the other device.
-    if server.user(session).is_some_and(|u| server.is_me(u)) {
-        return r.child(live_badge(p).help("You're sharing your screen from another device"));
-    }
-    let nick = server.user(session).map_or("their", |u| u.nickname.as_str());
-    let what = noun(share.source);
-    let help = if server.my_voice_channel() == Some(share.channel) {
-        format!("Watch {nick}'s {what}")
-    } else if !server.can_in(share.channel, Permissions::CONNECT_VOICE) {
-        // Only people in the channel can watch, and you can't join it.
-        return r.child(live_badge(p).help(format!(
-            "{nick} is sharing their {what}. You don't have permission to join this channel to watch."
-        )));
-    } else {
-        format!("Join and watch {nick}'s {what}")
-    };
-    let stream = share.stream;
-    let watching = s.video.is_focused((server.bookmark.id, session, stream));
-    let badge = live_badge(p)
-        .key(format!("watch-{session}"))
-        .role("button")
-        .label(help.clone())
-        .help(help)
-        .outline(if watching { 2.0 } else { 0.0 }, 1.0, p.text)
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            tx.instant();
-            s.focus_stream(session, stream)
-        });
-    r.child(badge)
-}
-
-pub fn live_badge(p: &Palette) -> El {
-    el().px(5.0)
-        .h(16.0)
-        .radius(4.0)
-        .center()
-        .fill(p.danger)
-        .child(text("LIVE").font(theme::SECTION).color(p.text).single_line())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -193,7 +199,7 @@ pub fn picker(s: &State, window: (f32, f32), p: &Palette) -> Option<El> {
         );
 
     // Leave room for the header, options and buttons in small windows.
-    let list_h = (window.1 - 360.0).clamp(150.0, 400.0);
+    let list_h = (window.1 - 400.0).clamp(150.0, 400.0);
     let list = col()
         .key("picker/sources")
         .w_full()
@@ -245,6 +251,8 @@ pub fn picker(s: &State, window: (f32, f32), p: &Palette) -> Option<El> {
         .child(option("Frame rate", segments(fps_options, p)))
         .child(option("Resolution", segments(resolution_options, p)));
 
+    let sound = sound_option(s, picker, p);
+
     let chosen = picker.selected_source();
     let mut go = button("picker/go-live", "Go live", Kind::Primary, p).disabled(chosen.is_none() || channel.is_none());
     if chosen.is_some() && channel.is_some() {
@@ -289,6 +297,7 @@ pub fn picker(s: &State, window: (f32, f32), p: &Palette) -> Option<El> {
         .child(header)
         .child(list)
         .child(options)
+        .child(sound)
         .child(footer);
     Some(
         el().key("picker/backdrop")
@@ -299,6 +308,25 @@ pub fn picker(s: &State, window: (f32, f32), p: &Palette) -> Option<El> {
             .fill(Color::BLACK.alpha(0.55))
             .child(dialog),
     )
+}
+
+/// Whether to send the window's sound: a switch where that's possible, or why it isn't.
+fn sound_option(s: &State, picker: &Picker, p: &Palette) -> El {
+    let refused = s.no_share_sound(picker);
+    let app = picker.selected_source().map_or("the program", |src| src.detail.as_str());
+    let explain = refused.clone().unwrap_or_else(|| {
+        format!(
+            "People watching hear everything {app} plays, in all its windows and tabs and in programs it started, \
+             even while you're muted. Nothing else on this computer is heard."
+        )
+    });
+    let title = if refused.is_none() {
+        toggle("picker/sound", "Share this program's sound", picker.sound, p)
+            .on_press(|s: &mut State| s.toggle_share_sound())
+    } else {
+        text("No sound with this").font(theme::BODY).color(p.muted).single_line()
+    };
+    col().w_full().gap(2.0).child(title).child(text(explain).font(theme::LABEL).color(p.muted).wrap())
 }
 
 /// Screens, then windows, as thumbnail tiles.
@@ -376,12 +404,4 @@ fn tile(picker: &Picker, src: &CaptureSource, p: &Palette) -> El {
             s.pick_source(id);
             s.start_share();
         })
-}
-
-/// "2.4 Mbps"-style bitrate.
-pub fn bitrate(bps: u32) -> String {
-    match bps {
-        b if b >= 1_000_000 => format!("{:.1} Mbps", b as f64 / 1e6),
-        b => format!("{} kbps", b / 1000),
-    }
 }

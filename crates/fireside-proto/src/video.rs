@@ -71,6 +71,10 @@ pub struct ShareRequest {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Its sound comes too, in datagrams (see [`crate::stream_sound`]). Never for cameras. Set it only
+    /// where [`Limits::max_sound_bitrate`] allows some; what the server accepted says if it's on.
+    #[serde(default)]
+    pub sound: bool,
 }
 
 /// The server's limits for one stream. Sent back with [`crate::ServerMsg::VideoAccepted`].
@@ -93,7 +97,7 @@ impl VideoLimits {
     /// Clamps a request to these limits.
     pub fn clamp(&self, request: ShareRequest) -> ShareRequest {
         let (width, height) = self.fit(request.width, request.height);
-        ShareRequest { source: request.source, width, height, fps: request.fps.clamp(1, self.max_fps.max(1)) }
+        ShareRequest { width, height, fps: request.fps.clamp(1, self.max_fps.max(1)), ..request }
     }
 }
 
@@ -107,6 +111,13 @@ pub struct Limits {
     pub camera: VideoLimits,
     /// Cameras one person may send at once.
     pub max_cameras: u8,
+    /// Bits per second for a screen share's sound, on top of the picture's. 0 for none: also what
+    /// servers that don't know about it send, by leaving it out.
+    #[serde(default)]
+    pub max_sound_bitrate: u32,
+    /// The server can send video to browsers. Older ones leave this out and never do.
+    #[serde(default)]
+    pub browsers: bool,
 }
 
 impl Limits {
@@ -117,12 +128,15 @@ impl Limits {
 }
 
 impl Default for Limits {
-    /// What a client plans with before a server has said anything (and a server's defaults).
+    /// What a client plans with before a server has said anything (and a server's defaults, other
+    /// than for sound, which mustn't be sent unless a server says so).
     fn default() -> Self {
         Self {
             screen: VideoLimits { max_width: 1920, max_height: 1080, max_fps: 60, max_bitrate: 8_000_000 },
             camera: VideoLimits { max_width: 1280, max_height: 720, max_fps: 30, max_bitrate: 2_500_000 },
             max_cameras: 4,
+            max_sound_bitrate: 0,
+            browsers: false,
         }
     }
 }
@@ -157,6 +171,9 @@ pub struct VideoStream {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// The sharer sends the shared application's sound with it.
+    #[serde(default)]
+    pub sound: bool,
     /// Sessions watching right now.
     pub viewers: Vec<SessionId>,
 }
@@ -391,7 +408,53 @@ mod tests {
         // Odd sizes round down to even.
         assert_eq!(fit_within(1001, 777, 4000, 4000), (1000, 776));
         let limits = VideoLimits { max_width: 1920, max_height: 1080, max_fps: 30, max_bitrate: 1 };
-        let req = ShareRequest { source: ShareSource::Window, width: 2560, height: 1600, fps: 60 };
-        assert_eq!(limits.clamp(req), ShareRequest { source: ShareSource::Window, width: 1728, height: 1080, fps: 30 });
+        let req = ShareRequest { source: ShareSource::Window, width: 2560, height: 1600, fps: 60, sound: true };
+        assert_eq!(limits.clamp(req), ShareRequest { width: 1728, height: 1080, fps: 30, ..req });
+    }
+
+    /// What peers from before stream sound send, and what they make of what's new.
+    #[test]
+    fn sound_is_off_with_older_peers() {
+        use crate::ClientMsg;
+
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct OldRequest {
+            source: ShareSource,
+            width: u32,
+            height: u32,
+            fps: u32,
+        }
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct OldLimits {
+            screen: VideoLimits,
+            camera: VideoLimits,
+            max_cameras: u8,
+        }
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        enum OldMsg {
+            StartVideo { stream: StreamId, request: OldRequest },
+            WatchVideo { session: SessionId, stream: StreamId },
+        }
+        fn over<A: Serialize, B: serde::de::DeserializeOwned>(value: &A) -> B {
+            let mut wire = Vec::new();
+            ciborium::into_writer(value, &mut wire).unwrap();
+            ciborium::from_reader(wire.as_slice()).unwrap()
+        }
+        let old = || OldRequest { source: ShareSource::Window, width: 64, height: 32, fps: 30 };
+        let new = |sound| ShareRequest { source: ShareSource::Window, width: 64, height: 32, fps: 30, sound };
+        // From old to new: no sound.
+        assert_eq!(over::<_, ShareRequest>(&old()), new(false));
+        let limits = Limits::default();
+        let sent = OldLimits { screen: limits.screen, camera: limits.camera, max_cameras: 4 };
+        let old_server = over::<_, Limits>(&sent);
+        assert_eq!((old_server.max_sound_bitrate, old_server.browsers), (0, false));
+        let watch = over::<_, ClientMsg>(&OldMsg::WatchVideo { session: 7, stream: 0 });
+        assert_eq!(watch, ClientMsg::WatchVideo { session: 7, stream: 0, sound: false });
+        // From new to old: the rest is still understood.
+        let start = ClientMsg::StartVideo { stream: 0, request: new(true) };
+        assert_eq!(over::<_, OldMsg>(&start), OldMsg::StartVideo { stream: 0, request: old() });
+        assert_eq!(over::<_, OldLimits>(&Limits { max_sound_bitrate: 9, browsers: true, ..limits }), sent);
+        let watch = ClientMsg::WatchVideo { session: 7, stream: 0, sound: true };
+        assert_eq!(over::<_, OldMsg>(&watch), OldMsg::WatchVideo { session: 7, stream: 0 });
     }
 }

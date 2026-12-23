@@ -11,26 +11,40 @@ pub struct Link {
     /// WebTransport datagrams start with the session's quarter stream ID (a QUIC varint). Native
     /// connections send voice packets bare.
     datagram_prefix: Option<Bytes>,
+    /// The stream that carried a WebTransport session's CONNECT request.
+    session_stream: Option<u64>,
 }
 
 impl Link {
     pub fn quic(conn: quinn::Connection) -> Self {
-        Self { conn, datagram_prefix: None }
+        Self { conn, datagram_prefix: None, session_stream: None }
     }
 
-    /// `session_stream` is the ID of the stream that carried the WebTransport CONNECT request.
     pub fn webtransport(conn: quinn::Connection, session_stream: u64) -> Self {
-        Self { conn, datagram_prefix: Some(varint(session_stream / 4)) }
+        Self { conn, datagram_prefix: Some(varint(session_stream / 4)), session_stream: Some(session_stream) }
     }
 
     pub fn is_web(&self) -> bool {
         self.datagram_prefix.is_some()
     }
 
-    /// The bare QUIC connection, for native clients only. Screen share frames ride on QUIC
-    /// streams of their own, which browsers can't take yet.
+    /// The bare QUIC connection, for native clients only: browsers don't send video.
     pub fn native(&self) -> Option<&quinn::Connection> {
         (!self.is_web()).then_some(&self.conn)
+    }
+
+    /// A new stream to the client, for a video frame. A WebTransport one starts by naming its
+    /// session, which the browser takes off again.
+    pub async fn open_uni(&self) -> anyhow::Result<quinn::SendStream> {
+        let mut send = self.conn.open_uni().await?;
+        if let Some(session) = self.session_stream {
+            send.write_all(&uni_header(session)).await?;
+        }
+        Ok(send)
+    }
+
+    pub fn rtt(&self) -> std::time::Duration {
+        self.conn.rtt()
     }
 
     pub fn remote_address(&self) -> SocketAddr {
@@ -73,6 +87,11 @@ impl Link {
     }
 }
 
+/// What a WebTransport unidirectional stream starts with (draft-ietf-webtrans-http3 §4.2).
+fn uni_header(session_stream: u64) -> Vec<u8> {
+    [varint(0x54), varint(session_stream)].concat()
+}
+
 /// QUIC variable-length integer (RFC 9000 §16).
 fn varint(n: u64) -> Bytes {
     let mut out = BytesMut::with_capacity(8);
@@ -87,7 +106,13 @@ fn varint(n: u64) -> Bytes {
 
 #[cfg(test)]
 mod tests {
-    use super::varint;
+    use super::{uni_header, varint};
+
+    #[test]
+    fn webtransport_streams_name_their_session() {
+        assert_eq!(uni_header(4), [0x40, 0x54, 0x04]);
+        assert_eq!(uni_header(400), [0x40, 0x54, 0x41, 0x90]);
+    }
 
     #[test]
     fn varints_match_rfc_9000_examples() {

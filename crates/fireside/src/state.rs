@@ -1002,7 +1002,6 @@ pub struct State {
     /// GIF search: what each server offers, and the open picker.
     pub gifs: crate::ui::gif_picker::GifUi,
     /// Screen sharing: the picker, your share, and the one you watch.
-    #[cfg(not(target_arch = "wasm32"))]
     pub video: crate::video::VideoState,
     /// Direct message conversations.
     pub dms: crate::dms::Dms,
@@ -1264,7 +1263,6 @@ impl State {
             soundboard: Default::default(),
             integrations: Default::default(),
             gifs: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             video: Default::default(),
             dms: Default::default(),
             last_server_id: 0,
@@ -2019,18 +2017,12 @@ impl State {
         }
     }
 
-    /// Joins a voice channel, or opens the call view if you're already in it (leaves it, in the
-    /// browser, which has no call view yet). Leaves voice on any other server first: you're in
-    /// one voice channel at a time.
+    /// Joins a voice channel, or opens the call view if you're already in it. Leaves voice on any
+    /// other server first: you're in one voice channel at a time.
     pub fn toggle_voice(&mut self, channel: ChannelId) {
         let Some(server) = self.current() else { return };
         if server.my_voice_channel() == Some(channel) {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.video.call_open = Some(server.bookmark.id);
-            }
-            #[cfg(target_arch = "wasm32")]
-            self.send(ClientMsg::LeaveVoice);
+            self.video.call_open = Some(server.bookmark.id);
             return;
         }
         if !server.can_in(channel, Permissions::CONNECT_VOICE) {
@@ -3460,8 +3452,10 @@ impl State {
             | Event::Cameras(_)
             | Event::CameraPreviewStarted { .. }
             | Event::CameraPreviewFailed { .. }
-            | Event::VideoEnded { .. }
-            | Event::WatchStats { .. }) => self.apply_video(event),
+            | Event::VideoEnded { .. }) => self.apply_video(event),
+            event @ Event::WatchStats { .. } => self.apply_video(event),
+            #[cfg(target_arch = "wasm32")]
+            event @ Event::WatchFailed { .. } => self.apply_video(event),
             Event::Dm(event) => self.apply_dm(event),
             Event::File(event) => self.apply_file(event),
             Event::VoiceMessage(event) => self.apply_voice_message(event),
@@ -4272,6 +4266,7 @@ mod tests {
         let msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
         s.apply(msg(ServerMsg::ChannelsUpdated(vec![lounge.clone()])));
         let share = VideoStream {
+            sound: false,
             session: 2,
             stream: SCREEN_STREAM,
             channel: 3,

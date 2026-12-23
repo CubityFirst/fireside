@@ -30,7 +30,8 @@ Instead:
   `std::time`'s (which panic in browsers).
 - **The app** uses `cfg(target_arch = "wasm32")`. Clocks come from `web_time`, files the person
   picks go through `State::pick_file`/`save_file` (browsers give no paths), and screen sharing is
-  swapped for the stubs in `screen_share_web.rs`.
+  swapped for the stubs in `screen_share_web.rs`. Watching is shared (`video.rs`, `ui/call.rs`), on
+  top of `video_web.rs` in fireside-core.
 - **fireside-audio** swaps `cpal` for Web Audio in `web.rs`, with the same `Audio` API: the
   worklet's 20 ms messages drive capture, mixing and playback on the page's thread. Shared types
   live in `settings.rs`. Check it with `cargo clippy -p fireside-audio --target wasm32-unknown-unknown`.

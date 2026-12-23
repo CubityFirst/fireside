@@ -312,7 +312,7 @@ fn main() -> anyhow::Result<()> {
     let mut irc = server.irc(&pc.uid)?;
     irc.until(" 001 ")?;
     pc.send(ClientMsg::JoinVoice { channel: pc.voice.context("no voice channel")? });
-    let request = ShareRequest { source: ShareSource::Screen, width: 640, height: 360, fps: 5 };
+    let request = ShareRequest { source: ShareSource::Screen, width: 640, height: 360, fps: 5, sound: false };
     pc.send(ClientMsg::StartVideo { stream: SCREEN_STREAM, request });
     let streams = |count: usize| {
         move |m: &ServerMsg| matches!(m, ServerMsg::VideoStreams(list) if list.len() == count).then_some(())

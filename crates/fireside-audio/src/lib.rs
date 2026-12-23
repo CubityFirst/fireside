@@ -12,12 +12,16 @@
 //!   each packet's length and channel count from the packet itself; the [`mixer`] applies
 //!   per-user mute and volume and sums them in stereo, and the result is resampled and mapped
 //!   to the output device's channels.
+//! - **Screen shares:** [`app_sound`] captures a shared application's sound, and [`stream_sound`]
+//!   plays the ones being watched in step with their pictures, mixed in beside voice.
 //! - **Threads:** [`Audio`] runs on its own threads (device control, encoding, and the device
 //!   callbacks). Its methods never block for long, so it's safe to call from async code.
 //!
 //! Opus comes from [`opus_rs`], a pure-Rust port of libopus, so building needs no C toolchain
 //! beyond what cpal itself wants (ALSA headers on Linux).
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod app_sound;
 pub mod capture;
 pub mod codec;
 pub mod cues;
@@ -36,6 +40,7 @@ pub mod resample;
 pub mod ring;
 mod settings;
 pub mod sound;
+pub mod stream_sound;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod strong;
 pub mod vad;

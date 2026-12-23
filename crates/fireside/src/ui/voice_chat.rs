@@ -71,7 +71,6 @@ pub fn row_button(server: &Server, channel: &Channel, p: &Palette) -> Option<El>
 }
 
 /// In the call's header: its chat, beside the call or not. `None` on a server from before.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn call_button(s: &State, server: &Server, p: &Palette) -> Option<El> {
     let channel = server.my_voice_channel().and_then(|id| server.channel(id)).filter(|c| server.has_chat(c))?;
     let open = s.call_chat_open();
@@ -106,13 +105,11 @@ pub fn call_button(s: &State, server: &Server, p: &Palette) -> Option<El> {
     Some(b)
 }
 
-/// In the chat's header while it isn't beside its call: the way there. `None` in the browser,
-/// which has no call view, for the call you're in.
+/// In the chat's header while it isn't beside its call: the way there.
 pub fn join_button(server: &Server, channel: &Channel, p: &Palette) -> Option<El> {
     let id = channel.id;
     let here = server.my_voice_channel() == Some(id);
-    let allowed = server.can_in(id, Permissions::CONNECT_VOICE);
-    if (here && cfg!(target_arch = "wasm32")) || (!here && !allowed) {
+    if !here && !server.can_in(id, Permissions::CONNECT_VOICE) {
         return None;
     }
     let label = if here { "Open call" } else { "Join call" };

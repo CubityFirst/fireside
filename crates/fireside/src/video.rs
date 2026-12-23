@@ -14,12 +14,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use fireside_core::Event;
-use fireside_core::video::{Picture, Resolution, SharingStatus, VideoOutput, WatchStats};
+use fireside_core::store::LocalUser;
+use fireside_core::video::{Picture, VideoOutput, WatchStats};
+#[cfg(not(target_arch = "wasm32"))]
+use fireside_core::video::{Resolution, SharingStatus};
 use fireside_proto::video::{Limits, ShareSource, StreamId, VideoStream};
 use fireside_proto::{ServerMsg, SessionId};
 use rune::Pixels;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::camera::{CameraPicker, MyCamera};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::screen_share::{MyShare, Picker};
 use crate::state::{Page, State};
 
@@ -46,22 +51,32 @@ pub struct VideoState {
     chat_shown: bool,
 
     /// The "share your screen" dialog.
+    #[cfg(not(target_arch = "wasm32"))]
     pub picker: Option<Picker>,
     /// Your screen share.
+    #[cfg(not(target_arch = "wasm32"))]
     pub sharing: Option<MyShare>,
     /// Screen share picker choices, kept for the next share.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fps: u32,
+    #[cfg(not(target_arch = "wasm32"))]
     pub resolution: Resolution,
 
     /// The camera dialog.
+    #[cfg(not(target_arch = "wasm32"))]
     pub camera_picker: Option<CameraPicker>,
     /// Your cameras that are on.
+    #[cfg(not(target_arch = "wasm32"))]
     pub cameras: Vec<MyCamera>,
     /// Camera choices, for every camera.
+    #[cfg(not(target_arch = "wasm32"))]
     pub camera_fps: u32,
+    #[cfg(not(target_arch = "wasm32"))]
     pub camera_resolution: Resolution,
 }
 
+// Only some of it is left in the browser, which could be derived.
+#[cfg_attr(target_arch = "wasm32", allow(clippy::derivable_impls))]
 impl Default for VideoState {
     fn default() -> Self {
         Self {
@@ -72,13 +87,21 @@ impl Default for VideoState {
             call_open: None,
             theater: false,
             chat_shown: false,
+            #[cfg(not(target_arch = "wasm32"))]
             picker: None,
+            #[cfg(not(target_arch = "wasm32"))]
             sharing: None,
+            #[cfg(not(target_arch = "wasm32"))]
             fps: 30,
+            #[cfg(not(target_arch = "wasm32"))]
             resolution: Resolution::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             camera_picker: None,
+            #[cfg(not(target_arch = "wasm32"))]
             cameras: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             camera_fps: 30,
+            #[cfg(not(target_arch = "wasm32"))]
             camera_resolution: Resolution::P720,
         }
     }
@@ -89,6 +112,8 @@ pub struct Feed {
     /// Decoded pictures land here from the decoder thread.
     pub pixels: Pixels,
     pub stats: Option<WatchStats>,
+    /// Why it can't be shown here at all (in a browser without the decoder).
+    pub failed: Option<String>,
 }
 
 /// The stream shown large.
@@ -118,6 +143,7 @@ impl VideoState {
         self.streams_of(server, session).find(|st| !st.source.is_camera())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn limits_for(&self, server: u64) -> Limits {
         self.limits.get(&server).copied().unwrap_or_default()
     }
@@ -258,8 +284,46 @@ impl State {
             }
             let pixels = Pixels::new();
             let output = output_to(&pixels);
-            self.video.feeds.insert(key, Feed { pixels, stats: None });
-            self.command(fireside_core::Command::WatchVideo { server: key.0, session: key.1, stream: key.2, output });
+            self.video.feeds.insert(key, Feed { pixels, stats: None, failed: None });
+            let volume = self.stream_volume(key);
+            let (server, session, stream) = key;
+            self.command(fireside_core::Command::WatchVideo { server, session, stream, output, volume });
+        }
+    }
+
+    /// Whether any of your own cameras is on, on `server`.
+    pub fn any_camera_on(&self, _server: u64) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.video.cameras.iter().any(|c| c.server == _server);
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    /// Whose stream it is.
+    fn streamer(&self, (server, session, _): FeedKey) -> Option<&str> {
+        let server = self.servers.iter().find(|s| s.bookmark.id == server)?;
+        Some(server.user(session)?.uid.as_str())
+    }
+
+    /// Your volume for a stream's sound: remembered for each person, apart from their voice's.
+    pub fn stream_volume(&self, key: FeedKey) -> LocalUser {
+        self.streamer(key).map(|uid| self.settings.stream_volume(uid)).unwrap_or_default()
+    }
+
+    /// Changes it. `done` saves it, once the slider is let go.
+    pub fn set_stream_volume(&mut self, key: FeedKey, volume: LocalUser, done: bool) {
+        let Some(uid) = self.streamer(key).map(str::to_owned) else { return };
+        if self.settings.stream_volume(&uid) != volume {
+            if volume == LocalUser::default() {
+                self.settings.stream_volumes.remove(&uid);
+            } else {
+                self.settings.stream_volumes.insert(uid, volume);
+            }
+            let (server, session, stream) = key;
+            self.command(fireside_core::Command::SetStreamVolume { server, session, stream, volume });
+        }
+        if done {
+            self.save_settings();
         }
     }
 
@@ -286,13 +350,17 @@ impl State {
 
     pub(crate) fn apply_video(&mut self, event: Event) {
         match event {
+            #[cfg(not(target_arch = "wasm32"))]
             Event::ScreenSources(_) | Event::ScreenThumbnail { .. } => self.apply_screen_picker(event),
+            #[cfg(not(target_arch = "wasm32"))]
             Event::Cameras(_) | Event::CameraPreviewStarted { .. } | Event::CameraPreviewFailed { .. } => {
                 self.apply_camera_picker(event)
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Event::Sharing(status) => self.apply_sharing(status),
             // Without a reason it's the echo of your own Stop, already reflected here (and maybe
             // already replaced by a new stream). Otherwise it's news.
+            #[cfg(not(target_arch = "wasm32"))]
             Event::VideoEnded { run, reason: Some(reason), .. } => {
                 if self.video.sharing.as_ref().is_some_and(|sh| sh.run == run) {
                     self.video.sharing = None;
@@ -314,11 +382,18 @@ impl State {
                     feed.stats = Some(stats);
                 }
             }
+            #[cfg(target_arch = "wasm32")]
+            Event::WatchFailed { server, session, stream, reason } => {
+                if let Some(feed) = self.video.feeds.get_mut(&(server, session, stream)) {
+                    feed.failed = Some(reason);
+                }
+            }
             _ => {}
         }
         self.sync_feeds();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn apply_sharing(&mut self, status: SharingStatus) {
         if let Some(share) = self.video.sharing.as_mut().filter(|sh| sh.run == status.run) {
             share.status = Some(status);
@@ -341,9 +416,11 @@ impl State {
                 let Some(s) = self.servers.iter().find(|s| s.bookmark.id == server) else { return };
                 let moved = s.session == Some(user.session) && s.my_voice_channel() != user.voice_channel;
                 if moved {
+                    #[cfg(not(target_arch = "wasm32"))]
                     if self.video.sharing.as_ref().is_some_and(|sh| sh.server == server) {
                         self.video.sharing = None;
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
                     self.video.cameras.retain(|c| c.server != server);
                     if user.voice_channel.is_none() && self.video.call_open == Some(server) {
                         self.video.call_open = None;
@@ -357,14 +434,27 @@ impl State {
     /// The server went away (or reconnected): its streams with it.
     pub(crate) fn video_disconnected(&mut self, server: u64) {
         self.video.streams.remove(&server);
-        self.share_disconnected(server);
-        if self.video.picker.as_ref().is_some_and(|p| p.server == server) {
-            self.video.picker = None;
-        }
-        if self.video.camera_picker.as_ref().is_some_and(|p| p.server == server) {
-            self.close_camera_picker();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.share_disconnected(server);
+            if self.video.picker.as_ref().is_some_and(|p| p.server == server) {
+                self.video.picker = None;
+            }
+            if self.video.camera_picker.as_ref().is_some_and(|p| p.server == server) {
+                self.close_camera_picker();
+            }
         }
         self.sync_feeds();
+    }
+}
+
+/// Nothing of yours is ever sent from the browser.
+#[cfg(target_arch = "wasm32")]
+impl State {
+    pub(crate) fn share_disconnected(&mut self, _server: u64) {}
+
+    pub(crate) fn end_share_on(&mut self, _server: u64) -> bool {
+        false
     }
 }
 
@@ -372,4 +462,87 @@ impl State {
 pub fn output_to(pixels: &Pixels) -> VideoOutput {
     let target = pixels.clone();
     VideoOutput(Arc::new(move |picture: Picture| Some(target.replace(picture.width, picture.height, picture.rgba))))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use fireside_core::{Command, IdentitySummary};
+    use fireside_proto::UserInfo;
+
+    use super::*;
+    use crate::state::Server;
+
+    #[test]
+    fn a_streams_volume_is_its_own_and_remembered_for_the_person() {
+        let me = IdentitySummary {
+            uid: "me".into(),
+            nickname: "ember".into(),
+            security_level: 8,
+            avatar: None,
+            profile: Default::default(),
+        };
+        let user = |session, uid: &str| UserInfo {
+            session,
+            uid: uid.into(),
+            nickname: uid.into(),
+            avatar: None,
+            roles: vec![],
+            first_seen: 0,
+            voice_channel: Some(3),
+            voice: Default::default(),
+            security_level: 8,
+            profile: Default::default(),
+            public_key: [0; 32],
+            presence: Default::default(),
+            idle: false,
+            entry_sound: None,
+        };
+        let settings = fireside_core::store::Settings::default();
+        let mut s = State::new(me, Vec::new(), settings, None, None, None);
+        let bookmark =
+            fireside_core::store::Bookmark { id: 1, name: "x".into(), address: "x.example".into(), fingerprint: None };
+        let mut server = Server::new(bookmark);
+        server.session = Some(1);
+        server.users = vec![user(1, "me"), user(2, "juniper")];
+        s.servers.push(server);
+        s.selected = Some(0);
+        let (core, mut rx) = fireside_core::CoreHandle::detached();
+        s.core = Some(core);
+        let stream = VideoStream {
+            session: 2,
+            stream: 0,
+            channel: 3,
+            source: ShareSource::Window,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            sound: true,
+            viewers: Vec::new(),
+        };
+        s.video.streams.insert(1, vec![stream]);
+
+        let quiet = LocalUser { muted: true, volume: 0.4 };
+        s.set_stream_volume((1, 2, 0), quiet, true);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::SetStreamVolume { server: 1, session: 2, stream: 0, volume }) if volume == quiet
+        ));
+        assert!(s.settings.local_users.is_empty(), "their voice isn't touched");
+
+        // They reconnect as someone else's session, and share again.
+        s.servers[0].users[1].session = 9;
+        let streams = s.video.streams.get_mut(&1).unwrap();
+        streams[0].session = 9;
+        s.focus_stream(9, 0);
+        s.sync_feeds();
+        let watched = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|c| match c {
+            Command::WatchVideo { session: 9, volume, .. } => Some(volume),
+            _ => None,
+        });
+        assert_eq!(watched, Some(quiet));
+
+        // Back to normal leaves nothing behind.
+        s.set_stream_volume((1, 9, 0), LocalUser::default(), true);
+        assert!(s.settings.stream_volumes.is_empty());
+    }
 }

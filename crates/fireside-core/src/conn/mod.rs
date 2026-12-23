@@ -20,7 +20,7 @@ use std::time::Duration;
 use anyhow::bail;
 use fireside_proto::{
     AdminAction, Category, Channel, ClientMsg, FrameError, MIN_PROTOCOL_VERSION, PRESENCE_VERSION, PROTOCOL_VERSION,
-    Role, ServerInfo, ServerMsg, SessionId, UserInfo, read_frame, voice, write_frame,
+    Role, ServerInfo, ServerMsg, SessionId, UserInfo, read_frame, stream_sound, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
@@ -54,6 +54,14 @@ struct Stage {
     /// dropped for an identity switch) doesn't report its end: a late `Disconnected` would
     /// land after the replacement's `Connecting` and mark a live server offline.
     closed: AtomicBool,
+}
+
+impl Stage {
+    /// Registers a connection for streams, unless it was closed while it signed in: it may finish
+    /// after the one that replaced it, and would take that one's place, then leave nobody there.
+    fn if_wanted<T>(&self, register: impl FnOnce() -> T) -> Option<T> {
+        (!self.closed.load(Ordering::Relaxed)).then(register)
+    }
 }
 
 impl Handle {
@@ -366,6 +374,13 @@ where
                 let Some(received) = received else { break };
                 packet = Box::pin(next());
                 let Some((session, seq, opus)) = voice::decode_relayed(received.as_ref()) else { continue };
+                if stream_sound::is_sound(opus) {
+                    // A screen share's: never voice, so nobody is speaking.
+                    if let Some(packet) = stream_sound::SoundPacket::from_payload(seq, opus) {
+                        shared.video.sound(server, session, packet);
+                    }
+                    continue;
+                }
                 shared.audio.received(server, session, seq, opus);
                 if opus.is_empty() {
                     // End of a talk burst.
@@ -436,7 +451,6 @@ fn understood(msg: &ClientMsg, version: u32) -> bool {
 /// Hands one server message to whatever needs it, and to the UI if it should see it.
 fn deliver(shared: &Shared, server: ServerId, uid: fireside_identity::Uid, msg: ServerMsg, out: &Out) {
     shared.audio.message(server, &msg);
-    #[cfg(not(web))]
     shared.video.message(server, &msg);
     let msg = shared.files.observe(server, msg).and_then(|msg| handle_images(shared, msg, out));
     let msg = msg.and_then(|msg| {
@@ -540,19 +554,20 @@ mod tests {
                 let _ = tx.lock().unwrap().send(event);
             }
         });
+        let voice = crate::voice::Voice::start(
+            &Default::default(),
+            (true, true),
+            sink.clone(),
+            ImageStore::sounds(paths.sounds()),
+        );
         let shared = Shared {
             idle: Default::default(),
             images: crate::Images::new(ImageStore::new(paths.images()), sink.clone()),
             profile: Default::default(),
-            audio: crate::voice::Voice::start(
-                &Default::default(),
-                (true, true),
-                sink.clone(),
-                ImageStore::sounds(paths.sounds()),
-            ),
             dms: crate::dm::Dms::load(paths.dms(identity.uid()), sink.clone()),
             files: Default::default(),
-            video: crate::video::Video::new(sink.clone()),
+            video: crate::video::Video::new(sink.clone(), voice.audio.stream_sounds(), voice.passed_on.clone()),
+            audio: voice,
             identity: RwLock::new(identity),
             paths,
             sink,
@@ -652,6 +667,29 @@ mod tests {
         // One that's wanted takes over, and leaves nothing behind.
         assert!(sign_in(&shared, welcome(vec![me]), |_, _| {}).await);
         assert_eq!(in_use(&shared), None);
+    }
+
+    /// As with voice, but it can also be closed after it was reported, while `start` still writes.
+    #[tokio::test]
+    async fn one_closed_as_it_signs_in_leaves_streams_to_the_one_after_it() {
+        let (shared, _events) = core("late-streams");
+        let register = async |stage: &Stage| {
+            let (link, _endpoints) = crate::voice::tests::link().await;
+            let (control, _) = mpsc::unbounded_channel();
+            stage.if_wanted(|| shared.video.connected(1, link, 1, control))
+        };
+        let (old, new) = (Stage::default(), Stage::default());
+        old.closed.store(true, Ordering::Relaxed);
+        let current = register(&new).await;
+        assert!(current.is_some() && shared.video.is_connected(1));
+        drop(register(&old).await);
+        // Guards unregister on a thread of their own.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(shared.video.is_connected(1), "the one after it can still watch");
+        drop(current);
+        while shared.video.is_connected(1) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// `Connecting` after that would leave the server showing it for good.

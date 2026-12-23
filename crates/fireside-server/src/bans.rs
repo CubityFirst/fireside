@@ -350,7 +350,7 @@ mod tests {
         let mut pc = Device::connect(&s.ctx, "ash", false).await;
         let mut phone = Device::connect(&s.ctx, "ash", false).await;
         pc.send(ClientMsg::JoinVoice { channel: lounge }).await;
-        let request = ShareRequest { source: ShareSource::Screen, width: 1280, height: 720, fps: 30 };
+        let request = ShareRequest { source: ShareSource::Screen, width: 1280, height: 720, fps: 30, sound: false };
         s.ctx.video.start_unlinked(&s.ctx, (pc.session(), 0), request);
         let live = |msgs: Vec<ServerMsg>| {
             msgs.into_iter()
@@ -391,9 +391,11 @@ mod tests {
         assert_eq!(refused(&mut admin, kick(&back, "")).await, ["They've already left."]);
     }
 
-    const SHARE: ShareRequest = ShareRequest { source: ShareSource::Screen, width: 1280, height: 720, fps: 30 };
+    const SHARE: ShareRequest =
+        ShareRequest { source: ShareSource::Screen, width: 1280, height: 720, fps: 30, sound: true };
 
-    /// Their streams end and they stop watching other people's. All they hear is that they're out.
+    /// Their streams end, sound included, and they stop watching and hearing other people's. All they
+    /// hear is that they're out.
     #[tokio::test]
     async fn someone_removed_from_a_call_hears_only_that() {
         for banned in [false, true] {
@@ -409,8 +411,12 @@ mod tests {
             s.ctx.video.watch_unlinked(&s.ctx, admin.session(), (ash.session(), 0)).unwrap();
             ash.received();
             admin.received();
+            let (theirs, admins) = ((ash.session(), 0), (admin.session(), 0));
+            let heard_by = |key| s.ctx.video.heard_by(&s.ctx, key);
+            assert_eq!((heard_by(theirs), heard_by(admins)), (vec![admin.session()], vec![ash.session()]));
 
             admin.send(if banned { ban("ash", "bye") } else { kick(&ash, "bye") }).await;
+            assert_eq!((heard_by(theirs), heard_by(admins)), (vec![], vec![]));
             let left = s.ctx.video.streams();
             assert!(left.len() == 1 && left[0].session == admin.session() && left[0].viewers.is_empty(), "{left:?}");
             assert_eq!(ash.received(), [ServerMsg::Kicked { reason: "bye".into(), banned }]);

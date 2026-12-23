@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::codec::{Decoder, MAX_PACKET_SAMPLES, OUT_CHANNELS};
 use crate::jitter::{JitterBuffer, Playout};
 use crate::ring::Ring;
+use crate::stream_sound::{StreamSounds, now_us};
 use crate::voice_message::{End, Player};
 use crate::{FRAME_SAMPLES, LocalUser, Source};
 
@@ -71,6 +72,11 @@ pub struct Mixer {
     /// Your own microphone, while you're listening to it, and whether it's playing yet.
     heard: Arc<Ring>,
     hearing: bool,
+    /// The sounds of the screen shares being watched, and whether they may be heard.
+    streams_sound: StreamSounds,
+    streams_on: bool,
+    /// How long until the next tick is heard, in microseconds.
+    delay: i64,
 }
 
 impl Default for Mixer {
@@ -95,6 +101,9 @@ impl Mixer {
             played: Arc::new(Ring::new(TICK_LEN * PLAYED_TICKS)),
             heard: Arc::new(Ring::new(TICK_LEN * HEARD_MOST * 2)),
             hearing: false,
+            streams_sound: StreamSounds::default(),
+            streams_on: false,
+            delay: 0,
         }
     }
 
@@ -113,6 +122,26 @@ impl Mixer {
     pub fn clear_heard(&mut self) {
         self.heard.clear();
         self.hearing = false;
+    }
+
+    /// The sounds of the screen shares being watched, which this mixes in.
+    pub fn stream_sounds(&self) -> StreamSounds {
+        self.streams_sound.clone()
+    }
+
+    /// Whether screen shares may be heard: with voice, not while deafened. (The speakers can be
+    /// open for a chime even then.)
+    pub fn play_stream_sounds(&mut self, on: bool) {
+        self.streams_on = on;
+        if !on {
+            self.streams_sound.pause();
+        }
+    }
+
+    /// How long until what's rendered next is heard, to keep screen shares' sound with their
+    /// pictures.
+    pub fn set_delay(&mut self, delay: std::time::Duration) {
+        self.delay = delay.as_micros() as i64;
     }
 
     /// Speaker volume, 0.0 to 2.0.
@@ -214,6 +243,11 @@ impl Mixer {
 
     /// Renders the next 20 ms into `out` ([`TICK_LEN`] long, interleaved stereo).
     pub fn render(&mut self, out: &mut [f32]) {
+        self.render_at(now_us(), out);
+    }
+
+    /// [`Self::render`] at a moment of a test's choosing.
+    pub(crate) fn render_at(&mut self, now: i64, out: &mut [f32]) {
         debug_assert_eq!(out.len(), TICK_LEN);
         out.fill(0.0);
         let master = self.volume;
@@ -245,6 +279,9 @@ impl Mixer {
             player.mix(out, master);
         }
         self.streams.retain(|_, s| s.idle_ticks < IDLE_TICKS || !s.jitter.is_idle());
+        if self.streams_on {
+            self.streams_sound.mix(out, master, now, self.delay);
+        }
         self.mix_heard(out);
         for s in out.iter_mut() {
             *s = soft_clip(*s);
