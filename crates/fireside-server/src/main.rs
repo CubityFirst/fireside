@@ -10,6 +10,7 @@
 //! ```
 
 mod attachments;
+mod bulk;
 mod config;
 mod conn;
 mod db;

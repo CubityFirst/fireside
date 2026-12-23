@@ -9,6 +9,8 @@
 //!   nothing is retransmitted.
 //! - **Video** (screen shares and cameras): one QUIC unidirectional stream per encoded video
 //!   frame (see [`video`]).
+//! - **Files, pictures and sound clips**: a lower-priority stream each way, so chat doesn't wait
+//!   behind them (see [`bulk`]). With older peers, and browsers, they're on the control stream.
 //!
 //! The handshake is one round trip: the client's [`ClientMsg::Hello`] carries a signature over
 //! TLS exported keying material (label [`AUTH_EXPORTER_LABEL`]), and the server answers with
@@ -60,6 +62,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod attachment;
+pub mod bulk;
 pub mod dm;
 pub mod emoji;
 pub mod gifs;
@@ -81,7 +84,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = integration::SINCE;
+pub const PROTOCOL_VERSION: u32 = bulk::SINCE;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -1513,6 +1516,12 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
+    w.write_all(&encode_frame(msg)?).await?;
+    Ok(())
+}
+
+/// The frame [`write_frame`] writes for `msg`.
+fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, FrameError> {
     let mut buf = vec![0u8; 4];
     ciborium::into_writer(msg, &mut buf).map_err(|e| FrameError::Encode(e.to_string()))?;
     let len = buf.len() - 4;
@@ -1520,8 +1529,7 @@ where
         return Err(FrameError::TooLarge(len));
     }
     buf[..4].copy_from_slice(&(len as u32).to_be_bytes());
-    w.write_all(&buf).await?;
-    Ok(())
+    Ok(buf)
 }
 
 /// How many bytes [`write_frame`] would write for `msg`, without building the frame.

@@ -5,7 +5,8 @@
 //! [`crate::ServerMsg::UploadProgress`], or gives up with [`crate::ServerMsg::UploadRefused`].
 //! The file goes in [`CHUNK`]-sized [`crate::ClientMsg::UploadChunk`]s, at most [`WINDOW`] of
 //! them beyond what the server has confirmed, so a big file never holds up chat on the same
-//! stream by more than that. Once everything is there, a message names the ids
+//! stream by more than that. With a peer that has [`crate::bulk`] streams they go there, and up
+//! to [`crate::bulk::WINDOW`] may be on their way. Once everything is there, a message names the ids
 //! ([`crate::ClientMsg::SendText`] or [`crate::ClientMsg::SendDm`]). A finished file no message
 //! claims is deleted after a while.
 //!
@@ -26,7 +27,7 @@ use crate::ChannelId;
 pub const SINCE: u32 = 30;
 /// Bytes of a file in one frame. Every chunk but the last is exactly this long.
 pub const CHUNK: usize = 64 * 1024;
-/// Chunks a client may have on their way at once, up or down.
+/// Chunks of a file a client may have on their way at once, up or down, on the control stream.
 pub const WINDOW: usize = 4;
 /// Most files on one message.
 pub const MAX_PER_MESSAGE: usize = 10;
