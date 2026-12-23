@@ -540,7 +540,7 @@ fn cleanup(s: &State, p: &Palette) -> El {
         )
     } else {
         (
-            "Takes out background noise, like a fan. Turn it off for music, which it takes for noise.",
+            "Takes out background noise. Turn it off for music, which it takes for noise.",
             "Takes out what Fireside plays on your speakers, so people don't hear themselves. You don't need it with headphones.",
         )
     };
@@ -552,11 +552,47 @@ fn cleanup(s: &State, p: &Palette) -> El {
                 .on_press(|s: &mut State| s.toggle_noise_suppression()),
             noise,
         ))
+        // Browsers only have on and off.
+        .children((s.settings.noise_suppression && cfg!(not(target_arch = "wasm32"))).then(|| suppression_level(s, p)))
         .child(switch(
             toggle("voice/echo-cancellation", "Echo cancellation", s.settings.echo_cancellation, p)
                 .on_press(|s: &mut State| s.toggle_echo_cancellation()),
             echo,
         ))
+}
+
+/// How hard noise is taken out, and whether this computer keeps up with it.
+fn suppression_level(s: &State, p: &Palette) -> El {
+    let strong = s.settings.strong_noise_suppression;
+    let levels = segments(
+        vec![
+            segment("voice/suppression-standard".into(), "Standard", !strong, p)
+                .on_press(|s: &mut State| s.choose_strong_suppression(false)),
+            segment("voice/suppression-strong".into(), "Strong", strong, p)
+                .on_press(|s: &mut State| s.choose_strong_suppression(true)),
+        ],
+        p,
+    );
+    let hint = "Standard suits steady noise, such as a fan, and is light on the computer. Strong takes out more, such as \
+                keyboards, but uses more of the processor and holds your voice back a little longer.";
+    let stopped = s.strong_stopped.map(|why| {
+        row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(text(why.note()).font(theme::LABEL).color(p.warn).grow(1.0).shrink().wrap())
+            .child(
+                button("voice/strong-again", "Try Strong again", Kind::Secondary, p)
+                    .on_press(|s: &mut State| s.choose_strong_suppression(true)),
+            )
+    });
+    col()
+        .w_full()
+        .gap(6.0)
+        // In a row, so it keeps its size.
+        .child(row().w_full().child(levels))
+        .child(text(hint).font(theme::LABEL).color(p.faint).w_full().wrap())
+        .children(stopped)
 }
 
 const INPUT_MENU: &str = "voice/input-device";

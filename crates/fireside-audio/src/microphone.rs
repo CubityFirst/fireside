@@ -61,7 +61,6 @@ impl Microphone {
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::TAU;
     use std::sync::LazyLock;
 
     use cpal::{InputStreamTimestamp, StreamInstant};
@@ -74,7 +73,8 @@ mod tests {
     use crate::enhance::Enhancer;
     use crate::mixer::Mixer;
     use crate::voice_message::{MAX_BYTES, QUIET_AFTER, Recorder};
-    use crate::{SAMPLE_RATE, TransmitMode};
+    use crate::{NoiseSuppression, SAMPLE_RATE, TransmitMode};
+    use crate::{strong, support};
 
     const HELD: Controls = Controls {
         mode: TransmitMode::PushToTalk,
@@ -85,7 +85,7 @@ mod tests {
         hear: false,
         record: Record::Off,
         echo_cancellation: false,
-        noise_suppression: false,
+        noise_suppression: NoiseSuppression::Off,
         codec: VoiceSettings { codec: fireside_proto::VoiceCodec::OpusVoice, bitrate: 64_000 },
         input_gain: 1.0,
     };
@@ -98,22 +98,26 @@ mod tests {
     fn microphone(channels: usize) -> Microphone {
         let mixer = Mixer::new();
         let mut processor = Processor::new(HELD.codec, HELD.threshold_db, &mixer);
-        processor.set_enhancer(Enhancer::new(channels, mixer.played()));
+        ready(&mut processor, channels);
         Microphone::new(processor)
     }
 
-    /// Something like a voice, going round every second: this is at sample `i` of a microphone
-    /// at `rate`.
+    /// Everything a stream starts with.
+    fn ready(processor: &mut Processor, channels: usize) {
+        processor.set_enhancer(Enhancer::new(channels, Mixer::new().played()));
+        assert!(processor.set_strong(strong::tests::ready(channels)).is_none());
+    }
+
+    /// How long [`voice_at`] takes to go round, in samples at 48 kHz.
+    const ROUND: usize = 6 * 48_000;
+
+    /// Someone talking without a pause, going round: this is at sample `i` of a microphone at
+    /// `rate`.
     fn voice_at(i: u64, rate: u32) -> f32 {
-        static SECOND: LazyLock<Vec<f32>> = LazyLock::new(|| {
-            let sample = |i: u32| {
-                let at = f64::from(i) / 96_000.0;
-                let turns = 140.0 * at + 2.0 * (TAU * 2.0 * at).sin();
-                (1..24).map(|k| (TAU * f64::from(k) * turns).sin() / f64::from(k)).sum::<f64>() as f32 * 0.2
-            };
-            (0..96_000).map(sample).collect()
-        });
-        SECOND[(i * 96_000 / u64::from(rate)) as usize % SECOND.len()]
+        static SAID: LazyLock<Vec<f32>> = LazyLock::new(|| support::babble(1, 115.0, 6.0));
+        let at = i as f64 * 48_000.0 / f64::from(rate);
+        let (a, b) = (SAID[at as usize % SAID.len()], SAID[(at as usize + 1) % SAID.len()]);
+        a + (b - a) * at.fract() as f32
     }
 
     /// `samples` without what's below about 300 Hz.
@@ -192,12 +196,21 @@ mod tests {
     #[test]
     fn letting_go_stops_everything_at_once() {
         let start = Instant::now();
-        let cleaned = Controls { echo_cancellation: true, noise_suppression: true, ..HELD };
-        for held in [HELD, cleaned] {
+        let cleaned = |noise_suppression| Controls { echo_cancellation: true, noise_suppression, ..HELD };
+        for held in [HELD, cleaned(NoiseSuppression::Standard), cleaned(NoiseSuppression::Strong)] {
             let released = Controls { push_to_talk: false, ..held };
             let mut m = microphone(1);
+            // It has been open for a while.
+            (0..80).for_each(|i| assert_eq!(hand_over(&mut m, start, ms(2000 - 20 * i), &released), 0));
             m.changed(&held, start, &mut |_| {});
-            assert_eq!((0..10).map(|i| hand_over(&mut m, start + ms(20 * i + 20), ms(20), &held)).sum::<usize>(), 10);
+            // What it's made from goes back up to this far.
+            let least = match held.noise_suppression {
+                NoiseSuppression::Off => 10,
+                NoiseSuppression::Standard => 7,
+                NoiseSuppression::Strong => 6,
+            };
+            let sent: usize = (0..10).map(|i| hand_over(&mut m, start + ms(20 * i + 20), ms(20), &held)).sum();
+            assert_eq!(sent, least, "{held:?}");
             let mut ended = Vec::new();
             m.changed(&released, start + ms(200), &mut |output| ended.push(output));
             assert_eq!(ended.len(), 2, "the end of the burst: {ended:?}");
@@ -292,7 +305,12 @@ mod tests {
                     }
                 }
                 12 | 13 => controls.echo_cancellation ^= true,
-                _ => controls.noise_suppression ^= true,
+                _ => {
+                    controls.noise_suppression = match controls.noise_suppression {
+                        NoiseSuppression::Off => NoiseSuppression::Standard,
+                        _ => NoiseSuppression::Off,
+                    }
+                }
             }
             // Often close together, sometimes too far apart for anything to be left over.
             let gap = if random.one_in(3) { random.below(15_000) } else { random.below(200_000) };
@@ -302,19 +320,29 @@ mod tests {
         acts
     }
 
-    /// One microphone used at random for some seconds, with or without cleaning it up. It hears
+    /// One microphone used at random for some seconds, with everything off or with cleaning it up
+    /// this much, switched on and off as well. It hears
     /// `forbidden` whenever that may not be sent. What may is silent every other time, so that
     /// anything heard then is from before, and loud the rest, to see that something does get
     /// through. Returns what's sent, by how many times sending had been allowed.
-    fn use_at_random(seed: u64, clean: bool, recordings: bool, forbidden: fn(u64, u32) -> f32) -> Vec<Vec<Vec<u8>>> {
+    fn use_at_random(
+        seed: u64,
+        level: NoiseSuppression,
+        recordings: bool,
+        forbidden: fn(u64, u32) -> f32,
+    ) -> Vec<Vec<Vec<u8>>> {
         const SECONDS: u64 = 4;
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let rate = [48_000, 44_100, 16_000, 96_000][random.below(4) as usize];
         let channels = 1 + random.below(2) as usize;
         let mut acts = acts(&mut random, SECONDS * 1_000_000, recordings);
         for Act { controls, .. } in &mut acts {
-            controls.echo_cancellation &= clean;
-            controls.noise_suppression &= clean;
+            controls.echo_cancellation &= level.is_on();
+            // It takes a second for strong to be heard, so half the time it stays on.
+            let stays = level == NoiseSuppression::Strong && seed.is_multiple_of(2);
+            if controls.noise_suppression.is_on() || stays {
+                controls.noise_suppression = level;
+            }
         }
         let silent = |act: &Act| act.controls.may_capture() && act.times.is_multiple_of(2);
 
@@ -370,6 +398,8 @@ mod tests {
             if random.one_in(100) {
                 // Another device.
                 m.processor.stop(&mut |_| {});
+                assert!(m.processor.take_idle_strong().is_some(), "kept to be dropped elsewhere");
+                ready(&mut m.processor, channels);
             }
             // The device's clock started long before. Sometimes it makes up when it was captured.
             let clock = |at: u64| StreamInstant::from_micros(1_000_000_000 + at);
@@ -421,8 +451,11 @@ mod tests {
         let run = |thread: u64| {
             for seed in (1..=160).filter(|n| n % 4 == thread) {
                 let other = |i, rate: u32| voice_at(i + u64::from(rate) / 3, rate);
-                let sent = use_at_random(seed, false, true, voice_at);
-                assert!(sent == use_at_random(seed, false, true, other), "seed {seed}: a recording makes a difference");
+                let sent = use_at_random(seed, NoiseSuppression::Off, true, voice_at);
+                assert!(
+                    sent == use_at_random(seed, NoiseSuppression::Off, true, other),
+                    "seed {seed}: a recording makes a difference"
+                );
             }
         };
         std::thread::scope(|s| (0..4).for_each(|thread| drop(s.spawn(move || run(thread)))));
@@ -431,33 +464,35 @@ mod tests {
     /// With cleaning up, whose filters ring on for a while, the call waits until that's over.
     #[test]
     fn a_cleaned_recording_leaves_nothing_behind_for_a_call() {
-        let start = Instant::now();
-        let held = Controls { echo_cancellation: true, noise_suppression: true, ..HELD };
-        let recording = Controls { record: Record::On, ..held };
-        let mut m = microphone(1);
-        m.processor.record(Some(Recorder::new(1, MAX_BYTES)));
-        m.changed(&recording, start, &mut |_| {});
-        for i in 0..100 {
-            assert_eq!(hand_over(&mut m, start + ms(20 * i + 20), ms(20), &recording), 0);
+        for level in [NoiseSuppression::Standard, NoiseSuppression::Strong] {
+            let start = Instant::now();
+            let held = Controls { echo_cancellation: true, noise_suppression: level, ..HELD };
+            let recording = Controls { record: Record::On, ..held };
+            let mut m = microphone(1);
+            m.processor.record(Some(Recorder::new(1, MAX_BYTES)));
+            m.changed(&recording, start, &mut |_| {});
+            for i in 0..100 {
+                assert_eq!(hand_over(&mut m, start + ms(20 * i + 20), ms(20), &recording), 0);
+            }
+            m.quiet_until(start + ms(2000) + QUIET_AFTER);
+            m.changed(&held, start + ms(2000), &mut |_| {});
+            let (mut decoder, mut heard) = (Decoder::new(), Vec::new());
+            for i in 100..150 {
+                m.captured((start + ms(20 * i + 20), ms(20)), (48_000, 1), &[0.0; 960], &held, &mut |output| {
+                    if let Output::Datagram(d) = output {
+                        heard.extend_from_slice(decoder.decode(voice::decode_outgoing(&d).unwrap().1));
+                    }
+                });
+            }
+            assert!(heard.len() > SAMPLE_RATE as usize, "{level:?}: the call goes on: {}", heard.len());
+            assert!(peak(&heard) < 0.001, "{level:?}: {}", peak(&heard));
         }
-        m.quiet_until(start + ms(2000) + QUIET_AFTER);
-        m.changed(&held, start + ms(2000), &mut |_| {});
-        let (mut decoder, mut heard) = (Decoder::new(), Vec::new());
-        for i in 100..150 {
-            m.captured((start + ms(20 * i + 20), ms(20)), (48_000, 1), &[0.0; 960], &held, &mut |output| {
-                if let Output::Datagram(d) = output {
-                    heard.extend_from_slice(decoder.decode(voice::decode_outgoing(&d).unwrap().1));
-                }
-            });
-        }
-        assert!(heard.len() > SAMPLE_RATE as usize, "the call goes on: {}", heard.len());
-        assert!(peak(&heard) < 0.001, "{}", peak(&heard));
     }
 
     /// The whole desktop path, however it's used. Without cleaning up, what's sent is the same to
     /// the last bit whatever was captured while it might not be sent. What was captured the last
     /// time it was allowed is listened for with cleaning up, which leaves a little of both: both
-    /// stages have high-pass filters, which ring below 150 Hz after a loud sound stops. (Echo
+    /// stages have high-pass filters (strong has none), which ring below 150 Hz after a loud sound stops. (Echo
     /// cancellation can't do without: with a microphone that hums it would leave far more echo.)
     /// Cut short, that clicks, which is the most there is of anything higher.
     #[test]
@@ -465,30 +500,34 @@ mod tests {
         let use_and_listen = |seed: u64| {
             let other = |i, rate: u32| voice_at(i + u64::from(rate) / 3, rate);
             assert!(
-                use_at_random(seed, false, false, voice_at) == use_at_random(seed, false, false, other),
+                use_at_random(seed, NoiseSuppression::Off, false, voice_at)
+                    == use_at_random(seed, NoiseSuppression::Off, false, other),
                 "seed {seed}: what may not be sent makes a difference"
             );
-            (seed, listen(&use_at_random(seed, true, false, voice_at)))
+            [NoiseSuppression::Standard, NoiseSuppression::Strong]
+                .map(|level| (seed, level, listen(&use_at_random(seed, level, false, voice_at))))
         };
-        let run = |thread: u64| -> Vec<_> { (1..=160).filter(|n| n % 4 == thread).map(use_and_listen).collect() };
+        let run = |thread: u64| -> Vec<_> { (1..=160).filter(|n| n % 4 == thread).flat_map(use_and_listen).collect() };
         let results: Vec<_> = std::thread::scope(|s| {
             let threads: Vec<_> = (0..4).map(|thread| s.spawn(move || run(thread))).collect();
             threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
         });
-        let mut voice: Vec<f32> = (0..48_000).map(|i| voice_at(i, 48_000)).collect();
+        let mut voice: Vec<f32> = (0..ROUND as u64).map(|i| voice_at(i, 48_000)).collect();
         let loudest = peak(&voice);
         speech_band(&mut voice);
         let loudest_speech = peak(&voice[1000..]);
-        let mut all = [0; 3];
-        for (seed, (leaked, of_speech, counts)) in results {
+        let mut all = [[0; 3]; 2];
+        for (seed, level, (leaked, of_speech, counts)) in results {
             let db = |ratio: f32| 20.0 * ratio.max(1e-6).log10();
             let (leaked, of_speech) = (db(leaked / loudest), db(of_speech / loudest_speech));
-            println!("seed {seed}: {leaked:.0} dB heard, {of_speech:.0} dB of speech; {counts:?}");
-            assert!(leaked < -24.0 && of_speech < -28.0, "seed {seed}: {leaked:.0} dB, {of_speech:.0} dB");
+            println!("seed {seed}, {level:?}: {leaked:.0} dB heard, {of_speech:.0} dB of speech; {counts:?}");
+            assert!(leaked < -24.0 && of_speech < -28.0, "seed {seed}, {level:?}: {leaked:.0} dB, {of_speech:.0} dB");
+            let all = &mut all[usize::from(level == NoiseSuppression::Strong)];
             all.iter_mut().zip(counts).for_each(|(all, n)| *all += n);
         }
-        let [loud, through, silent] = all;
-        println!("{through} of {loud} came through, {silent} silent");
-        assert!(loud > 40 && through == loud && silent > 100, "{through} of {loud} came through, {silent} silent");
+        for [loud, through, silent] in all {
+            println!("{through} of {loud} came through, {silent} silent");
+            assert!(loud > 40 && through == loud && silent > 100, "{through} of {loud} came through, {silent} silent");
+        }
     }
 }

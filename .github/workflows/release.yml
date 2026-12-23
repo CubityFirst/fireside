@@ -1,6 +1,6 @@
 # Cuts a release: builds the client and server for each platform and the browser client, then
-# publishes a GitHub Release with the binaries, bare and compressed, and the browser client's
-# archive (which the in-app updaters download) and SHA256SUMS.
+# publishes a GitHub Release with the binaries, bare and compressed, the browser client's archive
+# (which the in-app updaters download), THIRD_PARTY_NOTICES.md and SHA256SUMS.
 #
 # Two ways to start it:
 #   1. Actions > Release > Run workflow, enter a version (e.g. 0.2.0). The workflow bumps
@@ -211,6 +211,8 @@ jobs:
           mkdir -p dist
           # The server's updater looks for this name (see crates/fireside-update).
           tar -czf dist/fireside-web.tar.gz -C web .
+          # Goes on the release beside the binaries. One job copies it, since all of them share dist.
+          cp THIRD_PARTY_NOTICES.md dist/
           ls -l dist
 
       - uses: actions/upload-artifact@v4

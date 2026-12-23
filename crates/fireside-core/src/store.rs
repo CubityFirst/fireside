@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use fireside_audio::NoiseSuppression;
 use fireside_identity::{Identity, Uid};
 use fireside_proto::{ImageHash, image};
 use serde::{Deserialize, Serialize};
@@ -214,6 +215,8 @@ pub struct Settings {
     pub echo_cancellation: bool,
     /// Take background noise out of the microphone. In browsers, by the browser.
     pub noise_suppression: bool,
+    /// Take out more of it, with more work: see [`Self::noise_suppression_level`]. Not in browsers.
+    pub strong_noise_suppression: bool,
     pub local_users: std::collections::BTreeMap<String, LocalUser>,
     /// Load images linked in chat automatically. Off by default: fetching a link shows its host
     /// your IP address. When off, each image is a placeholder that loads on click.
@@ -252,6 +255,16 @@ fn is_zero(id: &fireside_proto::EmojiId) -> bool {
     *id == 0
 }
 
+impl Settings {
+    pub fn noise_suppression_level(&self) -> NoiseSuppression {
+        match (self.noise_suppression, self.strong_noise_suppression) {
+            (false, _) => NoiseSuppression::Off,
+            (true, false) => NoiseSuppression::Standard,
+            (true, true) => NoiseSuppression::Strong,
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -272,6 +285,7 @@ impl Default for Settings {
             output_volume: 1.0,
             echo_cancellation: true,
             noise_suppression: true,
+            strong_noise_suppression: false,
             local_users: Default::default(),
             show_link_images: false,
             mention_sound: true,
@@ -690,6 +704,26 @@ mod tests {
         assert!(old.noise_suppression && old.echo_cancellation);
         let changed = Settings { echo_cancellation: false, ..old };
         assert_eq!(toml::from_str::<Settings>(&toml::to_string_pretty(&changed).unwrap()).unwrap(), changed);
+    }
+
+    #[test]
+    fn noise_suppression_is_standard_until_strong_is_chosen() {
+        // From before there was a choice.
+        for (old, level) in [
+            ("input_volume = 0.5\n", NoiseSuppression::Standard),
+            ("noise_suppression = true\n", NoiseSuppression::Standard),
+            ("noise_suppression = false\n", NoiseSuppression::Off),
+        ] {
+            assert_eq!(toml::from_str::<Settings>(old).unwrap().noise_suppression_level(), level, "{old}");
+        }
+        for (on, level) in [(true, NoiseSuppression::Strong), (false, NoiseSuppression::Off)] {
+            let settings = Settings { noise_suppression: on, strong_noise_suppression: true, ..Settings::default() };
+            let loaded: Settings = toml::from_str(&toml::to_string_pretty(&settings).unwrap()).unwrap();
+            assert_eq!(loaded, settings, "off remembers the choice");
+            assert_eq!(loaded.noise_suppression_level(), level);
+            // What the engine starts with.
+            assert_eq!(crate::AudioConfig::from_settings(&loaded).noise_suppression, level);
+        }
     }
 
     #[test]

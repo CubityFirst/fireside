@@ -3,6 +3,23 @@
 use crate::TransmitMode;
 use crate::voice_message::{End, Progress, Recording};
 
+/// How hard background noise is taken out of the microphone. Browsers only have off and on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NoiseSuppression {
+    Off,
+    /// RNNoise and WebRTC's suppressor: next to no work.
+    #[default]
+    Standard,
+    /// DeepFilterNet3: takes out more, keyboards above all, for more work and delay.
+    Strong,
+}
+
+impl NoiseSuppression {
+    pub fn is_on(self) -> bool {
+        self != Self::Off
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioEvent {
     /// You started or stopped transmitting.
@@ -30,6 +47,10 @@ pub enum AudioEvent {
     Error(String),
     /// The same for the microphone.
     MicError(String),
+    /// [`NoiseSuppression::Strong`] stopped: this computer can't keep up with it, or else it broke
+    /// or couldn't be loaded. It's on standard until strong is asked for again
+    /// ([`crate::Audio::set_cleanup`]).
+    StrongSuppressionStopped { too_slow: bool },
 }
 
 /// Initial engine settings.
@@ -45,7 +66,7 @@ pub struct AudioSettings {
     /// Take what the speakers play out of the microphone.
     pub echo_cancellation: bool,
     /// Take background noise out of the microphone.
-    pub noise_suppression: bool,
+    pub noise_suppression: NoiseSuppression,
 }
 
 impl Default for AudioSettings {
@@ -58,7 +79,7 @@ impl Default for AudioSettings {
             input_volume: 1.0,
             output_volume: 1.0,
             echo_cancellation: true,
-            noise_suppression: true,
+            noise_suppression: NoiseSuppression::Standard,
         }
     }
 }

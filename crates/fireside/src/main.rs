@@ -104,6 +104,9 @@ const SCENES: &[Scene] = &[
     ("identities", identities),
     ("identity-delete", identity_delete),
     ("voice-settings", voice_settings),
+    ("voice-strong", voice_strong),
+    ("voice-strong-too-slow", voice_strong_too_slow),
+    ("voice-strong-too-slow-elsewhere", voice_strong_too_slow_elsewhere),
     ("mic-test", mic_test),
     ("mic-test-failed", mic_test_failed),
     ("mic-test-silent", mic_test_silent),
@@ -1977,6 +1980,23 @@ fn identity_delete(s: &mut State) {
 fn voice_settings(s: &mut State) {
     demo(s);
     s.open_user_settings(UserTab::Voice);
+}
+
+fn voice_strong(s: &mut State) {
+    voice_settings(s);
+    s.choose_strong_suppression(true);
+}
+
+fn voice_strong_too_slow(s: &mut State) {
+    voice_strong(s);
+    s.apply(fireside_core::Event::StrongSuppressionStopped { too_slow: true });
+}
+
+/// The same, found out while you're looking at something else.
+fn voice_strong_too_slow_elsewhere(s: &mut State) {
+    demo(s);
+    s.choose_strong_suppression(true);
+    s.apply(fireside_core::Event::StrongSuppressionStopped { too_slow: true });
 }
 
 fn voice_ptt(s: &mut State) {

@@ -113,6 +113,13 @@ pub fn speech(seed: u64, pitch: f32, seconds: f32) -> Vec<f32> {
     out
 }
 
+/// [`speech`] without its pauses: someone who never stops for breath.
+pub fn babble(seed: u64, pitch: f32, seconds: f32) -> Vec<f32> {
+    let mut out: Vec<f32> = speech(seed, pitch, seconds * 2.0).into_iter().filter(|&s| s != 0.0).collect();
+    out.truncate((seconds * RATE as f32) as usize);
+    out
+}
+
 /// The noise of a fan and air conditioning: rumbling, with a mains hum, `rms` loud.
 pub fn fan(seed: u64, rms: f32, seconds: f32) -> Vec<f32> {
     let mut noise = Noise::new(seed);

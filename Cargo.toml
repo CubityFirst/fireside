@@ -40,6 +40,9 @@ opus-rs = "0.1.42"
 # Noise suppression and echo cancellation, also pure Rust.
 nnnoiseless = { version = "0.5.2", default-features = false }
 sonora = "0.3"
+# DeepFilterNet3 with its model built in (8.6 MB), run by tract. Pinned: read it before bumping it.
+deep-filter-rt = "=0.2.0"
+ndarray = "0.17"
 
 # Networking and async.
 # Each crate picks its own features: the browser build of fireside-core can't have `net` or a
