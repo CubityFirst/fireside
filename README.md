@@ -494,7 +494,8 @@ result. You're muted everywhere while it runs, and nothing is sent.
 Letting go of push to talk, muting or starting a test stops sending at once, along with whatever is
 still on its way: up to about 50 ms with both switches on, 25 ms with neither. Nothing from before you
 press or unmute is sent either, which with both on takes up to 35 ms off the start (on Linux, up to one
-more of the device's buffers). Those are for Standard; with Strong it's TODO-STRONG-REACH.
+more of the device's buffers). Those are for Standard; with Strong it's up to about 65 ms after you let
+go and 57 ms off the start.
 
 Browsers only say roughly how late the microphone's sound is. Fireside goes by that plus 20 ms for the
 sound they queue. If the page's audio stalls, more can be waiting there from before you press, and
@@ -796,6 +797,7 @@ Windows (x64), Linux (x64 and arm64) and macOS (Apple silicon). Each release has
 - `fireside-server-<target>[.exe]`: the server
 - the same programs compressed, with `.xz` on the end, which updates download
 - `fireside-web.tar.gz`: the browser client, as the folder a server's `site_dir` serves
+- `THIRD_PARTY_NOTICES.md`: licences of the audio libraries in the client
 - `SHA256SUMS`
 
 **Cutting a release:** go to *Actions → Release → Run workflow* and enter the new version

@@ -323,9 +323,12 @@ pub enum Event {
     AudioError(String),
     /// The same for the microphone.
     MicError(String),
-    /// This computer can't keep up with strong noise suppression, so it's on standard until the
-    /// next [`Command::SetMicCleanup`] that asks for strong. The setting stays as it was.
-    StrongSuppressionTooSlow,
+    /// Strong noise suppression stopped: this computer can't keep up with it, or else it broke or
+    /// couldn't be loaded. It's on standard until the next [`Command::SetMicCleanup`] that asks for
+    /// strong. The setting stays as it was.
+    StrongSuppressionStopped {
+        too_slow: bool,
+    },
     /// The voice connection's numbers, every second while [`Command::WatchVoiceStats`] is on.
     /// `None` while you're not in a voice channel.
     VoiceStats(Option<VoiceStats>),

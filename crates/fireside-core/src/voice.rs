@@ -392,7 +392,7 @@ impl Voice {
                     AudioEvent::Devices { inputs, outputs } => Event::AudioDevices { inputs, outputs },
                     AudioEvent::Error(e) => Event::AudioError(e),
                     AudioEvent::MicError(e) => Event::MicError(e),
-                    AudioEvent::StrongSuppressionTooSlow => Event::StrongSuppressionTooSlow,
+                    AudioEvent::StrongSuppressionStopped { too_slow } => Event::StrongSuppressionStopped { too_slow },
                 })
             },
             {

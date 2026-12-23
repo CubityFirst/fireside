@@ -1733,14 +1733,14 @@ fn voice_strong(s: &mut State) {
 
 fn voice_strong_too_slow(s: &mut State) {
     voice_strong(s);
-    s.apply(fireside_core::Event::StrongSuppressionTooSlow);
+    s.apply(fireside_core::Event::StrongSuppressionStopped { too_slow: true });
 }
 
 /// The same, found out while you're looking at something else.
 fn voice_strong_too_slow_elsewhere(s: &mut State) {
     demo(s);
     s.choose_strong_suppression(true);
-    s.apply(fireside_core::Event::StrongSuppressionTooSlow);
+    s.apply(fireside_core::Event::StrongSuppressionStopped { too_slow: true });
 }
 
 fn voice_ptt(s: &mut State) {

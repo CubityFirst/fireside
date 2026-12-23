@@ -39,13 +39,19 @@ const CLEAN_DB: f32 = 30.0;
 const NO_VOICE_DB: f32 = -10.0;
 /// How late sound comes out, in blocks.
 const DELAY: usize = 3;
-/// The model takes a quiet voice for noise, all of it, from about 40 dB below full scale down.
-/// So it's given a quiet microphone louder, with peaks up to here...
-const LOUD: f32 = 0.25;
-/// ...or by this much at most (18 dB), and what comes out is turned down again as much.
+/// The model takes a quiet voice for noise, all of it, from about 40 dB below full scale down. So
+/// it's given a quiet one louder: with peaks around here, which few go over...
+const LOUD: f32 = 0.12;
+/// ...but raised by this much at most (18 dB). What comes out is turned down again as much. A loud
+/// one stays as it is: turned down, it would get lost in a loud fan.
 const MOST_RAISED: f32 = 8.0;
-/// What's left after 10 ms of how loud the microphone is taken to be: 3 dB less a second.
-const FORGETS: f32 = 0.99655;
+/// In 10 ms, how much louder the microphone is taken to be if it was louder than that, and how much
+/// quieter if not, in dB. So it settles where one block in six is louder, which a voice moves and
+/// the clicks of a keyboard, loud but short, hardly do.
+const LOUDER_DB: f32 = 0.5;
+const QUIETER_DB: f32 = 0.1;
+/// What it's taken to be at first.
+const USUAL: f32 = 0.03;
 /// The mean square below which a block is as good as silent: -70 dBFS. Just over the model's own
 /// idea of that, see [`Voice::process`].
 const QUIET: f32 = 1.1e-7;
@@ -105,8 +111,8 @@ struct Voice {
     model: DfTract,
     /// Quiet blocks in a row.
     quiet: u32,
-    /// The loudest it has been lately.
-    loudest: f32,
+    /// How loud the microphone is, up to [`LOUD`]: what most blocks peak below.
+    loudness: f32,
     /// By how much the blocks still inside were raised, the latest first.
     raised: [f32; DELAY + 1],
 }
@@ -141,14 +147,14 @@ impl Strong {
             return Err(format!("{} samples late", model.delay()));
         }
         // They share what doesn't change.
-        let voice = Voice { model, quiet: 0, loudest: 0.0, raised: [1.0; DELAY + 1] };
+        let voice = Voice { model, quiet: 0, loudness: USUAL, raised: [1.0; DELAY + 1] };
         Ok(Box::new(Self { voices: vec![voice; channels], pace: Some(Pace::default()), turn: Arc::default() }))
     }
 
     /// A copy for a stream of one or two channels, going on from what's known about how this
     /// computer keeps up. Of one that hasn't heard anything, or the stream would start with that.
     pub fn for_stream(&self, channels: usize, pace: Pace) -> Box<Self> {
-        debug_assert!(self.voices[0].loudest == 0.0, "it has heard something");
+        debug_assert!(self.voices[0].loudness == USUAL, "it has heard something");
         Box::new(Self {
             voices: vec![self.voices[0].clone(); channels],
             pace: self.pace.as_ref().map(|_| pace),
@@ -182,41 +188,54 @@ impl Strong {
         self.pace.get_or_insert_default().took(time)
     }
 
-    /// Runs one block, by channel, into `out`. An error means that it's broken for good.
-    pub(crate) fn process(&mut self, audio: &[[f32; BLOCK]], out: &mut [[f32; BLOCK]]) -> Result<(), String> {
+    /// Runs one block, by channel, into `out`. `lost` is what echo cancellation took out of it
+    /// that the model should know of: it goes by that too, but none of it comes out. An error
+    /// means that it's broken for good.
+    pub(crate) fn process(
+        &mut self,
+        audio: &[[f32; BLOCK]],
+        lost: &[[f32; BLOCK]],
+        out: &mut [[f32; BLOCK]],
+    ) -> Result<(), String> {
         let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let voices = AssertUnwindSafe(self.voices.iter_mut().zip(audio).zip(out));
+        let voices = AssertUnwindSafe(self.voices.iter_mut().zip(audio.iter().zip(lost)).zip(out));
         // It's a lot of someone else's code, and a panic would take the microphone with it. The
         // model isn't used again after one.
         std::panic::catch_unwind(|| {
             let AssertUnwindSafe(voices) = { voices };
-            voices.into_iter().try_for_each(|((voice, heard), out)| voice.process(heard, out))
+            voices.into_iter().try_for_each(|((voice, (heard, lost)), out)| voice.process(heard, lost, out))
         })
         .unwrap_or_else(|_| Err("it panicked".into()))
     }
 }
 
 impl Voice {
-    fn process(&mut self, heard: &[f32; BLOCK], out: &mut [f32; BLOCK]) -> Result<(), String> {
-        let heard = heard.map(|s| if s.is_finite() { s.clamp(-LOUDEST, LOUDEST) } else { 0.0 });
-        // It goes up slowly and comes down at once, so that nothing is ever clipped. As every
-        // block is turned down by exactly what it was raised by, that isn't heard.
-        self.loudest = heard.iter().fold(self.loudest * FORGETS, |most, s| most.max(s.abs()));
+    fn process(&mut self, heard: &[f32; BLOCK], lost: &[f32; BLOCK], out: &mut [f32; BLOCK]) -> Result<(), String> {
+        let sound = |s: f32| if s.is_finite() { s.clamp(-LOUDEST, LOUDEST) } else { 0.0 };
+        let heard = heard.map(sound);
+        // As every block is turned down by exactly what it was raised by, that isn't heard.
+        let peak = heard.iter().fold(0.0f32, |most, s| most.max(s.abs()));
+        let change = if peak > self.loudness { LOUDER_DB } else { -QUIETER_DB };
+        self.loudness = (self.loudness * 10f32.powf(change / 20.0)).clamp(LOUD / MOST_RAISED, LOUD);
         self.raised.rotate_right(1);
-        self.raised[0] = (LOUD / self.loudest).clamp(1.0, MOST_RAISED);
+        // Never so far that it clips.
+        self.raised[0] = (LOUD / self.loudness).min(LOUDEST / peak.max(LOUDEST / MOST_RAISED));
         let heard = heard.map(|s| s * self.raised[0]);
+        // What it goes by, which isn't what comes out.
+        let whole: [f32; BLOCK] = std::array::from_fn(|i| sound(heard[i] + lost[i] * self.raised[0]));
         let limit = 10f32.powf(-LIMIT_DB / 20.0);
         // Once it's been quiet for a while the model stops altogether, with the last it heard
         // still inside, and that would come out whenever it goes on: long after it was said, and
         // maybe after you muted and unmuted. With no attenuation asked for it doesn't stop.
         // Everything goes through it as ever, only the network rests, which is most of the work.
-        let power = heard.iter().map(|s| s * s).sum::<f32>() / BLOCK as f32;
+        let power = whole.iter().map(|s| s * s).sum::<f32>() / BLOCK as f32;
         self.quiet = if power < QUIET { self.quiet.saturating_add(1) } else { 0 };
         let rests = self.quiet > REST_AFTER;
         self.model.atten_lim = Some(if rests { 1.0 } else { limit });
         let heard = ArrayView2::from_shape((1, BLOCK), &heard).map_err(|e| e.to_string())?;
+        let whole = ArrayView2::from_shape((1, BLOCK), &whole).map_err(|e| e.to_string())?;
         let cleaned = ArrayViewMut2::from_shape((1, BLOCK), &mut out[..]).map_err(|e| e.to_string())?;
-        self.model.process(heard, cleaned).map_err(|e| format!("{e:#}"))?;
+        self.model.process_with(whole, Some(heard), true, cleaned).map_err(|e| format!("{e:#}"))?;
         let volume = if rests { limit } else { 1.0 } / self.raised[DELAY];
         out.iter_mut().for_each(|s| *s *= volume);
         if out.iter().all(|s| s.is_finite()) { Ok(()) } else { Err("it came out as no sound at all".into()) }
@@ -291,12 +310,15 @@ pub(crate) mod tests {
         assert_eq!(pace.average, 0.0);
     }
 
+    /// Echo cancellation is off.
+    const NOTHING: [[f32; BLOCK]; 2] = [[0.0; BLOCK]; 2];
+
     /// Runs blocks through one channel.
     fn run(strong: &mut Strong, blocks: impl IntoIterator<Item = [f32; BLOCK]>) -> Vec<f32> {
         let mut out = Vec::new();
         for block in blocks {
             let mut cleaned = [[0.0; BLOCK]];
-            strong.process(&[block], &mut cleaned).unwrap();
+            strong.process(&[block], &NOTHING, &mut cleaned).unwrap();
             out.extend(cleaned[0]);
         }
         out
@@ -389,14 +411,25 @@ pub(crate) mod tests {
         let mut last = loaded.for_stream(2, Pace::default());
         let loud = |i| [sound(1000 + i), sound(3000 + i).map(|s| -2.0 * s)];
         let mut unused = [[0.0; BLOCK]; 2];
-        (0..100).for_each(|i| last.process(&loud(i), &mut unused).unwrap());
+        (0..100).for_each(|i| last.process(&loud(i), &NOTHING, &mut unused).unwrap());
         let mut next = loaded.for_stream(1, last.pace());
         let mut heard = Vec::new();
         for block in 0..80 {
             heard.extend(run(&mut next, [sound(block)]));
-            last.process(&loud(block + 100), &mut unused).unwrap();
+            last.process(&loud(block + 100), &NOTHING, &mut unused).unwrap();
         }
         assert!(peak(&fresh) > 0.1 && heard == fresh);
+    }
+
+    /// The model goes by what echo cancellation took out, but that's gone for good.
+    #[test]
+    fn nothing_that_was_lost_comes_out() {
+        let mut strong = ready(1);
+        for block in 0..200 {
+            let mut out = [[1.0; BLOCK]];
+            strong.process(&[[0.0; BLOCK]], &[sound(block)], &mut out).unwrap();
+            assert_eq!(peak(&out[0]), 0.0, "block {block}");
+        }
     }
 
     /// Whatever a device delivers.

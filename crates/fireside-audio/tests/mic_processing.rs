@@ -151,11 +151,9 @@ fn typing_is_quieter_on_strong() {
 #[test]
 fn speech_survives_and_stands_out_more() {
     let voices = [(1, 115.0), (2, 210.0)];
-    // With the lowest frequencies gone, which echo cancellation takes out, the model turns some
-    // voices down as a whole, these two among them. They stay as clear, but that's a weakness.
-    let levels = [(true, Standard, 3.0), (false, Strong, 3.0), (true, Strong, 7.0)];
+    let levels = [(true, Standard), (false, Strong), (true, Strong)];
     let cases: Vec<_> = voices.into_iter().flat_map(|(s, p)| levels.map(|level| (s, p, level))).collect();
-    in_parallel(&cases, |&(seed, pitch, (echo, on, most))| {
+    in_parallel(&cases, |&(seed, pitch, (echo, on))| {
         let said = speech(seed, pitch, 10.0);
         // From where all of it is heard.
         let settled = 2 * SECOND..9 * SECOND;
@@ -167,13 +165,13 @@ fn speech_survives_and_stands_out_more() {
             "{pitch} Hz voice, echo cancellation {echo}, {on:?}: {level:+.1} dB, {:.1} ms late",
             late as f64 / 48.0
         );
-        assert!(level.abs() < most, "{pitch} Hz voice, {on:?}, came out {level:+.1} dB");
+        assert!(level.abs() < 3.0, "{pitch} Hz voice, {on:?}, came out {level:+.1} dB");
         // Every part of the voice's range, not just the loudest.
         for (low, high) in [(100.0, 500.0), (500.0, 2000.0), (2000.0, 5000.0)] {
             let change =
                 db(power(&band(&clean, low, high)[after.clone()]) / power(&band(&said, low, high)[settled.clone()]));
             println!("  {low}-{high} Hz: {change:+.1} dB");
-            assert!(change.abs() < most + 2.0, "{pitch} Hz voice's {low}-{high} Hz, {on:?}, came out {change:+.1} dB");
+            assert!(change.abs() < 5.0, "{pitch} Hz voice's {low}-{high} Hz, {on:?}, came out {change:+.1} dB");
         }
         // Over a fan and over typing.
         for (what, noise) in [("fan", fan(3, 0.03, 10.0)), ("typing", typing(4, 0.15, 10.0))] {
@@ -185,10 +183,7 @@ fn speech_survives_and_stands_out_more() {
                 "  {pitch} Hz, echo cancellation {echo}, {on:?}, over {what}: speech {before:.1} dB above the noise, then {after:.1}"
             );
             if what == "fan" {
-                assert!(
-                    after > before + if most > 3.0 { 2.0 } else { 3.0 },
-                    "{pitch} Hz voice over {what}, {on:?}: {before:.1} dB, then {after:.1}"
-                );
+                assert!(after > before + 3.0, "{pitch} Hz voice over {what}, {on:?}: {before:.1} dB, then {after:.1}");
             }
         }
     });
@@ -205,19 +200,30 @@ fn quiet_voices_arent_swallowed() {
         let said: Vec<f32> = speech(seed, pitch, 8.0).iter().map(|s| s * volume).collect();
         let mut noise = Noise::new(9);
         let hiss: Vec<f32> = said.iter().map(|_| 0.003 * volume * noise.next()).collect();
-        for (what, mic) in [("alone", said.clone()), ("over a hiss", add(&said, &hiss))] {
+        // Far louder than the quietest voices, but only in clicks.
+        let keys = typing(5, 0.4, 8.0);
+        for (what, mic, most) in [
+            ("alone", said.clone(), [-3.0, -6.0]),
+            ("over a hiss", add(&said, &hiss), [-3.0, -6.0]),
+            ("over typing", add(&said, &keys), [-3.0, -12.0]),
+        ] {
             let out = clean_up(&mic, false, Strong);
             let step = SECOND / 10;
             let talking = |at: &usize| power(&said[*at..at + step]).sqrt() > 0.03 * f64::from(volume);
             let mut kept: Vec<f64> = (2 * SECOND..7 * SECOND)
                 .step_by(step)
                 .filter(talking)
-                .map(|at| db(power(&out[at + 1440..at + 1440 + step]) / power(&mic[at..at + step])))
+                // How much of the voice is in there, so that what's left of the typing doesn't count.
+                .map(|at| {
+                    let (out, said) = (&out[at + 1440..at + 1440 + step], &said[at..at + step]);
+                    let both: f64 = out.iter().zip(said).map(|(o, s)| f64::from(*o) * f64::from(*s)).sum();
+                    2.0 * db((both / step as f64 / power(said)).max(1e-6))
+                })
                 .collect();
             kept.sort_by(f64::total_cmp);
             let (tenth, half) = (kept[kept.len() / 10], kept[kept.len() / 2]);
             println!("{pitch} Hz voice at {volume} {what}: {half:+.1} dB, a tenth below {tenth:+.1} dB");
-            assert!(half > -3.0 && tenth > -6.0, "{pitch} Hz at {volume} {what}: {half:+.1} dB, {tenth:+.1} dB");
+            assert!(half > most[0] && tenth > most[1], "{pitch} Hz at {volume} {what}: {half:+.1} dB, {tenth:+.1} dB");
         }
     });
 }
@@ -298,6 +304,23 @@ fn nothing_is_cancelled_when_its_off() {
     listen(&mut room, &mut enhancer, 4.0, &[], (false, Off), &mut heard);
     assert_eq!(heard.mic[..heard.out.len()], heard.out[..]);
     assert!(power(&heard.out).sqrt() > 0.005, "the room has an echo to cancel");
+}
+
+/// The strong level hears the lowest frequencies of the echo, but doesn't let any of it out.
+#[test]
+fn strong_leaves_no_more_of_an_echo() {
+    let left = [Off, Strong].map(|level| {
+        let mut room = Room::new(DeviceSpec::default(), DeviceSpec::default());
+        room.mixer.play_sound(&far_voice(10.0), None);
+        let mut enhancer = enhancer(1, room.mixer.played());
+        let mut heard = Heard::default();
+        listen(&mut room, &mut enhancer, 10.0, &[], (true, level), &mut heard);
+        [(0, 2), (2, 4), (4, 10)].map(|(from, to)| heard.reduction(from, to))
+    });
+    println!("echo reduced by {:.0?} dB, {:.0?} on strong", left[0], left[1]);
+    for (off, strong) in left[0].iter().zip(left[1]) {
+        assert!(strong > off - 1.0, "{off:.1} dB, {strong:.1} on strong");
+    }
 }
 
 /// Talking over someone who's on the speakers: the echo goes and you don't.

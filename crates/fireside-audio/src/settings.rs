@@ -38,9 +38,10 @@ pub enum AudioEvent {
     Error(String),
     /// The same for the microphone.
     MicError(String),
-    /// This computer can't keep up with [`NoiseSuppression::Strong`], so it's on standard until
-    /// strong is asked for again ([`crate::Audio::set_cleanup`]).
-    StrongSuppressionTooSlow,
+    /// [`NoiseSuppression::Strong`] stopped: this computer can't keep up with it, or else it broke
+    /// or couldn't be loaded. It's on standard until strong is asked for again
+    /// ([`crate::Audio::set_cleanup`]).
+    StrongSuppressionStopped { too_slow: bool },
 }
 
 /// Initial engine settings.

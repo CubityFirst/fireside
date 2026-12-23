@@ -27,7 +27,7 @@ use crate::channel_admin::{ChannelDialog, Dragged, DropSlot};
 use crate::compose::{self, TabCycle, Target};
 use crate::identities::Identities;
 use crate::keybinds::{self, Action, key_label};
-use crate::mic_test::MicTest;
+use crate::mic_test::{MicTest, StrongStopped};
 use crate::pictures::Pictures;
 use crate::voice_chat;
 
@@ -909,9 +909,9 @@ pub struct State {
     pub mic_test: Option<MicTest>,
     /// Why the last one stopped by itself.
     pub mic_test_error: Option<String>,
-    /// Strong noise suppression is chosen, but this computer couldn't keep up, so standard is in
-    /// use. Not saved: the next start tries strong again.
-    pub strong_too_slow: bool,
+    /// Strong noise suppression is chosen, but it stopped, so standard is in use. Not saved: the
+    /// next start tries strong again.
+    pub strong_stopped: Option<StrongStopped>,
     /// Registers global shortcuts. `None` in headless scenes.
     pub app: Option<AppHandle<State>>,
     shortcuts: Vec<ShortcutId>,
@@ -1194,7 +1194,7 @@ impl State {
             server_form: None,
             mic_test: None,
             mic_test_error: None,
-            strong_too_slow: false,
+            strong_stopped: None,
             app: None,
             shortcuts: Vec::new(),
             #[cfg(target_arch = "wasm32")]
@@ -3377,7 +3377,7 @@ impl State {
             Event::LocalSpeaking(speaking) => self.local_speaking = speaking,
             Event::InputLevel { db, raw_db } => self.mic_level(db, raw_db),
             Event::MicError(why) => self.mic_failed(why),
-            Event::StrongSuppressionTooSlow => self.strong_too_slow(),
+            Event::StrongSuppressionStopped { too_slow } => self.strong_suppression_stopped(too_slow),
             Event::AudioDevices { inputs, outputs } => self.audio_devices = Some((inputs, outputs)),
             Event::VoiceStats(stats) => {
                 if self.page == Page::CallStats {

@@ -145,7 +145,7 @@ pub enum Output {
     /// Strong noise suppression gave up, so it's on standard until there's another
     /// [`Processor::set_strong`].
     #[cfg(not(target_arch = "wasm32"))]
-    StrongGaveUp,
+    StrongGaveUp { too_slow: bool },
 }
 
 pub struct Processor {
@@ -367,16 +367,20 @@ impl Processor {
         }
         let Some(enhancer) = self.enhancer.as_mut().filter(|e| e.channels() == channels) else { return 0 };
         let reach = enhancer.process(frame, echo, noise);
-        if enhancer.strong_gave_up() {
-            out(Output::StrongGaveUp);
+        if let Some(too_slow) = enhancer.strong_gave_up() {
+            out(Output::StrongGaveUp { too_slow });
         }
         reach
     }
 
-    /// As if strong noise suppression had taken far too long for a while.
+    /// As if strong noise suppression had taken far too long for a while, and that was found out in the last block of a frame: it's still to fade out.
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn slow_strong_down(&mut self) {
-        self.enhancer.as_mut().unwrap().slow_strong_down();
+    pub(crate) fn strong_gives_up_last(&mut self) {
+        let enhancer = self.enhancer.as_mut().unwrap();
+        enhancer.slow_strong_down();
+        let mut block = vec![0.0; crate::enhance::BLOCK * enhancer.channels()];
+        enhancer.process(&mut block, true, NoiseSuppression::Strong);
+        assert_eq!(enhancer.strong_gave_up(), Some(true));
     }
 
     /// Ends a talk burst in progress, e.g. because the microphone closed, so receivers' speaking

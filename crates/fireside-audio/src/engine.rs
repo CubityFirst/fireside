@@ -71,11 +71,10 @@ impl AtomicControls {
     }
 
     /// Strong noise suppression gave up. It stays off, whatever happens to the microphone, until
-    /// it's asked for again.
-    fn step_down(&self) {
+    /// it's asked for again. Returns false if it's off already: something else was asked for since.
+    fn step_down(&self) -> bool {
         let (strong, standard) = (NoiseSuppression::Strong as u8, NoiseSuppression::Standard as u8);
-        // Unless something else was asked for since.
-        let _ = self.noise_suppression.compare_exchange(strong, standard, Ordering::Relaxed, Ordering::Relaxed);
+        self.noise_suppression.compare_exchange(strong, standard, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     }
 
     fn wants_strong(&self) -> bool {
@@ -137,15 +136,19 @@ struct State {
 }
 
 impl State {
+    /// Goes on with standard noise suppression, and says why.
+    fn strong_stopped(&self, too_slow: bool) {
+        if self.controls.step_down() {
+            (self.events)(AudioEvent::StrongSuppressionStopped { too_slow });
+        }
+    }
+
     fn emit(&self, output: Output) {
         match output {
             Output::Datagram(datagram) => (self.outgoing)(datagram),
             Output::Speaking(on) => (self.events)(AudioEvent::LocalSpeaking(on)),
             Output::Level { db, raw_db } => (self.events)(AudioEvent::InputLevel { db, raw_db }),
-            Output::StrongGaveUp => {
-                self.controls.step_down();
-                (self.events)(AudioEvent::StrongSuppressionTooSlow);
-            }
+            Output::StrongGaveUp { too_slow } => self.strong_stopped(too_slow),
         }
     }
 }
@@ -299,7 +302,7 @@ impl Audio {
     /// Takes what the speakers play, and background noise, out of the microphone. Fades in or
     /// out over the next few frames. [`NoiseSuppression::Strong`] takes a second or two to get
     /// ready the first time, on standard meanwhile. If it had to give up
-    /// ([`AudioEvent::StrongSuppressionTooSlow`]), asking for it again tries again.
+    /// ([`AudioEvent::StrongSuppressionStopped`]), asking for it again tries again.
     pub fn set_cleanup(&self, echo_cancellation: bool, noise_suppression: NoiseSuppression) {
         self.state.controls.set_cleanup(echo_cancellation, noise_suppression);
         let _ = self.ctl.send(Ctl::Cleanup);
@@ -435,8 +438,6 @@ enum Loaded {
     /// This one never hears anything: each microphone stream gets a copy, so that it's there from
     /// the start however often you mute.
     Yes(Box<Strong>),
-    /// Not tried again until it's asked for again.
-    Failed,
 }
 
 struct Control {
@@ -482,11 +483,7 @@ impl Control {
     fn handle(&mut self, msg: Ctl) {
         match msg {
             Ctl::Reconcile => {}
-            Ctl::Cleanup => {
-                if matches!(self.strong, Loaded::Failed) {
-                    self.strong = Loaded::No;
-                }
-            }
+            Ctl::Cleanup => {}
             Ctl::StrongLoaded(strong) => self.strong_loaded(strong),
             Ctl::Monitoring => {
                 self.input.reported = false;
@@ -602,7 +599,9 @@ impl Control {
             Ok(strong) => Loaded::Yes(strong),
             Err(e) => {
                 tracing::warn!("audio: no strong noise suppression, staying on standard: {e}");
-                Loaded::Failed
+                // Not tried again until it's asked for again.
+                self.state.strong_stopped(false);
+                Loaded::No
             }
         };
     }
@@ -643,7 +642,7 @@ impl Control {
                         // the burst.
                         let controls = state.controls.snapshot();
                         microphone.captured(captured, format, samples, &controls, &mut |output| {
-                            let gave_up = output == Output::StrongGaveUp;
+                            let gave_up = matches!(output, Output::StrongGaveUp { .. });
                             state.emit(output);
                             if gave_up {
                                 let _ = gone.send(Ctl::Reconcile);
@@ -937,8 +936,8 @@ mod tests {
         let (audio, mut control, messages, events) = by_hand(strong());
         control.opened(1);
         control.until_loaded(&messages);
-        audio.state.emit(Output::StrongGaveUp);
-        assert_eq!(*events.lock().unwrap(), [AudioEvent::StrongSuppressionTooSlow]);
+        audio.state.emit(Output::StrongGaveUp { too_slow: true });
+        assert_eq!(*events.lock().unwrap(), [AudioEvent::StrongSuppressionStopped { too_slow: true }]);
         assert_eq!(audio.state.controls.snapshot().noise_suppression, NoiseSuppression::Standard);
         hand_over(&audio, Duration::ZERO);
         control.reconcile_strong();
@@ -955,7 +954,7 @@ mod tests {
         assert_eq!(events.lock().unwrap().len(), 1);
         // Giving up just as something else is asked for doesn't undo that.
         audio.set_cleanup(true, NoiseSuppression::Off);
-        audio.state.emit(Output::StrongGaveUp);
+        audio.state.emit(Output::StrongGaveUp { too_slow: true });
         assert_eq!(audio.state.controls.snapshot().noise_suppression, NoiseSuppression::Off);
     }
 
@@ -967,17 +966,16 @@ mod tests {
         control.until_loaded(&messages);
         control.opened(1);
         hand_over(&audio, Duration::ZERO);
-        control.state.microphone.lock().unwrap().processor.slow_strong_down();
-        hand_over(&audio, Duration::ZERO);
-        assert_eq!(events.lock().unwrap().iter().filter(|e| **e == AudioEvent::StrongSuppressionTooSlow).count(), 1);
+        control.state.microphone.lock().unwrap().processor.strong_gives_up_last();
+        audio.state.emit(Output::StrongGaveUp { too_slow: true });
+        assert_eq!(*events.lock().unwrap(), [AudioEvent::StrongSuppressionStopped { too_slow: true }]);
         audio.set_cleanup(true, NoiseSuppression::Strong);
         control.reconcile_strong();
         let state = |control: &Control| control.state.microphone.lock().unwrap().processor.strong_state();
-        if state(&control) == (true, true) {
-            assert!(control.faded_at.is_some(), "nothing would look again");
-            hand_over(&audio, Duration::ZERO);
-            control.reconcile_strong();
-        }
+        assert_eq!(state(&control), (true, true), "still to fade out");
+        assert!(control.faded_at.is_some(), "nothing would look again");
+        hand_over(&audio, Duration::ZERO);
+        control.reconcile_strong();
         assert_eq!(state(&control), (true, false), "another one");
         assert!(control.faded_at.is_none() && control.is_loaded());
     }
@@ -988,8 +986,8 @@ mod tests {
         control.strong_loaded(Err("no memory".into()));
         control.reconcile_strong();
         control.opened(1);
-        assert!(matches!(control.strong, Loaded::Failed) && !control.in_use());
-        assert!(events.lock().unwrap().is_empty());
+        assert!(matches!(control.strong, Loaded::No) && !control.in_use());
+        assert_eq!(*events.lock().unwrap(), [AudioEvent::StrongSuppressionStopped { too_slow: false }]);
         audio.set_cleanup(true, NoiseSuppression::Strong);
         control.handle(Ctl::Cleanup);
         control.until_loaded(&messages);

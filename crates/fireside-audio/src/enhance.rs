@@ -11,7 +11,9 @@
 //!   canceller, which has to see the echo as the room made it.
 //! - **Strong noise suppression** replaces what those two make of it with DeepFilterNet3
 //!   ([`crate::strong`]), which gets the same sound. They go on unheard, so that there's always
-//!   something to go back to when it's switched off or the computer can't keep up.
+//!   something to go back to when it's switched off or the computer can't keep up. Echo
+//!   cancellation takes the lowest frequencies out of a voice, and without them the model can
+//!   take it for noise, so it's told what they were ([`Lows`]).
 //!
 //! Both work on 10 ms blocks at 48 kHz and delay the microphone a little: about 9 ms for the
 //! first, and 17 ms for the second or 30 on strong (`tests/mic_processing.rs` measures it). One
@@ -49,6 +51,8 @@ const ECHO_WARM_UP: u8 = 30;
 const NOISE_WARM_UP: u8 = 200;
 /// And for the strong level of it, which goes by averages of the last second too.
 const STRONG_WARM_UP: u8 = 100;
+/// Below this, in Hz, echo cancellation leaves nothing: its high-pass filter can't do without.
+const LOST_BELOW: f32 = 100.0;
 /// How far back the sound that comes out of each stage can have gone in, in samples: 25 and
 /// 35 ms. That's when what went in earlier has rung out, all but the last of
 /// the high-pass filters both have: a voice is 40 dB down in all after both, and more than that
@@ -206,13 +210,14 @@ pub struct Enhancer {
     echo: Switch,
     noise: Switch,
     /// The strong level, once it's loaded, and whether it's heard. It gets the same sound as
-    /// standard, which goes on unheard, so that there's always something to go back to.
+    /// standard, which goes on unheard, so that there's something to go back to.
     strong: Option<Box<Strong>>,
     strong_heard: Switch,
+    lows: [Lows; 2],
     /// It takes too long, or broke: it's not used any more.
     gave_up: bool,
-    /// That hasn't been said yet.
-    to_say: bool,
+    /// Whether that was for taking too long, until it has been said.
+    to_say: Option<bool>,
     /// How old the sound was that went into noise suppression, the latest block first. It holds
     /// on to it, so echo cancellation going on or off shows only later.
     went_in: [u64; STRONG_BLOCKS],
@@ -251,8 +256,9 @@ impl Enhancer {
             noise: Switch::Fresh,
             strong: None,
             strong_heard: Switch::Off,
+            lows: Default::default(),
             gave_up: false,
-            to_say: false,
+            to_say: None,
             went_in: [0; STRONG_BLOCKS],
         }
     }
@@ -272,7 +278,7 @@ impl Enhancer {
         // There before the first block, it's heard from the start.
         let new = matches!(self.noise, Switch::Fresh);
         self.strong_heard = if new { Switch::Fresh } else { Switch::Warming(STRONG_WARM_UP - 1) };
-        (self.gave_up, self.to_say) = (false, false);
+        (self.gave_up, self.to_say) = (false, None);
         self.strong.replace(strong)
     }
 
@@ -290,9 +296,10 @@ impl Enhancer {
         self.strong
     }
 
-    /// Whether strong noise suppression has just given up. Says so once.
-    pub fn strong_gave_up(&mut self) -> bool {
-        std::mem::take(&mut self.to_say)
+    /// If strong noise suppression has just given up, whether that was for taking too long. Says so
+    /// once.
+    pub fn strong_gave_up(&mut self) -> Option<bool> {
+        self.to_say.take()
     }
 
     #[cfg(test)]
@@ -340,7 +347,11 @@ impl Enhancer {
                 *s = *i;
             }
         }
+        let mut lost = [[0.0; BLOCK]; 2];
         if echo != Mix::Skip {
+            for ((lows, plane), lost) in self.lows.iter_mut().zip(&*audio).zip(&mut lost) {
+                *lost = lows.of(plane);
+            }
             let (mut played, mut unused) = ([0.0; BLOCK], [0.0; BLOCK]);
             self.reference.next(&mut played);
             let taken = self.canceller.process_render_f32(&[&played], &mut [&mut unused]);
@@ -349,7 +360,7 @@ impl Enhancer {
             echo.apply(audio, &clean);
         }
         let mut stronger = [[0.0; BLOCK]; 2];
-        let strong = if strong != Mix::Skip && self.strong(audio, &mut stronger) { strong } else { Mix::Skip };
+        let strong = if strong != Mix::Skip && self.strong(audio, &lost, &mut stronger) { strong } else { Mix::Skip };
         if noise != Mix::Skip {
             let mut voices = [[0.0; BLOCK]; 2];
             for ((plane, voice), denoiser) in audio.iter().zip(&mut voices).zip(&mut self.denoisers) {
@@ -370,13 +381,13 @@ impl Enhancer {
     }
 
     /// Runs one block through the strong level. Returns whether there's anything in `out`.
-    fn strong(&mut self, audio: &[[f32; BLOCK]], out: &mut [[f32; BLOCK]; 2]) -> bool {
+    fn strong(&mut self, audio: &[[f32; BLOCK]], lost: &[[f32; BLOCK]], out: &mut [[f32; BLOCK]; 2]) -> bool {
         let Some(strong) = &mut self.strong else { return false };
         let started = Instant::now();
-        let done = strong.process(audio, out);
+        let done = strong.process(audio, lost, out);
         let keeps_up = !strong.is_timed() || strong.took(started.elapsed());
         if (done.is_err() || !keeps_up) && !self.gave_up {
-            (self.gave_up, self.to_say) = (true, true);
+            (self.gave_up, self.to_say) = (true, Some(done.is_ok()));
             match &done {
                 Ok(()) => tracing::warn!("strong noise suppression takes too long here"),
                 Err(e) => tracing::warn!("strong noise suppression failed: {e}"),
@@ -387,6 +398,24 @@ impl Enhancer {
             self.strong_heard = Switch::Off;
         }
         done.is_ok()
+    }
+}
+
+/// Takes the frequencies below [`LOST_BELOW`] out of one channel of the microphone, with a
+/// low-pass filter of two poles.
+#[derive(Default)]
+struct Lows([f32; 2]);
+
+impl Lows {
+    fn of(&mut self, audio: &[f32; BLOCK]) -> [f32; BLOCK] {
+        let by = std::f32::consts::TAU * LOST_BELOW / SAMPLE_RATE as f32;
+        let [first, second] = &mut self.0;
+        audio.map(|s| {
+            // One bad sample would stay in there forever.
+            *first += (if s.is_finite() { s } else { 0.0 } - *first) * by;
+            *second += (*first - *second) * by;
+            *second
+        })
     }
 }
 
@@ -522,14 +551,14 @@ mod tests {
         let warm = 100 + usize::from(STRONG_WARM_UP) - 1;
         assert_eq!(heard[..warm * BLOCK], expected[..warm * BLOCK], "standard until it's ready");
         assert!(heard[(warm + 10) * BLOCK..] != expected[(warm + 10) * BLOCK..300 * BLOCK]);
-        assert!(!enhancer.strong_gave_up());
+        assert_eq!(enhancer.strong_gave_up(), None);
         assert!(enhancer.take_idle_strong().is_none(), "in use");
 
         // As if every block had taken this long.
         enhancer.slow_strong_down();
         let after = run(&mut enhancer, 300..400, NoiseSuppression::Strong);
-        assert!(enhancer.strong_gave_up());
-        assert!(!enhancer.strong_gave_up(), "said once");
+        assert_eq!(enhancer.strong_gave_up(), Some(true));
+        assert_eq!(enhancer.strong_gave_up(), None, "said once");
         // The block it was found out in, and a fade.
         assert_eq!(after[2 * BLOCK..], expected[302 * BLOCK..], "standard has been going all along");
         assert!(
@@ -540,7 +569,7 @@ mod tests {
         assert!(enhancer.take_idle_strong().is_some());
         let _ = enhancer.set_strong(ready(1));
         run(&mut enhancer, 400..502, NoiseSuppression::Strong);
-        assert!(matches!(enhancer.strong_heard, Switch::On) && !enhancer.strong_gave_up());
+        assert!(matches!(enhancer.strong_heard, Switch::On) && enhancer.strong_gave_up().is_none());
     }
 
     #[test]

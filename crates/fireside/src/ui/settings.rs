@@ -552,19 +552,12 @@ fn suppression_level(s: &State, p: &Palette) -> El {
     );
     let hint = "Standard suits steady noise, such as a fan, and is light on the computer. Strong takes out more, such as \
                 keyboards, but uses more of the processor and holds your voice back a little longer.";
-    let too_slow = s.strong_too_slow.then(|| {
+    let stopped = s.strong_stopped.map(|why| {
         row()
             .w_full()
             .gap(12.0)
             .center_y()
-            .child(
-                text("Your computer couldn't keep up with Strong, so Standard is in use.")
-                    .font(theme::LABEL)
-                    .color(p.warn)
-                    .grow(1.0)
-                    .shrink()
-                    .wrap(),
-            )
+            .child(text(why.note()).font(theme::LABEL).color(p.warn).grow(1.0).shrink().wrap())
             .child(
                 button("voice/strong-again", "Try Strong again", Kind::Secondary, p)
                     .on_press(|s: &mut State| s.choose_strong_suppression(true)),
@@ -576,7 +569,7 @@ fn suppression_level(s: &State, p: &Palette) -> El {
         // In a row, so it keeps its size.
         .child(row().w_full().child(levels))
         .child(text(hint).font(theme::LABEL).color(p.faint).w_full().wrap())
-        .children(too_slow)
+        .children(stopped)
 }
 
 const INPUT_MENU: &str = "voice/input-device";

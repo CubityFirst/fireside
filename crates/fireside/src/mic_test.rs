@@ -96,39 +96,45 @@ impl State {
 
     pub fn toggle_noise_suppression(&mut self) {
         self.settings.noise_suppression = !self.settings.noise_suppression;
-        self.forget_strong_too_slow();
+        self.forget_strong_stopped();
         self.mic_cleanup_changed();
     }
 
     /// Standard or strong. Choosing strong again after it was too slow gives it another go.
     pub fn choose_strong_suppression(&mut self, strong: bool) {
         self.settings.strong_noise_suppression = strong;
-        self.forget_strong_too_slow();
+        self.forget_strong_stopped();
         self.mic_cleanup_changed();
     }
 
     /// The engine went down to standard. The setting stays on strong, for the next start or
     /// another go.
-    pub fn strong_too_slow(&mut self) {
+    pub fn strong_suppression_stopped(&mut self, too_slow: bool) {
         // Standard or off may have been chosen while this was on its way.
         if self.settings.noise_suppression_level() != NoiseSuppression::Strong {
             return;
         }
-        self.strong_too_slow = true;
+        let why = if too_slow { StrongStopped::TooSlow } else { StrongStopped::Failed };
+        self.strong_stopped = Some(why);
+        // Strong may have been asked for again meanwhile, by switching echo cancellation: what's
+        // shown is what it does.
+        self.mic_cleanup_changed();
         // The page says it itself. Another error matters more than this, which the page still says.
         if self.page != Page::UserSettings(UserTab::Voice) && self.error.is_none() {
-            self.error = Some(STRONG_TOO_SLOW.into());
+            self.error = Some(why.bar().into());
         }
     }
 
-    fn forget_strong_too_slow(&mut self) {
-        self.strong_too_slow = false;
+    fn forget_strong_stopped(&mut self) {
         self.drop_strong_bar();
+        self.strong_stopped = None;
     }
 
     /// Takes down the bar about it: the page says it, or it's no longer so.
     pub fn drop_strong_bar(&mut self) {
-        self.error.take_if(|e| e == STRONG_TOO_SLOW);
+        if let Some(why) = self.strong_stopped {
+            self.error.take_if(|e| e == why.bar());
+        }
     }
 
     pub fn toggle_echo_cancellation(&mut self) {
@@ -140,7 +146,7 @@ impl State {
         self.save_settings();
         let noise_suppression = match self.settings.noise_suppression_level() {
             // Asking for strong would try it again, when only echo cancellation changed.
-            NoiseSuppression::Strong if self.strong_too_slow => NoiseSuppression::Standard,
+            NoiseSuppression::Strong if self.strong_stopped.is_some() => NoiseSuppression::Standard,
             level => level,
         };
         self.command(Command::SetMicCleanup { echo_cancellation: self.settings.echo_cancellation, noise_suppression });
@@ -150,9 +156,37 @@ impl State {
 /// What the engine reports for digital silence, in dBFS.
 const SILENCE_DB: f32 = -100.0;
 
-/// Shown on any other page than Settings → Voice when strong noise suppression was too slow.
-const STRONG_TOO_SLOW: &str = "Your computer couldn't keep up with Strong noise suppression, so Standard is in use. \
-                               You can try Strong again in Settings → Voice.";
+/// Why standard noise suppression is in use with strong chosen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum StrongStopped {
+    TooSlow,
+    /// It broke, or couldn't be loaded.
+    Failed,
+}
+
+impl StrongStopped {
+    /// For Settings → Voice.
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::TooSlow => "Your computer couldn't keep up with Strong, so Standard is in use.",
+            Self::Failed => "Strong stopped working, so Standard is in use.",
+        }
+    }
+
+    /// For the bar on any other page.
+    fn bar(self) -> &'static str {
+        match self {
+            Self::TooSlow => {
+                "Your computer couldn't keep up with Strong noise suppression, so Standard is in use. \
+                 You can try Strong again in Settings → Voice."
+            }
+            Self::Failed => {
+                "Strong noise suppression stopped working, so Standard is in use. \
+                 You can try Strong again in Settings → Voice."
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -318,7 +352,7 @@ mod tests {
     }
 
     fn too_slow(s: &mut State) {
-        s.apply(Event::StrongSuppressionTooSlow);
+        s.apply(Event::StrongSuppressionStopped { too_slow: true });
     }
 
     #[test]
@@ -335,12 +369,12 @@ mod tests {
     #[test]
     fn stepping_down_keeps_the_setting_and_says_so() {
         let (mut s, mut told) = told(strong());
-        assert_eq!(told(&mut s, too_slow), [], "the engine did it already");
-        assert!(s.strong_too_slow && s.settings.strong_noise_suppression);
-        assert_eq!(s.error.as_deref(), Some(STRONG_TOO_SLOW));
+        assert_eq!(told(&mut s, too_slow), [(true, Standard)]);
+        assert!(s.strong_stopped.is_some() && s.settings.strong_noise_suppression);
+        assert_eq!(s.error.as_deref(), Some(StrongStopped::TooSlow.bar()));
         // The page says it instead.
         s.open_user_settings(UserTab::Voice);
-        assert!(s.strong_too_slow && s.error.is_none());
+        assert!(s.strong_stopped.is_some() && s.error.is_none());
         too_slow(&mut s);
         assert_eq!(s.error, None);
         // Another error isn't covered up, or taken down with it.
@@ -357,14 +391,31 @@ mod tests {
         too_slow(&mut s);
         assert_eq!(told(&mut s, State::toggle_echo_cancellation), [(false, Standard)]);
         assert_eq!(told(&mut s, State::toggle_echo_cancellation), [(true, Standard)]);
-        assert!(s.strong_too_slow && s.settings.strong_noise_suppression);
+        assert!(s.strong_stopped.is_some() && s.settings.strong_noise_suppression);
         // Trying again does, and from then on so does everything else.
         assert_eq!(told(&mut s, |s| s.choose_strong_suppression(true)), [(true, Strong)]);
-        assert!(!s.strong_too_slow && s.error.is_none());
+        assert!(s.strong_stopped.is_none() && s.error.is_none());
         assert_eq!(told(&mut s, State::toggle_echo_cancellation), [(false, Strong)]);
         // It can be too slow again.
         too_slow(&mut s);
-        assert!(s.strong_too_slow && s.error.is_some());
+        assert!(s.strong_stopped.is_some() && s.error.is_some());
+    }
+
+    /// Switched after the engine stopped it, and before that was known here.
+    #[test]
+    fn switching_echo_cancellation_as_strong_stops_leaves_standard() {
+        let (mut s, mut told) = told(strong());
+        assert_eq!(told(&mut s, State::toggle_echo_cancellation), [(false, Strong)]);
+        assert_eq!(told(&mut s, too_slow), [(false, Standard)]);
+    }
+
+    #[test]
+    fn strong_that_fails_isnt_called_slow() {
+        let (mut s, _) = told(strong());
+        s.apply(Event::StrongSuppressionStopped { too_slow: false });
+        assert_eq!(s.error.as_deref(), Some(StrongStopped::Failed.bar()));
+        s.choose_strong_suppression(true);
+        assert!(s.strong_stopped.is_none() && s.error.is_none());
     }
 
     #[test]
@@ -372,16 +423,16 @@ mod tests {
         let (mut s, mut told) = told(strong());
         too_slow(&mut s);
         assert_eq!(told(&mut s, |s| s.choose_strong_suppression(false)), [(true, Standard)]);
-        assert!(!s.strong_too_slow && s.error.is_none());
+        assert!(s.strong_stopped.is_none() && s.error.is_none());
 
         s.choose_strong_suppression(true);
         too_slow(&mut s);
         told(&mut s, |_| {});
         assert_eq!(told(&mut s, State::toggle_noise_suppression), [(true, Off)]);
-        assert!(!s.strong_too_slow && s.error.is_none());
+        assert!(s.strong_stopped.is_none() && s.error.is_none());
         // One that was on its way when it was switched off.
         too_slow(&mut s);
-        assert!(!s.strong_too_slow && s.error.is_none());
+        assert!(s.strong_stopped.is_none() && s.error.is_none());
     }
 
     #[test]
@@ -407,6 +458,6 @@ mod tests {
         rt.frame(1.0);
         rt.click("voice/strong-again");
         rt.frame(1.0);
-        assert!(!rt.state.strong_too_slow && rt.find("voice/strong-again").is_none());
+        assert!(rt.state.strong_stopped.is_none() && rt.find("voice/strong-again").is_none());
     }
 }
