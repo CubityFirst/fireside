@@ -220,6 +220,11 @@ async fn post(ctx: &Ctx, uid: &str, s: ScheduledText) -> anyhow::Result<()> {
         ctx.db.cancel_scheduled(uid, s.id).await?;
         return Ok(());
     }
+    // Until it's posted, so a timeout doesn't start in between.
+    let _gate = ctx.timeouts.gate(uid).await;
+    if ctx.timeouts.is(uid) {
+        return ctx.db.fail_scheduled(s.id, ScheduleFailure::TimedOut).await;
+    }
     let channels = ctx.channels();
     let Some(channel) = channels.iter().find(|c| c.id == s.channel) else {
         return ctx.db.fail_scheduled(s.id, ScheduleFailure::ChannelGone).await;

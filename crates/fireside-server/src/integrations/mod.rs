@@ -11,7 +11,8 @@
 //! over a webhook by giving it a new URL, and an app by saving it or giving it a new secret.
 //!
 //! A ban holds [`Integrations::hold`] while it's made, so nothing that was let through just before
-//! it is posted after it: not theirs, and not the answer to a command they ran.
+//! it is posted after it: not theirs, and not the answer to a command they ran. So does a timeout
+//! (see [`crate::timeouts`]), which pauses them the same way for as long as it lasts.
 
 mod command;
 pub mod request;
@@ -123,8 +124,9 @@ impl Integrations {
     }
 
     /// Whoever has the settings open should look again if `uid` answers for any of them: they were
-    /// just paused by a ban, or work again. The app does when it's told what's available.
-    pub async fn ban_changed(&self, ctx: &Ctx, uid: &str) {
+    /// just paused by a ban or a timeout, or work again. The app does when it's told what's
+    /// available.
+    pub async fn owner_changed(&self, ctx: &Ctx, uid: &str) {
         let known = self.known();
         if known.webhooks.iter().any(|w| w.owner == uid) || known.apps.iter().any(|a| a.owner == uid) {
             let _channels = ctx.channel_lock.lock().await;
@@ -254,6 +256,9 @@ async fn paused(ctx: &Ctx, owner: &str, channels: &[ChannelId]) -> anyhow::Resul
     };
     if member.banned {
         return Ok(Some("its owner is banned"));
+    }
+    if ctx.timeouts.is(owner) {
+        return Ok(Some("its owner is timed out"));
     }
     let roles = ctx.roles();
     if !effective_permissions(&roles, &member.roles).has(Permissions::MANAGE_WEBHOOKS) {

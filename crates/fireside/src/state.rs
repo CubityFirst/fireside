@@ -175,6 +175,8 @@ pub struct Server {
     pub audit: crate::audit::AuditLog,
     /// Messages waiting for a moderator, and the words they're held for.
     pub automod: crate::automod::Automod,
+    /// Yours, and everyone's while you may time people out.
+    pub timeouts: crate::timeouts::Timeouts,
     /// You were kicked or banned, and haven't tried to connect since.
     pub removed: Option<crate::bans::Removed>,
     /// Your account at the server's provider, if it has one.
@@ -207,6 +209,7 @@ impl Server {
             (perms::MANAGE_SOUNDBOARD_SINCE, Permissions::MANAGE_SOUNDBOARD),
             (fireside_proto::integration::SINCE, Permissions::MANAGE_WEBHOOKS),
             (fireside_proto::audit::SINCE, Permissions::VIEW_AUDIT_LOG),
+            (fireside_proto::timeouts::SINCE, Permissions::TIMEOUT_MEMBERS),
         ]
         .into_iter()
         .filter(|&(since, _)| !self.supports(since))
@@ -278,6 +281,7 @@ impl Server {
             bans: Default::default(),
             audit: Default::default(),
             automod: Default::default(),
+            timeouts: Default::default(),
             removed: None,
             sign_in: Default::default(),
         }
@@ -294,9 +298,10 @@ impl Server {
         Some(&self.users[at])
     }
 
-    /// Your effective permissions here. Nothing while offline.
+    /// Your effective permissions here. Nothing while offline, and next to nothing while you're timed
+    /// out.
     pub fn perms(&self) -> Permissions {
-        self.me().map_or(Permissions::NONE, |u| u.permissions(&self.roles))
+        self.while_timed_out(self.me().map_or(Permissions::NONE, |u| u.permissions(&self.roles)))
     }
 
     /// May you do `p` here? The server decides for real; this only picks which controls to show.
@@ -304,11 +309,11 @@ impl Server {
         self.perms().has(p)
     }
 
-    /// What you may do in `channel`, after its overrides. Nothing while offline or for a channel
-    /// you don't have.
+    /// What you may do in `channel`, after its overrides and any timeout. Nothing while offline or
+    /// for a channel you don't have.
     pub fn channel_perms(&self, channel: ChannelId) -> Permissions {
         match (self.me(), self.channel(channel)) {
-            (Some(me), Some(c)) => me.channel_permissions(&self.roles, c),
+            (Some(me), Some(c)) => self.while_timed_out(me.channel_permissions(&self.roles, c)),
             _ => Permissions::NONE,
         }
     }
@@ -599,9 +604,11 @@ impl Server {
         }
     }
 
-    /// May you delete this message? Your own always; others' with `DELETE_MESSAGES`.
+    /// May you delete this message? Your own unless you're timed out; others' with
+    /// `DELETE_MESSAGES`.
     pub fn can_delete(&self, message: &TextMessage) -> bool {
-        self.me().is_some_and(|me| me.uid == message.author_uid) || self.can(Permissions::DELETE_MESSAGES)
+        let mine = self.me().is_some_and(|me| me.uid == message.author_uid);
+        (mine && !self.timed_out()) || self.can(Permissions::DELETE_MESSAGES)
     }
 
     pub fn my_voice_channel(&self) -> Option<ChannelId> {
@@ -1093,6 +1100,8 @@ pub struct State {
     /// The "Kick, ban or unban them?" dialog, and the reason typed into it.
     pub moderation: Option<crate::bans::Moderation>,
     pub moderation_reason: TextEdit,
+    /// How long a timeout, in the same dialog.
+    pub moderation_length: crate::timeouts::Length,
     /// Sidebar drag in progress, and where dropping it would put it.
     pub dragging: Option<Dragged>,
     pub drop_slot: Option<DropSlot>,
@@ -1373,6 +1382,7 @@ impl State {
             recovery: Default::default(),
             moderation: None,
             moderation_reason: TextEdit::new(""),
+            moderation_length: Default::default(),
             dragging: None,
             drop_slot: None,
             embeds: Default::default(),
@@ -1617,6 +1627,7 @@ impl State {
                 self.fetch_words(index);
             }
             self.sync_words(index);
+            self.retry_timeouts(index);
         }
     }
 
@@ -2230,6 +2241,10 @@ impl State {
 
     /// Sends the draft now, or with `send_at` (Unix seconds) has the server post it then.
     pub fn submit_draft(&mut self, send_at: Option<i64>) {
+        // The server would refuse it. The draft stays for when that's over.
+        if self.current().is_some_and(Server::timed_out) {
+            return;
+        }
         if self.run_draft(send_at) {
             return;
         }
@@ -3104,7 +3119,7 @@ impl State {
                     server_deaf: !voice.server_deaf,
                 }),
                 "disconnect-voice" => s.admin(AdminAction::DisconnectVoice { session }),
-                "kick" | "ban" => s.moderation_pick(pick, &uid, tx),
+                _ if crate::bans::Action::picked(pick).is_some() => s.moderation_pick(pick, &uid, tx),
                 "copy-uid" => tx.copy(uid.clone()),
                 "message" => s.message_user(server_id, uid.clone()),
                 other => {
@@ -3236,7 +3251,7 @@ impl State {
     }
 
     /// Someone's menu by identity, online or not: a member row's ⋮ in settings, or a right-click
-    /// on someone offline. Their roles, copy UID, and kick or ban.
+    /// on someone offline. Their roles, copy UID, and time out, kick or ban.
     pub fn member_menu(&mut self, uid: String, anchor: impl Into<PopupAnchor>, tx: &mut Tx) {
         let Some(server) = self.current() else { return };
         let Some(member) = server.members.iter().flatten().find(|m| m.uid == uid) else { return };
@@ -3258,7 +3273,7 @@ impl State {
         tx.popup_menu(menu, anchor, move |s: &mut State, pick, tx| match pick {
             Some("copy-uid") => tx.copy(uid.clone()),
             Some(crate::owner::TRANSFER) => s.confirm_transfer(&uid),
-            Some(pick @ ("kick" | "ban")) => s.moderation_pick(pick, &uid, tx),
+            Some(pick) if crate::bans::Action::picked(pick).is_some() => s.moderation_pick(pick, &uid, tx),
             Some(other) => {
                 if let Some((id, granted)) = parse_role_pick(other) {
                     s.set_member_role(&uid, id, granted);
@@ -3736,6 +3751,9 @@ impl State {
         // You were kicked or banned; true if it just happened, not from an earlier ban.
         let mut removal: Option<(crate::bans::Removed, bool)> = None;
         let mut more_bans = None;
+        let mut more_timeouts = None;
+        // Your own timeout started, changed or ended; true if you were in one before.
+        let mut own_timeout = None;
         let mut connected = false;
         let mut channels_changed = false;
         // The channel in front of you, where mentions don't need to wait for you.
@@ -3767,6 +3785,8 @@ impl State {
                     let place = s.channel(review.channel).map(voice_chat::name).unwrap_or_default();
                     s.notice = Some(format!("A moderator declined your message in {place}."));
                 }
+                own_timeout = matches!(msg, ServerMsg::TimedOut(_)).then(|| s.timed_out());
+                more_timeouts = s.timeouts.saw(msg);
             }
             match event {
                 ServerEvent::Connecting => s.status = Status::Connecting,
@@ -3781,6 +3801,7 @@ impl State {
                     s.bans = Default::default();
                     s.audit = Default::default();
                     s.automod = Default::default();
+                    s.timeouts = Default::default();
                     s.protocol = version;
                     s.retry.connected();
                     s.session = Some(session);
@@ -4072,10 +4093,18 @@ impl State {
         self.sync_bans(index);
         self.sync_audit(index);
         self.sync_words(index);
-        // Who sees which channels comes again after every change to roles, too.
-        if connected || channels_changed {
+        // Who sees which channels comes again after every change to roles, too. And someone who's timed
+        // out hears of only their own meanwhile.
+        if connected || channels_changed || own_timeout.is_some() {
             self.fetch_held(index);
         }
+        if let Some(was) = own_timeout {
+            self.own_timeout_changed(index, was);
+        }
+        if more_timeouts.is_some() {
+            self.fetch_timeouts(index, more_timeouts);
+        }
+        self.sync_timeouts(index);
         if save {
             self.save_bookmarks();
         }

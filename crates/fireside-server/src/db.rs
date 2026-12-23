@@ -869,11 +869,14 @@ impl Db {
         .rows_affected();
         if inserted == 0 {
             sqlx::query(
-                "UPDATE users SET nickname = ?, last_seen = ?, security_level = ? WHERE uid = ? AND ban_reason IS NULL",
+                // Someone who's timed out keeps the name they have.
+                "UPDATE users SET last_seen = ?, security_level = ?,
+                     nickname = CASE WHEN uid IN (SELECT uid FROM timeouts) THEN nickname ELSE ? END
+                 WHERE uid = ? AND ban_reason IS NULL",
             )
-            .bind(nickname)
             .bind(t)
             .bind(security_level as i64)
+            .bind(nickname)
             .bind(uid)
             .execute(&mut *tx)
             .await?;
@@ -904,7 +907,7 @@ impl Db {
     }
 
     /// Who a prune of members unseen since `cutoff` (Unix seconds) would remove, for someone
-    /// ranked `me`: unbanned, not in `exclude` (the pruner and whoever is online), ranked
+    /// ranked `me`: unbanned, not timed out, not in `exclude` (the pruner and whoever is online), ranked
     /// strictly below `me`, holding no roles unless `include_roles`, and never holding a role
     /// with `ADMINISTRATOR`, so a prune can't leave the server without an administrator.
     pub async fn prune_candidates(
@@ -915,11 +918,13 @@ impl Db {
         roles: &[Role],
         exclude: &[String],
     ) -> anyhow::Result<Vec<String>> {
-        let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT uid FROM users WHERE ban_reason IS NULL AND last_seen < ? ORDER BY uid")
-                .bind(cutoff)
-                .fetch_all(&self.pool)
-                .await?;
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT uid FROM users WHERE ban_reason IS NULL AND last_seen < ?
+             AND uid NOT IN (SELECT uid FROM timeouts) ORDER BY uid",
+        )
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await?;
         let mut out = Vec::new();
         for (uid,) in rows {
             if exclude.contains(&uid) {
@@ -937,7 +942,7 @@ impl Db {
     }
 
     /// Deletes these members (their roles go with them; their messages stay), in one
-    /// transaction. Skips anyone banned or seen since `cutoff`, so someone who connected after
+    /// transaction. Skips anyone banned, timed out or seen since `cutoff`, so someone who connected after
     /// [`Self::prune_candidates`] stays. Keys they redeemed keep their `used_at` but lose
     /// `used_by`, which references the deleted row. Returns who was removed.
     pub async fn prune_members(&self, uids: &[String], cutoff: i64) -> anyhow::Result<Vec<String>> {
@@ -947,12 +952,14 @@ impl Db {
         sqlx::query("CREATE INDEX pruned_senders ON direct_messages(sender_uid)").execute(&mut *tx).await?;
         let mut removed = Vec::new();
         for uid in uids {
-            let gone: Option<(String,)> =
-                sqlx::query_as("SELECT uid FROM users WHERE uid = ? AND ban_reason IS NULL AND last_seen < ?")
-                    .bind(uid)
-                    .bind(cutoff)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let gone: Option<(String,)> = sqlx::query_as(
+                "SELECT uid FROM users WHERE uid = ? AND ban_reason IS NULL AND last_seen < ?
+                 AND uid NOT IN (SELECT uid FROM timeouts)",
+            )
+            .bind(uid)
+            .bind(cutoff)
+            .fetch_optional(&mut *tx)
+            .await?;
             if gone.is_none() {
                 continue;
             }
@@ -1156,6 +1163,24 @@ impl Db {
     /// How many unbanned identities would hold `ADMINISTRATOR` after the change in `without`.
     /// With `@everyone` an administrator role, that's every unbanned identity.
     pub async fn admin_count(&self, without: Without<'_>) -> anyhow::Result<i64> {
+        self.count_admins(without, true).await
+    }
+
+    /// Whether the change in `without` would take the last person who holds `ADMINISTRATOR`, or
+    /// the last who can use it: someone who's timed out can't.
+    pub async fn leaves_no_admin(&self, without: Without<'_>) -> anyhow::Result<bool> {
+        for idle_too in [true, false] {
+            if self.count_admins(without, idle_too).await? == 0
+                && self.count_admins(Without::default(), idle_too).await? > 0
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// [`Self::admin_count`], leaving out people who are timed out unless `idle_too`.
+    async fn count_admins(&self, without: Without<'_>, idle_too: bool) -> anyhow::Result<i64> {
         let admin = Permissions::ADMINISTRATOR.0 as i64;
         if without.role != Some(EVERYONE_ROLE) {
             let (everyone,): (i64,) = sqlx::query_as("SELECT permissions FROM roles WHERE id = ?")
@@ -1163,11 +1188,14 @@ impl Db {
                 .fetch_one(&self.pool)
                 .await?;
             if everyone & admin != 0 {
-                let (n,): (i64,) =
-                    sqlx::query_as("SELECT COUNT(*) FROM users WHERE ban_reason IS NULL AND uid IS NOT ?")
-                        .bind(without.member)
-                        .fetch_one(&self.pool)
-                        .await?;
+                let (n,): (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*) FROM users WHERE ban_reason IS NULL AND uid IS NOT ?
+                         AND (? OR uid NOT IN (SELECT uid FROM timeouts))",
+                )
+                .bind(without.member)
+                .bind(idle_too)
+                .fetch_one(&self.pool)
+                .await?;
                 return Ok(n);
             }
         }
@@ -1176,13 +1204,15 @@ impl Db {
              JOIN roles r ON r.id = m.role_id
              JOIN users u ON u.uid = m.uid
              WHERE (r.permissions & ?) != 0 AND u.ban_reason IS NULL
-               AND r.id IS NOT ? AND NOT (m.uid IS ? AND m.role_id IS ?) AND m.uid IS NOT ?",
+               AND r.id IS NOT ? AND NOT (m.uid IS ? AND m.role_id IS ?) AND m.uid IS NOT ?
+               AND (? OR m.uid NOT IN (SELECT uid FROM timeouts))",
         )
         .bind(admin)
         .bind(without.role)
         .bind(without.grant.map(|(uid, _)| uid))
         .bind(without.grant.map(|(_, role)| role))
         .bind(without.member)
+        .bind(idle_too)
         .fetch_one(&self.pool)
         .await?;
         Ok(n)

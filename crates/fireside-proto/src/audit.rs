@@ -1,13 +1,14 @@
-//! The audit log: who kicked, banned or unbanned whom, who changed which channels and categories, and
-//! what was decided about messages [AutoMod](crate::automod) held.
+//! The audit log: who kicked, banned, unbanned or [timed out](crate::timeouts) whom, who changed which
+//! channels and categories, and what was decided about messages [AutoMod](crate::automod) held.
 //!
-//! The server writes an entry once a change has happened, whichever way it was asked for (the app
-//! or IRC), and keeps it for [`KEPT_DAYS`]. Nobody can edit or delete entries. Names are as they
-//! were at the time, so an entry still reads once the person or channel is gone.
+//! The server writes an entry once a change has happened, whichever way it was asked for (the app,
+//! IRC, or the host's command line for timeouts), and keeps it for [`KEPT_DAYS`]. Nobody can edit or
+//! delete entries. Names are as they were at the time, so an entry still reads once the person or
+//! channel is gone.
 //!
-//! Only people with [`VIEW_AUDIT_LOG`] can read it. It holds the reasons for kicks and bans, and
-//! the names, topics and overrides of every channel, including ones the reader can't see. It has the
-//! words AutoMod found in a message, but never the message.
+//! Only people with [`VIEW_AUDIT_LOG`] can read it. It holds the reasons for kicks, bans and timeouts,
+//! and the names, topics and overrides of every channel, including ones the reader can't see. It has
+//! the words AutoMod found in a message, but never the message.
 //!
 //! Entries are flat rather than an enum with fields, and [`AuditKind`] and [`AuditField`] have an
 //! `Unknown` variant, so later versions can log more without older apps losing the page it's on.
@@ -33,6 +34,14 @@ pub enum AuditKind {
     Kick,
     Ban,
     Unban,
+    /// Has an [`AuditField::Timeout`], from how long the one it replaced was for to how long this one
+    /// is, and an [`AuditField::TimeoutLeft`] if it replaced one. These three are from
+    /// [`crate::timeouts::SINCE`] on.
+    TimedOut,
+    /// Someone ended a timeout before its time. Has how long it was for, and what was left of it.
+    TimeoutLifted,
+    /// A timeout's time was up. Has how long it was for.
+    TimeoutEnded,
     ChannelCreated,
     /// Its name, topic, slow mode or bitrate: see [`AuditEntry::changes`].
     ChannelUpdated,
@@ -64,10 +73,13 @@ pub enum AuditKind {
 
 impl AuditKind {
     /// Every kind this version knows.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 19] = [
         Self::Kick,
         Self::Ban,
         Self::Unban,
+        Self::TimedOut,
+        Self::TimeoutLifted,
+        Self::TimeoutEnded,
         Self::ChannelCreated,
         Self::ChannelUpdated,
         Self::ChannelDeleted,
@@ -89,6 +101,9 @@ impl AuditKind {
             Self::Kick => "kick",
             Self::Ban => "ban",
             Self::Unban => "unban",
+            Self::TimedOut => "timeout",
+            Self::TimeoutLifted => "timeout_lifted",
+            Self::TimeoutEnded => "timeout_ended",
             Self::ChannelCreated => "channel_created",
             Self::ChannelUpdated => "channel_updated",
             Self::ChannelDeleted => "channel_deleted",
@@ -115,7 +130,7 @@ impl AuditKind {
 /// Which entries to list.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AuditFilter {
-    /// Kicks, bans and lifted bans.
+    /// Kicks, bans, lifted bans and timeouts.
     Members,
     /// Channels and categories.
     Channels,
@@ -131,7 +146,12 @@ pub enum AuditFilter {
 impl AuditFilter {
     pub fn includes(self, kind: AuditKind) -> bool {
         let of = match kind {
-            AuditKind::Kick | AuditKind::Ban | AuditKind::Unban => Self::Members,
+            AuditKind::Kick
+            | AuditKind::Ban
+            | AuditKind::Unban
+            | AuditKind::TimedOut
+            | AuditKind::TimeoutLifted
+            | AuditKind::TimeoutEnded => Self::Members,
             AuditKind::ChannelCreated
             | AuditKind::ChannelUpdated
             | AuditKind::ChannelDeleted
@@ -180,6 +200,11 @@ pub enum AuditField {
     Word,
     /// How many more words than those there were, in decimal: `old` and `new` as for [`Self::Word`].
     MoreWords,
+    /// How long a timeout is for. The values are seconds in decimal, `0` for no timeout.
+    Timeout,
+    /// How much was left of the timeout that ended or was replaced, as `old`, in seconds in decimal.
+    /// `new` is `0`.
+    TimeoutLeft,
     /// Something a newer server logs.
     #[serde(other)]
     Unknown,
@@ -210,7 +235,8 @@ pub struct AuditEntry {
     pub id: i64,
     /// Unix seconds.
     pub at: i64,
-    /// Who did it.
+    /// Who did it. With nobody behind it, the id is empty and the name says what did it, for reading
+    /// only: the server's host with its command line, or the server itself.
     pub by: AuditSubject,
     pub kind: AuditKind,
     /// The person, channel or category it was done to.
@@ -224,7 +250,7 @@ pub struct AuditEntry {
     /// Whose override changed, for [`AuditKind::ChannelPermissions`].
     #[serde(default)]
     pub role: Option<AuditSubject>,
-    /// Why someone was kicked or banned. Empty if no reason was given.
+    /// Why someone was kicked, banned or timed out. Empty if no reason was given.
     #[serde(default)]
     pub reason: String,
     #[serde(default)]

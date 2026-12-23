@@ -51,6 +51,7 @@ mod settings_privacy;
 mod sign_in;
 mod slow_mode;
 pub mod soundboard;
+mod timeouts;
 mod timestamp;
 mod voice_chat;
 pub mod voice_messages;
@@ -106,6 +107,7 @@ fn window(s: &State, cx: &mut Cx<State>) -> El {
         return stage;
     }
     crate::notify::wake(s, cx);
+    crate::timeouts::wake(s, cx);
     let page = match s.page {
         Page::Server if s.current().is_some() => {
             slow_mode::wake(s, cx);
@@ -148,7 +150,7 @@ fn window(s: &State, cx: &mut Cx<State>) -> El {
         .children(profile_card::overlay(s, &p))
         .children(role_icon::picker(s, &p))
         .children(channel_dialog::overlay(s, cx.window_size().1, &p))
-        .children(bans::overlay(s, &p))
+        .children(bans::overlay(s, cx.window_size().1, &p))
         .children(leave_dialog::overlay(s, &p))
         .children(recovery::overlay(s, &p))
         .children(cropper::overlay(s, &p))

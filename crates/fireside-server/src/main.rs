@@ -6,6 +6,7 @@
 //! fireside-server token --group admin  # mint a one-time privilege key (or --role <name>)
 //! fireside-server icon logo.png        # set the server icon (or --clear)
 //! fireside-server owner set <UID>      # make someone the server's owner (or show, clear)
+//! fireside-server timeout set <UID> 2h  # keep someone from taking part for a while (or list, lift)
 //! fireside-server irc password alice   # make an IRC password for someone (see [irc] in config.toml)
 //! ```
 
@@ -45,6 +46,7 @@ mod slow_mode;
 #[cfg(test)]
 mod test_db;
 mod throttle;
+mod timeouts;
 mod tls;
 mod update;
 mod video;
@@ -55,6 +57,7 @@ mod welcome;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicI64;
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use anyhow::Context;
@@ -102,6 +105,12 @@ enum Command {
         #[command(subcommand)]
         action: owner::OwnerAction,
     },
+    /// Time someone out: they can read and listen, but not take part, for a while. Works while the
+    /// server runs.
+    Timeout {
+        #[command(subcommand)]
+        action: timeouts::TimeoutAction,
+    },
     /// Manage IRC passwords, which let someone use the IRC gateway as their identity.
     Irc {
         #[command(subcommand)]
@@ -137,6 +146,9 @@ pub struct Ctx {
     /// log says what changed, and while anything else is logged (see [`audit`]). Taken after
     /// `role_lock` and before `channel_lock`.
     pub audit_lock: tokio::sync::Mutex<()>,
+    /// The newest entry of the audit log when a running server last looked for what the host did
+    /// (see [`Ctx::tell_what_the_host_did`]).
+    audit_told: AtomicI64,
     /// The owner clients were last told of (see [`owner`]). Only for telling them of changes:
     /// checks go through [`Ctx::is_owner`].
     pub announced_owner: std::sync::Mutex<Option<String>>,
@@ -178,6 +190,8 @@ pub struct Ctx {
     pub integrations: integrations::Integrations,
     /// Signing in with an OpenID Connect provider, if this server offers it.
     pub sign_in: Option<sign_in::SignIn>,
+    /// Who's timed out.
+    pub timeouts: timeouts::Timeouts,
 }
 
 impl Ctx {
@@ -198,6 +212,7 @@ impl Ctx {
             roles: RwLock::new(Arc::new(db.roles().await?)),
             role_lock: Default::default(),
             audit_lock: Default::default(),
+            audit_told: AtomicI64::new(db.newest_audit_entry().await?),
             announced_owner: std::sync::Mutex::new(db.owner().await?),
             channels: RwLock::new(Arc::new(channels)),
             channel_lock: Default::default(),
@@ -216,6 +231,7 @@ impl Ctx {
             cleaner: Default::default(),
             updater: Default::default(),
             integrations: Default::default(),
+            timeouts: Default::default(),
         };
         ctx.settle_sign_ins().await?;
         ctx.sync_access();
@@ -225,6 +241,8 @@ impl Ctx {
         for (uid, mute, deaf) in ctx.db.server_voices().await? {
             ctx.hub.set_server_voice(&uid, mute, deaf);
         }
+        // So do timeouts, and those that ran out meanwhile end now, before anyone connects.
+        ctx.sync_timeouts(db::now()).await?;
         Ok(ctx)
     }
 
@@ -431,7 +449,7 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
     let cli = Cli::parse();
-    if matches!(cli.command, Some(Command::Owner { .. })) {
+    if matches!(cli.command, Some(Command::Owner { .. } | Command::Timeout { .. })) {
         owner::check_data(&cli.data)?;
     }
     private::create_dir_all(&cli.data).with_context(|| format!("creating {}", cli.data.display()))?;
@@ -479,6 +497,7 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Owner { action } => owner::command(action, &db).await,
+        Command::Timeout { action } => timeouts::command(action, &db).await,
         Command::Irc { action } => irc_command(action, &config, &db).await,
         Command::Run => run(cli.data, config_path, config, db).await,
     }
@@ -533,6 +552,7 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
         tracing::info!("{}", sign_in.describe());
     }
     tokio::spawn(sign_in::watch(ctx.clone()));
+    tokio::spawn(timeouts::run(ctx.clone()));
     let mut restart = false;
     loop {
         tokio::select! {

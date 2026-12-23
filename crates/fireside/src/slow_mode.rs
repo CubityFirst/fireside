@@ -139,6 +139,17 @@ impl Cooldowns {
         *self = Self { refused_texts: std::mem::take(&mut self.refused_texts), ..Default::default() };
     }
 
+    /// The server takes no more messages from you: what it hasn't answered goes back in the
+    /// composer. (Messages with files stay in the tray, with why.)
+    pub fn refuse_texts(&mut self, server: u64) {
+        let keys: Vec<Key> = self.pending.keys().filter(|(s, _)| *s == server).copied().collect();
+        for key in keys {
+            while let Some(Unanswered::Text(body)) = self.answered(key, |sent| matches!(sent, Unanswered::Text(_))) {
+                self.refused_texts.entry(key).or_default().push_back(body);
+            }
+        }
+    }
+
     /// The server's channel settings changed: drop the slow mode waits it gave, which may no
     /// longer apply. Any new one comes with the next refusal. Flood waits stay.
     pub fn channels_changed(&mut self, server: u64) {

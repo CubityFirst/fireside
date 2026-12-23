@@ -129,6 +129,9 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
     // Any of your devices.
     let is_me = offline.is_none() && user.is_none_or(|u| server.is_me(u));
     let mut body = card_body(s, &data, card.copied, p);
+    if let Some(held) = server.timeout_of(data.uid) {
+        body = body.child(row().w_full().px(16.0).pb(16.0).child(super::timeouts::on_card(held, p)));
+    }
     let actions = match user {
         _ if is_me => Some(col().w_full().px(16.0).py(12.0).gap(12.0).child(presence_picker(s, p)).child(
             button("profile-card/edit", "Edit profile", Kind::Secondary, p).w_full().on_press(
@@ -390,7 +393,7 @@ pub fn card_body(s: &State, data: &CardData, copied: bool, p: &Palette) -> El {
 }
 
 /// Local mute and volume for everyone; for people ranked below you, each with its permission,
-/// server mute, deafen, disconnect and kick while they're `online`, and ban either way. The same
+/// server mute, deafen, disconnect and kick while they're `online`, and timeout and ban either way. The same
 /// things the right-click menu offers.
 fn actions(s: &State, server: &Server, uid: &str, online: Option<&UserInfo>, p: &Palette) -> El {
     let local = s.local_user(uid);
@@ -402,8 +405,13 @@ fn actions(s: &State, server: &Server, uid: &str, online: Option<&UserInfo>, p: 
     );
     list = list.child(slider);
     // Moderation, for people ranked below you: each control needs its own permission.
-    let moderate = [Action::Kick, Action::Ban].into_iter().filter(|what| server.cant_moderate(*what, uid).is_none());
-    let moderate: Vec<El> = moderate.map(|what| moderate_button(what, uid, p)).collect();
+    let timed_out = server.timeout_of(uid);
+    let offered = |actions: [Action; 2]| -> Vec<El> {
+        let may = actions.into_iter().filter(|what| server.cant_moderate(*what, uid).is_none());
+        may.map(|what| moderate_button(what, uid, timed_out.is_some(), p)).collect()
+    };
+    let rows = [offered([Action::TimeOut, Action::LiftTimeout]), offered([Action::Kick, Action::Ban])];
+    let rows: Vec<Vec<El>> = rows.into_iter().filter(|r| !r.is_empty()).collect();
     let line = || el().w_full().h(1.0).fill(p.separator).my(8.0);
     let mut ruled = false;
     if let Some(u) = online.filter(|u| server.outranks(u)) {
@@ -445,22 +453,26 @@ fn actions(s: &State, server: &Server, uid: &str, online: Option<&UserInfo>, p: 
             );
         }
     }
-    if moderate.is_empty() {
+    if rows.is_empty() {
         return list;
     }
     if !ruled {
         list = list.child(line());
     }
-    list.child(row().w_full().gap(8.0).pt(8.0).children(moderate))
+    list.children(rows.into_iter().map(|buttons| row().w_full().gap(8.0).pt(8.0).children(buttons)))
 }
 
-fn moderate_button(what: Action, uid: &str, p: &Palette) -> El {
-    let (key, label) = match what {
-        Action::Kick => ("profile-card/kick", "Kick…"),
-        _ => ("profile-card/ban", "Ban…"),
+fn moderate_button(what: Action, uid: &str, timed_out: bool, p: &Palette) -> El {
+    let label = match what {
+        Action::Kick => "Kick…",
+        Action::Ban | Action::Unban => "Ban…",
+        Action::TimeOut if timed_out => "Change timeout…",
+        Action::TimeOut => "Time out…",
+        Action::LiftTimeout => "End it…",
     };
+    let kind = if what.takes_reason() { Kind::Danger } else { Kind::Secondary };
     let uid = uid.to_owned();
-    button(key, label, Kind::Danger, p)
+    button(&format!("profile-card/{}", what.verb()), label, kind, p)
         .grow(1.0)
         .on_press(move |s: &mut State, tx: &mut Tx| s.ask_moderation(what, &uid, tx))
 }

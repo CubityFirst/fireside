@@ -111,7 +111,7 @@ pub fn check_data(data: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(
         path.is_file(),
         "there's no server in {}: {} doesn't exist. Give the server's own data directory with --data, and start \
-         a new server once before choosing its owner",
+         a new server once before that",
         data.display(),
         path.display()
     );
@@ -137,6 +137,10 @@ pub async fn command(action: OwnerAction, db: &Db) -> anyhow::Result<()> {
                  UID, or add --in-advance to appoint someone who hasn't joined yet"
             );
             db.set_owner(Some(&uid)).await?;
+            // Nobody can time the owner out. One that's run out ends as such.
+            let at = crate::db::now();
+            db.end_timeouts(at).await?;
+            db.lift_timeout(&uid, None, at).await?;
             println!("Owner: {} (was {was})", describe(db, Some(uid)).await?);
             match member {
                 None => println!("They haven't connected to this server yet. Check the UID is right."),

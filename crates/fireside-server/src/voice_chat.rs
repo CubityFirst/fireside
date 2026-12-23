@@ -77,6 +77,11 @@ pub fn for_older_client(mut msg: ServerMsg, channels: &[Channel]) -> Option<Serv
         | ServerMsg::MessageHeld(_)
         | ServerMsg::HeldReviewed(_)
         | ServerMsg::AutomodWords(_)
+        // Before version 60 they're put in words, or left out (see `crate::timeouts`).
+        | ServerMsg::TimedOut(_)
+        | ServerMsg::Timeouts { .. }
+        | ServerMsg::TimeoutSet(_)
+        | ServerMsg::TimeoutEnded { .. }
         | ServerMsg::RolesUpdated(_)
         | ServerMsg::RoleUpdateDone { .. }
         | ServerMsg::ServerUpdated(_)

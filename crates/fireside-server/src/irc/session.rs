@@ -13,11 +13,12 @@ use fireside_proto::integration::author_kind;
 use fireside_proto::{
     AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, IDLE_AFTER_SECS, MAX_NICKNAME_CHARS, MAX_TEXT_LEN,
     MessageId, Permissions, Presence, Reply, Role, ServerInfo, ServerMsg, SessionId, TextLimit, TextMessage, UserInfo,
-    VoiceState, channel_link, mention,
+    VoiceState, channel_link, mention, timeouts,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
 
+use super::command::Command;
 use super::line::{self, Line, LineReader, Message};
 use super::names::{self, fold};
 use super::store::{Pos, Stored};
@@ -693,6 +694,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         let max_clients = ctx.config().max_clients;
         // Announces the session to everyone too.
         let registered = ctx.hub.register(me.clone(), tx.clone(), None, max_clients);
+        // Under the lock timeouts change under, so a newer one can't be overtaken by this.
+        if let Some(timeout) = ctx.timeouts.own(&uid, crate::db::now()) {
+            let _ = tx.send(ServerMsg::TimedOut(Some(timeout)));
+        }
         drop(role_guard);
         let Ok(users) = registered else {
             self.fatal("This server is full");
@@ -936,39 +941,50 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         // What the person does themselves. Clients send NOTICE, AWAY and the rest on their own.
         if matches!(
             msg.command.as_str(),
-            "PRIVMSG" | "JOIN" | "PART" | "TOPIC" | "NICK" | "SETNAME" | "KICK" | "MARKREAD" | "EDIT"
+            "PRIVMSG" | "JOIN" | "PART" | "TOPIC" | "NICK" | "SETNAME" | "KICK" | "TIMEOUT" | "MARKREAD" | "EDIT"
         ) {
             self.active().await?;
         }
-        match msg.command.as_str() {
-            "PING" => self.pong(&msg),
-            "PONG" => {}
-            "TAGMSG" => self.tagmsg(&msg).await?,
-            "QUIT" => {
+        let Some(command) = Command::of(&msg) else {
+            self.reply("421", &[&msg.command], "Unknown command");
+            return Ok(Flow::Continue);
+        };
+        if command.takes_part(&msg)
+            && let Some(why) = self.ctx.timeouts.refusal(&self.uid)
+        {
+            self.timed_out(command, &msg, &why);
+            return Ok(Flow::Continue);
+        }
+        match command {
+            Command::Ping => self.pong(&msg),
+            Command::Pong => {}
+            Command::Tagmsg => self.tagmsg(&msg).await?,
+            Command::Quit => {
                 self.fatal("Quit");
                 return Ok(Flow::Quit);
             }
-            "CAP" => self.cap(&msg),
-            "PRIVMSG" => self.privmsg(&msg, false).await?,
-            "NOTICE" => self.privmsg(&msg, true).await?,
-            "EDIT" => self.edit(&msg).await?,
-            "JOIN" => self.join(&msg).await?,
-            "PART" => self.part(&msg),
-            "NAMES" => self.names_cmd(&msg),
-            "TOPIC" => self.topic(&msg).await?,
-            "LIST" => self.list(),
-            "WHO" => self.who(&msg),
-            "WHOIS" => self.whois(&msg),
-            "MODE" => self.mode(&msg).await?,
-            "KICK" => self.kick(&msg).await?,
-            "NICK" => self.nick(&msg).await?,
-            "SETNAME" => self.setname(&msg).await?,
-            "CHATHISTORY" => self.chathistory(&msg).await,
-            "MARKREAD" => self.markread(&msg).await,
-            "AWAY" => self.away(&msg).await?,
-            "MOTD" => self.motd(),
-            "LUSERS" => self.lusers(),
-            "ISON" => {
+            Command::Cap => self.cap(&msg),
+            Command::Privmsg => self.privmsg(&msg, false).await?,
+            Command::Notice => self.privmsg(&msg, true).await?,
+            Command::Edit => self.edit(&msg).await?,
+            Command::Join => self.join(&msg).await?,
+            Command::Part => self.part(&msg),
+            Command::Names => self.names_cmd(&msg),
+            Command::Topic => self.topic(&msg).await?,
+            Command::List => self.list(),
+            Command::Who => self.who(&msg),
+            Command::Whois => self.whois(&msg),
+            Command::Mode => self.mode(&msg).await?,
+            Command::Kick => self.kick(&msg).await?,
+            Command::Timeout => self.timeout(&msg).await?,
+            Command::Nick => self.nick(&msg).await?,
+            Command::Setname => self.setname(&msg).await?,
+            Command::Chathistory => self.chathistory(&msg).await,
+            Command::Markread => self.markread(&msg).await,
+            Command::Away => self.away(&msg).await?,
+            Command::Motd => self.motd(),
+            Command::Lusers => self.lusers(),
+            Command::Ison => {
                 let wanted = msg.params.join(" ");
                 let present: Vec<String> = wanted
                     .split_whitespace()
@@ -976,7 +992,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     .collect();
                 self.reply("303", &[], &present.join(" "));
             }
-            "USERHOST" => {
+            Command::Userhost => {
                 let found: Vec<String> = msg
                     .params
                     .iter()
@@ -989,15 +1005,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     .collect();
                 self.reply("302", &[], &found.join(" "));
             }
-            "VERSION" => {
+            Command::Version => {
                 let server = self.server.clone();
                 self.reply("351", &[VERSION, &server], "Fireside IRC gateway");
             }
-            "USER" | "PASS" => self.reply("462", &[], "You may not reregister"),
-            "AUTHENTICATE" => self.reply("907", &[], "You have already authenticated"),
-            other => self.reply("421", &[other], "Unknown command"),
+            Command::Register => self.reply("462", &[], "You may not reregister"),
+            Command::Authenticate => self.reply("907", &[], "You have already authenticated"),
         }
         Ok(Flow::Continue)
+    }
+
+    /// Tells someone who's timed out that `command` isn't for now, where their client shows it.
+    fn timed_out(&mut self, command: Command, msg: &Message, why: &str) {
+        let target = msg.param(0).unwrap_or("*").to_owned();
+        match command {
+            Command::Privmsg => self.reply("404", &[&target], why),
+            Command::Topic | Command::Mode | Command::Kick => self.reply("482", &[&target], why),
+            Command::Edit => {
+                let id = msg.tags.iter().find(|(k, _)| k == "draft/target-msgid").map_or("*", |(_, v)| v).to_owned();
+                self.fail("EDIT", "EDIT_FORBIDDEN", &[&target, &id], why)
+            }
+            _ => self.notice(why),
+        }
     }
 
     /// `AWAY :message` sets Fireside's Away (or Do Not Disturb, for a message asking for it), and
@@ -1113,6 +1142,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     _ => {}
                 }
             }
+            ServerMsg::TimedOut(Some(timeout)) => self.notice(&timeouts::notice(&timeout)),
+            ServerMsg::TimedOut(None) => self.notice(timeouts::OVER),
             ServerMsg::TextTooSoon { channel, retry_after_ms, reason } => {
                 let chan = self.chan_names.get(&channel).cloned().unwrap_or_else(|| "*".to_owned());
                 let secs = retry_after_ms.div_ceil(1000).max(1);
@@ -1173,6 +1204,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::HeldMessages(_)
             | ServerMsg::AutomodWords(_)
             | ServerMsg::RoleUpdateDone { .. }
+            // The app lists these.
+            | ServerMsg::Timeouts { .. }
+            | ServerMsg::TimeoutSet(_)
+            | ServerMsg::TimeoutEnded { .. }
             // Browsers only.
             | ServerMsg::Challenge { .. }
             // IRC pages history with CHATHISTORY instead.
@@ -2203,10 +2238,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     /// who may ban.
     async fn ban_list(&mut self, chan: &str) -> anyhow::Result<()> {
         // My roles as the hub has them now, not as this connection last heard.
-        let roles = self.ctx.roles();
-        let mine = self.ctx.hub.user(self.session).map(|u| u.permissions(&roles));
+        let mine = self.ctx.hub.user(self.session).map(|u| self.ctx.acting_permissions(&u));
         if !mine.is_some_and(|p| p.has(Permissions::BAN_MEMBERS)) {
-            self.reply("482", &[chan], "You need the Ban members permission to see the ban list");
+            let why = self.ctx.timeouts.refusal(&self.uid);
+            let why = why.as_deref().unwrap_or("You need the Ban members permission to see the ban list");
+            self.reply("482", &[chan], why);
             return Ok(());
         }
         let mut bans = self.ctx.db.bans(None, usize::MAX).await?;
@@ -2310,6 +2346,43 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                 Some(uid) => self.remove(&uid, &reason, false).await?,
             }
         }
+        Ok(())
+    }
+
+    /// `TIMEOUT <nick or *!*@UID> <30m, 2h, 3d...> [:reason]` keeps someone from taking part for a
+    /// while, and `TIMEOUT <who> off` ends that. Fireside's own command: IRC has nothing like it.
+    async fn timeout(&mut self, msg: &Message) -> anyhow::Result<()> {
+        let (Some(who), Some(length)) = (msg.param(0), msg.param(1)) else {
+            self.reply("461", &["TIMEOUT"], "Not enough parameters: TIMEOUT <nick> <30m, 2h, 3d or off> [:reason]");
+            return Ok(());
+        };
+        let Some(uid) = self.uid_by_nick(who).or_else(|| who.rsplit_once('@').map(|(_, uid)| uid.to_owned())) else {
+            self.reply("401", &[who], "No such nick/channel");
+            return Ok(());
+        };
+        let off = length.eq_ignore_ascii_case("off");
+        let secs = if off { Some(0) } else { crate::timeouts::parse_length(length) };
+        let Some(secs) = secs else {
+            self.notice(&format!("\"{length}\" isn't a length. Use one like 30m, 2h or 3d, or off."));
+            return Ok(());
+        };
+        let reason = text::plain(msg.param(2).unwrap_or(""));
+        let ctx = self.ctx.clone();
+        let _guard = ctx.role_lock.lock().await;
+        let done = if off {
+            let lifted = ctx.lift_timeout(self.session, &uid).await?;
+            lifted.and_then(|name| match name {
+                Some(name) => Ok(format!("{name} ({uid}) can take part again.")),
+                None => Err(format!("{who} isn't timed out.")),
+            })
+        } else {
+            let done = ctx.time_out(self.session, &uid, secs, &reason).await?;
+            done.map(|name| format!("Timed out {name} ({uid}) for {}.", timeouts::in_words(secs)))
+        };
+        if done.is_ok() {
+            tracing::info!(by = %self.uid, %uid, secs, "timeout over IRC");
+        }
+        self.notice(&done.unwrap_or_else(|why| why));
         Ok(())
     }
 
@@ -3852,7 +3925,16 @@ mod tests {
         (irc.session, irc.uid) = (heard.session, heard.uid.clone());
         irc.users.insert(heard.session, heard);
         irc.nicks = irc.assign_nicks();
-        // ...after the role was taken away.
+        // ...just as a timeout of brock's starts...
+        let sync = async || s.ctx.sync_timeouts(crate::db::now()).await.unwrap();
+        s.ctx.db.set_timeout("brock", 7200, "", None, crate::db::now()).await.unwrap();
+        sync().await;
+        irc.ban_list("#general").await.unwrap();
+        let why = "You're timed out for another 2 hours, so you can't do that.";
+        assert_eq!(std::mem::take(&mut irc.out), format!(":fireside.local 482 brock #general :{why}\r\n"));
+        s.ctx.db.lift_timeout("brock", None, crate::db::now()).await.unwrap();
+        sync().await;
+        // ...or after the role was taken away.
         s.ctx.db.set_member_role("brock", mods, false).await.unwrap();
         s.ctx.hub.update_identity("brock", |u| u.roles.clear());
         assert!(irc.can(Permissions::BAN_MEMBERS));
@@ -4399,6 +4481,112 @@ mod tests {
         c.ask("JOIN #lounge").await;
         c.ask("PRIVMSG #lounge :hello").await;
         assert_eq!(s.ctx.db.history(lounge).await.unwrap().len(), 1);
+    }
+
+    /// Every command there is, and whether it takes part. Those that do are refused while timed out
+    /// before anything comes of them, each in its own terms.
+    #[tokio::test]
+    async fn someone_timed_out_can_read_but_not_take_part() {
+        let s = server().await;
+        let general = general(&s.ctx);
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", "message-tags draft/message-edit echo-message").await;
+        ash.send("PRIVMSG #general :before").await;
+        ash.until(|l| l.contains("before")).await;
+        let id = s.ctx.db.history(general).await.unwrap()[0].id;
+        let time_out =
+            AdminAction::TimeOut { uid: "ash".into(), secs: 7200, reason: "mind the \x02language\x02 @admin".into() };
+        admin.send(ClientMsg::Admin(time_out)).await;
+        let told = ash.until(|l| l.contains("NOTICE")).await;
+        let notice = "You're timed out on this server for 2 hours. You can read and listen, but not take part. \
+                      Reason: mind the language @admin";
+        assert!(told.iter().any(|l| l.ends_with(notice)), "{told:#?}");
+
+        admin.received();
+        let why = "You're timed out for another 2 hours, so you can't do that.";
+        for (line, answer) in [
+            ("PRIVMSG #general :hi".to_owned(), " 404 "),
+            ("PRIVMSG #general :\u{1}ACTION waves\u{1}".into(), " 404 "),
+            ("NOTICE #general :hi".into(), " NOTICE "),
+            (format!("@+draft/react=x;+draft/reply={id} TAGMSG #general"), " NOTICE "),
+            (format!("@+draft/unreact=x;+draft/reply={id} TAGMSG #general"), " NOTICE "),
+            (format!("@draft/target-msgid={id} EDIT #general :changed"), " FAIL EDIT "),
+            ("TOPIC #general :mine now".into(), " 482 "),
+            ("MODE #general +b *!*@admin".into(), " 482 "),
+            ("MODE #general b".into(), " 482 "),
+            ("KICK #general admin :bye".into(), " 482 "),
+            ("TIMEOUT ash off".into(), " NOTICE "),
+            ("NICK loud".into(), " NOTICE "),
+            ("SETNAME :loud".into(), " NOTICE "),
+        ] {
+            let got = ash.ask(&line).await;
+            assert!(got.len() == 1 && got[0].contains(answer) && got[0].ends_with(why), "{line}: {got:#?}");
+        }
+        assert_eq!(admin.received(), [], "nobody else notices");
+        assert_eq!(s.ctx.db.history(general).await.unwrap()[0].body, "before");
+        assert_eq!(s.ctx.db.known_user("ash").await.unwrap().unwrap().nickname, "ash");
+
+        let (pings, role_pings, attachments) = (Vec::new(), Vec::new(), Vec::new());
+        let body = "read this".to_owned();
+        admin
+            .send(ClientMsg::SendText { channel: general, body, pings, role_pings, reply_to: None, attachments })
+            .await;
+        assert!(ash.until(|l| l.contains("read this")).await.iter().any(|l| l.contains("PRIVMSG #general")));
+        for line in
+            ["TOPIC #general", "MODE #general", "NAMES #general", "WHO #general", "LIST", "WHOIS admin", "AWAY :lunch"]
+        {
+            let got = ash.ask(line).await;
+            assert!(!got.is_empty() && !got.iter().any(|l| l.contains("timed out")), "{line}: {got:#?}");
+        }
+        // In again, they're told first thing: with the welcome, or right after it.
+        let (mut again, welcome) = Client::connect(&s.ctx, "ash", "").await;
+        let told = |l: &str| l.contains("You're timed out on this server for 2 hours");
+        if !welcome.iter().any(|l| told(l)) {
+            again.until(told).await;
+        }
+
+        admin.send(ClientMsg::Admin(AdminAction::LiftTimeout { uid: "ash".into() })).await;
+        ash.until(|l| l.ends_with(timeouts::OVER)).await;
+        ash.send("PRIVMSG #general :after").await;
+        ash.until(|l| l.contains("after")).await;
+    }
+
+    #[tokio::test]
+    async fn timeouts_are_given_and_ended_over_irc() {
+        let s = server().await;
+        let mods = s.ctx.db.create_role("mods", None, Permissions::TIMEOUT_MEMBERS, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        s.ctx.db.upsert_user("oak", &[0; 32], "oak", 8).await.unwrap();
+        s.ctx.db.set_member_role("oak", mods, true).await.unwrap();
+        let (mut oak, _) = Client::connect(&s.ctx, "oak", "").await;
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", "").await;
+        Device::connect(&s.ctx, "gone", false).await.disconnect();
+        oak.sync().await;
+        let log = crate::conn::tests::Logged::default();
+        let _listening = log.listen();
+        for (line, answer) in [
+            ("TIMEOUT ash", "Not enough parameters"),
+            ("TIMEOUT nobody 2h", "No such nick"),
+            ("TIMEOUT ash soon", "isn't a length"),
+            ("TIMEOUT ash 5w", "A timeout lasts between"),
+            ("TIMEOUT ash off", "ash isn't timed out."),
+            ("TIMEOUT oak 2h", "You can't time yourself out."),
+            ("TIMEOUT ash 1h30m :mind the \x02language\x02", "Timed out ash (ash) for 1 hour 30 minutes."),
+            // Not connected, by UID.
+            ("timeout *!*@gone 2d", "Timed out gone (gone) for 2 days."),
+        ] {
+            let got = oak.ask(line).await;
+            assert!(got.iter().any(|l| l.contains(answer)), "{line}: {got:#?}");
+        }
+        // Only what was done, not what there was nothing to do about.
+        let logged = log.take().iter().filter(|l| l.contains("timeout over IRC")).count();
+        assert_eq!(logged, 2);
+        let told = ash.until(|l| l.contains("timed out")).await;
+        assert!(told.iter().any(|l| l.ends_with("Reason: mind the language")), "{told:#?}");
+        assert!(s.ctx.timeouts.is("gone"));
+        assert!(oak.ask("TIMEOUT ash off").await.iter().any(|l| l.ends_with("ash (ash) can take part again.")));
+        assert!(ash.ask("TIMEOUT oak 2h").await.iter().any(|l| l.contains("You need the Time out members permission")));
+        assert!(!s.ctx.timeouts.is("ash") && !s.ctx.timeouts.is("oak"));
     }
 }
 

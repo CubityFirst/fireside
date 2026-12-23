@@ -59,7 +59,7 @@ pub struct MyCamera {
 impl State {
     /// Opens the camera dialog for the server you're in voice on.
     pub fn open_camera_picker(&mut self) {
-        let Some(server) = self.voice_server().map(|s| s.bookmark.id) else { return };
+        let Some(server) = self.voice_server().filter(|s| !s.timed_out()).map(|s| s.bookmark.id) else { return };
         let selected = self.video.cameras.first().map(|c| c.device.clone());
         self.video.camera_picker = Some(CameraPicker {
             server,

@@ -515,7 +515,7 @@ pub(super) fn user_panel(s: &State, p: &Palette) -> El {
                     ),
             )
             .children(super::voice_messages::still_muted_row(s, p))
-            .children(super::call::video_buttons(s, p))
+            .children(super::timeouts::call_note(s, p).or_else(|| super::call::video_buttons(s, p)))
             .children(super::screen_share::sharing_row(s, p))
             .children(super::call::cameras_row(s, p))
             .child(separator(p));
@@ -525,6 +525,7 @@ pub(super) fn user_panel(s: &State, p: &Palette) -> El {
     // Server-applied state on whichever server you're in voice on.
     let enforced = s.voice_server().and_then(|sv| sv.me()).map(|u| u.voice).unwrap_or_default();
     // No `SPEAK` in your voice channel: the microphone stays off, as if server-muted.
+    let timed_out = s.call_timeout().is_some();
     let speechless = s.voice_server().and_then(|sv| sv.me().map(|u| !sv.may_speak(u))).unwrap_or(false);
     let mic_color = if enforced.server_mute || speechless || muted { p.danger } else { p.muted };
     let deaf_color = if enforced.server_deaf || deaf { p.danger } else { p.muted };
@@ -573,7 +574,9 @@ pub(super) fn user_panel(s: &State, p: &Palette) -> El {
             icon_button(
                 "me/mute",
                 if muted || enforced.server_mute || speechless { &icons::MIC_OFF } else { &icons::MIC },
-                if enforced.server_mute {
+                if timed_out {
+                    "Muted while you're timed out"
+                } else if enforced.server_mute {
                     "Muted by the server"
                 } else if speechless {
                     "You can't speak in this voice channel"
@@ -833,7 +836,7 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
                 id: h.message.id as u128,
                 gap: gap(rows),
                 height: None,
-                look: rows::look(("held", server.moderates(h.message.channel), h.words.len())),
+                look: rows::look(("held", server.moderates(h.message.channel), server.timed_out(), h.words.len())),
                 keep: card == Some(h.message.id),
             };
             let mut waiting = waiting.into_iter().peekable();
@@ -1002,6 +1005,7 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
 
     let placeholder = match channel {
         None => "Not connected".to_owned(),
+        Some(_) if online && server.timed_out() => "You're timed out".to_owned(),
         // One line beside the call, which is above it with the name.
         Some(_) if beside_call && online && !may_send => "You can't write here".to_owned(),
         Some(_) if beside_call => "Write a message".to_owned(),
@@ -1089,6 +1093,7 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
         .children(integrations::status(s, server, p))
         // No room next to the message box there.
         .children(cooldown.map(|badge| row().w_full().px(16.0).pb(8.0).child(badge)))
+        .children(super::timeouts::notice(server, p).filter(|_| online))
         .child(composer_row);
     if let (Some(spot), Some(c)) = (&spot, channel) {
         body = attachments::drop_target(body).children(attachments::drop_hint(s, spot, &voice_chat::name(c), p));
@@ -1636,6 +1641,7 @@ fn offline_row(s: &State, server: &Server, m: &Member, now: i64, p: &Palette) ->
         .help(format!("Last seen {}", super::members::ago(now - m.last_seen)))
         .child(widgets::picture(s, m.avatar, &m.nickname, &m.uid, 32.0, false, p).dim(0.45))
         .child(role_icon::after(name, icon).grow(1.0).shrink())
+        .children(super::timeouts::badge(server, &m.uid, p))
         .on_press(move |s: &mut State, tx: &mut Tx| {
             tx.instant();
             s.open_offline_card(uid.clone(), nickname.clone(), anchor.clone(), Side::Left)
@@ -1660,6 +1666,7 @@ fn member_row(s: &State, server: &Server, u: &UserInfo, p: &Palette) -> El {
         // No speaking ring here: the voice tree in the sidebar already shows who's talking.
         .child(user_picture_presence(s, u, 32.0, false, p.sidebar, p))
         .child(role_icon::after(name, icon).grow(1.0).shrink());
+    r = r.children(super::timeouts::badge(server, &u.uid, p));
     if let Some(badges) = voice_badges(u.voice, server.may_speak(u), p) {
         r = r.child(badges);
     }

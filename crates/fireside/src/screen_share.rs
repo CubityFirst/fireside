@@ -101,7 +101,7 @@ impl MyShare {
 impl State {
     /// Opens the picker for the server you're in voice on.
     pub fn open_share_picker(&mut self) {
-        let Some(server) = self.voice_server().map(|s| s.bookmark.id) else { return };
+        let Some(server) = self.voice_server().filter(|s| !s.timed_out()).map(|s| s.bookmark.id) else { return };
         self.video.picker = Some(Picker {
             server,
             sources: None,

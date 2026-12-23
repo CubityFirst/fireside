@@ -224,6 +224,9 @@ async fn answer(ctx: &Ctx, run: &Run, ready: Ready) -> Result<bool, Refusal> {
     if !channel.permissions(&ctx.roles(), &member.roles).has(need) {
         return Err(format!("you can't post in #{} any more", channel.name).into());
     }
+    if let Some(why) = ctx.timeouts.refusal(&uid) {
+        return Err(why.into());
+    }
     let body = format!(
         "> {} used /{}\n{}",
         plain(&member.nickname),

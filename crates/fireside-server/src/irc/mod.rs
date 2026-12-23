@@ -32,6 +32,7 @@
 //! SASL PLAIN or as the server password. The identity must have connected from the Fireside app
 //! at least once, so the server knows its security level.
 
+mod command;
 mod line;
 mod names;
 mod session;

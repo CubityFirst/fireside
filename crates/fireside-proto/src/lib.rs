@@ -90,12 +90,13 @@ pub mod sign_in;
 pub mod slow_mode;
 pub mod sound;
 pub mod stream_sound;
+pub mod timeouts;
 pub mod video;
 pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = attachment::PREVIEWS_SINCE;
+pub const PROTOCOL_VERSION: u32 = timeouts::SINCE;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -941,6 +942,13 @@ pub enum ClientMsg {
         #[serde(default)]
         after: Option<String>,
     },
+    /// Ask who's timed out (see [`timeouts`]). Needs `TIMEOUT_MEMBERS`. Answered with
+    /// [`ServerMsg::Timeouts`]; for the next page, ask again with `after` as that answer's `next`.
+    /// Since [`timeouts::SINCE`].
+    FetchTimeouts {
+        #[serde(default)]
+        after: Option<String>,
+    },
     /// Ask for the newest entries of the audit log (see [`audit`]), or with `before`, the newest
     /// older than the entry with that id. Needs `VIEW_AUDIT_LOG`. Answered with
     /// [`ServerMsg::AuditLog`]; for the next page, ask again with `before` as that answer's
@@ -1059,6 +1067,24 @@ pub enum AdminAction {
     /// and to outrank them. People with `BAN_MEMBERS` get [`ServerMsg::BanLifted`]. Since
     /// [`bans::SINCE`].
     Unban {
+        uid: String,
+    },
+    /// Let someone look but not take part for `secs` seconds from now, between
+    /// [`timeouts::MIN_SECS`] and [`timeouts::MAX_SECS`]; see [`timeouts`]. Takes the place of the
+    /// one they're in. They needn't be connected, but must have been here before.
+    ///
+    /// Needs `TIMEOUT_MEMBERS` and to outrank them. Not yourself, the server's owner, someone who's
+    /// banned, or the last person with `ADMINISTRATOR` who isn't timed out. They get
+    /// [`ServerMsg::TimedOut`], people with `TIMEOUT_MEMBERS` get [`ServerMsg::TimeoutSet`]. Since
+    /// [`timeouts::SINCE`].
+    TimeOut {
+        uid: String,
+        secs: u32,
+        reason: String,
+    },
+    /// End someone's timeout early. Needs `TIMEOUT_MEMBERS` and to outrank them. People with
+    /// `TIMEOUT_MEMBERS` get [`ServerMsg::TimeoutEnded`]. Since [`timeouts::SINCE`].
+    LiftTimeout {
         uid: String,
     },
     /// Added after the last category.
@@ -1294,6 +1320,12 @@ pub enum RejectReason {
         provider: String,
         found: Vec<sign_in::Found>,
     },
+    /// You have to sign in, and the account you did that with is that of an identity that's timed out
+    /// for this long, which a new one isn't a way around. Only for clients from [`timeouts::SINCE`];
+    /// older ones get [`Self::Banned`] with this in words.
+    AccountTimedOut {
+        left_secs: u32,
+    },
 }
 
 impl std::fmt::Display for RejectReason {
@@ -1315,6 +1347,7 @@ impl std::fmt::Display for RejectReason {
             // Not the link, which is good for a sign-in: this goes in logs.
             Self::SignInRequired { provider, .. } => write!(f, "you need to sign in with {provider}"),
             Self::IdentityFound { provider, .. } => write!(f, "your {provider} account has another identity here"),
+            Self::AccountTimedOut { left_secs } => f.write_str(&timeouts::account_refusal(*left_secs)),
         }
     }
 }
@@ -1634,6 +1667,28 @@ pub enum ServerMsg {
     BanAdded(bans::Ban),
     /// A ban was lifted. Only for people with `BAN_MEMBERS`, from [`bans::SINCE`].
     BanLifted {
+        uid: String,
+    },
+    /// You're timed out, on every device (see [`timeouts`]), or with `None`, not any more. Sent
+    /// after the welcome if you are, and whenever it changes. Clients before [`timeouts::SINCE`]
+    /// get it as a [`ServerMsg::Error`].
+    TimedOut(Option<timeouts::OwnTimeout>),
+    /// Answer to [`ClientMsg::FetchTimeouts`] with the same `after`: up to
+    /// [`timeouts::TIMEOUTS_PAGE`] timeouts, by UID.
+    Timeouts {
+        #[serde(default)]
+        after: Option<String>,
+        timeouts: Vec<timeouts::Timeout>,
+        /// There may be more: ask again with this as `after`.
+        #[serde(default)]
+        next: Option<String>,
+    },
+    /// Someone was timed out, or theirs was replaced. Only for people with `TIMEOUT_MEMBERS`, from
+    /// [`timeouts::SINCE`].
+    TimeoutSet(timeouts::Timeout),
+    /// Someone's timeout is over, early or not. Only for people with `TIMEOUT_MEMBERS`, from
+    /// [`timeouts::SINCE`].
+    TimeoutEnded {
         uid: String,
     },
     /// Answer to [`ClientMsg::FetchAuditLog`] with the same `before` and `filter`: up to

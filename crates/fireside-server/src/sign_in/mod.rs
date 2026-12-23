@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
-use fireside_proto::{Role, RoleId, ServerMsg, SessionId, sign_in};
+use fireside_proto::{Role, RoleId, ServerMsg, SessionId, sign_in, timeouts};
 
 use crate::Ctx;
 use crate::config::Config;
@@ -290,6 +290,9 @@ impl Ctx {
                 tracing::info!(%uid, sub = %account.sub, ?roles, "signed in with {}", sign_in.name)
             }
             Outcome::Banned(_) => tracing::info!(%uid, sub = %account.sub, "sign-in refused: the account is banned"),
+            Outcome::TimedOut(_) => {
+                tracing::info!(%uid, sub = %account.sub, "sign-in refused: the account is timed out")
+            }
         }
         Ok(outcome)
     }
@@ -318,6 +321,7 @@ impl Ctx {
         }
         match self.attach_account(uid, &account).await? {
             Outcome::Banned(reason) => return failed(banned(&reason)),
+            Outcome::TimedOut(left) => return failed(timeouts::account_refusal(left)),
             Outcome::SignedIn { roles: true } => self.sign_in_changed_roles(uid).await?,
             Outcome::SignedIn { roles: false } => {}
         }

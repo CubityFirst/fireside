@@ -188,6 +188,7 @@ fn member_row(s: &State, server: &Server, form: &ServerForm, m: &Member, last: b
     if server.is_owner(&m.uid) {
         name_line = name_line.child(super::owner::badge(p));
     }
+    name_line = name_line.children(super::timeouts::badge(server, &m.uid, p));
     let short_uid: String = m.uid.chars().take(12).collect();
     let name =
         row().grow(1.0).shrink().gap(10.0).center_y().child(avatar).child(

@@ -55,7 +55,7 @@ pub fn held(
     if moderates {
         buttons = buttons.child(decide("approve", "Approve", Kind::Primary, true));
         buttons = buttons.child(decide("decline", "Decline", Kind::Danger, false));
-    } else {
+    } else if !server.timed_out() {
         buttons = buttons.child(decide("withdraw", "Delete", Kind::Secondary, false));
     }
     content = content
@@ -67,7 +67,7 @@ pub fn held(
                 .child(el().h(18.0).center().child(icon(&icons::SHIELD, 14.0).color(p.warn)))
                 .child(text(why).font(theme::LABEL).color(p.muted).grow(1.0).shrink().wrap_anywhere()),
         )
-        .child(buttons);
+        .children((moderates || !server.timed_out()).then_some(buttons));
 
     let mut all = col()
         .key(key.clone())

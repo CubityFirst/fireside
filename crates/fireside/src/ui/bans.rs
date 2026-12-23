@@ -1,9 +1,9 @@
-//! The dialog that asks before a kick, a ban or lifting one, the ban list in server settings, and
-//! what you see once you've been removed yourself. All the text people typed is drawn as it is:
-//! no markup, links or pings.
+//! The dialog that asks before a timeout, a kick, a ban or lifting one, the ban list in server
+//! settings, and what you see once you've been removed yourself. All the text people typed is drawn
+//! as it is: no markup, links or pings.
 
 use fireside_proto::bans::{self, Ban, MAX_REASON_CHARS};
-use rune::{El, Tx, auto_grow, col, el, icon, row, spacer, text};
+use rune::{El, ScrollSpec, Tx, auto_grow, col, el, icon, row, spacer, text};
 
 use super::settings::card;
 use super::widgets::{Kind, button, date, dialog, field, growing_input, input, over_everything, picture};
@@ -15,19 +15,36 @@ use crate::theme::{self, Palette};
 // ---------------------------------------------------------------------------------------------
 // The dialog
 
-/// The dialog over everything else, or `None` when nobody's being asked about.
-pub fn overlay(s: &State, p: &Palette) -> Option<El> {
+/// The dialog over everything else, or `None` when nobody's being asked about. What's between its
+/// title and its buttons scrolls in a window too low for it.
+pub fn overlay(s: &State, window_h: f32, p: &Palette) -> Option<El> {
     let (d, server) = s.open_moderation_dialog()?;
+    let timeout = server.timeout_of(&d.uid);
     let (title, action) = match d.what {
         Action::Kick => (format!("Kick {}?", d.nickname), "Kick"),
         Action::Ban => (format!("Ban {}?", d.nickname), "Ban"),
         Action::Unban => (format!("Unban {}?", d.nickname), "Unban"),
+        Action::TimeOut if timeout.is_some() => (format!("Change {}'s timeout?", d.nickname), "Change timeout"),
+        Action::TimeOut => (format!("Time out {}?", d.nickname), "Time out"),
+        Action::LiftTimeout => (format!("End {}'s timeout?", d.nickname), "End timeout"),
     };
     let refused = server.cant_moderate(d.what, &d.uid);
-    let mut body =
-        col().w_full().gap(16.0).child(text(consequences(d, server)).font(theme::BODY).color(p.muted).w_full().wrap());
+    let mut body = col()
+        .key("moderation/body")
+        .w_full()
+        .gap(16.0)
+        .max_h((window_h - 184.0).max(160.0))
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(12.0)
+        .child(text(consequences(d, server)).font(theme::BODY).color(p.muted).w_full().wrap());
     body = body.child(super::owner::person(s, "moderation/who", d.avatar, &d.nickname, &d.uid, p));
-    if d.what != Action::Unban {
+    if matches!(d.what, Action::TimeOut | Action::LiftTimeout) {
+        body = body.children(timeout.map(|held| super::timeouts::already(held, p)));
+    }
+    if d.what == Action::TimeOut {
+        body = body.child(super::timeouts::length_field(s, p));
+    }
+    if d.what.takes_reason() {
         body = body.child(reason_field(s, d.what, p));
     }
     // What you may do can change while this is open.
@@ -35,8 +52,9 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
         body = body
             .child(text(why).key("moderation/refused").role("status").font(theme::LABEL).color(p.warn).w_full().wrap());
     }
-    let kind = if d.what == Action::Unban { Kind::Primary } else { Kind::Danger };
-    let blocked = refused.is_some() || s.reason_too_long() > 0;
+    let kind = if d.what.takes_reason() { Kind::Danger } else { Kind::Primary };
+    let no_length = d.what == Action::TimeOut && s.moderation_length.secs().is_err();
+    let blocked = refused.is_some() || s.reason_too_long() > 0 || no_length;
     let mut confirm = button("moderation/confirm", action, kind, p);
     confirm = if blocked {
         confirm.disabled(true).dim(0.5)
@@ -63,6 +81,12 @@ fn consequences(d: &Moderation, server: &Server) -> String {
         Action::Ban => "They're disconnected on every device, and this identity can't come back until someone lifts \
                         the ban: not in the app, a browser or over IRC, nor with an invite. Their messages stay."
             .to_owned(),
+        Action::TimeOut => {
+            let what = "They can still read and listen here, but not write, react, speak, share or do anything else \
+                        others would notice, on any device. It ends by itself.";
+            what.to_owned()
+        }
+        Action::LiftTimeout => "They can take part again right away.".to_owned(),
         Action::Unban => {
             let ban = server.bans.list.iter().find(|b| b.uid == d.uid);
             let held = |id: &i64| ban.is_some_and(|b| b.roles.contains(id));
@@ -84,6 +108,7 @@ fn consequences(d: &Moderation, server: &Server) -> String {
 fn reason_field(s: &State, what: Action, p: &Palette) -> El {
     let hint = match what {
         Action::Ban => "Optional. They see it, and so does anyone who can ban members.",
+        Action::TimeOut => "Optional. They see it, and so does anyone who can time out members or read the audit log.",
         _ => "Optional. Only they see it.",
     };
     // Room for a couple of lines, as they'll read it. Line breaks are sent as spaces.

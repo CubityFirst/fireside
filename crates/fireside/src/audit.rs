@@ -6,9 +6,11 @@ use std::ops::Range;
 
 use fireside_proto::audit::{self, AuditChange, AuditEntry, AuditField, AuditFilter, AuditKind, AuditSubject};
 use fireside_proto::perms::permission_info;
+use fireside_proto::timeouts::in_words;
 use fireside_proto::{ChannelKind, ClientMsg, ServerMsg, slow_mode};
 
 use crate::state::{Page, ServerTab, State, Status};
+use crate::timeouts::left_in_words;
 
 /// A server's audit log as far back as you've looked, once the tab has asked for it. The server
 /// tells of new entries from then on, for as long as you may read it.
@@ -165,7 +167,11 @@ impl Sentence {
 
 /// The sentence for `e`. Whatever's missing from it is worded around.
 pub fn sentence(e: &AuditEntry) -> Sentence {
-    let by = Sentence::default().name_or(&e.by.name, "Someone");
+    let by = match e.by.name.as_str() {
+        // The server's host, or the server: not a name anyone has.
+        name if e.by.id.is_empty() && !name.trim().is_empty() => Sentence::default().say(name),
+        name => Sentence::default().name_or(name, "Someone"),
+    };
     let target = e.target.name.as_str();
     let person = |s: Sentence| s.name_or(target, "someone");
     let place = |s: Sentence| s.channel(e.place.as_ref().map_or("", |p| p.name.as_str()), e.channel);
@@ -173,6 +179,20 @@ pub fn sentence(e: &AuditEntry) -> Sentence {
         AuditKind::Kick => person(by.say(" kicked ")),
         AuditKind::Ban => person(by.say(" banned ")),
         AuditKind::Unban => person(by.say(" unbanned ")),
+        AuditKind::TimedOut => match (replaced(e), secs(e, AuditField::Timeout, |c| &c.new)) {
+            (Some(_), Some(new)) => person(by.say(" changed ")).say(&format!("'s timeout to {}", in_words(new))),
+            (Some(_), None) => person(by.say(" changed ")).say("'s timeout"),
+            (None, Some(new)) => person(by.say(" timed out ")).say(&format!(" for {}", in_words(new))),
+            (None, None) => person(by.say(" timed out ")),
+        },
+        AuditKind::TimeoutLifted => person(by.say(" ended ")).say("'s timeout early"),
+        AuditKind::TimeoutEnded => {
+            let whose = Sentence::default().name_or(target, "Someone");
+            match secs(e, AuditField::Timeout, |c| &c.old) {
+                Some(was) => whose.say(&format!("'s timeout of {} ended", in_words(was))),
+                None => whose.say("'s timeout ended"),
+            }
+        }
         AuditKind::ChannelCreated => by.say(" created ").channel(target, e.channel),
         AuditKind::ChannelUpdated => updated(by, e),
         AuditKind::ChannelDeleted => by.say(" deleted ").channel(target, e.channel),
@@ -205,6 +225,16 @@ pub fn sentence(e: &AuditEntry) -> Sentence {
         },
         AuditKind::Unknown => by.say(" did something this version of Fireside doesn't know about. Update to see it."),
     }
+}
+
+/// One side of the change of `field`, if that's a number of seconds, and not none.
+fn secs(e: &AuditEntry, field: AuditField, side: fn(&AuditChange) -> &String) -> Option<u32> {
+    side(change(e, field)?).parse().ok().filter(|secs| *secs > 0)
+}
+
+/// How long the timeout this one replaced was for, if there was one.
+fn replaced(e: &AuditEntry) -> Option<u32> {
+    secs(e, AuditField::Timeout, |c| &c.old)
 }
 
 /// The words an entry has on one side of its changes, and how many there were with those it doesn't
@@ -274,7 +304,11 @@ fn noun(field: AuditField) -> Option<&'static str> {
         AuditField::Bitrate => "bitrate",
         AuditField::Category => "category",
         AuditField::Permission => "permissions",
-        AuditField::Word | AuditField::MoreWords | AuditField::Unknown => return None,
+        AuditField::Word
+        | AuditField::MoreWords
+        | AuditField::Timeout
+        | AuditField::TimeoutLeft
+        | AuditField::Unknown => return None,
     })
 }
 
@@ -292,6 +326,16 @@ pub fn details(e: &AuditEntry) -> Vec<String> {
             let on = listed(on).map(|words| format!("Added: {words}"));
             return on.into_iter().chain(listed(off).map(|words| format!("Taken off: {words}"))).collect();
         }
+        AuditKind::TimedOut | AuditKind::TimeoutLifted | AuditKind::TimeoutEnded => {
+            let Some(left) = change(e, AuditField::TimeoutLeft).and_then(|c| c.old.parse().ok()) else {
+                return Vec::new();
+            };
+            let mut line = format!("{} left", left_in_words(left));
+            if let Some(was) = replaced(e) {
+                line += &format!(" of {}", in_words(was));
+            }
+            return vec![if e.kind == AuditKind::TimedOut { format!("Before: {line}") } else { capitalised(&line) }];
+        }
         _ => {}
     }
     let said = |c: &AuditChange| match (e.kind, c.field) {
@@ -306,6 +350,12 @@ pub fn details(e: &AuditEntry) -> Vec<String> {
     e.changes.iter().filter(|c| !said(c)).map(detail).collect()
 }
 
+/// "less than a minute left" starts a line.
+fn capitalised(line: &str) -> String {
+    let mut chars = line.chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
 fn detail(c: &AuditChange) -> String {
     let what = match c.field {
         AuditField::Name => "Name",
@@ -316,7 +366,11 @@ fn detail(c: &AuditChange) -> String {
         AuditField::Permission => permission_info(c.permission)
             .map_or("A permission this version of Fireside doesn't know about", |info| info.label),
         // Nor would its values mean anything.
-        AuditField::Word | AuditField::MoreWords | AuditField::Unknown => {
+        AuditField::Word
+        | AuditField::MoreWords
+        | AuditField::Timeout
+        | AuditField::TimeoutLeft
+        | AuditField::Unknown => {
             return "Something this version of Fireside doesn't know about".to_owned();
         }
     };
@@ -419,6 +473,9 @@ mod tests {
             AuditKind::Kick
             | AuditKind::Ban
             | AuditKind::Unban
+            | AuditKind::TimedOut
+            | AuditKind::TimeoutLifted
+            | AuditKind::TimeoutEnded
             | AuditKind::HeldApproved
             | AuditKind::HeldDeclined
             | AuditKind::HeldWithdrawn => "Rook",
@@ -653,6 +710,9 @@ mod tests {
             K::Kick => "Juniper kicked Rook",
             K::Ban => "Juniper banned Rook",
             K::Unban => "Juniper unbanned Rook",
+            K::TimedOut => "Juniper timed out Rook",
+            K::TimeoutLifted => "Juniper ended Rook's timeout early",
+            K::TimeoutEnded => "Rook's timeout ended",
             K::ChannelCreated => "Juniper created #general",
             K::ChannelUpdated => "Juniper changed #general",
             K::ChannelDeleted => "Juniper deleted #general",
@@ -679,6 +739,8 @@ mod tests {
             AuditField::Permission,
             AuditField::Word,
             AuditField::MoreWords,
+            AuditField::Timeout,
+            AuditField::TimeoutLeft,
             AuditField::Unknown,
         ];
         for kind in K::ALL.into_iter().chain([K::Unknown]) {
@@ -774,6 +836,105 @@ mod tests {
         for (changes, text, listed) in cases {
             assert_eq!(says(AuditKind::AutomodWords, changes), (format!("Juniper {text}"), listed.to_owned()));
         }
+    }
+
+    #[test]
+    fn timeouts_say_how_long_and_what_was_left() {
+        use AuditField::{Timeout, TimeoutLeft};
+        let says = |kind, changes: &[_]| {
+            let e = changed(kind, changes);
+            (sentence(&e).text, details(&e).join("; "))
+        };
+        let cases: [(AuditKind, &[_], &str, &str); 9] = [
+            (AuditKind::TimedOut, &[(Timeout, "0", "3600")], "Juniper timed out Rook for 1 hour", ""),
+            (
+                AuditKind::TimedOut,
+                &[(Timeout, "3600", "86400"), (TimeoutLeft, "1200", "0")],
+                "Juniper changed Rook's timeout to 1 day",
+                "Before: 20 minutes left of 1 hour",
+            ),
+            // The same length again is news.
+            (
+                AuditKind::TimedOut,
+                &[(Timeout, "3600", "3600"), (TimeoutLeft, "20", "0")],
+                "Juniper changed Rook's timeout to 1 hour",
+                "Before: less than a minute left of 1 hour",
+            ),
+            (
+                AuditKind::TimeoutLifted,
+                &[(Timeout, "3600", "0"), (TimeoutLeft, "1200", "0")],
+                "Juniper ended Rook's timeout early",
+                "20 minutes left of 1 hour",
+            ),
+            (
+                AuditKind::TimeoutLifted,
+                &[(Timeout, "60", "0"), (TimeoutLeft, "3", "0")],
+                "Juniper ended Rook's timeout early",
+                "Less than a minute left of 1 minute",
+            ),
+            (AuditKind::TimeoutEnded, &[(Timeout, "3600", "0")], "Rook's timeout of 1 hour ended", ""),
+            // Not all there, or not numbers, as they should be.
+            (AuditKind::TimedOut, &[(Timeout, "3600", "soon")], "Juniper changed Rook's timeout", ""),
+            (
+                AuditKind::TimeoutLifted,
+                &[(TimeoutLeft, "1200", "0")],
+                "Juniper ended Rook's timeout early",
+                "20 minutes left",
+            ),
+            (AuditKind::TimeoutEnded, &[(Timeout, "", "0")], "Rook's timeout ended", ""),
+        ];
+        for (kind, changes, text, more) in cases {
+            assert_eq!(says(kind, changes), (text.to_owned(), more.to_owned()));
+        }
+    }
+
+    /// What the server's host did, or the server by itself.
+    #[test]
+    fn nobody_behind_it_isnt_a_name() {
+        let host = AuditSubject { id: String::new(), name: "The server's host".into() };
+        let mut e = AuditEntry { by: host, ..changed(AuditKind::TimedOut, &[(AuditField::Timeout, "0", "3600")]) };
+        let said = sentence(&e);
+        assert_eq!(said.text, "The server's host timed out Rook for 1 hour");
+        let names: Vec<&str> = said.names.iter().map(|r| &said.text[r.clone()]).collect();
+        assert_eq!(names, ["Rook"]);
+        // An app that doesn't know of timeouts, which is what this one is to later kinds.
+        e.kind = AuditKind::Unknown;
+        let text = "The server's host did something this version of Fireside doesn't know about. Update to see it.";
+        assert_eq!((sentence(&e).text.as_str(), details(&e)), (text, Vec::new()));
+        e.by.name = String::new();
+        assert!(sentence(&e).text.starts_with("Someone did"));
+    }
+
+    #[test]
+    fn timeouts_are_with_the_kicks_and_bans() {
+        for (version, label) in
+            [(PROTOCOL_VERSION, "Kicks, bans and timeouts"), (fireside_proto::timeouts::SINCE - 1, "Kicks and bans")]
+        {
+            let (mut rt, _asked) = window(version);
+            open(&mut rt, ServerTab::Audit);
+            let said = format!("{:?}", rt.accessibility_tree());
+            assert!(said.contains(&format!("\"{label}\"")), "{version}");
+            click(&mut rt, "audit/filter-Members");
+            page(&mut rt, None, Members, vec![entry(3, AuditKind::TimeoutEnded)], None);
+            says(&mut rt, ServerMsg::AuditLogged(entry(4, AuditKind::TimedOut)));
+            says(&mut rt, ServerMsg::AuditLogged(entry(5, AuditKind::ChannelCreated)));
+            assert_eq!(ids(&rt), [4, 3]);
+        }
+    }
+
+    /// The server sends none of it meanwhile, so what's missing is asked for after.
+    #[test]
+    fn while_you_re_timed_out_it_s_forgotten() {
+        let (mut rt, mut asked) = window(PROTOCOL_VERSION);
+        open(&mut rt, ServerTab::Audit);
+        page(&mut rt, None, All, vec![kick(9)], None);
+        asked();
+        let own = fireside_proto::timeouts::OwnTimeout { left_secs: 60, reason: String::new() };
+        says(&mut rt, ServerMsg::TimedOut(Some(own)));
+        assert!(ids(&rt).is_empty() && rt.find("audit/9").is_none() && asked().is_empty());
+        says(&mut rt, ServerMsg::TimedOut(None));
+        open(&mut rt, ServerTab::Audit);
+        assert_eq!(asked(), [(None, All)]);
     }
 
     #[test]

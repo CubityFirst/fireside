@@ -1491,7 +1491,11 @@ mod tests {
             let all = std::iter::from_fn(|| commands.try_recv().ok());
             all.filter_map(|c| match c {
                 Command::Send {
-                    msg: ClientMsg::FetchMembers | ClientMsg::FetchReadState | ClientMsg::FetchHistory { .. },
+                    msg:
+                        ClientMsg::FetchMembers
+                        | ClientMsg::FetchReadState
+                        | ClientMsg::FetchHistory { .. }
+                        | ClientMsg::FetchTimeouts { .. },
                     ..
                 } => None,
                 Command::Send { server: 1, msg } => Some(msg),

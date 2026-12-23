@@ -162,8 +162,11 @@ impl Ctx {
         } else {
             (Permissions::KICK_MEMBERS, "Kick members", "kick", "kicked")
         };
+        let me = match self.moderator(by, now()).await? {
+            Ok(me) => me,
+            Err(why) => return Ok(Err(why)),
+        };
         let roles = self.roles();
-        let Some(me) = self.hub.user(by) else { return Ok(Err("You're no longer connected.".into())) };
         let rank = me.hierarchy(&roles);
         if !rank.perms.has(need) {
             return Ok(Err(format!("You need the {label} permission to {verb}.")));
@@ -196,8 +199,7 @@ impl Ctx {
             self.log_removal(&me, AuditKind::Kick, uid, &name, reason).await;
             return Ok(Ok(name));
         }
-        let without = Without { member: Some(uid), ..Default::default() };
-        if self.db.admin_count(without).await? == 0 && self.db.admin_count(Without::default()).await? > 0 {
+        if self.db.leaves_no_admin(Without { member: Some(uid), ..Default::default() }).await? {
             return Ok(Err(
                 "That would leave nobody with the Administrator permission. Give it to someone else first.".into(),
             ));
@@ -226,8 +228,11 @@ impl Ctx {
     /// otherwise a moderator could undo an administrator's decision about another moderator, or
     /// hand powers back that they couldn't give out themselves.
     pub async fn lift_ban(&self, by: SessionId, uid: &str) -> anyhow::Result<Result<Option<String>, String>> {
+        let me = match self.moderator(by, now()).await? {
+            Ok(me) => me,
+            Err(why) => return Ok(Err(why)),
+        };
         let roles = self.roles();
-        let Some(me) = self.hub.user(by) else { return Ok(Err("You're no longer connected.".into())) };
         let rank = me.hierarchy(&roles);
         if !rank.perms.has(Permissions::BAN_MEMBERS) {
             return Ok(Err("You need the Ban members permission to lift a ban.".into()));
@@ -282,9 +287,8 @@ impl Ctx {
             Some(ban) => ServerMsg::BanAdded(ban),
             None => ServerMsg::BanLifted { uid: uid.to_owned() },
         };
-        let roles = self.roles();
-        self.hub.broadcast_if(&msg, |u| u.permissions(&roles).has(Permissions::BAN_MEMBERS));
-        self.integrations.ban_changed(self, uid).await;
+        self.hub.broadcast_if(&msg, |u| self.acting_permissions(u).has(Permissions::BAN_MEMBERS));
+        self.integrations.owner_changed(self, uid).await;
         Ok(())
     }
 }
