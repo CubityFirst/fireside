@@ -186,7 +186,7 @@ impl FrameSink for Uploader {
         };
         let mut uplink = self.uplink.lock().unwrap();
         let ready = uplink.ready(self.stream, self.conn.rtt(), oldest, Instant::now());
-        if uplink.measuring() {
+        if !ready && uplink.measuring() {
             // Too short for a voice packet, so the server ignores it. Its acknowledgement is enough.
             let _ = self.conn.send_datagram(vec![0].into());
         }

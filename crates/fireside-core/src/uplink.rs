@@ -82,8 +82,9 @@ struct Stream {
 /// A queue that hasn't gone yet.
 #[derive(Debug, Clone, Copy)]
 struct Queue {
-    /// How long it was in the last window.
+    /// How long it was in the last window, and on average in the worst one.
     last: Duration,
+    longest: Duration,
     windows: u32,
     /// The budget before it was cut for this queue.
     budget: Option<f64>,
@@ -220,6 +221,10 @@ impl Uplink {
         if self.in_flight == 0 {
             self.busy_since = now + self.base().min(WINDOW);
         }
+        // Let through before the pause, and encoded since: the line isn't empty after all.
+        if self.pause.is_some() {
+            self.pause = Some(None);
+        }
         self.in_flight += 1;
     }
 
@@ -262,7 +267,10 @@ impl Uplink {
             if known {
                 self.base = [rtt; 2];
                 self.base_since = now;
-                self.budget = self.queue.and_then(|q| q.budget);
+                // Unless most of it went as less was sent: that part was ours.
+                if let Some(q) = self.queue.filter(|q| q.longest <= queue * 2) {
+                    self.budget = q.budget;
+                }
             }
         }
         // Start over with a fresh window.
@@ -350,9 +358,15 @@ impl Uplink {
         if (queued && (held || pushing)) || long_held {
             self.good = 0;
             let new = self.queue.is_none();
-            let mut q = self.queue.unwrap_or(Queue { last: Duration::ZERO, windows: 0, budget: self.budget });
+            let mut q = self.queue.unwrap_or(Queue {
+                last: Duration::ZERO,
+                longest: Duration::ZERO,
+                windows: 0,
+                budget: self.budget,
+            });
             let shrinking = queue + Duration::from_millis(20) < q.last;
             q.last = queue;
+            q.longest = q.longest.max(average);
             q.windows += 1;
             self.queue = Some(q);
             if queued && q.windows >= PATIENCE && self.paused_at.is_none_or(|t| now.duration_since(t) >= PAUSE_EVERY) {
@@ -739,6 +753,44 @@ mod tests {
                 assert!(!jumped, "quiet at {quiet} ms for {back} ms: it jumped back up");
             }
         }
+    }
+
+    #[test]
+    fn an_unsteady_slow_uplink_doesnt_get_its_old_bitrate_back() {
+        // Emptied by the pause, but the round trip settles a little above its best.
+        for speed in [6e5, 1e6, 1.5e6] {
+            for jitter in [30, 40, 50] {
+                for steady in [0, 3] {
+                    let mut sim = Sim::new(speed, 40, &[SCREEN]);
+                    sim.run(steady);
+                    sim.jitter = Duration::from_millis(jitter);
+                    sim.run(40);
+                    let jumped = sim.rates.windows(2).any(|r| r[1] > r[0] / 5 * 6);
+                    assert!(!jumped, "{speed} bps, {jitter} ms of jitter after {steady} s: it jumped back up");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_sent_during_a_pause_starts_the_wait_again() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut uplink = Uplink::new(start);
+        uplink.join(0);
+        assert!(uplink.ready(0, ms(40), None, start));
+        uplink.budget = Some(1e6);
+        uplink.queue = Some(Queue { last: ms(100), longest: ms(100), windows: PATIENCE, budget: None });
+        uplink.pause = Some(None);
+        // The line looks empty while a frame that was let through before is still being encoded.
+        for i in 0..6 {
+            assert!(!uplink.ready(0, ms(140 + i % 2), None, start + ms(i * 10)));
+        }
+        uplink.sent(0, 5000, start + ms(60));
+        assert!(!uplink.ready(0, ms(140), None, start + ms(600)));
+        uplink.done(5000, start + ms(700));
+        assert!(!uplink.ready(0, ms(141), None, start + ms(701)), "it had only just emptied");
+        assert_eq!(uplink.budget, Some(1e6));
     }
 
     #[test]
