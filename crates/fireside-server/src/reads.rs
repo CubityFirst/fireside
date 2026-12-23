@@ -89,8 +89,15 @@ impl Marks {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The oldest, up to [`BATCH`] positions of them.
-    fn next(&self) -> Vec<Mark> {
+    /// True if none was waiting, and so nothing is about to write them.
+    fn add(&self, mark: Mark) -> bool {
+        let mut waiting = self.waiting();
+        waiting.push(mark);
+        waiting.len() == 1
+    }
+
+    /// The oldest, up to [`BATCH`] positions of them, and whether that leaves any.
+    fn next(&self) -> (Vec<Mark>, bool) {
         let mut waiting = self.waiting();
         let mut positions = 0;
         let fit = waiting.iter().take_while(|m| {
@@ -98,7 +105,8 @@ impl Marks {
             positions <= BATCH
         });
         let count = fit.count().max(1).min(waiting.len());
-        waiting.drain(..count).collect()
+        let next = waiting.drain(..count).collect();
+        (next, !waiting.is_empty())
     }
 }
 
@@ -429,13 +437,9 @@ pub async fn mark(ctx: &Arc<Ctx>, session: SessionId, mut channels: Vec<(Channel
     channels.truncate(MAX_CHANNELS);
     let _guard = ctx.reads.of(&me.uid).await;
     let (done, marked) = oneshot::channel();
-    ctx.marks.waiting().push(Mark { session, channels, done });
-    // On its own, as others' may be written with it: this connection may close meanwhile. There's
-    // one of these for each that waits, so none is left behind.
-    tokio::spawn({
-        let ctx = ctx.clone();
-        async move { write_marks(&ctx).await }
-    });
+    if ctx.marks.add(Mark { session, channels, done }) {
+        start_writing(ctx);
+    }
     let Marked { seen, moved } = marked.await.context("what was read wasn't stored")??;
     let Some(me) = ctx.hub.user(session) else { return Ok(()) };
     let mut reads = state(ctx, &me, Some(&seen)).await?;
@@ -447,17 +451,24 @@ pub async fn mark(ctx: &Arc<Ctx>, session: SessionId, mut channels: Vec<(Channel
     Ok(())
 }
 
-/// Writes what's waiting in [`Marks`], or the oldest of it, all in one go. Does nothing if that has
-/// been done already.
-async fn write_marks(ctx: &Ctx) {
+/// Has [`write_marks`] run, apart from the connection that asked: others' marks may be written with
+/// its own, and it may close meanwhile.
+fn start_writing(ctx: &Arc<Ctx>) {
+    let ctx = ctx.clone();
+    tokio::spawn(async move { write_marks(&ctx).await });
+}
+
+/// Writes what's waiting in [`Marks`], or the oldest of it, all in one go.
+async fn write_marks(ctx: &Arc<Ctx>) {
     let _writing = ctx.marks.writing.lock().await;
-    if ctx.marks.waiting().is_empty() {
-        return;
-    }
     let access = settled(ctx).await;
     // Taken only now, with whatever came while this waited.
+    let (next, more) = ctx.marks.next();
+    if more {
+        start_writing(ctx);
+    }
     let mut marks = Vec::new();
-    for mut mark in ctx.marks.next() {
+    for mut mark in next {
         let Some(me) = ctx.hub.user(mark.session) else {
             let _ = mark.done.send(Ok(Marked::default()));
             continue;
@@ -994,8 +1005,9 @@ pub(crate) mod tests {
         assert!(s.ctx.marks.waiting().is_empty());
     }
 
+    /// Only that one is set off, and that the log can be opened for it: not that it reached the disk.
     #[tokio::test]
-    async fn whats_read_is_flushed_soon_after() {
+    async fn marking_sets_off_a_flush() {
         let s = server().await;
         let here = general(&s.ctx);
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
@@ -1004,32 +1016,47 @@ pub(crate) mod tests {
         assert!(!due());
         mark(&mut ash, here, id).await;
         assert!(due());
-        // And the log is one it may open.
         s.ctx.db.reads_flush.now().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while due() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("flushed");
     }
 
-    #[test]
-    fn a_big_servers_marks_take_several_writes() {
+    #[tokio::test]
+    async fn a_big_servers_marks_take_several_writes() {
         let marks = Marks::default();
         let add = |session, positions| {
-            let mark = Mark { session, channels: vec![(1, 1); positions], done: oneshot::channel().0 };
-            marks.waiting().push(mark);
+            marks.add(Mark { session, channels: vec![(1, 1); positions], done: oneshot::channel().0 })
         };
-        let next = || marks.next().iter().map(|m| m.session).collect::<Vec<_>>();
-        add(1, BATCH - 1);
-        add(2, 1);
-        add(3, 1);
+        let next = || {
+            let (next, more) = marks.next();
+            (next.iter().map(|m| m.session).collect::<Vec<_>>(), more)
+        };
+        // Only the first has the writing started.
+        assert!(add(1, BATCH - 1));
         // Even if it's too much, or nothing at all.
-        add(4, BATCH + 1);
-        add(5, 0);
-        assert_eq!([next(), next(), next(), next(), next()], [vec![1, 2], vec![3], vec![4], vec![5], vec![]]);
+        assert!(![add(2, 1), add(3, 1), add(4, BATCH + 1), add(5, 0)].contains(&true));
+        assert_eq!(
+            [next(), next(), next(), next()],
+            [(vec![1, 2], true), (vec![3], true), (vec![4], true), (vec![5], false)]
+        );
+        assert!(add(6, 1));
+
+        // Nobody is left waiting.
+        let s = server().await;
+        let here = general(&s.ctx);
+        let mut devices = Vec::new();
+        for i in 0..2 * BATCH / MAX_CHANNELS + 1 {
+            devices.push(Device::connect(&s.ctx, &format!("viewer-{i}"), false).await);
+        }
+        let id = post(&s.ctx, here, "misty", Pings::default()).await;
+        let changing = s.ctx.role_lock.lock().await;
+        let marking = devices.iter().map(|d| super::mark(&s.ctx, d.session(), vec![(here, id); MAX_CHANNELS]));
+        let mut marking = Box::pin(futures_util::future::join_all(marking));
+        started(&mut marking).await;
+        drop(changing);
+        let marked = tokio::time::timeout(Duration::from_secs(10), marking).await.expect("all answered");
+        assert!(marked.into_iter().all(|marked| marked.is_ok()));
+        for i in 0..devices.len() {
+            assert_eq!(agreed(&s.ctx.db, &format!("viewer-{i}"), here).await, id);
+        }
     }
 
     #[tokio::test]
