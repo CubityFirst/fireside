@@ -3255,6 +3255,7 @@ fn watching(s: &mut State) {
         keyframes: 4,
         skipped: 0,
         encode_ms: 9.0,
+        paused: false,
     };
     s.apply(fireside_core::Event::Sharing(SharingStatus {
         run,
@@ -3368,7 +3369,8 @@ fn share_screen(s: &mut State, w: u32, h: u32) {
     let run = RunId::new();
     s.video.sharing =
         Some(screen_share::MyShare { run, server: 1, stream: 0, name: "Screen 1".into(), preview, status: None });
-    let stats = ShareStats { width: w, height: h, fps: 30.0, bitrate: 1_420_000, ..Default::default() };
+    let stats =
+        ShareStats { width: w, height: h, source_width: w, source_height: h, paused: true, ..Default::default() };
     s.apply(fireside_core::Event::Sharing(SharingStatus {
         run,
         server: 1,

@@ -516,7 +516,10 @@ pub fn cameras_row(s: &State, p: &Palette) -> Option<El> {
         (c, 0) => format!("{c} cameras on"),
         (c, n) => format!("{c} cameras on · {n} watching"),
     };
-    let summary = match &first.status {
+    // One that's being sent, if any: the others have no frame rate.
+    let sending = s.video.cameras.iter().filter_map(|c| c.status.as_ref()).find(|st| !st.stats.paused);
+    let summary = match sending.or(first.status.as_ref()) {
+        Some(status) if status.stats.paused => format!("{}p · nobody watching", status.stats.height),
         Some(status) => {
             let st = &status.stats;
             let bits: u32 = s.video.cameras.iter().filter_map(|c| c.status.as_ref()).map(|st| st.stats.bitrate).sum();

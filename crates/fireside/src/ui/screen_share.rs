@@ -45,6 +45,14 @@ pub fn share_button(s: &State, wide: bool, p: &Palette) -> El {
 pub fn sharing_row(s: &State, p: &Palette) -> Option<El> {
     let share = s.video.sharing.as_ref()?;
     let (title, summary, detail) = match &share.status {
+        Some(status) if status.stats.paused => {
+            let st = &status.stats;
+            let detail = format!(
+                "Sharing {}: {}×{} (captured at {}×{}). Nothing is sent until someone watches.",
+                share.name, st.width, st.height, st.source_width, st.source_height,
+            );
+            ("Live, nobody watching".to_owned(), format!("{}p · ready", st.height), detail)
+        }
         Some(status) => {
             let st = &status.stats;
             let watching = match status.viewers {

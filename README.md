@@ -336,6 +336,8 @@ instead.
   sharing from them isn't supported yet (watching works everywhere).
 - **Your own preview:** a copy of at most 640x360, about 15 times a second, made on your machine
   from the frames already being sent. It works with nobody watching and never counts as a viewer.
+- **Nobody watching:** nothing is encoded or uploaded after the first frame, for cameras too.
+  Whoever comes next starts with the picture that's there at that moment.
 - **Codec:** H.264 through OpenH264, compiled from source by the `openh264` crate. That needs
   only a C compiler, so every platform the release workflow builds can both encode and decode.
   On x86_64, install [NASM](https://www.nasm.us) too: without it OpenH264 silently builds without

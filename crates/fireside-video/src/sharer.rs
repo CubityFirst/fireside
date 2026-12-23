@@ -5,6 +5,10 @@
 //! frame, the pipeline takes one per frame interval, and when the network says it's backed up
 //! ([`FrameSink::ready`]) the frame isn't encoded at all. That lowers the frame rate instead of
 //! adding delay, and the encoder's references stay intact, so no keyframe is needed afterwards.
+//!
+//! While nobody is watching ([`Sharer::set_watched`]) nothing is encoded or sent either, once a
+//! first frame has gone out. Capture and your own preview carry on, and the newest picture is kept,
+//! so whoever comes next starts with a keyframe of what's there now.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,6 +35,9 @@ static NEXT_SEQ: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 
 /// How long to wait for a changed frame before checking for stop and keyframe requests.
 const IDLE_WAIT: Duration = Duration::from_millis(100);
+/// A keyframe request means someone is watching, whatever [`Sharer::set_watched`] last said, for
+/// this long. The news that they are is right behind it, unless they've left again.
+const REQUEST_COUNTS_FOR: Duration = Duration::from_secs(3);
 
 /// Size and frame rate choices for a share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,20 +88,39 @@ pub struct ShareStats {
     pub skipped: u64,
     /// Average time to scale, convert and encode one frame, over the last second.
     pub encode_ms: f32,
+    /// Nobody is watching, so nothing is encoded or sent.
+    pub paused: bool,
 }
 
 /// What happened to a running share.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SharerEvent {
-    /// The encoded size is now this: the first frame's, or a new one (a window was resized).
+    /// The encoded size is now this: the first frame's, or a new one (a window was resized). Also
+    /// reported while nobody is watching.
     Resized { width: u32, height: u32 },
     /// The share can't go on: the window closed, the camera was unplugged, or encoding failed.
     Ended(String),
 }
 
+/// What the server said about who's watching.
+#[derive(Default)]
+struct Audience {
+    /// It's certain that nobody is.
+    empty: bool,
+    /// The last time a viewer needed a keyframe.
+    asked: Option<Instant>,
+}
+
+impl Audience {
+    fn gone(&self) -> bool {
+        self.empty && self.asked.is_none_or(|t| t.elapsed() >= REQUEST_COUNTS_FOR)
+    }
+}
+
 struct Control {
     stop: AtomicBool,
     keyframe: AtomicBool,
+    audience: Mutex<Audience>,
     config: Mutex<ShareConfig>,
     stats: Mutex<ShareStats>,
     /// Self-view: a small copy of each captured frame.
@@ -202,6 +228,7 @@ impl Sharer {
         let control = Arc::new(Control {
             stop: AtomicBool::new(false),
             keyframe: AtomicBool::new(false),
+            audience: Mutex::default(),
             config: Mutex::new(config),
             stats: Mutex::default(),
             preview: Mutex::default(),
@@ -222,7 +249,8 @@ impl Sharer {
         *self.control.preview.lock().unwrap() = preview;
     }
 
-    /// Shows a small copy of the frames sent (your own screen share), or stops with `None`.
+    /// Shows a small copy of the frames sent (your own screen share), or of the ones captured
+    /// while nobody is watching. `None` stops it.
     pub fn set_share_preview(&self, preview: Option<SharePreview>) {
         *self.control.share_preview.lock().unwrap() = preview;
     }
@@ -230,6 +258,13 @@ impl Sharer {
     /// A viewer needs a keyframe. Sent with the next frame (at most every 300 ms).
     pub fn request_keyframe(&self) {
         self.control.keyframe.store(true, Ordering::Relaxed);
+        self.control.audience.lock().unwrap().asked = Some(Instant::now());
+    }
+
+    /// Whether anyone is watching. Assumed until told otherwise: say `false` only when that's
+    /// certain, as nothing is encoded or sent then (after the first frame).
+    pub fn set_watched(&self, watched: bool) {
+        self.control.audience.lock().unwrap().empty = !watched;
     }
 
     /// New frame rate, resolution or server limits. Takes effect on the next frame.
@@ -290,8 +325,12 @@ fn run(
     let mut before = Vec::new();
     let mut last_sent = false;
     // A capture that arrived while the upload was backed up. Kept (replaced by newer ones) so the
-    // final picture still goes out if the screen then stays still.
+    // final picture still goes out if the screen then stays still. The same goes for one that
+    // arrived while nobody was watching.
     let mut held: Option<CapturedFrame> = None;
+    let mut paused = false;
+    // The size last reported with `Resized`.
+    let mut reported: Option<(u32, u32)> = None;
 
     let mut last_key: Option<Instant> = None;
     let mut next_at = Instant::now();
@@ -309,16 +348,21 @@ fn run(
         // Pace without bursting to catch up after a stall.
         next_at = (next_at + interval).max(Instant::now() - interval);
 
-        let frame = match source.next(config.fps) {
+        let mut new = false;
+        let mut frame = match source.next(config.fps) {
             Next::Frame(frame) => {
+                new = true;
                 if let Some(preview) = control.preview.lock().unwrap().as_mut() {
                     preview.show(&frame);
                 }
                 if let Some(old) = held.take() {
-                    // Never sent: the network stayed backed up until something newer came.
+                    // Never sent: the network stayed backed up until something newer came, or
+                    // nobody was watching.
                     source.recycle(old.bgra);
-                    stats.skipped += 1;
-                    control.stats.lock().unwrap().skipped = stats.skipped;
+                    if !paused {
+                        stats.skipped += 1;
+                        control.stats.lock().unwrap().skipped = stats.skipped;
+                    }
                 }
                 Some(frame)
             }
@@ -334,6 +378,48 @@ fn run(
         };
         if sink.take_lost() {
             control.keyframe.store(true, Ordering::Relaxed);
+        }
+        // Also while nobody is watching: it's what they're offered. A camera's real size is only
+        // known from its frames.
+        let size = frame.as_ref().map(|f| output_size(f.width, f.height, config.resolution, &config.limits));
+        if let Some((width, height)) = size.filter(|_| size != reported) {
+            reported = size;
+            on_event(SharerEvent::Resized { width, height });
+        }
+        // Never before the first keyframe: starting the encoder and sending over a connection that
+        // hasn't carried much yet are slow, and the first viewer would have to wait for both.
+        let was_paused = std::mem::replace(&mut paused, last_key.is_some() && control.audience.lock().unwrap().gone());
+        if paused {
+            if let (Some(frame), Some((width, height))) = (&frame, size) {
+                (stats.width, stats.height) = (width, height);
+                (stats.source_width, stats.source_height) = (frame.width, frame.height);
+                // Newer than anything sent, so the preview mustn't go back to that.
+                sent = None;
+            }
+            (stats.fps, stats.bitrate, stats.encode_ms, stats.paused) = (0.0, 0, 0.0, true);
+            *control.stats.lock().unwrap() = stats;
+            if let Some(preview) = control.share_preview.lock().unwrap().as_mut() {
+                match (&frame, size, sent) {
+                    (Some(frame), Some(size), _) => preview.unsent(frame, size, new),
+                    (_, _, Some((w, h, at))) => preview.idle(if last_sent { &i420 } else { &before }, (w, h), at),
+                    _ => {}
+                }
+            }
+            held = frame;
+            continue;
+        }
+        if was_paused {
+            // Whoever came starts from a keyframe. Their request for one may not have come through:
+            // the server passes on only so many.
+            control.keyframe.store(true, Ordering::Relaxed);
+            if let Some(frame) = frame.as_mut().filter(|_| !new) {
+                // Still what's on screen, not that old.
+                frame.captured_us = capture::now_us();
+            }
+            stats.paused = false;
+            control.stats.lock().unwrap().paused = false;
+            window = Window::default();
+            window_start = Instant::now();
         }
         let want_key = control.keyframe.load(Ordering::Relaxed);
         let resend = want_key && last.is_some();
@@ -356,7 +442,7 @@ fn run(
                     sent = None;
                 }
             }
-            (ow, oh) = output_size(frame.width, frame.height, config.resolution, &config.limits);
+            (ow, oh) = size.expect("there's a frame");
             if (ow, oh) == (frame.width, frame.height) {
                 convert::bgra_to_i420(&frame.bgra, ow, oh, frame.stride, &mut i420);
             } else {
@@ -385,13 +471,8 @@ fn run(
             let bitrate = codec::bitrate_for(ow, oh, config.fps, config.limits.max_bitrate);
             match Encoder::new(ow, oh, config.fps, bitrate) {
                 Ok(enc) => {
-                    // Also the first time: a camera's real size is only known from its frames.
-                    let resized = encoder.as_ref().is_none_or(|(e, _)| e.size() != (ow, oh));
                     encoder = Some((enc, config));
                     stats.target_bitrate = bitrate;
-                    if resized {
-                        on_event(SharerEvent::Resized { width: ow, height: oh });
-                    }
                 }
                 Err(e) => {
                     on_event(SharerEvent::Ended(e));
@@ -598,6 +679,128 @@ mod tests {
                 let px = &last.rgba[..4];
                 assert!(px[1] > 100 && px[0] < 60, "the green one, not the red one: {px:?}");
             }
+        }
+    }
+
+    /// A screen that only changes when told to.
+    struct Screen {
+        slot: Arc<capture::FrameSlot>,
+        sharer: Sharer,
+        sent: mpsc::Receiver<EncodedFrame>,
+        events: mpsc::Receiver<SharerEvent>,
+        previews: mpsc::Receiver<crate::Picture>,
+    }
+
+    impl Screen {
+        fn share() -> Self {
+            let slot = Arc::new(capture::FrameSlot::default());
+            let source = Source::Capture { capture: Capture::new(slot.clone(), Box::new(|| {})), gone: "" };
+            let (tx, sent) = mpsc::channel();
+            let (say, events) = mpsc::channel();
+            let sink = Collect { tx, ready: Arc::new(AtomicBool::new(true)) };
+            let sharer = Sharer::spawn(SCREEN_STREAM, source, config(), sink, move |e| drop(say.send(e)));
+            let (ptx, previews) = mpsc::channel();
+            sharer.set_share_preview(Some(SharePreview::new(move |p| {
+                let _ = ptx.send(p);
+                None
+            })));
+            Self { slot, sharer, sent, events, previews }
+        }
+
+        /// The screen turns `grey` all over.
+        fn show(&self, w: u32, h: u32, grey: u8) {
+            let bgra = vec![grey; (w * h * 4) as usize];
+            self.slot.put(CapturedFrame {
+                width: w,
+                height: h,
+                stride: w as usize * 4,
+                bgra,
+                captured_us: grey.into(),
+            });
+        }
+
+        /// The next frame sent must be a keyframe of a `grey` screen.
+        fn expect_key(&self, grey: u8) {
+            let frame = self.sent.recv_timeout(Duration::from_secs(5)).expect("nothing was sent");
+            assert!(frame.header.keyframe);
+            let mut rgba = Vec::new();
+            codec::Decoder::new().unwrap().decode(&frame.data, Some(&mut rgba)).unwrap().expect("a picture");
+            assert!(rgba[0].abs_diff(grey) <= 6, "{} instead of {grey}", rgba[0]);
+        }
+
+        fn expect_nothing(&self) {
+            assert!(self.sent.recv_timeout(Duration::from_millis(400)).is_err(), "sent with nobody watching");
+        }
+
+        /// Waits for your own preview to show a `grey` screen.
+        fn expect_preview(&self, grey: u8) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.previews.recv_timeout(Duration::from_secs(5)).expect("no preview").rgba[0].abs_diff(grey) > 6 {
+                assert!(Instant::now() < deadline, "the preview never showed it");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_sent_until_someone_watches_and_they_start_with_the_newest_picture() {
+        let screen = Screen::share();
+        screen.show(640, 360, 40);
+        screen.expect_key(40);
+        screen.sharer.set_watched(false);
+        for grey in [80, 120, 160] {
+            screen.show(640, 360, grey);
+            screen.expect_preview(grey);
+        }
+        screen.expect_nothing();
+        let stats = screen.sharer.stats();
+        assert!(stats.paused);
+        assert_eq!((stats.frames, stats.skipped, stats.bitrate), (1, 0, 0));
+        // Only the list of viewers says someone came, and nothing on screen moves.
+        screen.sharer.set_watched(true);
+        screen.expect_key(160);
+        assert!(!screen.sharer.stats().paused);
+        // Nor did anything move while nobody watched this time.
+        std::thread::sleep(MIN_KEYFRAME_INTERVAL);
+        screen.sharer.set_watched(false);
+        screen.expect_nothing();
+        screen.sharer.set_watched(true);
+        screen.expect_key(160);
+    }
+
+    #[test]
+    fn a_keyframe_request_counts_as_a_viewer_for_a_while() {
+        let screen = Screen::share();
+        screen.show(640, 360, 40);
+        screen.expect_key(40);
+        std::thread::sleep(MIN_KEYFRAME_INTERVAL);
+        screen.sharer.set_watched(false);
+        screen.show(640, 360, 80);
+        screen.expect_nothing();
+        let asked = Instant::now();
+        screen.sharer.request_keyframe();
+        screen.expect_key(80);
+        // An older list, from before that viewer came, changes nothing.
+        screen.sharer.set_watched(false);
+        screen.show(640, 360, 120);
+        assert!(screen.sent.recv_timeout(Duration::from_secs(1)).is_ok());
+        // No list ever named them: they left again.
+        std::thread::sleep((REQUEST_COUNTS_FOR + Duration::from_millis(200)).saturating_sub(asked.elapsed()));
+        screen.show(640, 360, 160);
+        screen.expect_nothing();
+    }
+
+    #[test]
+    fn with_nobody_watching_from_the_start_one_frame_goes_out_and_new_sizes_are_reported() {
+        let screen = Screen::share();
+        screen.sharer.set_watched(false);
+        for (w, h) in [(640, 360), (320, 480)] {
+            screen.show(w, h, 40);
+            let event = screen.events.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(event, SharerEvent::Resized { width: w, height: h });
+            if h == 360 {
+                screen.expect_key(40);
+            }
+            screen.expect_nothing();
         }
     }
 
