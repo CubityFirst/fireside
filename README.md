@@ -31,7 +31,8 @@ crates/
   a reliable stream. Voice goes over unreliable datagrams, since a late audio packet is useless.
   Voice that can't be sent within 60 ms is dropped, and while there is voice, packet loss can't
   shrink the congestion window below what it needs unless the loss is heavy
-  (`cargo run -p fireside-net --example voice_link` simulates it).
+  (`cargo run -p fireside-net --example voice_link` simulates it). A screen share's sound goes the
+  same way.
 - **Voice routing:** the server forwards Opus packets to everyone else in the channel without
   decoding them (an SFU, like Mumble). Server CPU stays tiny.
 - **Video (screen sharing and cameras):** each encoded video frame goes on its own QUIC stream,
