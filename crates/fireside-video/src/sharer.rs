@@ -675,12 +675,11 @@ mod tests {
 
     #[test]
     fn only_cameras_get_the_camera_encoder() {
-        // Side by side, so both see the same load. There's far more bitrate than either needs.
-        let limits = VideoLimits { max_bitrate: 50_000_000, ..config().limits };
+        // Side by side, so both see the same load.
         let streams = [SCREEN_STREAM, SCREEN_STREAM + 1].map(|id| {
             let (tx, rx) = mpsc::channel();
             let sink = Collect { tx, ready: Arc::new(AtomicBool::new(true)) };
-            (Sharer::test_pattern(id, 320, 180, ShareConfig { limits, ..config() }, sink, |_| {}), rx)
+            (Sharer::test_pattern(id, 320, 180, config(), sink, |_| {}), rx)
         });
         let [screen, camera] = streams.map(|(_sharer, rx)| {
             (0..40).map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap().data.len()).sum::<usize>()
