@@ -687,6 +687,26 @@ mod tests {
     }
 
     #[test]
+    fn noise_suppression_is_standard_until_strong_is_chosen() {
+        // From before there was a choice.
+        for (old, level) in [
+            ("input_volume = 0.5\n", NoiseSuppression::Standard),
+            ("noise_suppression = true\n", NoiseSuppression::Standard),
+            ("noise_suppression = false\n", NoiseSuppression::Off),
+        ] {
+            assert_eq!(toml::from_str::<Settings>(old).unwrap().noise_suppression_level(), level, "{old}");
+        }
+        for (on, level) in [(true, NoiseSuppression::Strong), (false, NoiseSuppression::Off)] {
+            let settings = Settings { noise_suppression: on, strong_noise_suppression: true, ..Settings::default() };
+            let loaded: Settings = toml::from_str(&toml::to_string_pretty(&settings).unwrap()).unwrap();
+            assert_eq!(loaded, settings, "off remembers the choice");
+            assert_eq!(loaded.noise_suppression_level(), level);
+            // What the engine starts with.
+            assert_eq!(crate::AudioConfig::from_settings(&loaded).noise_suppression, level);
+        }
+    }
+
+    #[test]
     fn saved_emoji_round_trip_through_toml() {
         let settings = Settings {
             recent_emoji: vec![

@@ -17,6 +17,7 @@ use crate::device;
 use crate::enhance::Enhancer;
 use crate::microphone::Microphone;
 use crate::mixer::Mixer;
+use crate::strong::{Pace, Strong};
 use crate::{AudioEvent, AudioSettings, LocalUser, NoiseSuppression, SAMPLE_RATE, Source, TransmitMode};
 
 /// How long to wait before reopening a device that failed.
@@ -24,6 +25,8 @@ const RETRY: Duration = Duration::from_secs(3);
 /// Speakers opened just for a chime stay open this much longer than the chime, covering
 /// device latency.
 const CUE_TAIL: Duration = Duration::from_millis(400);
+/// How long after strong noise suppression was switched off to see whether it has faded out.
+const FADED: Duration = Duration::from_millis(100);
 
 type EventSink = Arc<dyn Fn(AudioEvent) + Send + Sync>;
 type PacketSink = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
@@ -65,6 +68,18 @@ impl AtomicControls {
     fn set_cleanup(&self, echo_cancellation: bool, noise_suppression: NoiseSuppression) {
         self.echo_cancellation.store(echo_cancellation, Ordering::Relaxed);
         self.noise_suppression.store(noise_suppression as u8, Ordering::Relaxed);
+    }
+
+    /// Strong noise suppression gave up. It stays off, whatever happens to the microphone, until
+    /// it's asked for again.
+    fn step_down(&self) {
+        let (strong, standard) = (NoiseSuppression::Strong as u8, NoiseSuppression::Standard as u8);
+        // Unless something else was asked for since.
+        let _ = self.noise_suppression.compare_exchange(strong, standard, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    fn wants_strong(&self) -> bool {
+        self.noise_suppression.load(Ordering::Relaxed) == NoiseSuppression::Strong as u8
     }
 
     fn set_codec(&self, settings: VoiceSettings) {
@@ -127,6 +142,10 @@ impl State {
             Output::Datagram(datagram) => (self.outgoing)(datagram),
             Output::Speaking(on) => (self.events)(AudioEvent::LocalSpeaking(on)),
             Output::Level { db, raw_db } => (self.events)(AudioEvent::InputLevel { db, raw_db }),
+            Output::StrongGaveUp => {
+                self.controls.step_down();
+                (self.events)(AudioEvent::StrongSuppressionTooSlow);
+            }
         }
     }
 }
@@ -141,6 +160,10 @@ enum Ctl {
     ListDevices,
     /// Monitoring started: say so again if the microphone can't be opened.
     Monitoring,
+    /// Echo cancellation and noise suppression were set.
+    Cleanup,
+    /// Strong noise suppression is ready.
+    StrongLoaded(Result<Box<Strong>, String>),
     /// Keep the speakers open for a chime this long.
     Cue(Duration),
     StreamFailed {
@@ -194,6 +217,10 @@ impl Audio {
                         input: Slot::default(),
                         output: Slot::default(),
                         cue_until: None,
+                        channels: None,
+                        strong: Loaded::No,
+                        pace: Pace::default(),
+                        faded_at: None,
                     };
                     control.run(ctl_rx)
                 }
@@ -270,9 +297,12 @@ impl Audio {
     }
 
     /// Takes what the speakers play, and background noise, out of the microphone. Fades in or
-    /// out over the next few frames.
+    /// out over the next few frames. [`NoiseSuppression::Strong`] takes a second or two to get
+    /// ready the first time, on standard meanwhile. If it had to give up
+    /// ([`AudioEvent::StrongSuppressionTooSlow`]), asking for it again tries again.
     pub fn set_cleanup(&self, echo_cancellation: bool, noise_suppression: NoiseSuppression) {
         self.state.controls.set_cleanup(echo_cancellation, noise_suppression);
+        let _ = self.ctl.send(Ctl::Cleanup);
     }
 
     /// Whether received voice is played (in a voice channel and not deafened).
@@ -397,6 +427,18 @@ impl Slot {
     }
 }
 
+/// What has become of the model for strong noise suppression.
+enum Loaded {
+    No,
+    /// A thread is at it.
+    Loading,
+    /// This one never hears anything: each microphone stream gets a copy, so that it's there from
+    /// the start however often you mute.
+    Yes(Box<Strong>),
+    /// Not tried again until it's asked for again.
+    Failed,
+}
+
 struct Control {
     state: Arc<State>,
     ctl: Sender<Ctl>,
@@ -406,12 +448,22 @@ struct Control {
     output: Slot,
     /// Keep the speakers open until then for a chime.
     cue_until: Option<Instant>,
+    /// How many channels are taken from the open microphone, 1 or 2.
+    channels: Option<usize>,
+    strong: Loaded,
+    /// How the computer has kept up with it. Streams come and go with every mute, and one
+    /// that's too slow would never be found out if each started over.
+    pace: Pace,
+    /// When to see again whether the microphone is done with strong noise suppression.
+    faded_at: Option<Instant>,
 }
 
 impl Control {
     fn run(mut self, rx: Receiver<Ctl>) {
+        // Loaded as soon as it's wanted, so that the first microphone has it from the start too.
+        self.reconcile_strong();
         loop {
-            let wait = [self.input.retry_at, self.output.retry_at, self.cue_until]
+            let wait = [self.input.retry_at, self.output.retry_at, self.cue_until, self.faded_at]
                 .into_iter()
                 .flatten()
                 .min()
@@ -422,6 +474,7 @@ impl Control {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             self.reconcile();
+            self.reconcile_strong();
         }
         self.close_input();
     }
@@ -429,6 +482,12 @@ impl Control {
     fn handle(&mut self, msg: Ctl) {
         match msg {
             Ctl::Reconcile => {}
+            Ctl::Cleanup => {
+                if matches!(self.strong, Loaded::Failed) {
+                    self.strong = Loaded::No;
+                }
+            }
+            Ctl::StrongLoaded(strong) => self.strong_loaded(strong),
             Ctl::Monitoring => {
                 self.input.reported = false;
                 self.input.retry_at = None;
@@ -472,11 +531,93 @@ impl Control {
     }
 
     /// Ends any talk burst once the microphone is closed (its callback no longer runs).
-    fn stop_processor(&self) {
+    fn stop_processor(&mut self) {
         let state = &self.state;
         if let Ok(mut microphone) = state.microphone.lock() {
             microphone.processor.stop(&mut |output| state.emit(output));
         }
+        self.channels = None;
+        self.free_strong();
+    }
+
+    /// Frees the microphone's strong noise suppression once it's done with it. Not under its
+    /// lock, which the callback would have to wait for. Returns whether it still has one, and
+    /// whether that gave up.
+    fn free_strong(&mut self) -> (bool, bool) {
+        let Ok(mut microphone) = self.state.microphone.lock() else { return (false, false) };
+        let idle = microphone.processor.take_idle_strong();
+        let state = microphone.processor.strong_state();
+        drop(microphone);
+        if let Some(idle) = idle {
+            self.pace = idle.pace();
+        }
+        state
+    }
+
+    /// Loads strong noise suppression, hands it to the microphone or frees it, to match what's
+    /// wanted.
+    fn reconcile_strong(&mut self) {
+        let wanted = self.state.controls.wants_strong();
+        let (in_use, gave_up) = self.free_strong();
+        if !wanted {
+            self.pace = Pace::default();
+            if !matches!(self.strong, Loaded::Loading) {
+                self.strong = Loaded::No;
+            }
+        }
+        // Still to fade out, even if it's asked for again already: that takes another.
+        self.faded_at = (in_use && (!wanted || gave_up)).then(|| Instant::now() + FADED);
+        if !wanted || in_use {
+            return;
+        }
+        match (&self.strong, self.channels) {
+            (Loaded::No, _) => {
+                self.strong = Loaded::Loading;
+                let ctl = self.ctl.clone();
+                let load = move || {
+                    let strong = std::panic::catch_unwind(|| Strong::load(1));
+                    let strong = strong.unwrap_or_else(|_| Err("loading it panicked".into()));
+                    let _ = ctl.send(Ctl::StrongLoaded(strong));
+                };
+                // It takes too long to do here, where devices are opened and closed.
+                if let Err(e) = std::thread::Builder::new().name("fireside-strong".into()).spawn(load) {
+                    self.strong_loaded(Err(e.to_string()));
+                }
+            }
+            // It was loaded, or asked for, with the microphone open.
+            (Loaded::Yes(strong), Some(channels)) => {
+                let strong = strong.for_stream(channels, self.pace.clone());
+                // What comes back is dropped after the lock.
+                let _unneeded = match self.state.microphone.lock() {
+                    Ok(mut microphone) => microphone.processor.set_strong(strong),
+                    Err(_) => None,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn strong_loaded(&mut self, strong: Result<Box<Strong>, String>) {
+        self.strong = match strong {
+            Ok(strong) => Loaded::Yes(strong),
+            Err(e) => {
+                tracing::warn!("audio: no strong noise suppression, staying on standard: {e}");
+                Loaded::Failed
+            }
+        };
+    }
+
+    /// What cleans up a stream about to start. Made here even if it's switched off, so that
+    /// switching it on mid-call costs the callback nothing.
+    fn enhancer(&self, channels: usize) -> Enhancer {
+        let played = self.state.mixer.lock().unwrap().played();
+        let mut enhancer = Enhancer::new(channels, played);
+        if let Loaded::Yes(strong) = &self.strong
+            && self.state.controls.wants_strong()
+        {
+            let _none = enhancer.set_strong(strong.for_stream(channels, self.pace.clone()));
+        }
+        enhancer
     }
 
     /// Opens or closes streams to match what's wanted.
@@ -484,12 +625,11 @@ impl Control {
         if !self.state.controls.wants_input() {
             self.close_input();
         } else if self.input.due() {
-            let (state, ctl) = (self.state.clone(), self.ctl.clone());
+            let (state, ctl, gone) = (self.state.clone(), self.ctl.clone(), self.ctl.clone());
+            let mut opening = None;
             let prepare = |channels| {
-                // Made here even if it's switched off, so that switching it on mid-call costs
-                // the callback nothing.
-                let played = self.state.mixer.lock().unwrap().played();
-                let enhancer = Enhancer::new(channels, played);
+                opening = Some(channels);
+                let enhancer = self.enhancer(channels);
                 if let Ok(mut microphone) = self.state.microphone.lock() {
                     microphone.processor.set_enhancer(enhancer);
                 }
@@ -502,7 +642,13 @@ impl Control {
                         // Read under the lock, so nothing is sent once `set_transmit` has ended
                         // the burst.
                         let controls = state.controls.snapshot();
-                        microphone.captured(captured, format, samples, &controls, &mut |output| state.emit(output));
+                        microphone.captured(captured, format, samples, &controls, &mut |output| {
+                            let gave_up = output == Output::StrongGaveUp;
+                            state.emit(output);
+                            if gave_up {
+                                let _ = gone.send(Ctl::Reconcile);
+                            }
+                        });
                     }
                 },
                 move |e| report(&ctl, true, e),
@@ -511,6 +657,7 @@ impl Control {
                 Ok((stream, name)) => {
                     tracing::info!("audio input: {name}");
                     self.input.opened(stream);
+                    self.channels = opening;
                 }
                 Err(e) => {
                     self.input.failed(true, e, &self.state.events);
@@ -649,29 +796,8 @@ mod tests {
     /// A microphone that can't be opened is reported once, and again for each test of it.
     #[test]
     fn a_missing_microphone_is_reported_to_every_test() {
-        let errors = Arc::new(Mutex::new(Vec::new()));
-        let events: EventSink = Arc::new({
-            let errors = errors.clone();
-            move |event| errors.lock().unwrap().push(event)
-        });
-        let mixer = Mixer::new();
-        let processor = Processor::new(VoiceSettings::default(), -50.0, &mixer);
-        let mut control = Control {
-            state: Arc::new(State {
-                controls: AtomicControls::new(&AudioSettings::default()),
-                playback: AtomicBool::new(false),
-                mixer: Arc::new(Mutex::new(mixer)),
-                microphone: Mutex::new(Microphone::new(processor)),
-                events: events.clone(),
-                outgoing: Arc::new(|_| {}),
-            }),
-            ctl: mpsc::channel().0,
-            input_device: None,
-            output_device: None,
-            input: Slot::default(),
-            output: Slot::default(),
-            cue_until: None,
-        };
+        let (_, mut control, _, errors) = by_hand(AudioSettings::default());
+        let events = control.state.events.clone();
         let missing = AudioEvent::MicError("no microphone".into());
         control.input.failed(true, "no microphone".into(), &events);
         control.input.failed(true, "no microphone".into(), &events);
@@ -681,6 +807,193 @@ mod tests {
         assert!(control.input.due(), "tried again at once");
         control.input.failed(true, "no microphone".into(), &events);
         assert_eq!(*errors.lock().unwrap(), [missing.clone(), missing]);
+    }
+
+    /// An engine without its control thread, and what it reports.
+    fn by_hand(settings: AudioSettings) -> (Audio, Control, Receiver<Ctl>, Arc<Mutex<Vec<AudioEvent>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mixer = Mixer::new();
+        let processor = Processor::new(VoiceSettings::default(), -50.0, &mixer);
+        let state = Arc::new(State {
+            controls: AtomicControls::new(&settings),
+            playback: AtomicBool::new(false),
+            mixer: Arc::new(Mutex::new(mixer)),
+            microphone: Mutex::new(Microphone::new(processor)),
+            events: Arc::new({
+                let events = events.clone();
+                move |event| events.lock().unwrap().push(event)
+            }),
+            outgoing: Arc::new(|_| {}),
+        });
+        let (ctl, messages) = mpsc::channel();
+        let control = Control {
+            state: state.clone(),
+            ctl: ctl.clone(),
+            input_device: None,
+            output_device: None,
+            input: Slot::default(),
+            output: Slot::default(),
+            cue_until: None,
+            channels: None,
+            strong: Loaded::No,
+            pace: Pace::default(),
+            faded_at: None,
+        };
+        (Audio { state, ctl }, control, messages, events)
+    }
+
+    impl Control {
+        /// As if a microphone had opened.
+        fn opened(&mut self, channels: usize) {
+            let enhancer = self.enhancer(channels);
+            self.state.microphone.lock().unwrap().processor.set_enhancer(enhancer);
+            self.channels = Some(channels);
+            self.reconcile_strong();
+        }
+
+        /// Handles messages until strong noise suppression has been loaded, or has not.
+        fn until_loaded(&mut self, messages: &Receiver<Ctl>) {
+            self.reconcile_strong();
+            while matches!(self.strong, Loaded::Loading) {
+                let msg = messages.recv_timeout(Duration::from_secs(60)).expect("nothing more happens");
+                self.handle(msg);
+            }
+            // Tests don't go by how busy the computer is.
+            if let Loaded::Yes(strong) = std::mem::replace(&mut self.strong, Loaded::No) {
+                self.strong = Loaded::Yes(strong.offline());
+            }
+            self.reconcile_strong();
+        }
+
+        fn in_use(&self) -> bool {
+            self.state.microphone.lock().unwrap().processor.strong_state().0
+        }
+
+        fn is_loaded(&self) -> bool {
+            matches!(self.strong, Loaded::Yes(_))
+        }
+    }
+
+    fn strong() -> AudioSettings {
+        AudioSettings { noise_suppression: NoiseSuppression::Strong, ..Default::default() }
+    }
+
+    #[test]
+    fn strong_is_loaded_only_while_its_wanted() {
+        let (audio, mut control, messages, _) = by_hand(AudioSettings::default());
+        control.opened(1);
+        assert!(matches!(control.strong, Loaded::No));
+        audio.set_cleanup(true, NoiseSuppression::Strong);
+        control.until_loaded(&messages);
+        assert!(control.is_loaded() && control.in_use());
+        // Switched off: freed once it has faded out.
+        (0..80).for_each(|_| hand_over(&audio, Duration::ZERO));
+        audio.set_cleanup(true, NoiseSuppression::Standard);
+        control.reconcile_strong();
+        assert!(!control.is_loaded() && control.in_use() && control.faded_at.is_some(), "looked at again soon");
+        (0..2).for_each(|_| hand_over(&audio, Duration::ZERO));
+        control.reconcile_strong();
+        assert!(!control.in_use() && control.faded_at.is_none());
+
+        // Switched off again before it was loaded.
+        audio.set_cleanup(true, NoiseSuppression::Strong);
+        control.reconcile_strong();
+        audio.set_cleanup(true, NoiseSuppression::Off);
+        control.until_loaded(&messages);
+        assert!(!control.is_loaded() && !control.in_use());
+    }
+
+    /// Muting closes the microphone. The next one has strong from its first block, whatever its
+    /// shape, and it has heard nothing of what the last one did.
+    #[test]
+    fn strong_is_there_when_the_microphone_opens_again() {
+        let (audio, mut control, messages, _) = by_hand(strong());
+        control.until_loaded(&messages);
+        assert!(control.is_loaded() && !control.in_use(), "loaded before there's a microphone");
+        let expected = {
+            let mut first = Enhancer::new(1, Mixer::new().played());
+            assert!(first.set_strong(Strong::load(1).unwrap().offline()).is_none());
+            hear(&mut first)
+        };
+        for channels in [1, 2, 1] {
+            control.opened(channels);
+            assert!(control.in_use() && control.is_loaded() && control.faded_at.is_none());
+            (0..50).for_each(|_| hand_over(&audio, Duration::ZERO));
+            control.stop_processor();
+            assert!(!control.in_use() && control.is_loaded(), "freed, and ready for the next");
+        }
+        assert!(hear(&mut control.enhancer(1)) == expected);
+    }
+
+    /// What becomes of half a second of a tone.
+    fn hear(enhancer: &mut Enhancer) -> Vec<f32> {
+        let mut audio: Vec<f32> = (0..24_000).map(|i| 0.3 * (i as f32 * 0.06).sin()).collect();
+        enhancer.process(&mut audio, false, NoiseSuppression::Strong);
+        audio
+    }
+
+    #[test]
+    fn strong_that_gave_up_is_only_tried_again_when_asked_for() {
+        let (audio, mut control, messages, events) = by_hand(strong());
+        control.opened(1);
+        control.until_loaded(&messages);
+        audio.state.emit(Output::StrongGaveUp);
+        assert_eq!(*events.lock().unwrap(), [AudioEvent::StrongSuppressionTooSlow]);
+        assert_eq!(audio.state.controls.snapshot().noise_suppression, NoiseSuppression::Standard);
+        hand_over(&audio, Duration::ZERO);
+        control.reconcile_strong();
+        assert!(!control.is_loaded() && !control.in_use());
+        // Not by another microphone, nor by changing something else.
+        control.stop_processor();
+        control.opened(1);
+        audio.set_push_to_talk(true);
+        control.reconcile_strong();
+        assert!(!control.is_loaded() && !control.in_use());
+        audio.set_cleanup(true, NoiseSuppression::Strong);
+        control.until_loaded(&messages);
+        assert!(control.in_use());
+        assert_eq!(events.lock().unwrap().len(), 1);
+        // Giving up just as something else is asked for doesn't undo that.
+        audio.set_cleanup(true, NoiseSuppression::Off);
+        audio.state.emit(Output::StrongGaveUp);
+        assert_eq!(audio.state.controls.snapshot().noise_suppression, NoiseSuppression::Off);
+    }
+
+    /// The old one is still fading out, so there's nothing to do about it yet, and nobody will
+    /// say when there is.
+    #[test]
+    fn strong_asked_for_again_as_it_gives_up_is_looked_at_again() {
+        let (audio, mut control, messages, events) = by_hand(strong());
+        control.until_loaded(&messages);
+        control.opened(1);
+        hand_over(&audio, Duration::ZERO);
+        control.state.microphone.lock().unwrap().processor.slow_strong_down();
+        hand_over(&audio, Duration::ZERO);
+        assert_eq!(events.lock().unwrap().iter().filter(|e| **e == AudioEvent::StrongSuppressionTooSlow).count(), 1);
+        audio.set_cleanup(true, NoiseSuppression::Strong);
+        control.reconcile_strong();
+        let state = |control: &Control| control.state.microphone.lock().unwrap().processor.strong_state();
+        if state(&control) == (true, true) {
+            assert!(control.faded_at.is_some(), "nothing would look again");
+            hand_over(&audio, Duration::ZERO);
+            control.reconcile_strong();
+        }
+        assert_eq!(state(&control), (true, false), "another one");
+        assert!(control.faded_at.is_none() && control.is_loaded());
+    }
+
+    #[test]
+    fn strong_that_cant_be_loaded_isnt_tried_over_and_over() {
+        let (audio, mut control, messages, events) = by_hand(strong());
+        control.strong_loaded(Err("no memory".into()));
+        control.reconcile_strong();
+        control.opened(1);
+        assert!(matches!(control.strong, Loaded::Failed) && !control.in_use());
+        assert!(events.lock().unwrap().is_empty());
+        audio.set_cleanup(true, NoiseSuppression::Strong);
+        control.handle(Ctl::Cleanup);
+        control.until_loaded(&messages);
+        assert!(control.in_use());
     }
 
     /// No device is touched until something needs one, so this works on headless machines.

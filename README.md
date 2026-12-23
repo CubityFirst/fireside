@@ -464,22 +464,30 @@ Not in the browser yet:
 *Settings → Voice* has two switches, both on unless you turn them off, as in browsers. They work
 separately, and changing one in a call doesn't interrupt it.
 
-- **Noise suppression** takes background noise out from under your voice:
-  [RNNoise](https://github.com/jneem/nnnoiseless), then WebRTC's suppressor for steady noise that
-  RNNoise lets through. It's made for speech, so turn it off for music or an instrument. Adds about
-  17 ms of delay. Switched on in a call, it listens for two seconds before you hear it work.
+- **Noise suppression** takes background noise out from under your voice. It's made for speech, so
+  turn it off for music or an instrument. There are two levels:
+  - **Standard**, unless you choose otherwise, suits steady noise such as a fan and is light on the
+    computer: [RNNoise](https://github.com/jneem/nnnoiseless), then WebRTC's suppressor for steady
+    noise that RNNoise lets through. Adds about 17 ms of delay. Switched on in a call, it listens for
+    two seconds before you hear it work.
+  - **Strong** takes out more, such as keyboards, with
+    [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet). It uses more of the processor and adds
+    about 30 ms of delay. If your computer can't keep up, Fireside goes down to Standard and says so.
+    The setting stays on Strong, which is tried again when you ask for it there or next start Fireside.
 - **Echo cancellation** takes what Fireside plays on your speakers (people, sounds and chimes) out
   of your microphone: WebRTC's AEC3, ported to Rust in [sonora](https://github.com/dignifiedquire/sonora).
   It can't know what other apps play. Adds about 9 ms.
 
-Both run on your device before voice activity decides whether you're talking. **Test microphone**, on
-the same page, shows the level before and after them, and **Hear yourself** plays the result. You're
-muted everywhere while it runs, and nothing is sent.
+Browsers have only the two switches, and do the cleaning up themselves.
+
+All of this happens on your device, before voice activity decides whether you're talking. **Test
+microphone**, on the same page, shows the level before and after, and **Hear yourself** plays the
+result. You're muted everywhere while it runs, and nothing is sent.
 
 Letting go of push to talk, muting or starting a test stops sending at once, along with whatever is
 still on its way: up to about 50 ms with both switches on, 25 ms with neither. Nothing from before you
 press or unmute is sent either, which with both on takes up to 35 ms off the start (on Linux, up to one
-more of the device's buffers).
+more of the device's buffers). Those are for Standard; with Strong it's TODO-STRONG-REACH.
 
 Browsers only say roughly how late the microphone's sound is. Fireside goes by that plus 20 ms for the
 sound they queue. If the page's audio stalls, more can be waiting there from before you press, and

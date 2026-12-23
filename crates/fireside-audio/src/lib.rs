@@ -2,8 +2,8 @@
 //! and sends the ones this produces.
 //!
 //! - **Capture:** the microphone (any rate, any channel count) is folded to mono or stereo,
-//!   resampled to 48 kHz, cut into 20 ms frames, cleaned of echo and noise (`enhance`; browsers
-//!   do it themselves), gated by voice activity ([`vad`]) or push-to-talk, and Opus-encoded
+//!   resampled to 48 kHz, cut into 20 ms frames, cleaned of echo and noise (`enhance`, with
+//!   `strong` for the strong level; browsers do it themselves), gated by voice activity ([`vad`]) or push-to-talk, and Opus-encoded
 //!   ([`codec`]) with the channel's
 //!   [`fireside_proto::VoiceSettings`]: mono for Opus Voice, stereo for Opus Music, in 20 ms
 //!   packets or 10 ms ones at the highest bitrates. Each talk burst ends with one empty Opus
@@ -36,11 +36,20 @@ pub mod resample;
 pub mod ring;
 mod settings;
 pub mod sound;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod strong;
 pub mod vad;
 #[cfg(target_arch = "wasm32")]
 mod web;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod web_state;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+extern crate self as fireside_audio;
+/// The made-up sounds of the integration tests, which know this crate by its name.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 pub use cues::Cue;
 #[cfg(not(target_arch = "wasm32"))]

@@ -7,20 +7,41 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use fireside_audio::NoiseSuppression::{Off, Standard, Strong};
 use fireside_audio::capture::{Controls, Output, Processor};
 use fireside_audio::codec::Decoder;
 use fireside_audio::enhance::Enhancer;
 use fireside_audio::mixer::{Mixer, TICK_LEN};
 use fireside_audio::resample::Resampler;
+use fireside_audio::ring::Ring;
+use fireside_audio::strong;
 use fireside_audio::{FRAME_SAMPLES, NoiseSuppression, TransmitMode};
 use fireside_proto::{VoiceSettings, voice};
 use support::*;
 
 const SECOND: usize = RATE;
 
+/// How long strong noise suppression runs unheard at first.
+const STRONG_WARM_UP: usize = SECOND;
+
+/// An enhancer that's ready for every level.
+fn enhancer(channels: usize, played: Arc<Ring>) -> Enhancer {
+    // A few to copy from: copies of the same one run in turns, and tests would wait for each other.
+    static LOADED: [LazyLock<Mutex<Box<strong::Strong>>>; 8] =
+        [const { LazyLock::new(|| Mutex::new(strong::Strong::load(1).unwrap().offline())) }; 8];
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let loaded = LOADED[NEXT.fetch_add(1, Ordering::Relaxed) % LOADED.len()].lock().unwrap();
+    let mut enhancer = Enhancer::new(channels, played);
+    assert!(enhancer.set_strong(loaded.for_stream(channels, strong::Pace::default())).is_none());
+    enhancer
+}
+
 /// Mono audio through both stages, or whichever are on, with nothing playing.
-fn clean_up(audio: &[f32], echo_cancellation: bool, noise_suppression: bool) -> Vec<f32> {
-    let mut enhancer = Enhancer::new(1, Mixer::new().played());
+fn clean_up(audio: &[f32], echo_cancellation: bool, noise_suppression: NoiseSuppression) -> Vec<f32> {
+    let mut enhancer = enhancer(1, Mixer::new().played());
     let mut out = audio.to_vec();
     enhancer.process(&mut out, echo_cancellation, noise_suppression);
     out
@@ -49,7 +70,14 @@ impl Heard {
 }
 
 /// Runs the room through one enhancer, continuing `heard`.
-fn listen(room: &mut Room, enhancer: &mut Enhancer, seconds: f64, near: &[f32], on: (bool, bool), heard: &mut Heard) {
+fn listen(
+    room: &mut Room,
+    enhancer: &mut Enhancer,
+    seconds: f64,
+    near: &[f32],
+    on: (bool, NoiseSuppression),
+    heard: &mut Heard,
+) {
     let mut to_48k = Resampler::new(room.mic.rate, RATE as u32);
     let mut echo_to_48k = to_48k.clone();
     let Heard { mic, echo, out } = heard;
@@ -94,43 +122,130 @@ fn steady_noise_is_quieter_with_noise_suppression() {
             let out = clean_up(&noise, echo_cancellation, suppress);
             db(power(&noise[settled.clone()]) / power(&out[settled.clone()]))
         };
-        let (on, off) = (left(true), left(false));
+        let (strong, on, off) = (left(Strong), left(Standard), left(Off));
         println!(
-            "fan {seed} at {rms}, echo cancellation {echo_cancellation}: {on:.1} dB quieter, {off:.1} dB when off"
+            "fan {seed} at {rms}, echo cancellation {echo_cancellation}: {on:.1} dB quieter, {strong:.1} dB on strong, {off:.1} dB when off"
         );
         assert!(on > 12.0, "fan {seed} at {rms}: only {on:.1} dB quieter");
+        assert!(strong > 20.0, "fan {seed} at {rms}: only {strong:.1} dB quieter on strong");
         assert!(off < 3.0, "fan {seed} at {rms}: {off:.1} dB quieter with suppression off");
+    });
+}
+
+/// What strong is for. Standard hardly touches it.
+#[test]
+fn typing_is_quieter_on_strong() {
+    in_parallel(&[(4, 0.15), (5, 0.4), (6, 0.03)], |&(seed, loud)| {
+        let clicks = typing(seed, loud, 8.0);
+        let left = |level| {
+            let out = clean_up(&clicks, true, level);
+            let clicks_of = |audio: &[f32]| power(&band(&audio[3 * SECOND..], 1000.0, 8000.0));
+            db(clicks_of(&clicks) / clicks_of(&out))
+        };
+        let (standard, strong) = (left(Standard), left(Strong));
+        println!("typing {seed} at {loud}: {standard:.1} dB quieter, {strong:.1} dB on strong");
+        assert!(strong > 25.0 && strong > standard + 10.0, "typing {seed}: {standard:.1} dB, {strong:.1} dB on strong");
     });
 }
 
 #[test]
 fn speech_survives_and_stands_out_more() {
-    in_parallel(&[(1, 115.0), (2, 210.0)], |&(seed, pitch)| {
+    let voices = [(1, 115.0), (2, 210.0)];
+    // With the lowest frequencies gone, which echo cancellation takes out, the model turns some
+    // voices down as a whole, these two among them. They stay as clear, but that's a weakness.
+    let levels = [(true, Standard, 3.0), (false, Strong, 3.0), (true, Strong, 7.0)];
+    let cases: Vec<_> = voices.into_iter().flat_map(|(s, p)| levels.map(|level| (s, p, level))).collect();
+    in_parallel(&cases, |&(seed, pitch, (echo, on, most))| {
         let said = speech(seed, pitch, 10.0);
-        let clean = clean_up(&said, true, true);
+        // From where all of it is heard.
+        let settled = 2 * SECOND..9 * SECOND;
+        let clean = clean_up(&said, echo, on);
         let late = delay(&said, &clean);
-        let level = db(power(&clean[late..]) / power(&said[..said.len() - late]));
-        println!("{pitch} Hz voice: {level:+.1} dB, {:.1} ms late", late as f64 / 48.0);
-        assert!(level.abs() < 3.0, "{pitch} Hz voice came out {level:+.1} dB");
+        let after = settled.start + late..settled.end + late;
+        let level = db(power(&clean[after.clone()]) / power(&said[settled.clone()]));
+        println!(
+            "{pitch} Hz voice, echo cancellation {echo}, {on:?}: {level:+.1} dB, {:.1} ms late",
+            late as f64 / 48.0
+        );
+        assert!(level.abs() < most, "{pitch} Hz voice, {on:?}, came out {level:+.1} dB");
         // Every part of the voice's range, not just the loudest.
         for (low, high) in [(100.0, 500.0), (500.0, 2000.0), (2000.0, 5000.0)] {
-            let part = |audio: &[f32]| power(&band(audio, low, high));
-            let change = db(part(&clean[late..]) / part(&said[..said.len() - late]));
+            let change =
+                db(power(&band(&clean, low, high)[after.clone()]) / power(&band(&said, low, high)[settled.clone()]));
             println!("  {low}-{high} Hz: {change:+.1} dB");
-            assert!(change.abs() < 5.0, "{pitch} Hz voice's {low}-{high} Hz came out {change:+.1} dB");
+            assert!(change.abs() < most + 2.0, "{pitch} Hz voice's {low}-{high} Hz, {on:?}, came out {change:+.1} dB");
         }
         // Over a fan and over typing.
         for (what, noise) in [("fan", fan(3, 0.03, 10.0)), ("typing", typing(4, 0.15, 10.0))] {
             let noisy = add(&said, &noise);
-            let out = clean_up(&noisy, true, true);
-            let (before, after) =
-                (clarity(&said[2 * SECOND..], &noisy[2 * SECOND..]), clarity(&clean[2 * SECOND..], &out[2 * SECOND..]));
-            println!("  over {what}: speech {before:.1} dB above the noise, then {after:.1}");
+            let out = clean_up(&noisy, echo, on);
+            let before = clarity(&said[settled.clone()], &noisy[settled.clone()]);
+            let after = clarity(&clean[after.clone()], &out[after.clone()]);
+            println!(
+                "  {pitch} Hz, echo cancellation {echo}, {on:?}, over {what}: speech {before:.1} dB above the noise, then {after:.1}"
+            );
             if what == "fan" {
-                assert!(after > before + 3.0, "{pitch} Hz voice over {what}: {before:.1} dB, then {after:.1}");
+                assert!(
+                    after > before + if most > 3.0 { 2.0 } else { 3.0 },
+                    "{pitch} Hz voice over {what}, {on:?}: {before:.1} dB, then {after:.1}"
+                );
             }
         }
     });
+}
+
+/// How much of a voice is taken for noise, in tenths of a second, whatever the microphone's
+/// volume and with a little noise. The model by itself takes all of a quiet voice, and turns half
+/// of a loud one down over a faint hiss.
+#[test]
+fn quiet_voices_arent_swallowed() {
+    let volumes = [1.0f32, 0.25, 0.06, 0.03];
+    let cases: Vec<_> = [(1, 115.0), (2, 210.0)].into_iter().flat_map(|v| volumes.map(|volume| (v, volume))).collect();
+    in_parallel(&cases, |&((seed, pitch), volume)| {
+        let said: Vec<f32> = speech(seed, pitch, 8.0).iter().map(|s| s * volume).collect();
+        let mut noise = Noise::new(9);
+        let hiss: Vec<f32> = said.iter().map(|_| 0.003 * volume * noise.next()).collect();
+        for (what, mic) in [("alone", said.clone()), ("over a hiss", add(&said, &hiss))] {
+            let out = clean_up(&mic, false, Strong);
+            let step = SECOND / 10;
+            let talking = |at: &usize| power(&said[*at..at + step]).sqrt() > 0.03 * f64::from(volume);
+            let mut kept: Vec<f64> = (2 * SECOND..7 * SECOND)
+                .step_by(step)
+                .filter(talking)
+                .map(|at| db(power(&out[at + 1440..at + 1440 + step]) / power(&mic[at..at + step])))
+                .collect();
+            kept.sort_by(f64::total_cmp);
+            let (tenth, half) = (kept[kept.len() / 10], kept[kept.len() / 2]);
+            println!("{pitch} Hz voice at {volume} {what}: {half:+.1} dB, a tenth below {tenth:+.1} dB");
+            assert!(half > -3.0 && tenth > -6.0, "{pitch} Hz at {volume} {what}: {half:+.1} dB, {tenth:+.1} dB");
+        }
+    });
+}
+
+/// Two people, one on each side; one microphone in a two-input interface; and both sides alike.
+#[test]
+fn strong_keeps_stereo_microphones_apart() {
+    let (left, right) = (speech(1, 115.0, 8.0), speech(2, 210.0, 8.0));
+    let silence = vec![0.0; left.len()];
+    let faint: Vec<f32> = fan(3, 0.0001, 8.0);
+    for (what, sides) in [
+        ("two voices", [&left, &right]),
+        ("nothing on the left", [&silence, &right]),
+        ("nothing on the right", [&left, &silence]),
+        ("only noise on the left", [&faint, &right]),
+        ("one voice on both", [&left, &left]),
+    ] {
+        let mut both: Vec<f32> = sides[0].iter().zip(sides[1]).flat_map(|(l, r)| [*l, *r]).collect();
+        enhancer(2, Mixer::new().played()).process(&mut both, false, Strong);
+        for (side, alone) in sides.iter().enumerate() {
+            let out: Vec<f32> = both.iter().skip(side).step_by(2).copied().collect();
+            // Standard's second half goes by both sides together, but that's no longer heard.
+            let settled = STRONG_WARM_UP + 2 * FRAME_SAMPLES..;
+            let expected = clean_up(alone, false, Strong);
+            let apart = out[settled.clone()].iter().zip(&expected[settled]).map(|(a, b)| (a - b).abs());
+            assert!(apart.fold(0.0, f32::max) < 1e-6, "{what}, side {side}");
+        }
+    }
 }
 
 #[test]
@@ -163,7 +278,7 @@ fn echo_is_cancelled_whatever_the_devices() {
         room.mixer.play_sound(&far_voice(SECONDS as f32), None);
         let mut enhancer = Enhancer::new(1, room.mixer.played());
         let mut heard = Heard::default();
-        listen(&mut room, &mut enhancer, SECONDS as f64, &[], (true, false), &mut heard);
+        listen(&mut room, &mut enhancer, SECONDS as f64, &[], (true, Off), &mut heard);
         let each: Vec<f64> = (0..SECONDS / 2).map(|i| heard.reduction(i * 2, i * 2 + 2)).collect();
         println!("{name}: echo reduced by {each:.0?} dB, every 2 s from the start");
         assert!(each[0] > 12.0, "{name}: {:.1} dB in the first 2 s", each[0]);
@@ -180,7 +295,7 @@ fn nothing_is_cancelled_when_its_off() {
     room.mixer.play_sound(&far_voice(4.0), None);
     let mut enhancer = Enhancer::new(1, room.mixer.played());
     let mut heard = Heard::default();
-    listen(&mut room, &mut enhancer, 4.0, &[], (false, false), &mut heard);
+    listen(&mut room, &mut enhancer, 4.0, &[], (false, Off), &mut heard);
     assert_eq!(heard.mic[..heard.out.len()], heard.out[..]);
     assert!(power(&heard.out).sqrt() > 0.005, "the room has an echo to cancel");
 }
@@ -194,10 +309,10 @@ fn talking_over_an_echo_leaves_your_voice() {
         room.mixer.play_sound(&far_voice(SECONDS), None);
         let mut enhancer = Enhancer::new(1, room.mixer.played());
         let mut heard = Heard::default();
-        listen(&mut room, &mut enhancer, f64::from(SECONDS), &speech(seed, pitch, SECONDS), (true, false), &mut heard);
+        listen(&mut room, &mut enhancer, f64::from(SECONDS), &speech(seed, pitch, SECONDS), (true, Off), &mut heard);
 
         // What the same stage makes of the voice alone, so only the echo can differ.
-        let alone = clean_up(&heard.near()[..heard.out.len()], true, false);
+        let alone = clean_up(&heard.near()[..heard.out.len()], true, Off);
         let settled = 4 * SECOND..heard.out.len();
         let before = clarity(&heard.near()[settled.clone()], &heard.mic[settled.clone()]);
         let after = clarity(&alone[settled.clone()], &heard.out[settled.clone()]);
@@ -216,8 +331,8 @@ fn headphones_leave_your_voice_alone() {
     room.mixer.play_sound(&far_voice(12.0), None);
     let mut enhancer = Enhancer::new(1, room.mixer.played());
     let mut heard = Heard::default();
-    listen(&mut room, &mut enhancer, 12.0, &speech(1, 115.0, 12.0), (true, false), &mut heard);
-    let alone = clean_up(&heard.mic[..heard.out.len()], true, false);
+    listen(&mut room, &mut enhancer, 12.0, &speech(1, 115.0, 12.0), (true, Off), &mut heard);
+    let alone = clean_up(&heard.mic[..heard.out.len()], true, Off);
     let settled = 3 * SECOND..heard.out.len();
     let clarity = clarity(&alone[settled.clone()], &heard.out[settled.clone()]);
     let level = db(power(&heard.out[settled.clone()]) / power(&alone[settled]));
@@ -233,9 +348,9 @@ fn stereo_sounds_and_volume_changes_are_followed() {
     room.mixer.play_sound(&stereo_sound(20.0), None);
     let mut enhancer = Enhancer::new(1, room.mixer.played());
     let mut heard = Heard::default();
-    listen(&mut room, &mut enhancer, 10.0, &[], (true, false), &mut heard);
+    listen(&mut room, &mut enhancer, 10.0, &[], (true, Off), &mut heard);
     room.mixer.set_volume(0.3);
-    listen(&mut room, &mut enhancer, 10.0, &[], (true, false), &mut heard);
+    listen(&mut room, &mut enhancer, 10.0, &[], (true, Off), &mut heard);
     let each: Vec<f64> = (0..10).map(|i| heard.reduction(i * 2, i * 2 + 2)).collect();
     println!("stereo sound, turned down at 10 s: echo reduced by {each:.0?} dB, every 2 s");
     assert!(heard.reduction(4, 10) > 30.0 && heard.reduction(10, 19) > 30.0);
@@ -249,7 +364,7 @@ fn playback_can_stop_and_start_again() {
     let said = speech(1, 115.0, 20.0);
     let mut enhancer = Enhancer::new(1, room.mixer.played());
     let mut heard = Heard::default();
-    let on = (true, false);
+    let on = (true, Off);
     listen(&mut room, &mut enhancer, 6.0, &[], on, &mut heard);
     room.playing = false;
     listen(&mut room, &mut enhancer, 6.0, &said, on, &mut heard);
@@ -266,14 +381,15 @@ fn playback_can_stop_and_start_again() {
 /// Switching either one mid-call: as much audio out as in, and no click.
 #[test]
 fn switching_mid_call_neither_drops_nor_clicks() {
-    let said = speech(1, 115.0, 24.0);
+    let said = speech(1, 115.0, 36.0);
     let sharpest = |audio: &[f32]| audio.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
-    let steady = sharpest(&said).max(sharpest(&clean_up(&said, true, true)));
-    let mut enhancer = Enhancer::new(1, Mixer::new().played());
+    let steady = [Off, Standard, Strong].map(|level| sharpest(&clean_up(&said, level.is_on(), level)));
+    let steady = steady.into_iter().fold(0.0, f32::max);
+    let mut enhancer = enhancer(1, Mixer::new().played());
     let mut out = said.clone();
     for (i, frame) in out.as_chunks_mut::<FRAME_SAMPLES>().0.iter_mut().enumerate() {
         // Changes every three seconds, to every combination, each long enough to be heard.
-        enhancer.process(frame, i / 150 % 2 == 1, i / 300 % 2 == 1);
+        enhancer.process(frame, i / 150 % 2 == 1, [Off, Standard, Strong, Off, Strong, Standard][i / 300 % 6]);
     }
     println!("sharpest step {:.4} switching, {steady:.4} not", sharpest(&out));
     assert!(sharpest(&out) < steady * 1.5, "clicked: {} against {steady}", sharpest(&out));
@@ -293,34 +409,84 @@ fn switching_mid_call_neither_drops_nor_clicks() {
 fn switching_on_while_you_talk_doesnt_muffle_you() {
     let said = speech(1, 115.0, 8.0);
     let part = |audio: &[f32], frame: usize| power(&audio[frame * FRAME_SAMPLES..(frame + 10) * FRAME_SAMPLES]);
-    let always = clean_up(&said, false, true);
-    let mut dips: Vec<f64> = Vec::new();
-    // From every loud moment, the next three seconds in steps of 200 ms, against having had it on
-    // all along.
-    for at in (20..240).step_by(5).filter(|&at| part(&said, at).sqrt() > 0.05) {
-        let mut enhancer = Enhancer::new(1, Mixer::new().played());
-        let mut out = said.clone();
-        for (i, frame) in out.as_chunks_mut::<FRAME_SAMPLES>().0.iter_mut().enumerate().take(at + 160) {
-            enhancer.process(frame, false, i >= at);
+    for level in [Standard, Strong] {
+        let always = clean_up(&said, false, level);
+        let mut dips: Vec<f64> = Vec::new();
+        // From every loud moment, the next three seconds in steps of 200 ms, against having had it
+        // on all along. Strong is late by more, so what's heard first can't be compared.
+        for at in (60..240).step_by(5).filter(|&at| part(&said, at).sqrt() > 0.05) {
+            let mut enhancer = enhancer(1, Mixer::new().played());
+            let mut out = said.clone();
+            for (i, frame) in out.as_chunks_mut::<FRAME_SAMPLES>().0.iter_mut().enumerate().take(at + 160) {
+                enhancer.process(frame, false, if i >= at { level } else { Off });
+            }
+            let loud = (at..at + 150).step_by(10).filter(|&from| part(&always, from).sqrt() > 0.05);
+            dips.extend(loud.map(|from| db(part(&out, from) / part(&always, from))));
         }
-        let loud = (at..at + 150).step_by(10).filter(|&from| part(&always, from).sqrt() > 0.05);
-        dips.extend(loud.map(|from| db(part(&out, from) / part(&always, from))));
+        dips.sort_by(f64::total_cmp);
+        let (worst, tenth) = (dips[0], dips[dips.len() / 10]);
+        println!("{level:?} switched on while talking: {worst:+.1} dB at worst, a tenth below {tenth:+.1} dB");
+        assert!(worst > -6.0 && tenth > -2.0, "{level:?}: your voice dipped {worst:+.1} dB, a tenth {tenth:+.1} dB");
     }
-    dips.sort_by(f64::total_cmp);
-    let (worst, tenth) = (dips[0], dips[dips.len() / 10]);
-    println!("switched on while talking: {worst:+.1} dB at worst, a tenth below {tenth:+.1} dB");
-    assert!(worst > -6.0 && tenth > -2.0, "your voice dipped {worst:+.1} dB, a tenth of it {tenth:+.1} dB");
+}
+
+/// Unmuting opens the microphone anew, and what's said first is said to a model that has heard
+/// nothing yet. It's heard at once all the same: that's still far better than a standard that
+/// has heard nothing.
+#[test]
+fn strong_is_good_from_the_first_word() {
+    const LEN: usize = SECOND / 2;
+    // How loud each 10 ms is, in each part of a voice's range.
+    let shape = |audio: &[f32]| -> Vec<f64> {
+        let part = |(low, high)| band(audio, low, high);
+        let parts = [(100.0, 500.0), (500.0, 2000.0), (2000.0, 5000.0), (5000.0, 12_000.0)].map(part);
+        parts.iter().flat_map(|part| part.as_chunks::<480>().0).map(|b| power(b).sqrt()).collect()
+    };
+    let likeness = |said: &[f32], out: &[f32]| {
+        let (said, out) = (shape(said), shape(out));
+        let apart: f64 = said.iter().zip(&out).map(|(a, b)| (a - b).powi(2)).sum();
+        db(said.iter().map(|a| a * a).sum::<f64>() / apart)
+    };
+    in_parallel(&["fan", "typing"], |&what| {
+        let noise = if what == "fan" { fan(3, 0.02, 8.0) } else { typing(4, 0.15, 8.0) };
+        let mut found = [Vec::new(), Vec::new(), Vec::new()];
+        for said in [speech(1, 115.0, 8.0), speech(2, 210.0, 8.0)] {
+            let mic = add(&said, &noise);
+            let starts = (2 * SECOND..7 * SECOND).step_by(37 * 480);
+            for at in starts.filter(|&at| power(&said[at..at + LEN]).sqrt() > 0.03) {
+                // Opened this much earlier.
+                let cases = [(Standard, 0, 810), (Strong, 0, 1440), (Strong, 3 * SECOND / 2, 1440)];
+                for (found, (level, before, late)) in found.iter_mut().zip(cases) {
+                    let out = clean_up(&mic[at - before..at + LEN + late], false, level);
+                    found.push(likeness(&said[at..at + LEN], &out[before + late..]));
+                }
+            }
+        }
+        let [standard, strong, warm] = found.map(|mut found| {
+            found.sort_by(f64::total_cmp);
+            found[found.len() / 2]
+        });
+        println!(
+            "first half second over {what}: {standard:.1} dB like the voice, strong {strong:.1}, or {warm:.1} warm"
+        );
+        assert!(strong > standard + 3.0, "over {what}: {standard:.1} dB, strong {strong:.1} dB");
+    });
 }
 
 /// How long processing holds audio back, by finding a voice in what comes out.
 #[test]
 fn processing_adds_little_delay() {
     let said = speech(1, 115.0, 6.0);
-    for (echo_cancellation, noise_suppression, most) in
-        [(false, false, 0.0), (true, false, 10.0), (false, true, 18.0), (true, true, 28.0)]
-    {
+    for (echo_cancellation, noise_suppression, most) in [
+        (false, Off, 0.0),
+        (true, Off, 10.0),
+        (false, Standard, 18.0),
+        (true, Standard, 28.0),
+        (false, Strong, 30.0),
+        (true, Strong, 40.0),
+    ] {
         let late = delay(&said, &clean_up(&said, echo_cancellation, noise_suppression)) as f64 / 48.0;
-        println!("echo cancellation {echo_cancellation}, noise suppression {noise_suppression}: {late:.1} ms");
+        println!("echo cancellation {echo_cancellation}, noise suppression {noise_suppression:?}: {late:.1} ms");
         assert!(late <= most, "{late:.1} ms late, more than {most}");
     }
 }
@@ -340,17 +506,8 @@ fn decode(sent: &[Output]) -> Vec<f32> {
     pcm
 }
 
-fn standard(on: bool) -> NoiseSuppression {
-    if on { NoiseSuppression::Standard } else { NoiseSuppression::Off }
-}
-
 fn sending() -> Controls {
-    Controls {
-        transmit: true,
-        echo_cancellation: true,
-        noise_suppression: NoiseSuppression::Standard,
-        ..Controls::default()
-    }
+    Controls { transmit: true, echo_cancellation: true, noise_suppression: Standard, ..Controls::default() }
 }
 
 /// The whole way: someone else on the speakers doesn't open voice activity, and you do.
@@ -365,7 +522,7 @@ fn echo_and_noise_dont_open_voice_activity() {
         sent.iter().filter(|o| matches!(o, Output::Datagram(_))).count()
     };
     let noise = fan(3, 0.006, 10.0);
-    let raw = Controls { echo_cancellation: false, noise_suppression: NoiseSuppression::Off, ..sending() };
+    let raw = Controls { echo_cancellation: false, noise_suppression: Off, ..sending() };
     let (off, on) = (packets(raw, &noise), packets(sending(), &noise));
     let talking = packets(sending(), &add(&noise, &speech(1, 115.0, 10.0)));
     println!("packets in 10 s: {off} unprocessed, {on} processed, {talking} when you talk too");
@@ -386,9 +543,9 @@ fn peak(samples: &[f32]) -> f64 {
 
 /// Feeds `audio` (at 48 kHz) to a microphone of another rate, in pieces of up to 10 ms, starting
 /// under `before` and going on under `after` from sample `change`, with everything let go of in
-/// between if `gap`. Returns what's sent before it and after it.
+/// between if `gap`. It's cleaned up this much, or not at all. Returns what's sent before it and after it.
 fn across(
-    (rate, cleaned): (u32, bool),
+    (rate, level): (u32, NoiseSuppression),
     audio: &[f32],
     change: usize,
     before: Controls,
@@ -408,9 +565,9 @@ fn across(
     let mixer = Mixer::new();
     let mut processor = Processor::new(VoiceSettings::default(), -80.0, &mixer);
     // There from the start, on or off, as when a device opens.
-    processor.set_enhancer(Enhancer::new(1, mixer.played()));
+    processor.set_enhancer(enhancer(1, mixer.played()));
     let mut send = |audio: &[f32], controls: Controls| {
-        let cleaned = Controls { echo_cancellation: cleaned, noise_suppression: standard(cleaned), ..controls };
+        let cleaned = Controls { echo_cancellation: level.is_on(), noise_suppression: level, ..controls };
         let controls = Controls { threshold_db: -80.0, ..cleaned };
         let mut sent = Vec::new();
         for piece in audio.chunks(rate as usize / 100) {
@@ -425,9 +582,9 @@ fn across(
     (before, send(&heard[change..], after))
 }
 
-/// Every device rate, with and without cleaning up.
-fn microphones() -> impl Iterator<Item = (u32, bool)> {
-    [48_000, 44_100, 16_000, 96_000].into_iter().flat_map(|rate| [(rate, false), (rate, true)])
+/// Every device rate, without cleaning up and with either level of it.
+fn microphones() -> impl Iterator<Item = (u32, NoiseSuppression)> {
+    [48_000, 44_100, 16_000, 96_000].into_iter().flat_map(|rate| [Off, Standard, Strong].map(|level| (rate, level)))
 }
 
 /// Unmuting, ending a test or pressing push-to-talk while the microphone was already open sends
@@ -452,7 +609,7 @@ fn nothing_from_before_is_sent() {
             // after no more than a piece of a frame since the microphone opened.
             for into in [0, 100, 480, 959] {
                 let change = loudest(&said) + into;
-                for from in [change - 45 * FRAME_SAMPLES, change - into.max(480)] {
+                for from in [change - 60 * FRAME_SAMPLES, change - into.max(480)] {
                     let mut audio = said[from..change].to_vec();
                     audio.resize(audio.len() + 25 * FRAME_SAMPLES, 0.0);
                     let (early, late) = across(microphone, &audio, change - from, before, gap, after);
@@ -467,7 +624,7 @@ fn nothing_from_before_is_sent() {
             }
             println!("{what}, {microphone:?}: what was said before is {worst:.0} dB");
             // Without cleaning up there's nothing to ring on.
-            let most = if microphone.1 { -38.0 } else { -70.0 };
+            let most = if microphone.1.is_on() { -38.0 } else { -70.0 };
             assert!(worst < most, "{what}, {microphone:?}: what was said before is sent at {worst:.0} dB");
         }
     });
@@ -509,7 +666,7 @@ fn a_quiet_start_after_a_loud_end_is_heard_quietly() {
     for end in 60..100 {
         let change = end * FRAME_SAMPLES;
         let audio = [&said[..change], &quiet[change - 20 * FRAME_SAMPLES..change]].concat();
-        let (before, after) = across((48_000, false), &audio, change, held, true, held);
+        let (before, after) = across((48_000, Off), &audio, change, held, true, held);
         // Their decoder finishes the last packet first.
         let starts = decode(&before).len() + 480;
         let heard = decode(&[before, after].concat());
@@ -527,7 +684,14 @@ fn little_is_lost_at_a_press_and_a_release() {
     let up = Controls { push_to_talk: false, ..held };
     let said = speech(2, 210.0, 3.0);
     let ms = |samples: usize| samples as f64 / 48.0;
-    for (echo, noise, most) in [(false, false, 3.0), (true, false, 20.0), (false, true, 22.0), (true, true, 37.0)] {
+    for (echo, noise, most) in [
+        (false, Off, 3.0),
+        (true, Off, 20.0),
+        (false, Standard, 22.0),
+        (true, Standard, 37.0),
+        (false, Strong, 44.0),
+        (true, Strong, 60.0),
+    ] {
         // How late sound comes out, the encoder's own delay included.
         let late = delay(&said, &clean_up(&said, echo, noise)) + 312;
         let mut worst = (0, 0);
@@ -536,13 +700,13 @@ fn little_is_lost_at_a_press_and_a_release() {
             let run = |before: Controls, after: Controls| {
                 let mixer = Mixer::new();
                 let mut p = Processor::new(VoiceSettings::default(), -80.0, &mixer);
-                p.set_enhancer(Enhancer::new(1, mixer.played()));
+                p.set_enhancer(enhancer(1, mixer.played()));
                 let mut sent = Vec::new();
                 let mut packets = Vec::new();
                 for (audio, controls) in
                     [(&said[..press], before), (&said[press..release], held), (&said[release..], after)]
                 {
-                    let controls = Controls { echo_cancellation: echo, noise_suppression: standard(noise), ..controls };
+                    let controls = Controls { echo_cancellation: echo, noise_suppression: noise, ..controls };
                     for piece in audio.chunks(480) {
                         p.push(48_000, 1, piece, &controls, &mut |o| sent.push(o));
                     }
@@ -566,8 +730,8 @@ fn little_is_lost_at_a_press_and_a_release() {
             worst.1 = worst.1.max(release - (end - late));
         }
         let (press, release) = (ms(worst.0), ms(worst.1));
-        println!("echo {echo}, noise {noise}: up to {press:.1} ms lost at a press, {release:.1} ms at a release");
-        assert!(press < most, "echo {echo}, noise {noise}: {press:.1} ms lost at a press");
+        println!("echo {echo}, noise {noise:?}: up to {press:.1} ms lost at a press, {release:.1} ms at a release");
+        assert!(press < most, "echo {echo}, noise {noise:?}: {press:.1} ms lost at a press");
     }
 }
 
@@ -578,20 +742,25 @@ fn switching_around_a_press_lets_nothing_through() {
     let said = speech(1, 115.0, 3.0);
     let press = loudest(&said);
     let blocks = 480;
-    // Echo cancellation runs unheard for 30 blocks first, and noise suppression for 200.
+    // Echo cancellation runs unheard for 30 blocks first, and strong for 100.
     let mut cases = Vec::new();
     for at in -7..=7 {
-        cases.extend([("echo off", at), ("echo on", at - 30), ("noise off", at)]);
+        for level in [Standard, Strong] {
+            cases.extend([("echo off", level, at), ("echo on", level, at - 30), ("noise off", level, at)]);
+        }
+        cases.extend([("strong off", Strong, at), ("strong on", Strong, at - 100)]);
     }
     in_parallel(&cases.chunks(12).collect::<Vec<_>>(), |cases| {
-        for &(what, at) in *cases {
-            let mut enhancer = Enhancer::new(1, Mixer::new().played());
-            for block in -80i64..12 {
+        for &(what, level, at) in *cases {
+            let mut enhancer = enhancer(1, Mixer::new().played());
+            for block in -118i64..20 {
                 let switched = block >= at;
                 let (echo, noise) = match what {
-                    "echo off" => (!switched, true),
-                    "echo on" => (switched, true),
-                    _ => (true, !switched),
+                    "echo off" => (!switched, level),
+                    "echo on" => (switched, level),
+                    "strong off" => (true, if switched { Standard } else { Strong }),
+                    "strong on" => (true, if switched { Strong } else { Standard }),
+                    _ => (true, if switched { Off } else { level }),
                 };
                 let from = (press as i64 + block * blocks) as usize;
                 let mut audio = if block < 0 { said[from..from + 480].to_vec() } else { vec![0.0; 480] };
@@ -599,7 +768,10 @@ fn switching_around_a_press_lets_nothing_through() {
                 // The part of it that's all from after the press.
                 let whole = (reach - block * blocks).clamp(0, blocks) as usize;
                 let left = 2.0 * db(peak(&audio[whole..]).max(1e-6) / peak(&said));
-                assert!(left < -38.0, "{what} {at} blocks after the press: {left:.0} dB left in block {block}");
+                assert!(
+                    left < -38.0,
+                    "{what} {at} blocks after the press, {level:?}: {left:.0} dB left in block {block}"
+                );
             }
         }
     });
@@ -613,7 +785,7 @@ fn push_to_talk_adds_no_delay_of_its_own() {
     let tone: Vec<f32> = (0..3 * SECOND).map(|i| 0.3 * (i as f32 * 0.06).sin()).collect();
     for into in [0, 100, 480, 900] {
         let press = 50 * FRAME_SAMPLES + into;
-        let (_, sent) = across((48_000, false), &tone, press, up, false, held);
+        let (_, sent) = across((48_000, Off), &tone, press, up, false, held);
         let sent = decode(&sent);
         assert_eq!(sent.len(), tone.len() - 50 * FRAME_SAMPLES, "from the frame it's pressed in");
         // The rest of the frame it's pressed in, less a fade, then all of it.
@@ -677,7 +849,9 @@ fn hearing_yourself_on_speakers_doesnt_howl() {
 fn a_new_microphone_starts_clean() {
     let mixer = Mixer::new();
     let mut processor = Processor::new(VoiceSettings::default(), -50.0, &mixer);
-    let controls = Controls { mode: TransmitMode::PushToTalk, push_to_talk: true, ..sending() };
+    processor.set_enhancer(enhancer(1, mixer.played()));
+    let controls =
+        Controls { mode: TransmitMode::PushToTalk, push_to_talk: true, noise_suppression: Strong, ..sending() };
     let said = speech(1, 115.0, 4.0);
     let mut sent = Vec::new();
     processor.push(48_000, 1, &said, &controls, &mut |o| sent.push(o));
@@ -685,7 +859,13 @@ fn a_new_microphone_starts_clean() {
     let mut slower = Vec::new();
     Resampler::new(48_000, 44_100).process(&said, &mut slower);
     let stereo: Vec<f32> = slower.iter().flat_map(|&s| [s, s]).collect();
-    processor.push(44_100, 2, &stereo, &controls, &mut |o| sent.push(o));
+    // Standard, until strong has been loaded for this one.
+    let (first, rest) = stereo.split_at(stereo.len() / 8 * 2);
+    processor.push(44_100, 2, first, &controls, &mut |o| sent.push(o));
+    assert!(processor.take_idle_strong().is_some(), "the last one's is kept, to be dropped elsewhere");
+    assert!(processor.take_idle_strong().is_none());
+    assert!(processor.set_strong(strong::Strong::load(2).unwrap().offline()).is_none());
+    processor.push(44_100, 2, rest, &controls, &mut |o| sent.push(o));
     let after = decode(&sent[before..]);
     let level = db(power(&after) / power(&said));
     assert!(level.abs() < 3.0, "the new microphone came out {level:+.1} dB");
@@ -699,13 +879,23 @@ fn cost() {
     let played = far_voice(20.0);
     for channels in [1, 2] {
         let mic: Vec<f32> = noisy.iter().flat_map(|&s| std::iter::repeat_n(s, channels)).collect();
-        for (what, on) in
-            [("neither", (false, false)), ("echo", (true, false)), ("noise", (false, true)), ("both", (true, true))]
-        {
+        for (what, on) in [
+            ("neither", (false, Off)),
+            ("echo", (true, Off)),
+            ("standard", (false, Standard)),
+            ("echo and standard", (true, Standard)),
+            ("strong", (false, Strong)),
+            ("echo and strong", (true, Strong)),
+        ] {
             let ring = Mixer::new().played();
             let started = std::time::Instant::now();
             let mut enhancer = Enhancer::new(channels, ring.clone());
             let made = started.elapsed();
+            let started = std::time::Instant::now();
+            if on.1 == Strong {
+                assert!(enhancer.set_strong(strong::Strong::load(channels).unwrap().offline()).is_none());
+            }
+            let loaded = started.elapsed();
             let mut times: Vec<f64> = Vec::new();
             let mut frame = Vec::new();
             for (mic, played) in mic.chunks_exact(FRAME_SAMPLES * channels).zip(played.as_chunks::<TICK_LEN>().0) {
@@ -719,7 +909,7 @@ fn cost() {
             let first = times[0];
             times.sort_by(f64::total_cmp);
             println!(
-                "{channels} ch, {what}: median {:.0} us, 99% {:.0} us, most {:.0} us per 20 ms ({:.2}% of a core); first frame {first:.0} us, made in {made:.1?}",
+                "{channels} ch, {what}: median {:.0} us, 99% {:.0} us, most {:.0} us per 20 ms ({:.2}% of a core); first frame {first:.0} us, made in {made:.1?}, strong loaded in {loaded:.1?}",
                 times[times.len() / 2],
                 times[times.len() * 99 / 100],
                 times[times.len() - 1],

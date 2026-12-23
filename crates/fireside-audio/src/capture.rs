@@ -14,8 +14,8 @@
 //! Opus Music bitrates, each with its own sequence number.
 //!
 //! A two-input interface with one mic plugged in (a GoXLR, say) delivers "stereo" with one side
-//! dead. [`DeadSide`] spots that, and for a stereo codec the live side is copied to both, so the
-//! mic isn't heard from one ear only.
+//! dead. [`DeadSide`] spots that, and the live side is copied to both, so that the mic isn't heard
+//! from one ear only, or at half its volume once a mono codec has averaged the two.
 
 use std::sync::Arc;
 
@@ -28,6 +28,8 @@ use crate::gate::Gate;
 use crate::mixer::Mixer;
 use crate::resample::Resampler;
 use crate::ring::Ring;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::strong::Strong;
 use crate::vad::{Vad, level_db_interleaved};
 use crate::{FRAME_SAMPLES, NoiseSuppression, SAMPLE_RATE, TransmitMode};
 
@@ -140,6 +142,10 @@ pub enum Output {
     Speaking(bool),
     /// Input levels in dBFS, for a meter: what would be sent, and what the device delivered.
     Level { db: f32, raw_db: f32 },
+    /// Strong noise suppression gave up, so it's on standard until there's another
+    /// [`Processor::set_strong`].
+    #[cfg(not(target_arch = "wasm32"))]
+    StrongGaveUp,
 }
 
 pub struct Processor {
@@ -155,6 +161,9 @@ pub struct Processor {
     dead_side: DeadSide,
     #[cfg(not(target_arch = "wasm32"))]
     enhancer: Option<Enhancer>,
+    /// Strong noise suppression from an enhancer that's gone, for someone else to drop.
+    #[cfg(not(target_arch = "wasm32"))]
+    spent: Option<Box<Strong>>,
     /// What the speakers play, for the echo canceller.
     #[cfg(not(target_arch = "wasm32"))]
     played: Arc<Ring>,
@@ -193,6 +202,8 @@ impl Processor {
             #[cfg(not(target_arch = "wasm32"))]
             enhancer: None,
             #[cfg(not(target_arch = "wasm32"))]
+            spent: None,
+            #[cfg(not(target_arch = "wasm32"))]
             played: mixer.played(),
             heard: mixer.heard(),
             hearing: false,
@@ -219,7 +230,40 @@ impl Processor {
     /// have to make one.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_enhancer(&mut self, enhancer: Enhancer) {
-        self.enhancer = Some(enhancer);
+        self.replace_enhancer(Some(enhancer));
+    }
+
+    /// Keeps what's too large to free here, see [`Self::take_idle_strong`].
+    #[cfg(not(target_arch = "wasm32"))]
+    fn replace_enhancer(&mut self, enhancer: Option<Enhancer>) {
+        let old = std::mem::replace(&mut self.enhancer, enhancer);
+        if let Some(strong) = old.and_then(Enhancer::into_strong) {
+            self.spent = Some(strong);
+        }
+    }
+
+    /// Hands over strong noise suppression, see [`Enhancer::set_strong`]. Gives back what isn't
+    /// needed: the last one, or this one if there's no stream it fits.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use = "drop it off the audio callback"]
+    pub fn set_strong(&mut self, strong: Box<Strong>) -> Option<Box<Strong>> {
+        match &mut self.enhancer {
+            Some(enhancer) => enhancer.set_strong(strong),
+            None => Some(strong),
+        }
+    }
+
+    /// See [`Enhancer::strong_state`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn strong_state(&self) -> (bool, bool) {
+        self.enhancer.as_ref().map_or((false, false), Enhancer::strong_state)
+    }
+
+    /// Takes back strong noise suppression that's no longer in use, to be dropped somewhere
+    /// that may take its time.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_idle_strong(&mut self) -> Option<Box<Strong>> {
+        self.spent.take().or_else(|| self.enhancer.as_mut()?.take_idle_strong())
     }
 
     pub fn is_transmitting(&self) -> bool {
@@ -289,12 +333,10 @@ impl Processor {
             }
             let live = if channels == 2 { self.dead_side.update(&frame) } else { None };
             #[cfg(not(target_arch = "wasm32"))]
-            let reach = self.enhance(&mut frame, channels, controls);
+            let reach = self.enhance(&mut frame, channels, controls, out);
             #[cfg(target_arch = "wasm32")]
             let reach = 0;
-            if let Some(live) = live
-                && controls.codec.clamped().codec.channels() == 2
-            {
+            if let Some(live) = live {
                 for side in frame.as_chunks_mut::<2>().0 {
                     side[1 - live] = side[live];
                 }
@@ -312,14 +354,29 @@ impl Processor {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn enhance(&mut self, frame: &mut [f32], channels: usize, controls: &Controls) -> u64 {
-        let (echo, noise) = (controls.echo_cancellation, controls.noise_suppression.is_on());
-        let enhancer = match &mut self.enhancer {
-            Some(enhancer) if enhancer.channels() == channels => enhancer,
-            slot if echo || noise => slot.insert(Enhancer::new(channels, self.played.clone())),
-            _ => return 0,
-        };
-        enhancer.process(frame, echo, noise)
+    fn enhance(
+        &mut self,
+        frame: &mut [f32],
+        channels: usize,
+        controls: &Controls,
+        out: &mut impl FnMut(Output),
+    ) -> u64 {
+        let (echo, noise) = (controls.echo_cancellation, controls.noise_suppression);
+        if self.enhancer.as_ref().is_none_or(|e| e.channels() != channels) && (echo || noise.is_on()) {
+            self.replace_enhancer(Some(Enhancer::new(channels, self.played.clone())));
+        }
+        let Some(enhancer) = self.enhancer.as_mut().filter(|e| e.channels() == channels) else { return 0 };
+        let reach = enhancer.process(frame, echo, noise);
+        if enhancer.strong_gave_up() {
+            out(Output::StrongGaveUp);
+        }
+        reach
+    }
+
+    /// As if strong noise suppression had taken far too long for a while.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn slow_strong_down(&mut self) {
+        self.enhancer.as_mut().unwrap().slow_strong_down();
     }
 
     /// Ends a talk burst in progress, e.g. because the microphone closed, so receivers' speaking
@@ -332,9 +389,7 @@ impl Processor {
         self.at = 0;
         self.hearing = false;
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.enhancer = None;
-        }
+        self.replace_enhancer(None);
     }
 
     /// Nothing may be sent any more. Ends a talk burst in progress right away, and lets go of
@@ -697,6 +752,24 @@ mod tests {
             assert_eq!(p.dead_side.live, Some(0), "floor {floor}");
             let (left, right) = decoded_sides(&out);
             assert!((left - right).abs() < 1.0, "floor {floor}: left {left}, right {right}");
+        }
+    }
+
+    /// A mono codec averages the sides, and with a dead one that would be half the volume.
+    #[test]
+    fn a_dead_second_input_doesnt_halve_the_volume_in_mono() {
+        let c = Controls { mode: TransmitMode::PushToTalk, push_to_talk: true, ..vad_on() };
+        assert_eq!(c.codec.clamped().codec.channels(), 1);
+        let level = |channels: usize, input: &[f32]| {
+            let mut p = processor(c.codec);
+            let mut out = Vec::new();
+            p.push(SAMPLE_RATE, channels, input, &c, &mut |o| out.push(o));
+            decoded_sides(&out).0
+        };
+        let mono = level(1, &tone(0.3, 20));
+        for (what, sides) in [("left", [0.3, 0.0]), ("right", [0.0, 0.3]), ("both", [0.3, 0.3])] {
+            let stereo = level(2, &stereo(sides[0], sides[1], 20));
+            assert!((stereo - mono).abs() < 0.5, "mic on {what}: {stereo:.1} dB, {mono:.1} as mono");
         }
     }
 

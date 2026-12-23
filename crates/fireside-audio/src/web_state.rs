@@ -432,6 +432,15 @@ mod tests {
         assert!(sent > 5_000_000 && whole > 2_000, "sent {sent}, {whole} whole");
     }
 
+    /// Browsers only have the one: both levels ask for it.
+    #[test]
+    fn every_level_is_on_or_off_here() {
+        assert_eq!(Cleanup::new(true, NoiseSuppression::Off), ECHO);
+        for level in [NoiseSuppression::Standard, NoiseSuppression::Strong] {
+            assert_eq!(Cleanup::new(true, level), BOTH);
+        }
+    }
+
     const BOTH: Cleanup = Cleanup { echo_cancellation: true, noise_suppression: true };
     const ECHO: Cleanup = Cleanup { echo_cancellation: true, noise_suppression: false };
 
