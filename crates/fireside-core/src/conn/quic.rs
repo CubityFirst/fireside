@@ -158,9 +158,8 @@ pub(super) async fn serve(
     let (uploads, uploads_rx) = mpsc::unbounded_channel();
     let bulk_tx = has_bulk.then(|| AbortOnDrop(rt::spawn(super::bulk::send(conn.clone(), uploads_rx))));
     let uploads = has_bulk.then_some(uploads);
-    let (voice, (out, internal_rx)) =
+    let (links, (out, internal_rx)) =
         welcome.start(&mut send, shared, server, conn.clone(), uid, stage, uploads).await?;
-    let dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: conn.stable_id() };
     // Screen sharing: registered for this connection's life, frames on their own task.
     let video = stage.if_wanted(|| shared.video.connected(server, conn.clone(), my_session, out.control.clone()));
     // The receivers are aborted however this function exits, as [`super::run`]'s reader is: what
@@ -188,7 +187,7 @@ pub(super) async fn serve(
     drop((voice_rx, video_rx, bulk_rx, bulk_tx));
     let reason = match end? {
         End::Closed => {
-            drop((voice, dms, video));
+            drop((links, video));
             // Closing throws away whatever is still on its way, like what was sent just before an
             // identity switch. So say that was all, and let the server read it and hang up.
             let _ = send.finish();

@@ -25,6 +25,7 @@ use fireside_proto::{
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::dm::LinkGuard;
 use crate::images::Images;
 use crate::rt::{self, MaybeSend};
 use crate::{Event, ServerEvent, ServerId, Shared};
@@ -126,9 +127,22 @@ pub fn spawn(params: Params, shared: Arc<Shared>) -> Handle {
 /// core has closed it or the identity was switched. The identity stays locked meanwhile, so the
 /// UI hears of a switch after anything reported here.
 fn report(shared: &Shared, uid: fireside_identity::Uid, stage: &Stage, server: ServerId, event: ServerEvent) -> bool {
+    report_after(shared, uid, stage, server, event, || {})
+}
+
+/// [`report`], doing `first` just before the UI hears, if it does.
+fn report_after(
+    shared: &Shared,
+    uid: fireside_identity::Uid,
+    stage: &Stage,
+    server: ServerId,
+    event: ServerEvent,
+    first: impl FnOnce(),
+) -> bool {
     let identity = shared.identity.read().unwrap();
     let current = identity.uid() == uid && !stage.closed.load(Ordering::Relaxed);
     if current {
+        first();
         (shared.sink)(Event::Server { server, event });
     }
     current
@@ -231,10 +245,10 @@ struct Out {
 }
 
 impl Welcome {
-    /// Tells the UI, registers the connection for voice (over `link`) and direct messages, and sends
-    /// what the session starts with: voice state, idleness and image fetches. `uploads` leads to the
-    /// bulk stream, if the server has those. Returns what takes it off voice again, where the core's
-    /// own messages go (image fetches and uploads, DMs), and those for the control stream.
+    /// Tells the UI, registers the connection for files, voice (over `link`) and direct messages, and
+    /// sends what the session starts with: voice state, idleness and image fetches. `uploads` leads to
+    /// the bulk stream, if the server has those. Returns what takes it off those again, where the
+    /// core's own messages go (image fetches and uploads, DMs), and those for the control stream.
     #[allow(clippy::too_many_arguments)]
     async fn start<W: AsyncWrite + Unpin>(
         self,
@@ -245,7 +259,7 @@ impl Welcome {
         uid: fireside_identity::Uid,
         stage: &Stage,
         uploads: Option<mpsc::UnboundedSender<ClientMsg>>,
-    ) -> anyhow::Result<(VoiceGuard, Internal)> {
+    ) -> anyhow::Result<((VoiceGuard, LinkGuard), Internal)> {
         let Welcome { version, session, info, roles, channels, users, categories } = self;
         let (internal_tx, internal_rx) = mpsc::unbounded_channel::<ClientMsg>();
         let hashes = server_images(&info).chain(role_images(&roles)).chain(users.iter().filter_map(|u| u.avatar));
@@ -254,11 +268,15 @@ impl Welcome {
         fetches.extend(shared.audio.fetch_sounds(&info.sounds));
         let welcomed = (info.clone(), users.clone(), roles.clone(), channels.clone());
         let event = ServerEvent::Connected { version, session, info, roles, channels, users, categories };
-        anyhow::ensure!(report(shared, uid, stage, server, event), "closed while signing in");
-        // Not before: one that's no longer wanted would take voice from the one that replaced it.
-        // Nothing needs it sooner, as no message is read from the server until this returns.
         let conn = crate::voice::link_id(&link);
         let (info, users, roles, channels) = &welcomed;
+        // Ready for files by the time the UI hears, as it may ask for some at once.
+        let files = || shared.files.connected(server, conn, version, info, internal_tx.clone(), uploads.clone());
+        anyhow::ensure!(report_after(shared, uid, stage, server, event, files), "closed while signing in");
+        // Unregisters from files and direct messages, also if the rest of this fails.
+        let links = LinkGuard { shared: shared.clone(), server, conn };
+        // Not before: one that's no longer wanted would take voice from the one that replaced it.
+        // Nothing needs it sooner, as no message is read from the server until this returns.
         shared.audio.connected(server, link, session, roles, channels, users, &info.sounds);
         // Unregisters from voice routing however the connection ends, aborts included.
         let voice = VoiceGuard { shared: shared.clone(), server, conn };
@@ -277,9 +295,8 @@ impl Welcome {
         // Direct messages: send what's queued for people here, and stop when this connection ends.
         let identity = shared.identity.read().unwrap();
         anyhow::ensure!(identity.uid() == uid, "switched identities");
-        shared.files.connected(server, conn, version, info, internal_tx.clone(), uploads.clone());
         shared.dms.connected(server, conn, info, users, internal_tx.clone(), &identity);
-        Ok((voice, (Out { control: internal_tx, bulk: uploads }, internal_rx)))
+        Ok(((voice, links), (Out { control: internal_tx, bulk: uploads }, internal_rx)))
     }
 }
 
@@ -629,6 +646,28 @@ mod tests {
             assert!(!sign_in(&shared, answer, close).await);
             assert!(events.try_recv().is_err());
         }
+    }
+
+    /// The UI may fetch a file as soon as it hears.
+    #[tokio::test]
+    async fn files_are_ready_once_a_sign_in_is_reported_and_until_it_ends() {
+        let (shared, _events) = core("files-ready");
+        let mut shared = Arc::into_inner(shared).unwrap();
+        let (tx, ready) = std::sync::mpsc::channel();
+        let (tx, files) = (Mutex::new(tx), shared.files.clone());
+        shared.sink = Arc::new(move |event| {
+            if let Event::Server { event: ServerEvent::Connected { .. }, .. } = event {
+                let _ = tx.lock().unwrap().send(files.holders(&[1]));
+            }
+        });
+        let shared = Arc::new(shared);
+        assert!(sign_in(&shared, welcome(Vec::new()), |_, _| {}).await);
+        assert_eq!(ready.try_recv(), Ok(vec![1]));
+        assert!(shared.files.holders(&[1]).is_empty(), "still there after it ended");
+        // One that's no longer wanted never gets there.
+        let close = |_: &Shared, stage: &Stage| stage.closed.store(true, Ordering::Relaxed);
+        assert!(!sign_in(&shared, welcome(Vec::new()), close).await);
+        assert!(ready.try_recv().is_err() && shared.files.holders(&[1]).is_empty());
     }
 
     /// It would take voice from the one that replaced it, and off again as it ends.
