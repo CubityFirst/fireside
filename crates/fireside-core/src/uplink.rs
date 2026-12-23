@@ -699,6 +699,29 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_nobody_watches_doesnt_hold_on_to_its_part() {
+        // It sends its first frame, and then nothing until someone comes.
+        let mut sim = Sim::new(1.5e6, 40, &[CAMERA, SCREEN]);
+        while sim.streams[1].sent == 0 {
+            sim.now += Duration::from_millis(1);
+            sim.step();
+        }
+        sim.streams[1].use_ = 0.0;
+        sim.run(20);
+        let alone = sim.targets()[0];
+        assert!(alone > 1_000_000, "the camera got {alone}");
+        // Someone comes: it starts at its part, and the two fit the uplink.
+        sim.streams[1].use_ = 1.0;
+        sim.run(1);
+        assert!(sim.streams[1].target < 1_500_000, "started at {}", sim.streams[1].target);
+        sim.run(10);
+        sim.run(20);
+        assert!(sim.targets().iter().sum::<u32>() < 1_800_000, "{:?}", sim.targets());
+        assert!(sim.wait_ms(50) <= 40, "voice waited {} ms", sim.wait_ms(50));
+        assert!(sim.streams.iter().all(|s| s.sent > 400), "a stream was starved");
+    }
+
+    #[test]
     fn an_idle_uplink_proves_nothing() {
         let mut sim = Sim::new(2e6, 40, &[SCREEN]);
         sim.run(30);
