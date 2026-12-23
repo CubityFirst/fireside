@@ -19,6 +19,7 @@ mod attach;
 mod camera;
 mod channel_admin;
 mod compose;
+mod demo_voice_messages;
 mod dms;
 mod editing;
 mod files;
@@ -53,6 +54,7 @@ mod video;
 #[path = "video_web.rs"]
 mod video;
 mod voice_chat;
+mod voice_messages;
 mod welcome;
 
 use std::collections::HashMap;
@@ -148,6 +150,21 @@ const SCENES: &[Scene] = &[
     ("attachments-viewer", attachments_viewer),
     ("attachments-denied", attachments_denied),
     ("dms-attachments", dms_attachments),
+    ("voice-messages", demo_voice_messages::voice_messages),
+    ("voice-messages-loading", demo_voice_messages::voice_messages_loading),
+    ("voice-messages-many", demo_voice_messages::voice_messages_many),
+    ("voice-recording", demo_voice_messages::voice_recording),
+    ("voice-recording-silent", demo_voice_messages::voice_recording_silent),
+    ("voice-preview", demo_voice_messages::voice_preview),
+    ("voice-preview-full", demo_voice_messages::voice_preview_full),
+    ("voice-call-recording", demo_voice_messages::call_recording),
+    ("voice-call-preview", demo_voice_messages::call_preview),
+    ("voice-call-playing", demo_voice_messages::call_playing),
+    ("voice-call-taken", demo_voice_messages::call_taken),
+    ("voice-commands", demo_voice_messages::voice_commands),
+    ("voice-no-microphone", demo_voice_messages::voice_no_microphone),
+    ("voice-sending", demo_voice_messages::voice_sending),
+    ("dms-voice", demo_voice_messages::dms_voice),
     ("emoji-suggest", emoji_suggest),
     ("slow-mode", slow_mode),
     ("slow-mode-dialog", slow_mode_dialog),
@@ -321,7 +338,7 @@ fn main() {
             s.sync_feeds();
             s.images.settle();
             s.reads_due(tx);
-            s.notify_clock() | s.gif_poll() | s.reconnect_due(tx)
+            s.notify_clock() | s.gif_poll() | s.reconnect_due(tx) | s.voice_left()
         }),
         ..AppSpec::new(title, (1240.0, 780.0), || unreachable!("state comes from App::init"), ui::view)
     })

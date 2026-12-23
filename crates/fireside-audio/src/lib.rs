@@ -39,6 +39,7 @@ pub mod sound;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod strong;
 pub mod vad;
+pub mod voice_message;
 #[cfg(target_arch = "wasm32")]
 mod web;
 #[cfg(any(test, target_arch = "wasm32"))]

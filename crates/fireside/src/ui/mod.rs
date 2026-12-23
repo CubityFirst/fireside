@@ -45,6 +45,7 @@ mod slow_mode;
 pub mod soundboard;
 mod timestamp;
 mod voice_chat;
+pub mod voice_messages;
 mod welcome;
 mod widgets;
 

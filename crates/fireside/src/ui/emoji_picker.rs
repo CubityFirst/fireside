@@ -410,7 +410,7 @@ pub fn autocomplete(s: &State, p: &Palette) -> Option<El> {
                 }),
         );
     }
-    Some(list.anchored(COMPOSER_BOX, Side::Top, Align::Start, 8.0))
+    Some(list.anchored(super::voice_messages::lists_above(s), Side::Top, Align::Start, 8.0))
 }
 
 /// How `choice` looks in the popup and picker: its glyph, or the server's image for it.

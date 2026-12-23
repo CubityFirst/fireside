@@ -83,13 +83,13 @@ impl State {
         test.levels.push_back(Level { db: shown(db), raw_db: shown(raw_db + volume) });
     }
 
-    /// The microphone couldn't be opened, or went away. Ends a test and says why there;
+    /// The microphone couldn't be opened, or went away. Ends a test or a recording and says why there;
     /// otherwise it's an error like any other.
     pub fn mic_failed(&mut self, why: String) {
         if self.mic_test.is_some() {
             self.stop_mic_test();
             self.mic_test_error = Some(why);
-        } else {
+        } else if !self.recording_failed(&why) {
             self.error = Some(why);
         }
     }

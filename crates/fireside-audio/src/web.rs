@@ -12,6 +12,7 @@
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use fireside_proto::VoiceSettings;
 use js_sys::{Array, Float32Array, Object, Reflect};
@@ -24,9 +25,10 @@ use web_sys::{
     Url,
 };
 
-use crate::capture::{Controls, Output, Processor};
+use crate::capture::{Controls, Output, Processor, Record, Takes};
 use crate::cues::{self, Cue};
 use crate::mixer::{Mixer, TICK_LEN};
+use crate::voice_message::{End, Player, QUIET_AFTER, Recorder, VoiceMessage};
 use crate::web_state::{self, Answer, Cleanup, Generations, Requests, Setup};
 use crate::{AudioEvent, AudioSettings, FRAME_SAMPLES, LocalUser, NoiseSuppression, SAMPLE_RATE, Source, TransmitMode};
 
@@ -34,6 +36,8 @@ use crate::{AudioEvent, AudioSettings, FRAME_SAMPLES, LocalUser, NoiseSuppressio
 const TARGET_BUFFERED: u64 = 3;
 /// Ticks the speakers stay on after a chime, covering output latency.
 const CUE_TAIL_TICKS: usize = 20;
+/// How far a voice message has played is said every so many ms.
+const PLAYING_EVERY_MS: u32 = 100;
 
 /// The worklet: collects the microphone into 20 ms frames for the page, and plays the stereo
 /// ticks the page sends. The frame is `null` when no microphone is connected. Told of a new
@@ -112,6 +116,10 @@ struct Inner {
     outgoing: Rc<dyn Fn(Vec<u8>)>,
     /// Ticks the speakers stay on for a chime while playback is off.
     cue_ticks: usize,
+    /// How far the voice message being played was, as last reported.
+    message_ms: Option<u32>,
+    /// Nothing captured before then goes to a call, in ms by the page's clock.
+    quiet_until: f64,
     device: Device,
     /// To hand the async setup a way back.
     me: Weak<RefCell<Inner>>,
@@ -181,6 +189,8 @@ impl Audio {
                 events: Rc::new(events),
                 outgoing: Rc::new(outgoing),
                 cue_ticks: 0,
+                message_ms: None,
+                quiet_until: 0.0,
                 device: Device {
                     context: None,
                     setup: Setup::default(),
@@ -225,7 +235,8 @@ impl Audio {
         self.update(|i| i.controls.transmit = allowed);
     }
 
-    /// Whether anything may be sent now: it's allowed, and the microphone isn't being tested.
+    /// Whether anything may be sent now: it's allowed, and the microphone isn't being tested or
+    /// recorded.
     pub fn may_send(&self) -> bool {
         self.inner.borrow().controls.may_send()
     }
@@ -250,6 +261,69 @@ impl Audio {
         self.update(|i| {
             i.controls.hear = on;
             i.mixer.clear_heard();
+        });
+    }
+
+    /// Records a voice message from now on, of at most `max_bytes`, opening the microphone if
+    /// needed: whatever it hears, without voice activity or push-to-talk. Nothing is sent
+    /// meanwhile, whatever [`Self::set_transmit`] says. Reports [`AudioEvent::Recording`] with
+    /// this `run`, and [`AudioEvent::Recorded`] when there's no room for more, still sending
+    /// nothing.
+    pub fn start_recording(&self, run: u64, max_bytes: u64) {
+        self.update(|i| i.controls.record = Record::Held);
+        self.update(|i| {
+            i.processor.record(Some(Recorder::new(run, max_bytes)));
+            i.controls.record = Record::On;
+            i.device.requests.retry();
+            i.device.setup.retry();
+        });
+    }
+
+    /// Stops recording and answers with [`AudioEvent::Recorded`], unless it came already. Nothing
+    /// is sent until [`Self::end_recording`].
+    pub fn finish_recording(&self) {
+        let mut outputs = Vec::new();
+        self.update(|i| {
+            if i.controls.record == Record::On {
+                i.controls.record = Record::Held;
+            }
+            i.processor.finish_recording(&mut |output| outputs.push(output));
+        });
+        self.inner.borrow().emit(outputs);
+    }
+
+    /// Sends nothing until [`Self::end_recording`]: a recording that hasn't been sent is playing.
+    pub fn hold_microphone(&self) {
+        self.update(|i| i.controls.record = Record::Held);
+    }
+
+    /// Drops what's being recorded, if anything is, and lets the microphone go to a call again.
+    /// Nothing captured before this does, nor for a moment after.
+    pub fn end_recording(&self) {
+        self.update(|i| {
+            if i.controls.record != Record::Off {
+                i.quiet_until = js_sys::Date::now() + QUIET_AFTER.as_millis() as f64;
+            }
+            i.controls.record = Record::Off;
+            i.processor.record(None);
+        });
+    }
+
+    /// Plays a voice message from `from_ms` on, in place of any other, opening the speakers for
+    /// it. Reports [`AudioEvent::MessagePlaying`] and [`AudioEvent::MessageEnded`] with this `run`.
+    pub fn play_message(&self, run: u64, message: Arc<VoiceMessage>, from_ms: u32) {
+        self.update(|i| {
+            i.mixer.set_message(Some(Player::new(run, message, from_ms)));
+            i.message_ms = None;
+            i.device.setup.retry();
+        });
+    }
+
+    pub fn stop_message(&self) {
+        self.update(|i| {
+            if i.mixer.set_message(None).is_some() && !i.playback && i.cue_ticks == 0 {
+                i.clear_worklet();
+            }
         });
     }
 
@@ -357,22 +431,19 @@ pub fn list_devices() -> (Vec<String>, Vec<String>) {
 }
 
 impl Inner {
-    fn wants_input(&self) -> bool {
-        self.controls.transmit || self.controls.monitor
-    }
-
     fn wants_output(&self) -> bool {
-        self.playback || self.cue_ticks > 0
+        self.playback || self.cue_ticks > 0 || self.mixer.message().is_some()
     }
 
-    /// Tells sound captured from now on from what came before, if it may be sent and that may
-    /// not, or the other way round.
+    /// Tells sound captured from now on from what came before, if it goes somewhere else.
     fn controls_changed(&mut self, outputs: &mut Vec<Output>) {
-        let allowed = self.controls.may_capture();
-        if let Some(generation) = self.device.generations.allow(allowed) {
+        let takes = self.controls.takes();
+        let changed = self.device.generations.takes(takes);
+        if let Some(generation) = changed {
+            self.stay_quiet();
             self.announce(generation);
         }
-        if !allowed {
+        if changed.is_some() || takes == Takes::Nothing {
             self.processor.close(&mut |output| outputs.push(output));
         }
     }
@@ -397,6 +468,8 @@ impl Inner {
                 Output::Datagram(datagram) => (self.outgoing)(datagram),
                 Output::Speaking(on) => (self.events)(AudioEvent::LocalSpeaking(on)),
                 Output::Level { db, raw_db } => (self.events)(AudioEvent::InputLevel { db, raw_db }),
+                Output::Recording(progress) => (self.events)(AudioEvent::Recording(progress)),
+                Output::Recorded(recording) => (self.events)(AudioEvent::Recorded(recording)),
             }
         }
     }
@@ -415,8 +488,8 @@ impl Inner {
     /// the microphone produced (the end of a talk burst).
     fn reconcile(&mut self) -> Vec<Output> {
         let mut outputs = Vec::new();
-        self.device.requests.want(self.wants_input());
-        if !self.wants_input() && self.close_mic() {
+        self.device.requests.want(self.controls.wants_input());
+        if !self.controls.wants_input() && self.close_mic() {
             self.processor.stop(&mut |output| outputs.push(output));
         }
         // Only worklet ticks count a chime down, so with audio failed one would keep it wanted
@@ -425,7 +498,7 @@ impl Inner {
             self.cue_ticks = 0;
             self.mixer.clear_cues();
         }
-        if !self.wants_input() && !self.wants_output() {
+        if !self.controls.wants_input() && !self.wants_output() {
             self.device.setup.retry();
             self.close_context();
             return outputs;
@@ -456,7 +529,17 @@ impl Inner {
     /// One microphone's sound never passes for the next one's.
     fn mic_changed(&mut self, delay: usize) {
         let generation = self.device.generations.restart(delay);
+        self.stay_quiet();
         self.announce(generation);
+    }
+
+    /// Leaves out what a call mustn't hear yet of a new generation.
+    fn stay_quiet(&mut self) {
+        if self.controls.takes() == Takes::Call {
+            // The clock can be set back.
+            let ms = (self.quiet_until - js_sys::Date::now()).clamp(0.0, QUIET_AFTER.as_millis() as f64);
+            self.device.generations.wait((ms * f64::from(SAMPLE_RATE) / 1000.0).ceil() as usize);
+        }
     }
 
     fn close_context(&mut self) {
@@ -488,7 +571,7 @@ impl Inner {
     /// One 20 ms tick from the worklet. `finished` is how many mixed ticks it had played or
     /// cleared when it sent this.
     fn tick(&mut self, finished: u64) -> Vec<Output> {
-        if self.playback || self.cue_ticks > 0 || (self.controls.monitor && self.controls.hear) {
+        if self.wants_output() || (self.controls.monitor && self.controls.hear) {
             // Keep a few ticks queued in the worklet. A message that waited while the page was
             // busy undercounts what has played, so it can only hold back a tick, never pile
             // up delay.
@@ -499,6 +582,7 @@ impl Inner {
                 self.send_tick(&tick);
             }
         }
+        self.report_message();
         if self.cue_ticks > 0 {
             self.cue_ticks -= 1;
             if self.cue_ticks == 0 && !self.playback {
@@ -506,6 +590,22 @@ impl Inner {
             }
         }
         self.reconcile()
+    }
+
+    /// Says how far the voice message being played is, or that it ended.
+    fn report_message(&mut self) {
+        let Some((run, ms, end)) = self.mixer.message() else { return };
+        if end.is_some() || self.message_ms.is_none_or(|last| ms.abs_diff(last) >= PLAYING_EVERY_MS) {
+            self.message_ms = Some(ms);
+            (self.events)(AudioEvent::MessagePlaying { run, ms });
+        }
+        let Some(end) = end else { return };
+        self.mixer.set_message(None);
+        if end == End::Finished {
+            // Until the last of it has been heard.
+            self.cue_ticks = self.cue_ticks.max(CUE_TAIL_TICKS);
+        }
+        (self.events)(AudioEvent::MessageEnded { run, end });
     }
 
     fn send_tick(&mut self, tick: &[f32]) {
@@ -553,7 +653,7 @@ async fn open_context(me: Weak<RefCell<Inner>>) {
             guard.mic_changed(0);
         }
         Err(e) => {
-            let (input, output) = (guard.wants_input(), guard.wants_output());
+            let (input, output) = (guard.controls.wants_input(), guard.wants_output());
             let tell = guard.device.setup.fail(input, output);
             let message = format!("couldn't start audio: {e}");
             if tell.speakers {

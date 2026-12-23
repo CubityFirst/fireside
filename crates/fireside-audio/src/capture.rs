@@ -16,6 +16,11 @@
 //! A two-input interface with one mic plugged in (a GoXLR, say) delivers "stereo" with one side
 //! dead. [`DeadSide`] spots that, and the live side is copied to both, so that the mic isn't heard
 //! from one ear only, or at half its volume once a mono codec has averaged the two.
+//!
+//! Recording a voice message goes through all of this but the voice activity, and to a
+//! [`Recorder`] in place of the call. The microphone has one destination at a time ([`Takes`]),
+//! and changing it is like letting go and pressing again: the gate keeps what was captured for
+//! one from the other.
 
 use std::sync::Arc;
 
@@ -30,7 +35,8 @@ use crate::resample::Resampler;
 use crate::ring::Ring;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::strong::Strong;
-use crate::vad::{Vad, level_db_interleaved};
+use crate::vad::{SILENCE_DB, Vad, level_db_interleaved};
+use crate::voice_message::{Progress, Recorder, Recording};
 use crate::{FRAME_SAMPLES, NoiseSuppression, SAMPLE_RATE, TransmitMode};
 
 /// Frames per input level report (~16 Hz).
@@ -82,6 +88,26 @@ impl DeadSide {
     }
 }
 
+/// Recording a voice message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Record {
+    #[default]
+    Off,
+    On,
+    /// Nothing is recorded, or sent to a call either: the recording ended by itself and you may
+    /// still be talking to it, or it's playing where the microphone can hear it.
+    Held,
+}
+
+/// Where sound captured now goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Takes {
+    #[default]
+    Nothing,
+    Call,
+    Recording,
+}
+
 /// The switches the processor reads every frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Controls {
@@ -94,6 +120,8 @@ pub struct Controls {
     pub monitor: bool,
     /// While monitoring, also play what would be sent on the speakers.
     pub hear: bool,
+    /// Recording a voice message, which nothing is sent to a call during.
+    pub record: Record,
     /// Echo cancellation and noise suppression. Not in browsers, which are asked for them when
     /// the microphone opens.
     pub echo_cancellation: bool,
@@ -106,14 +134,31 @@ pub struct Controls {
 }
 
 impl Controls {
-    /// Whether anything may be sent now. Testing the microphone rules it out, whatever else says.
+    /// Whether anything may be sent now. Testing the microphone or recording a voice message
+    /// rules it out, whatever else says.
     pub fn may_send(&self) -> bool {
-        self.transmit && !self.monitor
+        self.transmit && !self.monitor && self.record == Record::Off
     }
 
     /// Whether sound captured now may be sent. Once it may not, nor may any from before.
     pub fn may_capture(&self) -> bool {
         self.may_send() && (self.mode == TransmitMode::VoiceActivity || self.push_to_talk)
+    }
+
+    /// Whether the microphone has to be open.
+    pub fn wants_input(&self) -> bool {
+        self.transmit || self.monitor || self.record == Record::On
+    }
+
+    /// Where sound captured now goes.
+    pub fn takes(&self) -> Takes {
+        if self.may_capture() {
+            Takes::Call
+        } else if self.record == Record::On && !self.monitor {
+            Takes::Recording
+        } else {
+            Takes::Nothing
+        }
     }
 }
 
@@ -126,6 +171,7 @@ impl Default for Controls {
             transmit: false,
             monitor: false,
             hear: false,
+            record: Record::Off,
             echo_cancellation: false,
             noise_suppression: NoiseSuppression::Off,
             codec: VoiceSettings::default(),
@@ -146,6 +192,10 @@ pub enum Output {
     /// [`Processor::set_strong`].
     #[cfg(not(target_arch = "wasm32"))]
     StrongGaveUp { too_slow: bool },
+    /// How the recording is going.
+    Recording(Progress),
+    /// The recording ended.
+    Recorded(Recording),
 }
 
 pub struct Processor {
@@ -156,6 +206,9 @@ pub struct Processor {
     /// Where in the stream `pending` starts, in samples per channel.
     at: u64,
     gate: Gate,
+    /// What the gate is or was last open for.
+    takes: Takes,
+    recorder: Option<Recorder>,
     /// The frame being processed, reused.
     frame: Vec<f32>,
     dead_side: DeadSide,
@@ -197,6 +250,8 @@ impl Processor {
             pending: Vec::with_capacity(FRAME_SAMPLES * 8),
             at: 0,
             gate: Gate::default(),
+            takes: Takes::Nothing,
+            recorder: None,
             frame: Vec::with_capacity(FRAME_SAMPLES * 2),
             dead_side: DeadSide::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -216,8 +271,8 @@ impl Processor {
             in_burst: false,
             preroll: Vec::with_capacity(FRAME_SAMPLES * 2),
             preroll_allowed: false,
-            level_peak: crate::vad::SILENCE_DB,
-            raw_peak: crate::vad::SILENCE_DB,
+            level_peak: SILENCE_DB,
+            raw_peak: SILENCE_DB,
             level_frames: 0,
         }
     }
@@ -266,6 +321,18 @@ impl Processor {
         self.spent.take().or_else(|| self.enhancer.as_mut()?.take_idle_strong())
     }
 
+    /// What [`Takes::Recording`] goes to from now on, in place of any other.
+    pub fn record(&mut self, recorder: Option<Recorder>) {
+        self.recorder = recorder;
+    }
+
+    /// Ends the recording, if it hasn't yet, and hands over what there is.
+    pub fn finish_recording(&mut self, out: &mut impl FnMut(Output)) {
+        if let Some(recorder) = self.recorder.take() {
+            out(Output::Recorded(recorder.finish()));
+        }
+    }
+
     pub fn is_transmitting(&self) -> bool {
         self.in_burst
     }
@@ -293,9 +360,11 @@ impl Processor {
         controls: &Controls,
         out: &mut impl FnMut(Output),
     ) {
-        if !controls.may_capture() {
+        let takes = controls.takes();
+        if takes != self.takes || takes == Takes::Nothing {
             self.close(out);
         }
+        self.takes = takes;
         if samples.is_empty() {
             return;
         }
@@ -313,7 +382,7 @@ impl Processor {
         };
         let (before, samples) = samples.split_at((refused * channels).min(samples.len()));
         resampler.process(before, &mut self.pending);
-        if !controls.may_capture() || samples.is_empty() {
+        if takes == Takes::Nothing || samples.is_empty() {
             self.gate.close();
         } else if !before.is_empty() || !self.gate.is_open() {
             // The next few resampled ones are still partly made from what came before.
@@ -328,6 +397,7 @@ impl Processor {
             frame.clear();
             frame.extend_from_slice(&self.pending[start..start + len]);
             start += len;
+            let raw_db = if takes == Takes::Recording { level_db_interleaved(&frame, channels) } else { SILENCE_DB };
             if controls.monitor {
                 self.raw_peak = self.raw_peak.max(level_db_interleaved(&frame, channels));
             }
@@ -346,7 +416,7 @@ impl Processor {
                     *sample = (*sample * gain).clamp(-1.0, 1.0);
                 }
             }
-            self.frame(&mut frame, channels, reach, controls, out);
+            self.frame(&mut frame, channels, reach, raw_db, controls, out);
             self.at += FRAME_SAMPLES as u64;
         }
         self.frame = frame;
@@ -373,7 +443,8 @@ impl Processor {
         reach
     }
 
-    /// As if strong noise suppression had taken far too long for a while, and that was found out in the last block of a frame: it's still to fade out.
+    /// As if strong noise suppression had taken far too long for a while, and that was found out
+    /// in the last block of a frame: it's still to fade out.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn strong_gives_up_last(&mut self) {
         let enhancer = self.enhancer.as_mut().unwrap();
@@ -416,6 +487,7 @@ impl Processor {
         frame: &mut [f32],
         channels: usize,
         reach: u64,
+        raw_db: f32,
         controls: &Controls,
         out: &mut impl FnMut(Output),
     ) {
@@ -428,8 +500,8 @@ impl Processor {
             self.level_frames += 1;
             if self.level_frames >= LEVEL_EVERY {
                 out(Output::Level { db: self.level_peak, raw_db: self.raw_peak });
-                self.level_peak = crate::vad::SILENCE_DB;
-                self.raw_peak = crate::vad::SILENCE_DB;
+                self.level_peak = SILENCE_DB;
+                self.raw_peak = SILENCE_DB;
                 self.level_frames = 0;
             }
         }
@@ -446,6 +518,20 @@ impl Processor {
             return;
         }
         let allowed = self.gate.pass(frame, channels, self.at, reach);
+        if self.takes == Takes::Recording {
+            // None of it is for the call, not even the moment before it's back.
+            self.preroll.clear();
+            self.preroll_allowed = false;
+            if allowed && let Some(recorder) = &mut self.recorder {
+                if let Some(progress) = recorder.push(frame, channels, raw_db) {
+                    out(Output::Recording(progress));
+                }
+                if recorder.is_full() {
+                    self.finish_recording(out);
+                }
+            }
+            return;
+        }
         if allowed && (voice || controls.mode == TransmitMode::PushToTalk) {
             if !self.in_burst {
                 self.in_burst = true;
