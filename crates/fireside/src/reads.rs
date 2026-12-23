@@ -13,7 +13,7 @@
 //!
 //! Nothing here makes a sound or flashes: what a server says you missed only changes counts.
 //! Alerts are for messages as they arrive, from [`ServerMsg::Text`] alone, and are
-//! `State::pinged`'s business. Settings for them can leave these counts be.
+//! `State::alert`'s business (see [`crate::notify`]). The settings for them leave these counts be.
 
 use std::collections::HashMap;
 
@@ -494,9 +494,14 @@ pub(crate) mod tests {
 
     /// The connection goes, and comes back with the server on protocol `version`.
     pub(crate) fn reconnect_on(s: &mut State, version: u32) {
+        let back = signed_in(s, version);
+        come_back(s, back);
+    }
+
+    /// The event that would connect you to what's there now, on protocol `version`.
+    pub(crate) fn signed_in(s: &State, version: u32) -> ServerEvent {
         let sv = &s.servers[0];
-        let id = sv.bookmark.id;
-        let back = ServerEvent::Connected {
+        ServerEvent::Connected {
             version,
             session: sv.session.unwrap(),
             info: sv.info.clone().unwrap(),
@@ -504,7 +509,11 @@ pub(crate) mod tests {
             channels: sv.channels.clone(),
             users: sv.users.clone(),
             categories: sv.categories.clone(),
-        };
+        }
+    }
+
+    pub(crate) fn come_back(s: &mut State, back: ServerEvent) {
+        let id = s.servers[0].bookmark.id;
         s.apply(Event::Server { server: id, event: ServerEvent::Disconnected { reason: "lost".into() } });
         s.apply(Event::Server { server: id, event: back });
     }
@@ -977,6 +986,7 @@ pub(crate) mod tests {
         let (mut s, mut sent) = connected();
         apply(&mut s, ServerMsg::Text(text(2, 101, "Wren")));
         s.toggle_mentions();
+        let back = signed_in(&s, fireside_proto::PROTOCOL_VERSION);
         s.apply(Event::IdentitySwitched);
         assert!(!s.servers[0].reads.any_unread());
         assert!(s.mentions.open.is_none());
@@ -984,7 +994,7 @@ pub(crate) mod tests {
         // Looking at the old one's screen isn't reading as the new one.
         s.window_focus(false);
         s.window_focus(true);
-        reconnect(&mut s);
+        come_back(&mut s, back);
         apply(&mut s, ServerMsg::ReadState(vec![read(1, 101, 5, 90, 0), read(2, 101, 5, 90, 0)]));
         assert_eq!(marks(sent()), []);
         assert_eq!(counts(&s, 1), (90, 0));

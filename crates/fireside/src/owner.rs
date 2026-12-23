@@ -504,10 +504,14 @@ mod tests {
                 owner_is(rt, Some(ME));
             }),
             ("identity switched", |rt, _| {
+                let event = connected(rt, PROTOCOL_VERSION, rt.state.servers[0].roles.clone());
                 rt.update(|s, _| s.apply(Event::IdentitySwitched));
-                let roles = rt.state.servers[0].roles.clone();
-                reconnect(rt, PROTOCOL_VERSION, roles);
+                assert!(rt.state.server_form.is_none(), "the edits were the last one's");
+                rt.update(|s, _| s.apply(Event::Server { server: 1, event }));
                 owner_is(rt, Some(ME));
+                rt.update(|s, _| s.open_server_settings(ServerTab::Roles));
+                rt.frame(1.0);
+                assert!(!draft(rt).dirty());
             }),
         ];
         for (how, end) in ends {

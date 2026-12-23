@@ -162,6 +162,7 @@ mod tests {
         s.page = Page::Server;
         s.servers[0].text_channel = Some(1);
         s.servers[0].status = Status::Online;
+        s.servers[0].session = Some(1);
         s.servers[0].protocol = PINS_SINCE;
         s
     }

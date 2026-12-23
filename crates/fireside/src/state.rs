@@ -76,6 +76,8 @@ pub enum ServerTab {
     Roles,
     /// Everyone who has connected, online or not, and their roles.
     Members,
+    /// Which messages here alert you.
+    Notifications,
     /// Per-server options that only affect this client.
     Local,
 }
@@ -112,6 +114,9 @@ pub struct Server {
     pub text_channel: Option<ChannelId>,
     /// While that's a voice channel's: the text channel that was open before.
     pub last_text: Option<ChannelId>,
+    /// The channel that was open when another identity took over, if it was a voice channel. Until
+    /// that one connects, there are no `channels` to look it up in.
+    pub open_voice: Option<ChannelId>,
     /// Channels showing older messages, with a gap between those loaded and the newest (see
     /// [`crate::replies`]). New messages aren't added to these; each has the id of the latest that
     /// arrived since the last page was asked for (0 for none).
@@ -225,6 +230,7 @@ impl Server {
             pins: HashMap::new(),
             text_channel: None,
             last_text: None,
+            open_voice: None,
             detached: HashMap::new(),
             speaking: HashSet::new(),
             notice: None,
@@ -343,7 +349,7 @@ impl Server {
             ServerTab::Integrations => self.can_integrate(),
             ServerTab::Roles => self.can(Permissions::MANAGE_ROLES) || self.is_mine(),
             ServerTab::Members => self.can(Permissions::ASSIGN_ROLES) || self.is_mine(),
-            ServerTab::Local => true,
+            ServerTab::Notifications | ServerTab::Local => true,
         }
     }
 
@@ -361,13 +367,17 @@ impl Server {
     pub fn mentions_me(&self, message: &TextMessage) -> bool {
         let Some(me) = self.me() else { return false };
         me.uid != message.author_uid
-            && (message.pings.contains(&me.uid)
-                || message.role_pings.iter().any(|r| me.roles.contains(r))
+            && (Self::names(me, message)
                 || match message.mass {
                     Some(MassMention::Everyone) => true,
                     Some(MassMention::Here) => self.here_live.contains(&message.id),
                     None => false,
                 })
+    }
+
+    /// Does a message ping `me` by name or through a role, whatever else it pings?
+    pub(crate) fn names(me: &UserInfo, message: &TextMessage) -> bool {
+        message.pings.contains(&me.uid) || message.role_pings.iter().any(|r| me.roles.contains(r))
     }
 
     /// Roles you may ping with `@Role`: mentionable ones, or all of them with `MENTION_EVERYONE`.
@@ -994,6 +1004,8 @@ pub struct State {
     pub edit: crate::editing::Editing,
     /// Files on messages, and those waiting to be sent.
     pub attach: crate::attach::Attach,
+    /// Which messages alert you.
+    pub notify: crate::notify::Notify,
 }
 
 /// One row of the `@` list.
@@ -1218,6 +1230,7 @@ impl State {
             tab_cycle: None,
             replies: Default::default(),
             attach: Default::default(),
+            notify: Default::default(),
         }
     }
 
@@ -1279,8 +1292,16 @@ impl State {
     // Navigation
 
     pub fn select(&mut self, index: usize) {
-        self.hold_command();
+        self.leave_voice_page();
+        self.page = Page::Server;
+        self.choose(index);
+        self.mark_read();
+    }
+
+    /// Makes server `index` the selected one without showing its chat.
+    pub(crate) fn choose(&mut self, index: usize) {
         if self.selected != Some(index) {
+            self.hold_command();
             // Picks name people and roles on the server they were made on, where a voice channel's
             // draft stays.
             if !self.voice_drafts.in_use() {
@@ -1292,13 +1313,10 @@ impl State {
                 server.reads.line = None;
             }
         }
-        self.leave_voice_page();
         self.selected = Some(index);
-        self.page = Page::Server;
         self.settle_draft();
         self.request_history();
         self.restore_refused();
-        self.mark_read();
     }
 
     pub fn open_add(&mut self) {
@@ -1328,6 +1346,9 @@ impl State {
 
     pub fn open_server_settings(&mut self, tab: ServerTab) {
         self.leave_voice_page();
+        if tab == ServerTab::Notifications {
+            self.retry_notifications();
+        }
         let Some(server) = self.current() else { return };
         let fresh = self.server_form.as_ref().is_none_or(|f| f.server != server.bookmark.id)
             || !matches!(self.page, Page::ServerSettings(_));
@@ -1513,6 +1534,7 @@ impl State {
         self.servers.remove(i);
         self.forget_server_files(id);
         self.integrations.forget(id);
+        self.forget_notifications(id);
         self.command(Command::Disconnect { server: id });
         self.save_bookmarks();
         let Some(selected) = self.selected else { return };
@@ -1542,11 +1564,13 @@ impl State {
 
     /// Right-click on a server in the rail.
     pub fn server_menu(&mut self, index: usize, at: PointerPress, tx: &mut Tx) {
+        self.retry_notifications();
         let Some(server) = self.servers.get(index) else { return };
         let id = server.bookmark.id;
         let address = server.bookmark.address.clone();
         let menu = PopupMenu::new()
             .item(PopupItem::new("read", "Mark all as read").enabled(server.reads.any_unread()))
+            .submenu("Notifications", self.notify_menu(server, None))
             .separator()
             .item(PopupItem::new("settings", "Server settings"))
             .item(PopupItem::new("reconnect", "Reconnect"))
@@ -1570,7 +1594,8 @@ impl State {
                 Some("reconnect") => s.connect(i),
                 Some("copy-address") => tx.copy(address.clone()),
                 Some("leave") => s.ask_leave(id),
-                _ => {}
+                Some(pick) => s.notify_pick(id, None, pick),
+                None => {}
             }
         });
     }
@@ -1607,7 +1632,7 @@ impl State {
     /// longer see it) and another one is on screen now. A draft written for the old channel,
     /// maybe a private one, mustn't go to the new one with a stray Enter, so it's cleared, along
     /// with the `@` picks made for it, and the notice says so.
-    fn text_channel_lost(&mut self, index: usize, name: &str, had_files: bool) {
+    fn text_channel_lost(&mut self, index: usize, name: Option<&str>, had_files: bool) {
         let had_draft = had_files || !self.draft.text.trim().is_empty();
         self.draft.clear();
         self.draft_edited();
@@ -1617,7 +1642,9 @@ impl State {
         self.tab_cycle = None;
         self.chosen_pings.clear();
         self.who = None;
-        let mut notice = format!("{name} was removed, or you can no longer see it.");
+        // Without a name it was another identity's, which this one may not know of.
+        let what = name.unwrap_or("The channel you were in");
+        let mut notice = format!("{what} was removed, or you can no longer see it.");
         if had_draft {
             notice.push_str(" The message you were writing there was cleared.");
         }
@@ -1641,24 +1668,6 @@ impl State {
                 self.sync_reads(i, true);
             }
         }
-    }
-
-    /// Someone mentioned you on server `index`, somewhere you aren't looking. Do Not Disturb there
-    /// keeps it quiet: only the unread count shows. Only for a message that has just arrived, never
-    /// for one that's caught up on (see [`crate::reads`]).
-    fn pinged(&mut self, index: usize) {
-        let quiet = self.servers[index].me().is_some_and(|u| u.presence == Presence::DoNotDisturb);
-        if self.settings.mention_sound && !self.settings.self_deaf && !self.held_deaf && !quiet {
-            self.command(Command::PlayMentionCue);
-        }
-        if self.settings.mention_flash
-            && !quiet
-            && !self.window_focused
-            && let Some(window) = &self.window
-        {
-            window.flash(true);
-        }
-        self.sync_taskbar();
     }
 
     /// Shows the unread mention count on the taskbar button.
@@ -3293,15 +3302,31 @@ impl State {
                 if !matches!(self.page, Page::UserSettings(_)) {
                     self.nick_input = TextEdit::new(&me.nickname);
                 }
+                let switched = self.me.uid != me.uid;
                 self.me = me;
+                if switched {
+                    self.load_notifications();
+                    // The old identity's connections are closing. Anything still arriving on them
+                    // isn't for the new one.
+                    for server in &mut self.servers {
+                        server.session = None;
+                    }
+                }
             }
             Event::SavedIdentities(_) | Event::IdentitySwitched | Event::IdentityAdded(_) => {
                 self.apply_identities(event)
             }
             Event::Server { server, event } => {
+                let Some(index) = self.servers.iter().position(|s| s.bookmark.id == server) else { return };
+                // Both only come while you're signed in, so these are from a connection that's
+                // closing after you switched identity. They were for the old one.
+                if self.servers[index].session.is_none()
+                    && matches!(event, ServerEvent::Message(_) | ServerEvent::Speaking { .. })
+                {
+                    return;
+                }
                 self.note_known_user(server, &event);
                 self.note_gif_offer(server, &event);
-                let Some(index) = self.servers.iter().position(|s| s.bookmark.id == server) else { return };
                 let scan = crate::ui::embeds::scan_for(&event);
                 let files = Self::attach_scan(&event);
                 self.slow_mode_event(index, &event);
@@ -3400,7 +3425,7 @@ impl State {
         let mut refused = None;
         // Members gone from the list (pruned or banned), to drop from the selection too.
         let mut removed: Vec<String> = Vec::new();
-        let mut pinged = false;
+        let mut learned = false;
         // For what mentions you by role.
         let my_roles = self.servers[index].me().map(|me| me.roles.clone());
         // A message arrived in the channel in front of you; true if others there were unread.
@@ -3416,12 +3441,17 @@ impl State {
                 .then(|| self.servers[index].text_channel)
                 .flatten()
                 .filter(|c| !self.servers[index].detached.contains_key(c));
+        // Decided apart from the counts, which are the same whatever's muted.
+        let alert = match &event {
+            ServerEvent::Message(ServerMsg::Text(m)) if watching != Some(m.channel) => self.should_alert(index, m),
+            _ => false,
+        };
         // The channel the composer writes to, in case this update takes it away.
         let had_files = self.channel_spot().is_some_and(|spot| !self.attach.drafts(&spot).is_empty());
         let composing = (self.selected == Some(index))
             .then(|| self.servers[index].text_channel)
             .flatten()
-            .and_then(|id| Some((id, voice_chat::name(self.servers[index].channel(id)?))));
+            .map(|id| (id, self.servers[index].channel(id).map(voice_chat::name)));
         {
             let s = &mut self.servers[index];
             match event {
@@ -3449,6 +3479,7 @@ impl State {
                     s.speaking.clear();
                     s.typing.clear();
                     s.channels = channels;
+                    s.open_voice = None;
                     s.categories = categories;
                     s.fix_text_channel();
                     s.notice = None;
@@ -3463,6 +3494,7 @@ impl State {
                 ServerEvent::FingerprintLearned(fp) => {
                     s.bookmark.fingerprint = Some(fp);
                     save = true;
+                    learned = true;
                 }
                 ServerEvent::Speaking { session, speaking } => {
                     if speaking {
@@ -3535,8 +3567,6 @@ impl State {
                         let mention = s.mentions_me(&message);
                         if watching == Some(message.channel) {
                             arrived = Some(s.reads.first_unread(message.channel).is_some_and(|id| id < message.id));
-                        } else {
-                            pinged = mention;
                         }
                         // Counted even for channels whose history isn't loaded yet.
                         if s.me().is_some_and(|me| me.uid != message.author_uid) {
@@ -3684,7 +3714,7 @@ impl State {
         if let Some((id, name)) = composing
             && self.servers[index].text_channel != Some(id)
         {
-            self.text_channel_lost(index, &name, had_files);
+            self.text_channel_lost(index, name.as_deref(), had_files);
         }
         if cleared {
             self.servers[index].say_draft_cleared();
@@ -3750,9 +3780,13 @@ impl State {
         {
             form.member_selection.retain(|uid| !removed.contains(uid));
         }
-        if pinged {
-            self.pinged(index);
-        } else if self.servers[index].ping_total() != mentions {
+        if learned {
+            self.notify_learned(index);
+        }
+        if alert {
+            self.alert(index);
+        }
+        if self.servers[index].ping_total() != mentions {
             self.sync_taskbar();
         }
     }

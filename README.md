@@ -700,6 +700,14 @@ channel's. Nobody else is told what you've read. Counting what you missed never 
 only messages that arrive while you're connected do. On servers from before version 31 of the
 protocol, only what arrives while you're connected is counted, on that device alone.
 
+Only mentions chime and flash the taskbar unless you pick otherwise. Right-click a server or a
+channel, press the bell over the chat, or open **Notifications** in the server's settings to
+choose all messages, only mentions or nothing, to ignore `@everyone` and `@here` (a message that
+also names you still gets through), or to mute it for a while. Channels follow their server until
+they have their own setting, and a mute that runs out leaves everything as it was. For a voice
+channel this is about its chat; the call sounds the same. Unread marks and mention counts show
+either way. These settings stay on your device, separately for each identity.
+
 Roles work like Discord's. Server settings → Roles creates them, with a colour, a place in the
 member list, whether anyone may `@mention` them, and their permissions, grouped as server,
 channel, text, voice and member management. A role can only be managed by someone ranked above
@@ -711,8 +719,8 @@ an Admin role, which the first privilege key grants.
 Every voice channel has a text chat too. During a call, the chat button at the top of the call view
 opens it beside the people and streams. The speech bubble on the channel's row opens it without
 joining, and has a dot while there's something new. It works as in a text channel: replies, files,
-reactions, pins, search, links to messages, slow mode, scheduled messages and what you haven't read
-all go for it.
+reactions, pins, search, links to messages, slow mode, scheduled messages, notification settings and
+what you haven't read all go for it.
 
 - **Who can use it:** whoever has View channel can read all of it, whether or not they were in the
   call when it was written. Send messages in that channel lets them write. Being in the call,

@@ -28,6 +28,7 @@ mod integrations;
 mod keybinds;
 mod mentions;
 mod mic_test;
+mod notify;
 mod owner;
 mod picture;
 mod pictures;
@@ -232,6 +233,11 @@ const SCENES: &[Scene] = &[
     ("unread-line", unread_line),
     ("unread-far", unread_far),
     ("unread-jumped", unread_jumped),
+    ("notifications", notifications),
+    ("notifications-muted", notifications_muted),
+    ("notifications-channels", notifications_channels),
+    ("notifications-chat", notifications_chat),
+    ("notifications-catch-up", notifications_catch_up),
     ("mention-suggest", mention_suggest),
     ("mention-who", mention_who),
     ("send-later", send_later),
@@ -260,6 +266,8 @@ const SCENES: &[Scene] = &[
     ("voice-chat-gifs", voice_chat::scenes::gifs),
     ("voice-chat-alone", voice_chat::scenes::outside_call),
     ("voice-chat-empty", voice_chat::scenes::empty),
+    ("voice-chat-muted", voice_chat::scenes::muted),
+    ("voice-chat-notifications", voice_chat::scenes::notifications),
     ("welcome", welcome),
     ("welcome-error", welcome_error),
 ];
@@ -305,7 +313,7 @@ fn main() {
             s.sync_feeds();
             s.images.settle();
             s.reads_due(tx);
-            s.gif_poll() | s.reconnect_due(tx)
+            s.notify_clock() | s.gif_poll() | s.reconnect_due(tx)
         }),
         ..AppSpec::new(title, (1240.0, 780.0), || unreachable!("state comes from App::init"), ui::view)
     })
@@ -354,6 +362,7 @@ fn main() {
     let app = app.init(move || {
         let mut state = State::new(me, bookmarks, settings, Some(core), Some(paths.servers()), Some(paths.settings()));
         state.identities.paths = Some(paths);
+        state.load_notifications();
         // Global shortcuts register once the app is running.
         shortcuts.update(|s: &mut State, _| s.sync_keybinds());
         state.app = Some(shortcuts);
@@ -1276,6 +1285,59 @@ fn mentions_none(s: &mut State) {
     s.toggle_mentions();
     let none = fireside_proto::ServerMsg::Mentions { id: s.mentions.asked, messages: Vec::new(), next: None };
     s.mentions_saw(0, &none);
+}
+
+/// Settings on Night Owls and its channels, as a member with no special permissions.
+fn notifications(s: &mut State) {
+    use fireside_core::notifications::Level;
+    use notify::Change;
+    demo(s);
+    set_roles(s, demo_roles(), &[MEMBER]);
+    s.change_notify(1, None, Change::IgnoreMass(Some(true)));
+    s.change_notify(1, Some(7), Change::Level(Some(Level::All)));
+    s.change_notify(1, Some(2), Change::ForAWhile(Level::Nothing, 60));
+    s.open_server_settings(ServerTab::Notifications);
+}
+
+/// The whole server muted for a while, over what its channels have set.
+fn notifications_muted(s: &mut State) {
+    use fireside_core::notifications::Level;
+    notifications(s);
+    s.change_notify(1, None, notify::Change::ForAWhile(Level::Nothing, 8 * 60));
+}
+
+/// On Do Not Disturb, with a temporary level that isn't a mute, and settings left on channels
+/// that aren't there any more.
+fn notifications_channels(s: &mut State) {
+    use fireside_core::notifications::Level;
+    use notify::Change;
+    presence(s);
+    s.change_notify(1, None, Change::ForAWhile(Level::All, 3 * 60));
+    s.change_notify(1, Some(1), Change::Level(Some(Level::Nothing)));
+    s.change_notify(1, Some(6), Change::IgnoreMass(Some(true)));
+    s.change_notify(1, Some(98), Change::Level(Some(Level::All)));
+    s.change_notify(1, Some(99), Change::Level(Some(Level::Nothing)));
+    s.open_server_settings(ServerTab::Notifications);
+}
+
+/// Muted channels in the sidebar, one with an unread mention, and the bell over the chat.
+fn notifications_chat(s: &mut State) {
+    use fireside_core::notifications::Level;
+    use notify::Change;
+    unread(s);
+    s.change_notify(1, Some(1), Change::ForAWhile(Level::Nothing, 60));
+    s.change_notify(1, Some(2), Change::Level(Some(Level::Nothing)));
+    s.servers[0].text_channel = Some(1);
+}
+
+/// Catching up in a muted channel, beside another: what was missed is still counted, and the bell
+/// shares the header with everything else there.
+fn notifications_catch_up(s: &mut State) {
+    use fireside_core::notifications::Level;
+    use notify::Change;
+    unread_line(s);
+    s.change_notify(1, Some(1), Change::ForAWhile(Level::Nothing, 60));
+    s.change_notify(1, Some(2), Change::Level(Some(Level::Nothing)));
 }
 
 /// Two people online are called kestrel and the draft pings "kestrel": sending asks which.

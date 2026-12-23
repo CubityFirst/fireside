@@ -576,6 +576,7 @@ mod tests {
         s.servers.push(Server::new(bookmark));
         s.selected = Some(0);
         s.page = Page::Server;
+        s.servers[0].session = Some(1);
         s.servers[0].text_channel = Some(1);
         s
     }

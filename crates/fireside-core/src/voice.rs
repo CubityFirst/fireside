@@ -40,7 +40,7 @@ struct LinkStats {
 pub(crate) type Link = quinn::Connection;
 
 #[cfg(not(web))]
-fn link_id(link: &Link) -> usize {
+pub(crate) fn link_id(link: &Link) -> usize {
     link.stable_id()
 }
 
@@ -72,7 +72,7 @@ fn link_stats(link: &Link) -> LinkStats {
 pub(crate) use crate::conn::web::VoiceLink as Link;
 
 #[cfg(web)]
-fn link_id(link: &Link) -> usize {
+pub(crate) fn link_id(link: &Link) -> usize {
     link.id
 }
 
@@ -641,7 +641,7 @@ impl ConnVoice {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use fireside_proto::{ChannelKind, EVERYONE_ROLE, Overwrite, Role};
 
     use super::*;
@@ -666,7 +666,7 @@ mod tests {
     }
 
     /// A connection to nobody in particular, on this machine.
-    async fn link() -> (Link, [quinn::Endpoint; 2]) {
+    pub(crate) async fn link() -> (Link, [quinn::Endpoint; 2]) {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let made = rcgen::generate_simple_self_signed(vec!["test".to_owned()]).unwrap();

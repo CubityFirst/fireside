@@ -171,7 +171,7 @@ fn profile(s: &State, p: &Palette) -> El {
                 .wrap(),
         );
     let mentions = card(p)
-        .child(text("Mentions").font(theme::TITLE).color(p.text))
+        .child(text("Mentions and notifications").font(theme::TITLE).color(p.text))
         .child(
             text(format!(
                 "People ping you with @{0} anywhere in a message, or {0}: at the start of one. In the message box, \
@@ -184,17 +184,16 @@ fn profile(s: &State, p: &Palette) -> El {
             .wrap(),
         )
         .child(
-            toggle("mentions/sound", "Play a sound when someone mentions you", s.settings.mention_sound, p).on_press(
-                |s: &mut State| {
+            toggle("mentions/sound", "Play a sound for mentions and other notifications", s.settings.mention_sound, p)
+                .on_press(|s: &mut State| {
                     let on = !s.settings.mention_sound;
                     s.set_mention_sound(on)
-                },
-            ),
+                }),
         )
         .child(
             toggle(
                 "mentions/flash",
-                "Flash the taskbar when someone mentions you while Fireside is in the background",
+                "Flash the taskbar for them while Fireside is in the background",
                 s.settings.mention_flash,
                 p,
             )
@@ -202,6 +201,16 @@ fn profile(s: &State, p: &Palette) -> El {
                 let on = !s.settings.mention_flash;
                 s.set_mention_flash(on)
             }),
+        )
+        .child(
+            text(
+                "Mentions notify you unless you pick otherwise. To change that for a server or a channel, or mute \
+                 it for a while, right-click it, or open Notifications in the server's settings.",
+            )
+            .font(theme::LABEL)
+            .color(p.faint)
+            .w_full()
+            .wrap(),
         );
     col().w_full().gap(16.0).child(profile).child(mentions)
 }

@@ -249,7 +249,7 @@ async fn session(
     };
     let material = web_auth_material(&nonce, domain);
     write_frame(&mut send, &super::hello(shared, uid, &material, params.privilege_key)?).await?;
-    let reply = rt::timeout(HANDSHAKE_TIMEOUT, super::read_reply(&mut recv, shared, server, stage))
+    let reply = rt::timeout(HANDSHAKE_TIMEOUT, super::read_reply(&mut recv, shared, server, uid, stage))
         .await
         .map_err(|_| anyhow!("the server didn't answer"))??;
     let welcome = match reply {
@@ -259,19 +259,8 @@ async fn session(
     let link = NEXT_LINK.fetch_add(1, Ordering::Relaxed);
     let datagrams = transport.0.datagrams();
     let voice = VoiceLink { id: link, writer: datagrams.datagrams_writable().get_writer().map_err(js_error)? };
-    shared.audio.connected(
-        server,
-        voice,
-        welcome.session,
-        &welcome.roles,
-        &welcome.channels,
-        &welcome.users,
-        &welcome.info.sounds,
-    );
-    // Unregisters from voice routing however this function exits, aborts included.
-    let voice = super::VoiceGuard { shared: shared.clone(), server, conn: link };
     let version = welcome.version;
-    let internal = welcome.start(&mut send, shared, server, link, uid).await?;
+    let (voice, internal) = welcome.start(&mut send, shared, server, voice, uid, stage).await?;
     let dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: link };
     // Voice packets: played by the audio engine, and they drive the speaking indicators.
     let reader: ReadableStreamDefaultReader = datagrams.datagrams_readable().get_reader().unchecked_into();
