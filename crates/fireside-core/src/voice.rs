@@ -1,10 +1,10 @@
 //! Connects the audio engine to the server connections: which connection the microphone goes
-//! to, whether transmitting and playback are allowed, which codec settings apply, and who each
-//! voice sender is.
+//! to, whether transmitting and playback are allowed, whether anyone would hear it, which codec
+//! settings apply, and who each voice sender is.
 //!
 //! Natively voice rides QUIC datagrams; in the browser, WebTransport's. Only [`Link`] differs.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -16,6 +16,7 @@ use fireside_proto::{
     UserInfo, VoiceSettings, VoiceState,
 };
 
+use crate::rt::Instant;
 use crate::sounds::Sounds;
 use crate::store::{self, ImageStore, LocalUser, VoiceMode};
 use crate::{Event, ServerId, Sink};
@@ -51,6 +52,11 @@ fn send(link: &Link, datagram: Vec<u8>) -> bool {
 }
 
 #[cfg(not(web))]
+fn round_trip(link: &Link) -> Duration {
+    link.rtt()
+}
+
+#[cfg(not(web))]
 fn link_stats(link: &Link) -> LinkStats {
     let quic = link.stats();
     LinkStats {
@@ -79,6 +85,12 @@ pub(crate) fn link_id(link: &Link) -> usize {
 #[cfg(web)]
 fn send(link: &Link, datagram: Vec<u8>) -> bool {
     link.send(&datagram)
+}
+
+/// A guess: see [`link_stats`].
+#[cfg(web)]
+fn round_trip(_link: &Link) -> Duration {
+    Duration::from_millis(50)
 }
 
 /// A browser doesn't give its connection's numbers synchronously, so only voice's own counters
@@ -172,6 +184,8 @@ pub struct VoiceStats {
     pub codec: VoiceSettings,
     /// The microphone may send (in voice, not muted or deafened, and not being tested).
     pub transmit: bool,
+    /// Someone in the channel can hear you. While nobody can, voice isn't sent.
+    pub heard: bool,
     /// Opus payloads sent and received.
     pub voice_sent: Traffic,
     pub voice_received: Traffic,
@@ -198,9 +212,69 @@ struct SentCounters {
 }
 
 impl SentCounters {
+    fn send(&self, link: &Link, datagram: Vec<u8>) {
+        let len = datagram.len() as u64;
+        if send(link, datagram) {
+            self.packets.fetch_add(1, Ordering::Relaxed);
+            self.bytes.fetch_add(len, Ordering::Relaxed);
+        } else {
+            self.errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn reset(&self) {
         for counter in [&self.packets, &self.bytes, &self.errors] {
             counter.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Where the microphone's packets go.
+#[derive(Default)]
+struct Upload {
+    link: Option<Link>,
+    /// Someone would hear them. While nobody would, the server would only throw them away.
+    heard: bool,
+    /// The last [`HELD_FOR`] of packets that weren't sent because nobody would hear them.
+    held: VecDeque<(Instant, Vec<u8>)>,
+}
+
+/// The longest a packet nobody heard is kept, and the most sound sent at once from those.
+/// Receivers' jitter buffers cut the start off past 100 ms, and the next packet can come before
+/// they play any.
+const HELD_FOR: Duration = Duration::from_millis(80);
+
+impl Upload {
+    /// Takes the microphone's next packet. The ones that aren't sent use up their sequence numbers
+    /// too, so to a new listener it's the same as if the server had dropped them.
+    fn packet(&mut self, datagram: Vec<u8>, sent: &SentCounters) {
+        let Some(link) = &self.link else { return };
+        if self.heard {
+            sent.send(link, datagram);
+            return;
+        }
+        while self.held.front().is_some_and(|(at, _)| at.elapsed() > HELD_FOR) {
+            self.held.pop_front();
+        }
+        self.held.push_back((Instant::now(), datagram));
+    }
+
+    /// Someone can hear you now, and could at the server for half a round trip already: sends
+    /// what would have reached it since, so that they don't miss the start of a word.
+    fn catch_up(&mut self, sent: &SentCounters) {
+        let Some(link) = &self.link else { return };
+        let since = round_trip(link).min(HELD_FOR);
+        // A burst starts with more than one packet's worth at once, so time alone won't do.
+        let mut room = (HELD_FOR.as_millis() * 48) as usize;
+        let fits = |(at, datagram): &&(Instant, Vec<u8>)| {
+            let samples = datagram.get(2..).and_then(fireside_proto::voice::packet_samples).unwrap_or(0);
+            let fits = at.elapsed() <= since && samples <= room;
+            room = room.saturating_sub(samples);
+            fits
+        };
+        let skip = self.held.len() - self.held.iter().rev().take_while(fits).count();
+        for (_, datagram) in self.held.drain(..).skip(skip) {
+            sent.send(link, datagram);
         }
     }
 }
@@ -222,10 +296,33 @@ struct ConnVoice {
     lost: u64,
     /// Last sequence number from each sender, for counting gaps.
     last_seq: HashMap<SessionId, u16>,
-    /// Everyone else's voice channel, to chime when they come and go from yours.
-    others: HashMap<SessionId, Option<ChannelId>>,
+    /// Everyone else, to chime when they come and go from your channel, and for whether anyone
+    /// in it hears you.
+    others: HashMap<SessionId, Other>,
+    /// Someone whose voice arrives though they aren't in your channel as far as `others` knows:
+    /// the news is still on its way (voice can overtake it), and they can hear you.
+    unannounced: Option<SessionId>,
+    /// When you moved channel or the last listener went. Voice arriving within [`STRAY`] of it
+    /// may only be from before.
+    unheard_since: Instant,
     /// The server's soundboard: each sound's clip.
     sounds: HashMap<SoundId, ImageHash>,
+}
+
+/// How long after someone's last voice packet was relayed it could still arrive.
+const STRAY: Duration = Duration::from_secs(1);
+
+/// Someone else's session.
+#[derive(Clone, Copy)]
+struct Other {
+    channel: Option<ChannelId>,
+    deafened: bool,
+}
+
+impl From<&UserInfo> for Other {
+    fn from(user: &UserInfo) -> Self {
+        Self { channel: user.voice_channel, deafened: user.voice.deafened() }
+    }
 }
 
 /// What to play for something that happened in voice.
@@ -249,8 +346,8 @@ enum Chime {
 pub(crate) struct Voice {
     pub audio: Audio,
     conns: Mutex<Conns>,
-    /// Connection the microphone currently sends to. Read by the capture thread per packet.
-    target: Arc<Mutex<Option<Link>>>,
+    /// Where the microphone currently sends. Used by the capture thread per packet.
+    upload: Arc<Mutex<Upload>>,
     sent: Arc<SentCounters>,
     sounds: Sounds,
     /// Things for tests to do at moments that are otherwise hard to hit.
@@ -274,7 +371,7 @@ struct Conns {
 impl Voice {
     /// `self_voice` is the initial `(self_mute, self_deaf)`. `sounds` caches soundboard clips.
     pub fn start(config: &AudioConfig, self_voice: (bool, bool), sink: Sink, sounds: ImageStore) -> Self {
-        let target: Arc<Mutex<Option<Link>>> = Arc::default();
+        let upload: Arc<Mutex<Upload>> = Arc::default();
         let sent: Arc<SentCounters> = Arc::default();
         let settings = AudioSettings {
             mode: transmit_mode(config.mode),
@@ -298,18 +395,8 @@ impl Voice {
                 })
             },
             {
-                let (target, sent) = (target.clone(), sent.clone());
-                move |datagram: Vec<u8>| {
-                    if let Some(conn) = target.lock().unwrap().as_ref() {
-                        let len = datagram.len() as u64;
-                        if send(conn, datagram) {
-                            sent.packets.fetch_add(1, Ordering::Relaxed);
-                            sent.bytes.fetch_add(len, Ordering::Relaxed);
-                        } else {
-                            sent.errors.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
+                let (upload, sent) = (upload.clone(), sent.clone());
+                move |datagram: Vec<u8>| upload.lock().unwrap().packet(datagram, &sent)
             },
         );
         for (uid, user) in &config.local_users {
@@ -318,7 +405,7 @@ impl Voice {
         Self {
             audio,
             conns: Mutex::new(Conns { self_voice, ..Conns::default() }),
-            target,
+            upload,
             sent,
             sounds: Sounds::new(sounds),
             #[cfg(test)]
@@ -370,11 +457,9 @@ impl Voice {
                     received: Traffic::default(),
                     lost: 0,
                     last_seq: HashMap::new(),
-                    others: users
-                        .iter()
-                        .filter(|u| u.session != session)
-                        .map(|u| (u.session, u.voice_channel))
-                        .collect(),
+                    others: users.iter().filter(|u| u.session != session).map(|u| (u.session, u.into())).collect(),
+                    unannounced: None,
+                    unheard_since: Instant::now(),
                     sounds: sound_clips(sounds),
                 },
             );
@@ -387,13 +472,15 @@ impl Voice {
 
     /// Watches control messages for anything that affects voice.
     pub fn message(&self, server: ServerId, msg: &ServerMsg) {
-        let (changed, chime) = {
+        let (mut changed, chime);
+        {
             let mut guard = self.conns.lock().unwrap();
             let conns = &mut *guard;
             let Some(c) = conns.by_server.get_mut(&server) else { return };
             // Other people's comings and goings only chime while you can hear the channel.
             let hearing = c.channel.is_some() && !conns.self_voice.1 && !c.state.server_deaf;
-            match msg {
+            let heard = c.heard();
+            (changed, chime) = match msg {
                 ServerMsg::UserJoined(user) | ServerMsg::UserUpdated(user) if user.session == c.session => {
                     if user.voice_channel.is_some() && user.voice_channel != c.channel {
                         conns.joins += 1;
@@ -407,6 +494,10 @@ impl Voice {
                         _ => None,
                     };
                     let changed = (c.channel, c.state, &c.my_roles) != (user.voice_channel, user.voice, &user.roles);
+                    if user.voice_channel != c.channel {
+                        c.unannounced = None;
+                        c.unheard_since = Instant::now();
+                    }
                     c.channel = user.voice_channel;
                     c.state = user.voice;
                     c.my_roles.clone_from(&user.roles);
@@ -414,7 +505,8 @@ impl Voice {
                 }
                 ServerMsg::UserJoined(user) | ServerMsg::UserUpdated(user) => {
                     self.audio.set_source_uid(Source { server, session: user.session }, user.uid.clone());
-                    let before = c.others.insert(user.session, user.voice_channel).flatten();
+                    c.unannounced.take_if(|s| *s == user.session);
+                    let before = c.others.insert(user.session, user.into()).and_then(|o| o.channel);
                     let mine = c.channel;
                     let cue = if !hearing || before == user.voice_channel {
                         None
@@ -431,7 +523,8 @@ impl Voice {
                 ServerMsg::UserLeft { session } => {
                     self.audio.remove_source(Source { server, session: *session });
                     c.last_seq.remove(session);
-                    let before = c.others.remove(session).flatten();
+                    c.unannounced.take_if(|s| s == session);
+                    let before = c.others.remove(session).and_then(|o| o.channel);
                     (false, (hearing && before.is_some() && before == c.channel).then_some(Chime::Cue(Cue::PeerLeave)))
                 }
                 ServerMsg::ChannelsUpdated(channels) => {
@@ -452,8 +545,20 @@ impl Voice {
                     (false, clip.map(|clip| Chime::Sound { clip, from }))
                 }
                 _ => (false, None),
+            };
+            if heard && !c.heard() {
+                c.unheard_since = Instant::now();
             }
-        };
+            let newly_heard = !heard && c.heard();
+            changed |= heard != c.heard();
+            if newly_heard {
+                // Before anything slow, like decoding their entry sound: they're listening already.
+                self.route(&guard);
+                changed = false;
+            }
+        }
+        #[cfg(test)]
+        self.meanwhile("before a chime");
         // Before routing: a leave chime has to claim the speakers before playback stops.
         match chime {
             Some(Chime::Cue(cue)) => self.audio.play_cue(cue),
@@ -517,7 +622,8 @@ impl Voice {
 
     /// Received voice from a server.
     pub fn received(&self, server: ServerId, session: SessionId, seq: u16, opus: &[u8]) {
-        if let Some(c) = self.conns.lock().unwrap().by_server.get_mut(&server) {
+        let mut conns = self.conns.lock().unwrap();
+        if let Some(c) = conns.by_server.get_mut(&server) {
             c.received.packets += 1;
             c.received.bytes += opus.len() as u64;
             if let Some(last) = c.last_seq.insert(session, seq) {
@@ -530,7 +636,13 @@ impl Voice {
                     c.last_seq.insert(session, last);
                 }
             }
+            if c.channel.is_some() && !c.heard() && c.unheard_since.elapsed() > STRAY {
+                // Nobody deafened can talk, so they hear you too.
+                c.unannounced = Some(session);
+                self.route(&conns);
+            }
         }
+        drop(conns);
         self.audio.push(Source { server, session }, seq, opus);
     }
 
@@ -547,6 +659,7 @@ impl Voice {
             min_rtt: link.min_rtt,
             codec: c.settings().clamped(),
             transmit: self.audio.may_send(),
+            heard: c.heard(),
             voice_sent: Traffic {
                 packets: self.sent.packets.load(Ordering::Relaxed),
                 bytes: self.sent.bytes.load(Ordering::Relaxed),
@@ -578,16 +691,27 @@ impl Voice {
         if let Some(c) = target {
             self.audio.set_codec(c.settings());
         }
-        let mut current = self.target.lock().unwrap();
+        // Only the upload stops while nobody hears you: your own speaking indicator doesn't.
+        let heard = target.is_some_and(ConnVoice::heard);
+        let was_sending = self.audio.may_send();
+        let mut upload = self.upload.lock().unwrap();
         let new = target.map(|c| c.conn.clone());
-        if current.as_ref().map(link_id) != new.as_ref().map(link_id) {
+        if upload.link.as_ref().map(link_id) != new.as_ref().map(link_id) {
             self.sent.reset();
+            upload.held.clear();
         }
-        *current = new;
-        drop(current);
+        upload.link = new;
+        if heard && transmit && was_sending {
+            upload.catch_up(&self.sent);
+        }
+        upload.heard = heard;
+        drop(upload);
         #[cfg(test)]
         self.meanwhile("before telling the engine");
         self.audio.set_transmit(transmit);
+        if !transmit {
+            self.upload.lock().unwrap().held.clear();
+        }
         self.audio.set_playback(playback);
     }
 
@@ -610,6 +734,14 @@ impl ConnVoice {
     /// Codec settings of your voice channel.
     fn settings(&self) -> VoiceSettings {
         self.channel.and_then(|id| self.channels.get(&id)).map(|c| c.voice).unwrap_or_default()
+    }
+
+    /// Whether anyone else in your voice channel hears you, by the server's own rule (its
+    /// `Hub::voice_peers`): everyone there who isn't deafened. It shows you everyone in a channel
+    /// you can see, invisible people and your own other devices included.
+    fn heard(&self) -> bool {
+        self.channel.is_some()
+            && (self.unannounced.is_some() || self.others.values().any(|o| o.channel == self.channel && !o.deafened))
     }
 
     /// Whether you have `SPEAK` in your voice channel.
@@ -667,6 +799,12 @@ pub(crate) mod tests {
 
     /// A connection to nobody in particular, on this machine.
     pub(crate) async fn link() -> (Link, [quinn::Endpoint; 2]) {
+        let (link, _, endpoints) = link_and_far_end().await;
+        (link, endpoints)
+    }
+
+    /// A connection on this machine, and the server's end of it.
+    async fn link_and_far_end() -> (Link, Link, [quinn::Endpoint; 2]) {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let made = rcgen::generate_simple_self_signed(vec!["test".to_owned()]).unwrap();
@@ -685,13 +823,19 @@ pub(crate) mod tests {
         let (config, _) = crate::tls::client_config(None).unwrap();
         let connecting = client.connect_with(config, server.local_addr().unwrap(), "test").unwrap();
         let accepting = async { server.accept().await.unwrap().await.unwrap() };
-        let (link, _) = tokio::join!(connecting, accepting);
-        (link.unwrap(), [server, client])
+        let (link, far) = tokio::join!(connecting, accepting);
+        (link.unwrap(), far, [server, client])
     }
 
     /// Someone in a voice channel, free to speak. No device is opened: there are none by these
     /// names.
     async fn in_voice() -> (Arc<Voice>, UserInfo, [quinn::Endpoint; 2]) {
+        let (voice, me, _, endpoints) = in_voice_with(&[]).await;
+        (voice, me, endpoints)
+    }
+
+    /// [`in_voice`] with these others connected, and the server's end of the connection.
+    async fn in_voice_with(others: &[UserInfo]) -> (Arc<Voice>, UserInfo, Link, [quinn::Endpoint; 2]) {
         let config = AudioConfig {
             input_device: Some("no such microphone".into()),
             output_device: Some("no such speakers".into()),
@@ -699,14 +843,24 @@ pub(crate) mod tests {
         };
         let sounds = ImageStore::sounds(std::env::temp_dir().join("fireside-no-sounds"));
         let voice = Arc::new(Voice::start(&config, (false, false), Arc::new(|_| {}), sounds));
-        let me = UserInfo {
-            session: 7,
-            uid: "me".into(),
-            nickname: "me".into(),
+        let me = user(7, Some(1));
+        let (link, far, endpoints) = link_and_far_end().await;
+        let roles = [role(EVERYONE_ROLE, Permissions::DEFAULT_EVERYONE)];
+        let users = [std::slice::from_ref(&me), others].concat();
+        voice.connected(1, link, 7, &roles, &[lounge()], &users, &[]);
+        assert!(voice.audio.may_send());
+        (voice, me, far, endpoints)
+    }
+
+    fn user(session: SessionId, voice_channel: Option<ChannelId>) -> UserInfo {
+        UserInfo {
+            session,
+            uid: format!("uid {session}"),
+            nickname: format!("user {session}"),
             avatar: None,
             roles: Vec::new(),
             first_seen: 0,
-            voice_channel: Some(1),
+            voice_channel,
             voice: VoiceState::default(),
             security_level: 8,
             profile: Default::default(),
@@ -714,12 +868,179 @@ pub(crate) mod tests {
             presence: Default::default(),
             idle: false,
             entry_sound: None,
+        }
+    }
+
+    /// The microphone's packet number `seq`. Empty ones end a burst.
+    fn talk(voice: &Voice, seq: u16, opus: &[u8]) {
+        voice.upload.lock().unwrap().packet(fireside_proto::voice::encode_outgoing(seq, opus), &voice.sent);
+    }
+
+    /// The sequence number of the next packet the server gets.
+    async fn arrives(server: &Link) -> u16 {
+        let packet = tokio::time::timeout(Duration::from_secs(10), server.read_datagram()).await;
+        fireside_proto::voice::decode_outgoing(&packet.expect("nothing arrived").unwrap()).unwrap().0
+    }
+
+    /// Makes what's held back too old to send.
+    fn forget_held(voice: &Voice) {
+        voice.upload.lock().unwrap().held.clear();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn voice_is_only_sent_while_someone_hears_it() {
+        // Connected, but not in the channel.
+        let (voice, _me, server, _endpoints) = in_voice_with(&[user(8, None), user(9, Some(2))]).await;
+        let update = |u: &UserInfo| voice.message(1, &ServerMsg::UserUpdated(u.clone()));
+        let deafened = |self_deaf, server_deaf| UserInfo {
+            voice: VoiceState { self_deaf, server_deaf, ..Default::default() },
+            ..user(8, Some(1))
         };
-        let (link, endpoints) = link().await;
-        let roles = [role(EVERYONE_ROLE, Permissions::DEFAULT_EVERYONE)];
-        voice.connected(1, link, 7, &roles, &[lounge()], std::slice::from_ref(&me), &[]);
-        assert!(voice.audio.may_send());
-        (voice, me, endpoints)
+        let muted = UserInfo {
+            voice: VoiceState { self_mute: true, server_mute: true, ..Default::default() },
+            ..user(8, Some(1))
+        };
+        let invisible = UserInfo { presence: fireside_proto::Presence::Invisible, ..user(8, Some(1)) };
+        let my_other_device = UserInfo { uid: "uid 7".into(), ..user(8, Some(1)) };
+        let mut seq = 0;
+        for listener in [muted, invisible, my_other_device, user(8, Some(1))] {
+            for unheard in [user(8, None), user(8, Some(2)), deafened(true, false), deafened(false, true)] {
+                update(&unheard);
+                for _ in 0..50 {
+                    talk(&voice, seq, b"alone");
+                    seq += 1;
+                }
+                let stats = voice.stats().unwrap();
+                // The microphone carries on as it was.
+                assert!(stats.transmit && voice.audio.may_send());
+                assert!(!stats.heard && stats.send_errors == 0, "{unheard:?}");
+                let sent = stats.voice_sent.packets;
+                forget_held(&voice);
+
+                update(&listener);
+                talk(&voice, seq, b"heard");
+                let stats = voice.stats().unwrap();
+                assert!(stats.heard, "{listener:?}");
+                assert_eq!(stats.voice_sent.packets, sent + 1);
+                // Nothing from before, and the sequence numbers went on meanwhile.
+                assert_eq!(arrives(&server).await, seq);
+                seq += 1;
+            }
+        }
+        voice.message(1, &ServerMsg::UserLeft { session: 8 });
+        assert!(!voice.stats().unwrap().heard);
+        voice.message(1, &ServerMsg::UserJoined(user(10, Some(1))));
+        assert!(voice.stats().unwrap().heard);
+    }
+
+    /// Someone comes in at the server half a round trip before you hear of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_listener_gets_what_was_said_on_the_way() {
+        let (voice, _me, server, _endpoints) = in_voice_with(&[user(8, None)]).await;
+        let now = Instant::now();
+        // From before the round trip, and from during it however short it is.
+        for (seq, at) in [(1, now.checked_sub(Duration::from_secs(5)).unwrap()), (2, now + Duration::from_secs(60))] {
+            let datagram = fireside_proto::voice::encode_outgoing(seq, b"hi");
+            voice.upload.lock().unwrap().held.push_back((at, datagram));
+        }
+        voice.message(1, &ServerMsg::UserUpdated(user(8, Some(1))));
+        talk(&voice, 3, b"there");
+        assert_eq!(voice.stats().unwrap().voice_sent.packets, 2);
+        assert_eq!([arrives(&server).await, arrives(&server).await], [2, 3]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_listener_is_sent_to_before_their_chime() {
+        let (voice, ..) = in_voice_with(&[user(8, None)]).await;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let upload = voice.upload.clone();
+        let look = Box::new(move || tx.send(upload.lock().unwrap().heard).unwrap());
+        voice.meanwhile.lock().unwrap().insert("before a chime", look);
+        voice.message(1, &ServerMsg::UserUpdated(user(8, Some(1))));
+        assert!(rx.recv().unwrap());
+    }
+
+    /// The start of a burst comes with silence and the frame before it, more sound than time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn catching_up_fits_a_listeners_jitter_buffer() {
+        use fireside_audio::capture::{Controls, Output, Processor};
+        use fireside_audio::jitter::JitterBuffer;
+
+        let (voice, _me, server, _endpoints) = in_voice_with(&[user(8, None)]).await;
+        let mut processor = Processor::new(VoiceSettings::default(), -40.0, &fireside_audio::mixer::Mixer::new());
+        let mut hear = |amplitude: f32, frames: usize, transmit: bool| {
+            let sound: Vec<f32> = (0..frames * 960).map(|i| amplitude * (i as f32 * 0.06).sin()).collect();
+            let controls = Controls { transmit, threshold_db: -40.0, ..Controls::default() };
+            let mut datagrams = Vec::new();
+            processor.push(48_000, 1, &sound, &controls, &mut |o| {
+                if let Output::Datagram(d) = o {
+                    datagrams.push(d);
+                }
+            });
+            datagrams
+        };
+        // Muting after talking makes the next burst start with silence. Voice activity has to
+        // close again first, and then opens on the second frame.
+        hear(0.5, 2, true);
+        hear(0.0, 50, false);
+        hear(0.0, 2, true);
+        let burst = hear(0.5, 6, true);
+        assert_eq!(burst.len(), 7);
+        let fresh = Instant::now() + Duration::from_secs(60);
+        voice.upload.lock().unwrap().held.extend(burst.into_iter().map(|d| (fresh, d)));
+        voice.message(1, &ServerMsg::UserUpdated(user(8, Some(1))));
+        for datagram in hear(0.5, 10, true) {
+            voice.upload.lock().unwrap().packet(datagram, &voice.sent);
+        }
+
+        let mut jitter = JitterBuffer::new();
+        let sent = voice.stats().unwrap().voice_sent.packets;
+        assert_eq!(sent, 4 + 10);
+        for n in 0..sent {
+            let packet = server.read_datagram().await.unwrap();
+            let (seq, opus) = fireside_proto::voice::decode_outgoing(&packet).unwrap();
+            // The first four come at once, the next before any is played, the rest as they are.
+            if n > 4 {
+                jitter.pop();
+            }
+            jitter.push(seq, opus.to_vec());
+        }
+        assert_eq!(jitter.dropped, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_said_before_muting_stays_unsent() {
+        let (voice, ..) = in_voice_with(&[user(8, None)]).await;
+        talk(&voice, 1, b"secret");
+        assert_eq!(voice.upload.lock().unwrap().held.len(), 1);
+        voice.set_self_voice(true, false);
+        assert!(voice.upload.lock().unwrap().held.is_empty());
+        voice.set_self_voice(false, false);
+        voice.message(1, &ServerMsg::UserUpdated(user(8, Some(1))));
+        assert_eq!(voice.stats().unwrap().voice_sent.packets, 0);
+    }
+
+    /// Voice doesn't wait for the control stream, so it can be the first sign of someone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn whoever_you_hear_hears_you() {
+        let (voice, _me, _server, _endpoints) = in_voice_with(&[]).await;
+        let heard = || voice.stats().unwrap().heard;
+        let a_while_passes = || {
+            let mut conns = voice.conns.lock().unwrap();
+            let c = conns.by_server.get_mut(&1).unwrap();
+            c.unheard_since = c.unheard_since.checked_sub(STRAY * 2).unwrap();
+        };
+        a_while_passes();
+        voice.received(1, 8, 0, b"hello?");
+        assert!(heard());
+        talk(&voice, 0, b"hi");
+        assert_eq!(voice.stats().unwrap().voice_sent.packets, 1);
+        voice.message(1, &ServerMsg::UserJoined(user(8, Some(1))));
+        assert!(heard());
+        // They leave, with their last packets just behind the news.
+        voice.message(1, &ServerMsg::UserUpdated(user(8, None)));
+        voice.received(1, 8, 1, b"bye");
+        assert!(!heard());
     }
 
     /// A message that changes nothing about whether you may speak, but has to be routed.

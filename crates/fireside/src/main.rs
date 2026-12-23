@@ -107,6 +107,7 @@ const SCENES: &[Scene] = &[
     ("voice-ptt", voice_ptt),
     ("keybinds", keybinds),
     ("call-stats", call_stats),
+    ("call-stats-alone", call_stats_alone),
     ("server-overview", server_overview),
     ("leave-server", leave_server),
     ("channels", channel_settings),
@@ -1767,6 +1768,13 @@ fn mic_test_silent(s: &mut State) {
     }
 }
 
+/// Talking with nobody there to hear it.
+fn call_stats_alone(s: &mut State) {
+    call_stats(s);
+    let stats = s.call_stats.latest.clone().map(|st| fireside_core::VoiceStats { heard: false, ..st });
+    s.apply(fireside_core::Event::VoiceStats(stats));
+}
+
 fn call_stats(s: &mut State) {
     use fireside_core::{Traffic, VoiceStats};
     demo(s);
@@ -1779,6 +1787,7 @@ fn call_stats(s: &mut State) {
         min_rtt: std::time::Duration::from_millis(11),
         codec: VoiceSettings::default(),
         transmit: true,
+        heard: true,
         voice_sent: Traffic::default(),
         voice_received: Traffic::default(),
         voice_lost: 0,
