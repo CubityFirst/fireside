@@ -57,8 +57,9 @@ const USE: (f64, f64) = (0.4, 0.1);
 const PATIENCE: u32 = 3;
 const PAUSE_EVERY: Duration = Duration::from_secs(10);
 /// With the line empty, the round trip (an average) has settled once this passes without it falling
-/// clearly.
+/// clearly, although it was measured this often: one late answer still tells of the full line.
 const SETTLED: Duration = Duration::from_millis(500);
+const MEASURED: u32 = 5;
 
 /// The lowest useful bitrate for a stream that would use `wanted`: softer than this, a lower
 /// frame rate is better.
@@ -86,6 +87,17 @@ struct Queue {
     windows: u32,
     /// The budget before it was cut for this queue.
     budget: Option<f64>,
+}
+
+/// The streams are pausing, and the line is empty.
+#[derive(Debug, Clone, Copy)]
+struct Empty {
+    /// Since when, or since the round trip last fell clearly, and what it was then.
+    since: Instant,
+    was: Duration,
+    /// The round trip last seen, and how often it has changed: it was measured again.
+    last: Duration,
+    measured: u32,
 }
 
 /// The upload side of one connection, shared by the video streams on it.
@@ -124,9 +136,8 @@ pub(crate) struct Uplink {
     ceiling: f64,
     grew: bool,
     queue: Option<Queue>,
-    /// Nothing is sent while this is set. Once the line is empty: since when, or since the round
-    /// trip last fell clearly, and what it was then.
-    pause: Option<Option<(Instant, Duration)>>,
+    /// Nothing is sent while this is set.
+    pause: Option<Option<Empty>>,
     paused_at: Option<Instant>,
 }
 
@@ -221,6 +232,12 @@ impl Uplink {
         }
     }
 
+    /// Whether the line is empty on purpose, to measure it. Something tiny must be sent for that, as
+    /// there may be no voice.
+    pub fn measuring(&self) -> bool {
+        self.pause.is_some() && self.in_flight == 0
+    }
+
     /// Whether the streams are still pausing. Ends the pause when it has told whose the queue is.
     fn paused(&mut self, rtt: Duration, now: Instant) -> bool {
         let Some(empty) = self.pause else { return false };
@@ -229,16 +246,20 @@ impl Uplink {
             if self.in_flight > 0 {
                 return true;
             }
-            let (since, was) = empty.unwrap_or((now, rtt));
-            let fell = was.saturating_sub(rtt);
+            let start = Empty { since: now, was: rtt, last: rtt, measured: 0 };
+            let mut empty = empty.unwrap_or(start);
+            empty.measured += u32::from(rtt != empty.last);
+            empty.last = rtt;
+            let fell = empty.was.saturating_sub(rtt);
             // A long queue takes a while to empty (of voice, by now), but keeps getting shorter.
             let falling = fell > queue / 4 || fell > Duration::from_millis(100);
-            self.pause = Some(Some(if falling { (now, rtt) } else { (since, was) }));
-            if falling || now.duration_since(since) < SETTLED {
+            self.pause = Some(Some(if falling { start } else { empty }));
+            let (settled, known) = (now.duration_since(empty.since), empty.measured >= MEASURED);
+            // Give what was sent into the empty line time to come back.
+            if falling || settled < SETTLED || (!known && settled < SETTLED + rtt) {
                 return true;
             }
-            // The very same round trip: nothing (voice) has measured it since.
-            if rtt != was {
+            if known {
                 self.base = [rtt; 2];
                 self.base_since = now;
                 self.budget = self.queue.and_then(|q| q.budget);
@@ -425,8 +446,10 @@ mod tests {
         acks: BinaryHeap<Reverse<(Duration, Duration, usize)>>,
         streams: Vec<Sender>,
         seed: u32,
-        /// Whether voice is sent. Without it only video measures the round trip.
+        /// Whether voice is sent. Without it only video measures the round trip...
         talking: bool,
+        /// ...and what's sent for it during a pause, if that arrives.
+        measures: bool,
         /// How long voice waited, every 20 ms.
         waits: Vec<Duration>,
         /// Every bitrate the first stream was given.
@@ -453,6 +476,7 @@ mod tests {
                 streams: Vec::new(),
                 seed: 1,
                 talking: true,
+                measures: true,
                 waits: Vec::new(),
                 rates: Vec::new(),
             };
@@ -512,6 +536,9 @@ mod tests {
                 }
                 let oldest = s.frames.front().map(|(sent, _)| now - *sent);
                 if !self.uplink.ready(i as StreamId, self.smoothed, oldest, at) {
+                    if self.uplink.measuring() && self.measures {
+                        self.send(40, false);
+                    }
                     continue;
                 }
                 s.target = self.uplink.bitrate(i as StreamId, s.wanted);
@@ -689,6 +716,32 @@ mod tests {
     }
 
     #[test]
+    fn talking_or_not_makes_no_difference() {
+        // Silent on a fast link: a pause still finds out that the queue isn't theirs.
+        for jitter in [60, 100] {
+            let mut sim = Sim::new(50e6, 40, &[SCREEN]);
+            sim.talking = false;
+            sim.jitter = Duration::from_millis(jitter);
+            sim.run(60);
+            let low = sim.rates.iter().filter(|&&r| r < SCREEN * 4 / 5).count();
+            assert!(low * 10 < sim.rates.len(), "{jitter} ms: low for {low} of {}", sim.rates.len());
+        }
+        // Speaking up during a pause on a slow one: the first late round trip proves nothing.
+        for quiet in (1000..3000).step_by(70) {
+            for back in (100..1500).step_by(130) {
+                let mut sim = Sim::new(1e6, 40, &[SCREEN]);
+                for ms in 0..8000 {
+                    sim.talking = !(quiet..quiet + back).contains(&ms);
+                    sim.now += Duration::from_millis(1);
+                    sim.step();
+                }
+                let jumped = sim.rates.windows(2).any(|r| r[1] > r[0] / 5 * 6);
+                assert!(!jumped, "quiet at {quiet} ms for {back} ms: it jumped back up");
+            }
+        }
+    }
+
+    #[test]
     fn a_stall_isnt_a_slow_uplink() {
         for ms in [200, 500, 700, 1000] {
             let mut sim = Sim::new(50e6, 40, &[SCREEN]);
@@ -770,7 +823,7 @@ mod tests {
     fn a_pause_nothing_was_measured_in_proves_nothing() {
         for speed in [6e5, 1e6, 2e6] {
             let mut sim = Sim::new(speed, 40, &[SCREEN]);
-            sim.talking = false;
+            (sim.talking, sim.measures) = (false, false);
             sim.run(10);
             assert!(sim.rates.windows(2).all(|r| r[1] < r[0] / 5 * 6), "{speed} bps: it jumped back up");
         }
