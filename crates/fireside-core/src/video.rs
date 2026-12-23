@@ -222,12 +222,7 @@ impl Drop for Uploader {
 }
 
 impl Uploader {
-    fn start(
-        stream: StreamId,
-        link: VoiceLink,
-        uplink: Arc<Mutex<Uplink>>,
-        runtime: &tokio::runtime::Handle,
-    ) -> Self {
+    fn start(stream: StreamId, link: VoiceLink, uplink: Arc<Mutex<Uplink>>, runtime: &tokio::runtime::Handle) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<EncodedFrame>();
         uplink.lock().unwrap().join(stream);
         let state = Arc::new(UploadState {
