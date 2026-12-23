@@ -734,9 +734,14 @@ mod tests {
             }
             CapturedFrame { width: w, height: h, stride: w as usize * 4, bgra, captured_us: at }
         };
-        // Attached from the start or only at the end; and a camera, which keeps no spare picture.
-        for (stream, early, want) in [(SCREEN_STREAM, true, &[1, 2][..]), (SCREEN_STREAM, false, &[2]), (1, false, &[])]
-        {
+        // The last viewer leaves before the skipped one goes out. Then with viewers: attached from the
+        // start or only at the end; and a camera, which keeps no spare picture.
+        for (stream, early, leave, want) in [
+            (SCREEN_STREAM, true, true, &[1, 2][..]),
+            (SCREEN_STREAM, true, false, &[1, 2]),
+            (SCREEN_STREAM, false, false, &[2]),
+            (1, false, false, &[]),
+        ] {
             let slot = Arc::new(capture::FrameSlot::default());
             let source = Source::Capture { capture: Capture::new(slot.clone(), Box::new(|| {})), gone: "" };
             let (tx, rx) = mpsc::channel();
@@ -773,15 +778,24 @@ mod tests {
                 let px = &last.rgba[..4];
                 assert!(px[1] > 100 && px[0] < 60, "the green one, not the red one: {px:?}");
             }
-            // With more tries the red one is sent, and shown.
+            // The red one is shown once it's sent, which takes more tries, or once nobody's watching.
+            if leave {
+                sharer.set_watched(false);
+            }
             tries.store(100_000, Ordering::Relaxed);
-            assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap().header.captured_us, 3);
+            if !leave {
+                assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap().header.captured_us, 3);
+            }
             std::thread::sleep(Duration::from_millis(500));
-            drop(sharer);
             let shown: Vec<_> = pictures.try_iter().collect();
             assert_eq!(shown.iter().map(|p| p.captured_us).collect::<Vec<_>>(), [3], "stream {stream}, early {early}");
             let px = &shown[0].rgba[..4];
             assert!(px[0] > 100 && px[1] < 60, "the red one, not the green one: {px:?}");
+            if leave {
+                assert!(rx.try_recv().is_err(), "sent with nobody watching");
+                sharer.set_watched(true);
+                assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().header.keyframe);
+            }
         }
     }
 
