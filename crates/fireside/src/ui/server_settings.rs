@@ -1,5 +1,5 @@
-//! Per-server settings: overview, channels and roles for those allowed, local options for
-//! everyone.
+//! Per-server settings: overview, channels and roles for those allowed, notifications and local
+//! options for everyone.
 
 use fireside_proto::{ChannelKind, Permissions, ServerUpdateState, VoiceSettings};
 use rune::{El, Tx, col, icon, row, text};
@@ -24,6 +24,7 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
         (ServerTab::Integrations, "Webhooks and apps"),
         (ServerTab::Roles, "Roles"),
         (ServerTab::Members, "Members"),
+        (ServerTab::Notifications, "Notifications"),
         (ServerTab::Local, "This device"),
     ];
     for (t, label) in tabs.into_iter().filter(|(t, _)| server.can_open_tab(*t)) {
@@ -48,6 +49,7 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
             // The members table gets the room it needs.
             return layout_width(nav, "Members", super::members::page(s, server, form, p), 1100.0, p);
         }
+        ServerTab::Notifications => ("Notifications", super::notifications::page(s, server, p)),
         ServerTab::Local => ("This device", local(server, p)),
     };
     layout(nav, title, content, p)

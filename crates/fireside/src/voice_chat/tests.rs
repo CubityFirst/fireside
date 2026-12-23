@@ -1,10 +1,10 @@
-use fireside_core::Event;
+use fireside_core::{Event, ServerEvent};
 use fireside_proto::reads::ChannelRead;
 use fireside_proto::{ClientMsg, EVERYONE_ROLE, Overwrite, Permissions, ServerMsg};
 use rune::{Env, Runtime, Tx};
 
 use super::*;
-use crate::reads::tests::{ME, apply, connected, reconnect_on, text};
+use crate::reads::tests::{ME, apply, come_back, connected, reconnect_on, signed_in, text};
 
 const GENERAL: ChannelId = 1;
 const SCREENSHOTS: ChannelId = 2;
@@ -568,13 +568,22 @@ fn switching_identity_clears_what_was_written_in_voice_chats() {
         write(&mut s, PARTY, 203, "for the party");
         s
     };
+    // The switch, and the server beginning to connect again. Returns what lets the next one in.
+    let switch = |s: &mut State| {
+        let back = signed_in(s, fireside_proto::PROTOCOL_VERSION);
+        s.apply(Event::IdentitySwitched);
+        s.apply(Event::Server { server: s.servers[0].bookmark.id, event: ServerEvent::Connecting });
+        back
+    };
     // With one open.
     let mut s = start();
     write(&mut s, LOUNGE, 201, "for the call");
     s.toggle_send_later(&mut Tx::default());
-    s.apply(Event::IdentitySwitched);
+    let back = switch(&mut s);
     let empty = |s: &State| s.draft.text.is_empty() && s.chosen_pings.is_empty() && s.replies.to.is_none();
     assert!(empty(&s) && s.schedule.menu.is_none());
+    come_back(&mut s, back);
+    assert!(empty(&s) && open(&s) == Some(LOUNGE));
     s.select_text_channel(PARTY);
     assert!(empty(&s));
     s.select_text_channel(LOUNGE);
@@ -585,7 +594,9 @@ fn switching_identity_clears_what_was_written_in_voice_chats() {
     // With a text channel open.
     let mut s = start();
     s.select_text_channel(GENERAL);
-    s.apply(Event::IdentitySwitched);
+    let back = switch(&mut s);
+    assert_eq!((s.draft.text.as_str(), s.chosen_pings.len()), ("for general", 1));
+    come_back(&mut s, back);
     assert_eq!((s.draft.text.as_str(), s.chosen_pings.len()), ("for general", 1));
     s.select_text_channel(PARTY);
     assert!(empty(&s));
@@ -598,10 +609,77 @@ fn switching_identity_clears_what_was_written_in_voice_chats() {
     typed(&mut s, "another");
     let reason = fireside_proto::TextLimit::SlowMode;
     apply(&mut s, ServerMsg::TextTooSoon { channel: LOUNGE, retry_after_ms: 1_000, reason });
-    s.apply(Event::IdentitySwitched);
-    s.servers[0].status = Status::Online;
+    let back = switch(&mut s);
+    come_back(&mut s, back);
     s.restore_refused();
-    assert!(empty(&s), "{}", s.draft.text);
+    assert!(empty(&s) && open(&s) == Some(LOUNGE), "{}", s.draft.text);
+
+    // The next identity can't see the one that was open. What's meant for text channels stays.
+    let mut s = start();
+    write(&mut s, LOUNGE, 201, "for the call");
+    let mut back = switch(&mut s);
+    let ServerEvent::Connected { channels, .. } = &mut back else { unreachable!() };
+    channels.retain(|c| c.id != LOUNGE);
+    come_back(&mut s, back);
+    assert_eq!((open(&s), s.draft.text.as_str()), (Some(GENERAL), "for general"));
+}
+
+/// The draft for text channels waits while a voice channel's chat is open, on a server with no text
+/// channel to come back to. Nothing about the switch may take that chat for a text channel.
+#[test]
+fn switching_identity_in_a_voice_chat_keeps_the_draft_for_text_channels() {
+    let on = |s: &mut State, server, event| s.apply(Event::Server { server, event });
+    let start = || {
+        let (mut s, _) = connected();
+        let mut other = Server::new(fireside_core::store::Bookmark { id: 2, ..s.servers[0].bookmark.clone() });
+        let mut general = s.servers[0].channel(GENERAL).expect("demo channel").clone();
+        general.id = 21;
+        (other.status, other.channels, other.text_channel) = (Status::Online, vec![general], Some(21));
+        s.servers.truncate(1);
+        s.servers.push(other);
+        let mut channels = s.servers[0].channels.clone();
+        channels.retain(|c| c.kind == ChannelKind::Voice);
+        apply(&mut s, ServerMsg::ChannelsUpdated(channels));
+        s.select_text_channel(LOUNGE);
+        assert!(s.servers[0].last_text.is_none());
+
+        s.select(1);
+        typed(&mut s, "for server 2");
+        s.select(0);
+        assert_eq!((open(&s), s.draft.text.as_str()), (Some(LOUNGE), ""));
+        s
+    };
+    for (switches, visible) in [(1, true), (1, false), (2, true), (2, false)] {
+        let case = format!("{switches} switches, visible: {visible}");
+        let mut s = start();
+        let mut back = signed_in(&s, fireside_proto::PROTOCOL_VERSION);
+        let mut other_back = back.clone();
+        for _ in 0..switches {
+            s.apply(Event::IdentitySwitched);
+            for server in [1, 2] {
+                on(&mut s, server, ServerEvent::Connecting);
+            }
+            assert_eq!((open(&s), s.draft.text.as_str()), (Some(LOUNGE), ""), "{case}");
+        }
+        let ServerEvent::Connected { channels, .. } = &mut back else { unreachable!() };
+        channels.retain(|c| visible || c.id != LOUNGE);
+        on(&mut s, 1, back);
+        // Without it no chat is open there, so the box has the text channels' draft again.
+        let (chat, draft) = if visible { (Some(LOUNGE), "") } else { (None, "for server 2") };
+        assert_eq!((open(&s), s.draft.text.as_str()), (chat, draft), "{case}");
+        assert_eq!(s.servers[0].open_voice, None, "it can be looked up now");
+        let notice = s.servers[0].notice.clone().unwrap_or_default();
+        assert!(!notice.contains("cleared"), "{case}: {notice}");
+
+        let ServerEvent::Connected { channels, .. } = &mut other_back else { unreachable!() };
+        channels.truncate(1);
+        (channels[0].id, channels[0].kind) = (21, ChannelKind::Text);
+        on(&mut s, 2, other_back);
+        s.select(1);
+        assert_eq!(s.draft.text, "for server 2", "{case}");
+        s.select(0);
+        assert_eq!(s.draft.text, draft, "{case}");
+    }
 }
 
 /// The server went back to a version without voice chats, with something unread in one.

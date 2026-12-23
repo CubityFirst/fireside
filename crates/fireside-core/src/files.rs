@@ -10,7 +10,7 @@
 //! What a server sends back is checked: the length has to be what the message said, piece by
 //! piece, and a direct message's file has to decrypt.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use fireside_identity::file;
 use fireside_proto::attachment::{self, CHUNK, MAX_FILE_BYTES, WINDOW, padded_size};
 use fireside_proto::dm::DmAttachment;
 use fireside_proto::{
-    AttachmentId, AttachmentLimits, ChannelId, ClientMsg, MessageId, RoleId, ServerInfo, ServerMsg, UploadTarget,
+    AttachmentId, AttachmentLimits, ChannelId, ClientMsg, MessageId, RoleId, ServerInfo, ServerMsg, UploadTarget, bulk,
 };
 use futures_util::future::join_all;
 use tokio::sync::Semaphore;
@@ -29,6 +29,8 @@ use crate::{Event, ServerId, Shared, dm};
 
 /// How long a server may take over one step before a transfer is given up on.
 const STALL: Duration = Duration::from_secs(60);
+/// Pieces that take longer than this to be answered are queueing somewhere (see [`Window`]).
+const PROMPT: Duration = Duration::from_millis(500);
 /// Files fetched at once. The rest wait their turn.
 const FETCHES: usize = 3;
 /// What an encrypted file is longer than its padded contents by: a nonce and a tag.
@@ -178,6 +180,11 @@ struct Link {
     /// Identifies the connection, so a replaced one can't unregister its successor.
     conn: usize,
     tx: UnboundedSender<ClientMsg>,
+    /// Where everything about uploads goes, so it stays in order: the bulk stream, or `tx` for a
+    /// server without those.
+    uploads: UnboundedSender<ClientMsg>,
+    /// Most pieces of one file that may be on their way.
+    window: usize,
     limits: Option<AttachmentLimits>,
 }
 
@@ -265,12 +272,45 @@ impl Default for Files {
     }
 }
 
+/// How many pieces of a file may be on their way. It starts at [`WINDOW`] and grows towards
+/// `most` while they're answered promptly. When they aren't, more would only wait longer: in
+/// front of other files, and for nothing if this one is cancelled.
+struct Window {
+    now: usize,
+    most: usize,
+    /// Where each piece on its way ends, and when it was sent or asked for.
+    pieces: VecDeque<(u64, rt::Instant)>,
+}
+
+impl Window {
+    fn new(most: usize) -> Self {
+        Self { now: WINDOW, most, pieces: VecDeque::new() }
+    }
+
+    fn has_room(&self) -> bool {
+        self.pieces.len() < self.now
+    }
+
+    fn sent(&mut self, end: u64) {
+        self.pieces.push_back((end, rt::Instant::now()));
+    }
+
+    /// Everything before `there` has been answered.
+    fn answered(&mut self, there: u64) {
+        while let Some((_, at)) = self.pieces.pop_front_if(|(end, _)| *end <= there) {
+            let prompt = at.elapsed() < PROMPT;
+            self.now = if prompt { (self.now + 1).min(self.most) } else { (self.now - 1).max(WINDOW) };
+        }
+    }
+}
+
 /// One transfer's end of the line. Dropping it stops listening.
 struct Line {
     files: Files,
     key: TransferKey,
     number: u64,
     tx: UnboundedSender<ClientMsg>,
+    window: Window,
     answers: UnboundedReceiver<Answer>,
 }
 
@@ -332,12 +372,15 @@ impl Files {
         version: u32,
         info: &ServerInfo,
         tx: UnboundedSender<ClientMsg>,
+        bulk: Option<UnboundedSender<ClientMsg>>,
     ) {
         let mut inner = self.inner.lock().unwrap();
         // Whatever was going over an older connection to it.
         inner.transfers.retain(|(s, ..), _| *s != server);
         if version >= attachment::SINCE {
-            inner.links.insert(server, Link { conn, tx, limits: info.attachments });
+            let window = if bulk.is_some() { bulk::WINDOW } else { WINDOW };
+            let uploads = bulk.unwrap_or_else(|| tx.clone());
+            inner.links.insert(server, Link { conn, tx, uploads, window, limits: info.attachments });
         } else {
             inner.links.remove(&server);
         }
@@ -389,7 +432,9 @@ impl Files {
     /// was cancelled and hasn't noticed yet.
     fn line(&self, server: ServerId, id: AttachmentId, way: Way, number: u64) -> Result<Line, String> {
         let mut inner = self.inner.lock().unwrap();
-        let tx = inner.links.get(&server).ok_or("you're not connected to that server")?.tx.clone();
+        let link = inner.links.get(&server).ok_or("you're not connected to that server")?;
+        let tx = if way == Way::Up { link.uploads.clone() } else { link.tx.clone() };
+        let window = Window::new(link.window);
         let key = (server, id, way);
         let mut stale = 0;
         if let Some(before) = inner.transfers.get_mut(&key) {
@@ -401,7 +446,7 @@ impl Files {
         }
         let (answer, answers) = unbounded_channel();
         inner.transfers.insert(key, Transfer { number, answers: Some(answer), waiting: 0, stale });
-        Ok(Line { files: self.clone(), key, number, tx, answers })
+        Ok(Line { files: self.clone(), key, number, tx, window, answers })
     }
 
     /// The largest file each of `servers` takes, leaving out those that take none.
@@ -446,14 +491,16 @@ impl Files {
                         return Ok(());
                     }
                     there = Some(n);
+                    line.window.answered(n);
                 }
                 Answer::Refused(why) => return Err(why),
                 _ => return Err("the server lost track of the upload".into()),
             }
-            while sent < there.unwrap_or(0) + (WINDOW * CHUNK) as u64
+            while line.window.has_room()
                 && let Some(chunk) = chunks.next()
             {
                 sent += chunk.len() as u64;
+                line.window.sent(sent);
                 line.send(ClientMsg::UploadChunk { id, data: chunk.to_vec() })?;
             }
         }
@@ -504,9 +551,11 @@ impl Files {
         let mut asked = 0u64;
         loop {
             let got = out.len() as u64;
-            while asked == 0 || (asked < size && asked < got + (WINDOW * CHUNK) as u64) {
+            line.window.answered(got);
+            while asked == 0 || (asked < size && line.window.has_room()) {
                 line.ask(asked)?;
                 asked += CHUNK as u64;
+                line.window.sent(asked.min(size));
             }
             match line.answer().await? {
                 Answer::Chunk { offset, total, data }
@@ -571,7 +620,7 @@ impl Files {
         let inner = self.inner.lock().unwrap();
         for (server, id) in uploads {
             if let Some(link) = inner.links.get(server) {
-                let _ = link.tx.send(ClientMsg::CancelUpload { id: *id });
+                let _ = link.uploads.send(ClientMsg::CancelUpload { id: *id });
             }
         }
     }
@@ -923,7 +972,7 @@ mod tests {
     fn server(mut reply: impl FnMut(ClientMsg) -> Vec<ServerMsg> + Send + 'static) -> Files {
         let files = Files::default();
         let (tx, mut rx) = unbounded_channel();
-        files.connected(1, 1, attachment::SINCE, &info(MAX_FILE_BYTES), tx);
+        files.connected(1, 1, attachment::SINCE, &info(MAX_FILE_BYTES), tx, None);
         let answers = files.clone();
         tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
@@ -995,7 +1044,7 @@ mod tests {
     async fn no_more_than_the_window_is_ever_on_its_way() {
         let (tx, mut rx) = unbounded_channel();
         let files = Files::default();
-        files.connected(1, 1, attachment::SINCE, &info(MAX_FILE_BYTES), tx);
+        files.connected(1, 1, attachment::SINCE, &info(MAX_FILE_BYTES), tx, None);
         let file = bytes(CHUNK * (WINDOW + 3));
         let going = tokio::spawn({
             let files = files.clone();
@@ -1015,6 +1064,31 @@ mod tests {
         files.disconnected(1, 1);
         assert_eq!(going.await.unwrap(), Err(LOST.into()));
         assert!(files.inner.lock().unwrap().transfers.is_empty());
+    }
+
+    #[test]
+    fn the_window_grows_only_while_answers_are_prompt() {
+        let mut window = Window::new(bulk::WINDOW);
+        let mut end = 0;
+        let mut round = |window: &mut Window, ago: Duration| {
+            while window.has_room() {
+                end += 1;
+                window.pieces.push_back((end, rt::Instant::now().checked_sub(ago).unwrap()));
+            }
+            window.answered(end);
+            window.now
+        };
+        assert_eq!(round(&mut window, Duration::ZERO), 2 * WINDOW);
+        for _ in 0..5 {
+            round(&mut window, Duration::ZERO);
+        }
+        assert_eq!(window.now, bulk::WINDOW);
+        // Queueing somewhere: back to where it began, and no further.
+        assert_eq!(round(&mut window, PROMPT * 2), WINDOW);
+        assert_eq!(round(&mut window, PROMPT * 2), WINDOW);
+        // On the control stream it never grows.
+        let mut window = Window::new(WINDOW);
+        assert_eq!(round(&mut window, Duration::ZERO), WINDOW);
     }
 
     #[tokio::test]
@@ -1090,9 +1164,9 @@ mod tests {
     async fn older_servers_and_those_that_take_nothing_are_left_out() {
         let files = Files::default();
         let (tx, mut rx) = unbounded_channel();
-        files.connected(1, 1, attachment::SINCE - 1, &info(9), tx.clone());
-        files.connected(2, 1, attachment::SINCE, &info(9), tx.clone());
-        files.connected(3, 1, attachment::SINCE, &ServerInfo { attachments: None, ..info(9) }, tx);
+        files.connected(1, 1, attachment::SINCE - 1, &info(9), tx.clone(), None);
+        files.connected(2, 1, attachment::SINCE, &info(9), tx.clone(), None);
+        files.connected(3, 1, attachment::SINCE, &ServerInfo { attachments: None, ..info(9) }, tx, None);
         assert_eq!(files.takers(&[1, 2, 3, 4]), [(2, 9)]);
         assert_eq!(files.holders(&[1, 2, 3, 4]), [2, 3], "one that stopped taking files may still have some");
         assert!(files.upload(job(&files, 1), 1, offer(b"x"), |_| {}).await.is_err());
@@ -1109,7 +1183,7 @@ mod tests {
     async fn cancelling_takes_uploads_back() {
         let files = Files::default();
         let (tx, mut rx) = unbounded_channel();
-        files.connected(1, 1, attachment::SINCE, &info(9), tx);
+        files.connected(1, 1, attachment::SINCE, &info(9), tx, None);
         for over in [false, true] {
             let uploading = files.clone();
             files.start(1, move |this| async move {
@@ -1311,7 +1385,7 @@ mod tests {
     async fn a_refused_post_can_still_be_taken_back() {
         let files = Files::default();
         let (tx, mut rx) = unbounded_channel();
-        files.connected(1, 1, attachment::SINCE, &info(9), tx);
+        files.connected(1, 1, attachment::SINCE, &info(9), tx, None);
         let other = AttachmentId([6; 16]);
         // Posting ends with the message on its way, not with it posted.
         let post = |ids: &'static [AttachmentId]| {
@@ -1339,7 +1413,7 @@ mod tests {
         let (second, count) = (AttachmentId([6; 16]), Arc::new(Mutex::new(Vec::new())));
         for server in [1, 2] {
             let (tx, mut rx) = unbounded_channel();
-            files.connected(server, 1, attachment::SINCE, &info(MAX_FILE_BYTES), tx);
+            files.connected(server, 1, attachment::SINCE, &info(MAX_FILE_BYTES), tx, None);
             let (answers, cancelled) = (files.clone(), count.clone());
             tokio::spawn(async move {
                 while let Some(msg) = rx.recv().await {
@@ -1373,7 +1447,7 @@ mod tests {
     fn slow_server() -> (Files, UnboundedReceiver<ClientMsg>) {
         let files = Files::default();
         let (tx, rx) = unbounded_channel();
-        files.connected(1, 1, attachment::SINCE, &info(MAX_FILE_BYTES), tx);
+        files.connected(1, 1, attachment::SINCE, &info(MAX_FILE_BYTES), tx, None);
         (files, rx)
     }
 
@@ -1458,7 +1532,7 @@ mod tests {
         // Over a new connection nothing old is still to come.
         new.ask(3).unwrap();
         let (tx, _rx) = unbounded_channel();
-        files.connected(1, 2, attachment::SINCE, &info(9), tx);
+        files.connected(1, 2, attachment::SINCE, &info(9), tx, None);
         let mut newest = files.line(1, ID, Way::Down, 3).unwrap();
         drop(new);
         newest.ask(0).unwrap();
@@ -1470,7 +1544,7 @@ mod tests {
         // Uploads too.
         let old = files.line(1, ID, Way::Up, 4).unwrap();
         let (tx, _rx) = unbounded_channel();
-        files.connected(1, 3, attachment::SINCE, &info(9), tx);
+        files.connected(1, 3, attachment::SINCE, &info(9), tx, None);
         let mut new = files.line(1, ID, Way::Up, 5).unwrap();
         drop(old);
         files.observe(1, ServerMsg::UploadProgress { id: ID, received: 0 });

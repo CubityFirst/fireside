@@ -59,8 +59,11 @@ impl Server {
         });
     }
 
-    fn is_voice(&self, channel: ChannelId) -> bool {
-        self.channel(channel).is_some_and(|c| c.kind == ChannelKind::Voice)
+    pub(crate) fn is_voice(&self, channel: ChannelId) -> bool {
+        match self.channel(channel) {
+            Some(c) => c.kind == ChannelKind::Voice,
+            None => self.open_voice == Some(channel),
+        }
     }
 
     /// The text channel to show once a voice channel's chat closes: the one from before, or the

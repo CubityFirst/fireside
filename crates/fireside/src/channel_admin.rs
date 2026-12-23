@@ -244,6 +244,7 @@ impl State {
     /// Right-click on a channel: join or leave for voice, then whatever channel management your
     /// permissions allow.
     pub fn channel_menu(&mut self, channel: ChannelId, at: PointerPress, tx: &mut Tx) {
+        self.retry_notifications();
         let Some(server) = self.current() else { return };
         let Some(c) = server.channel(channel) else { return };
         let edit = server.can_edit_channel(c);
@@ -259,6 +260,7 @@ impl State {
         }
         if server.has_chat(c) {
             menu = menu.item(PopupItem::new("read", "Mark as read").enabled(server.reads.is_unread(channel)));
+            menu = menu.submenu("Notifications", self.notify_menu(server, Some(channel)));
         }
         if c.kind == ChannelKind::Voice {
             menu = menu.separator();
@@ -305,7 +307,8 @@ impl State {
             Some("permissions") => s.open_channel_dialog(DialogKind::ChannelPermissions(channel)),
             Some("new") => s.open_channel_dialog(DialogKind::NewChannel(category)),
             Some("delete") => s.open_channel_dialog(DialogKind::DeleteChannel(channel)),
-            _ => {}
+            Some(pick) => s.notify_pick(id, Some(channel), pick),
+            None => {}
         });
     }
 

@@ -1,10 +1,12 @@
 //! Headless scenes of voice channels' chats, with made-up people and generated pictures.
 
+use fireside_core::notifications::Level;
 use fireside_core::{Event, ServerEvent};
 use fireside_proto::{Channel, ChannelId, Permissions, ServerMsg, TextMessage};
 use rune::{TextEdit, Tx};
 
-use crate::state::State;
+use crate::notify::Change;
+use crate::state::{ServerTab, State};
 
 const LOUNGE: ChannelId = 3;
 
@@ -156,4 +158,21 @@ pub fn empty(s: &mut State) {
     with_messages(s);
     s.servers[0].messages.insert(5, Vec::new());
     s.select_text_channel(5);
+}
+
+/// Beside a call whose chat is muted for an hour. Listening Party's always is, and has news.
+pub fn muted(s: &mut State) {
+    beside_call(s);
+    crate::behind(&mut s.servers[0], 4, 3, 2);
+    s.change_notify(1, Some(LOUNGE), Change::ForAWhile(Level::Nothing, 60));
+    s.change_notify(1, Some(4), Change::Level(Some(Level::Nothing)));
+}
+
+/// Voice channels among the others on the settings page.
+pub fn notifications(s: &mut State) {
+    crate::demo(s);
+    with_messages(s);
+    s.change_notify(1, Some(LOUNGE), Change::ForAWhile(Level::Nothing, 60));
+    s.change_notify(1, Some(4), Change::Level(Some(Level::All)));
+    s.open_server_settings(ServerTab::Notifications);
 }

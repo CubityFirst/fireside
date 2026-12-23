@@ -338,6 +338,9 @@ instead.
   from the frames already being sent. It works with nobody watching and never counts as a viewer.
 - **Codec:** H.264 through OpenH264, compiled from source by the `openh264` crate. That needs
   only a C compiler, so every platform the release workflow builds can both encode and decode.
+  On x86_64, install [NASM](https://www.nasm.us) too: without it OpenH264 silently builds without
+  its assembly, and encoding takes about twice as long. If you had already built Fireside, run
+  `cargo clean -p openh264-sys2` (add `--release` for release builds) so it's built again.
 - **Transport:** one QUIC stream per frame. A lost packet is retransmitted inside its own frame
   without holding up the others. A frame that's still unacknowledged after a while is abandoned.
   A viewer who falls behind skips to the next keyframe. Viewers ask for a keyframe when they join
@@ -402,7 +405,7 @@ renderer where there's none). Build it into a folder and point the server's `sit
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.130 --locked   # the version in Cargo.lock
-tools/build-web.sh /srv/fireside-web                         # needs python3 (3.11+)
+tools/build-web.sh /srv/fireside-web                         # needs python3 (3.11+), and brotli to compress
 ```
 
 ```toml
@@ -422,7 +425,11 @@ A relative `site_dir` is inside the data directory. A server updated from *Serve
 replaces the build in `site_dir` with the new release's, so the account the server runs as needs
 write access to the folder (see [Releases and updates](#releases-and-updates)).
 
-The download is about 10 MB compressed; Cloudflare compresses it on the way. Opening the site
+The download is about 8 MB: the build has Brotli copies of its files (`*.br`), made when the
+`brotli` command is installed, and the server sends those to browsers that take them. Browsers
+keep the app until there's a new build, and only ask whether the page and the few files without a
+content hash in their URL changed. The proxy should leave the server's `Cache-Control` and
+`Content-Encoding` as they are. Opening the site
 connects to that server. Others can be added by their **site** address (`chat.example.com`, or
 `localhost:7780` while testing), not their UDP address. The identity, bookmarks, settings and
 direct messages live in the site's `localStorage`, so each site the app is opened from keeps its
@@ -701,6 +708,14 @@ channel's. Nobody else is told what you've read. Counting what you missed never 
 only messages that arrive while you're connected do. On servers from before version 31 of the
 protocol, only what arrives while you're connected is counted, on that device alone.
 
+Only mentions chime and flash the taskbar unless you pick otherwise. Right-click a server or a
+channel, press the bell over the chat, or open **Notifications** in the server's settings to
+choose all messages, only mentions or nothing, to ignore `@everyone` and `@here` (a message that
+also names you still gets through), or to mute it for a while. Channels follow their server until
+they have their own setting, and a mute that runs out leaves everything as it was. For a voice
+channel this is about its chat; the call sounds the same. Unread marks and mention counts show
+either way. These settings stay on your device, separately for each identity.
+
 Roles work like Discord's. Server settings → Roles creates them, with a colour, a place in the
 member list, whether anyone may `@mention` them, and their permissions, grouped as server,
 channel, text, voice and member management. A role can only be managed by someone ranked above
@@ -712,8 +727,8 @@ an Admin role, which the first privilege key grants.
 Every voice channel has a text chat too. During a call, the chat button at the top of the call view
 opens it beside the people and streams. The speech bubble on the channel's row opens it without
 joining, and has a dot while there's something new. It works as in a text channel: replies, files,
-reactions, pins, search, links to messages, slow mode, scheduled messages and what you haven't read
-all go for it.
+reactions, pins, search, links to messages, slow mode, scheduled messages, notification settings and
+what you haven't read all go for it.
 
 - **Who can use it:** whoever has View channel can read all of it, whether or not they were in the
   call when it was written. Send messages in that channel lets them write. Being in the call,
@@ -779,6 +794,7 @@ Windows (x64), Linux (x64 and arm64) and macOS (Apple silicon). Each release has
 
 - `fireside-<target>[.exe]`: the client
 - `fireside-server-<target>[.exe]`: the server
+- the same programs compressed, with `.xz` on the end, which updates download
 - `fireside-web.tar.gz`: the browser client, as the folder a server's `site_dir` serves
 - `SHA256SUMS`
 
@@ -790,7 +806,7 @@ prereleases.
 
 **Updating:** release builds of the client check GitHub for a newer release on startup. You can
 also press the version label at the bottom of the server rail to check. When one is available,
-a banner offers **Update**: the client downloads the binary for its platform, verifies it against
+a banner offers **Update**: the client downloads the program for its platform, verifies it against
 `SHA256SUMS`, replaces itself, and offers **Restart now**. Set `FIRESIDE_NO_UPDATE_CHECK=1` to
 turn the automatic check off; debug builds only check with `FIRESIDE_UPDATE_CHECK=1`.
 

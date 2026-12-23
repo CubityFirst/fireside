@@ -862,7 +862,7 @@ mod tests {
         let other = Bookmark { id: 2, name: "Other".into(), address: "other.example".into(), fingerprint: None };
         s.servers.truncate(1);
         s.servers.push(Server::new(other));
-        s.servers[1].status = Status::Online;
+        (s.servers[1].status, s.servers[1].session) = (Status::Online, Some(1));
         s.open_server_settings(ServerTab::Integrations);
         s.edit_integration(what, &mut Tx::default());
         s.integration_form().name = TextEdit::new("Pager");
@@ -1306,17 +1306,14 @@ mod tests {
     }
 
     fn reconnect(s: &mut State) {
-        let at = &s.servers[0];
-        let back = ServerEvent::Connected {
-            version: at.protocol,
-            session: 1,
-            info: at.info.clone().unwrap(),
-            roles: at.roles.clone(),
-            channels: at.channels.clone(),
-            users: at.users.clone(),
-            categories: at.categories.clone(),
-        };
-        s.apply(Event::Server { server: 1, event: back });
+        let back = signed_in(s);
+        s.apply(back);
+    }
+
+    /// What would connect you to the first server as it is now.
+    fn signed_in(s: &State) -> Event {
+        let event = crate::reads::tests::signed_in(s, s.servers[0].protocol);
+        Event::Server { server: 1, event }
     }
 
     #[test]
@@ -1335,14 +1332,14 @@ mod tests {
         // Answered late, while connecting or after, and then the connection drops.
         for late_after in [false, true] {
             let mut s = running();
-            let available = s.integrations.available[&1].clone();
+            let (available, back) = (s.integrations.available[&1].clone(), signed_in(&s));
             s.apply(Event::IdentitySwitched);
             clean(&s);
             if !late_after {
                 fail(&mut s, 1, "it didn't answer");
                 clean(&s);
             }
-            reconnect(&mut s);
+            s.apply(back);
             clean(&s);
             if late_after {
                 fail(&mut s, 1, "it didn't answer");
@@ -1410,6 +1407,38 @@ mod tests {
         let ui = &s.integrations;
         assert!(ui.form.is_none() && ui.waiting.is_none() && ui.problem.is_none() && ui.confirm.is_none());
         assert!(ui.listings.is_empty() && ui.available.is_empty());
+    }
+
+    /// What the old connection still says comes before the switch is done, or after.
+    #[test]
+    fn late_listings_and_commands_dont_reach_another_identity() {
+        let mut s = state();
+        let back = signed_in(&s);
+        let (listing, available) = (s.integrations.listing(1).unwrap().clone(), s.integrations.available[&1].clone());
+        let late = |s: &mut State| {
+            hear(s, ServerMsg::Integrations(listing.clone()));
+            hear(s, ServerMsg::Available(available.clone()));
+            done(s, 9, None, url());
+        };
+        let nothing = |s: &State| {
+            let ui = &s.integrations;
+            ui.listings.is_empty() && ui.available.is_empty() && ui.secrets.is_empty()
+        };
+        s.integrations.listings.clear();
+        s.integrations.available.clear();
+        let me = fireside_core::Identity::generate("Next").unwrap();
+        s.apply(Event::Identity(fireside_core::IdentitySummary::of(&me, None)));
+        late(&mut s);
+        assert!(nothing(&s));
+        s.apply(Event::IdentitySwitched);
+        late(&mut s);
+        s.apply(Event::Server { server: 1, event: ServerEvent::Connecting });
+        late(&mut s);
+        assert!(nothing(&s));
+        // Its own connection's do.
+        s.apply(back);
+        late(&mut s);
+        assert!(!nothing(&s));
     }
 
     #[test]
@@ -1678,6 +1707,17 @@ mod tests {
         rt.invalidate();
         rt.frame(1.0);
         assert!(rt.find("chat/commands").is_some());
+    }
+
+    /// As the notification settings in its menu do.
+    #[test]
+    fn choosing_the_server_youre_on_leaves_the_draft_alone() {
+        let mut s = state();
+        write(&mut s, "/roll 2d6");
+        s.choose(0);
+        assert!(s.integrations.held.is_none());
+        s.choose(1);
+        assert!(s.integrations.held.is_some());
     }
 
     #[test]

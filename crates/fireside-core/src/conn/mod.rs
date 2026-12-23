@@ -5,6 +5,8 @@
 //! is shared and lives here.
 
 #[cfg(not(web))]
+mod bulk;
+#[cfg(not(web))]
 mod quic;
 #[cfg(web)]
 pub(crate) mod web;
@@ -17,8 +19,8 @@ use std::time::Duration;
 
 use anyhow::bail;
 use fireside_proto::{
-    Category, Channel, ClientMsg, FrameError, MIN_PROTOCOL_VERSION, PRESENCE_VERSION, PROTOCOL_VERSION, Role,
-    ServerInfo, ServerMsg, SessionId, UserInfo, read_frame, voice, write_frame,
+    AdminAction, Category, Channel, ClientMsg, FrameError, MIN_PROTOCOL_VERSION, PRESENCE_VERSION, PROTOCOL_VERSION,
+    Role, ServerInfo, ServerMsg, SessionId, UserInfo, read_frame, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
@@ -95,9 +97,10 @@ pub fn spawn(params: Params, shared: Arc<Shared>) -> Handle {
     let task = rt::spawn(async move {
         let _running: oneshot::Sender<()> = running;
         let server = params.server;
-        let sink = shared.sink.clone();
-        let emit = |event| sink(Event::Server { server, event });
-        emit(ServerEvent::Connecting);
+        // Closed, or the identity switched, before it got to run.
+        if !report(&shared, uid, &at, server, ServerEvent::Connecting) {
+            return;
+        }
         #[cfg(not(web))]
         let served = quic::serve(params, &shared, rx, uid, &at).await;
         #[cfg(web)]
@@ -106,11 +109,21 @@ pub fn spawn(params: Params, shared: Arc<Shared>) -> Handle {
             Ok(reason) => reason,
             Err(e) => format!("{e:#}"),
         };
-        if !at.closed.load(Ordering::Relaxed) {
-            emit(ServerEvent::Disconnected { reason });
-        }
+        report(&shared, uid, &at, server, ServerEvent::Disconnected { reason });
     });
     Handle { tx, task, stage, ended }
+}
+
+/// Tells the UI how a connection that signs in as `uid` is doing, and returns true, unless the
+/// core has closed it or the identity was switched. The identity stays locked meanwhile, so the
+/// UI hears of a switch after anything reported here.
+fn report(shared: &Shared, uid: fireside_identity::Uid, stage: &Stage, server: ServerId, event: ServerEvent) -> bool {
+    let identity = shared.identity.read().unwrap();
+    let current = identity.uid() == uid && !stage.closed.load(Ordering::Relaxed);
+    if current {
+        (shared.sink)(Event::Server { server, event });
+    }
+    current
 }
 
 /// The `Hello` that signs in as `uid`, with `material` signed: TLS keying material natively, the
@@ -146,6 +159,9 @@ enum Reply {
     Ended(String),
 }
 
+/// Where messages the core sends on a connection itself go, and those for the control stream.
+type Internal = (Out, mpsc::UnboundedReceiver<ClientMsg>);
+
 /// A successful sign-in.
 struct Welcome {
     /// The server's protocol version.
@@ -163,6 +179,7 @@ async fn read_reply<R: AsyncRead + Unpin>(
     recv: &mut R,
     shared: &Shared,
     server: ServerId,
+    uid: fireside_identity::Uid,
     stage: &Stage,
 ) -> anyhow::Result<Reply> {
     match read_frame::<_, ServerMsg>(recv).await? {
@@ -179,7 +196,7 @@ async fn read_reply<R: AsyncRead + Unpin>(
         }
         ServerMsg::Rejected(reason) => {
             let text = reason.to_string();
-            (shared.sink)(Event::Server { server, event: ServerEvent::Rejected(reason) });
+            report(shared, uid, stage, server, ServerEvent::Rejected(reason));
             Ok(Reply::Ended(format!("rejected: {text}")))
         }
         other => bail!("unexpected first reply from server: {other:?}"),
@@ -195,28 +212,48 @@ fn too_old_server(version: Option<u32>) -> String {
     )
 }
 
+/// Where the messages the core sends by itself go.
+#[derive(Clone)]
+struct Out {
+    /// The control stream. Separate from the UI's channel because the UI dropping its sender is
+    /// what closes the connection.
+    control: mpsc::UnboundedSender<ClientMsg>,
+    /// Pictures, sound clips and files: the bulk stream, if the server has those.
+    bulk: Option<mpsc::UnboundedSender<ClientMsg>>,
+}
+
 impl Welcome {
-    /// Tells the UI, registers the connection for direct messages, and sends what the session
-    /// starts with: voice state, idleness and image fetches. Returns the channel for replies the core makes
-    /// itself (image fetches and uploads, DMs), separate from the UI's because the UI dropping its
-    /// sender is what closes the connection.
+    /// Tells the UI, registers the connection for voice (over `link`) and direct messages, and sends
+    /// what the session starts with: voice state, idleness and image fetches. `uploads` leads to the
+    /// bulk stream, if the server has those. Returns what takes it off voice again, where the core's
+    /// own messages go (image fetches and uploads, DMs), and those for the control stream.
+    #[allow(clippy::too_many_arguments)]
     async fn start<W: AsyncWrite + Unpin>(
         self,
         send: &mut W,
         shared: &Arc<Shared>,
         server: ServerId,
-        link: usize,
+        link: crate::voice::Link,
         uid: fireside_identity::Uid,
-    ) -> anyhow::Result<(mpsc::UnboundedSender<ClientMsg>, mpsc::UnboundedReceiver<ClientMsg>)> {
+        stage: &Stage,
+        uploads: Option<mpsc::UnboundedSender<ClientMsg>>,
+    ) -> anyhow::Result<(VoiceGuard, Internal)> {
         let Welcome { version, session, info, roles, channels, users, categories } = self;
         let (internal_tx, internal_rx) = mpsc::unbounded_channel::<ClientMsg>();
         let hashes = server_images(&info).chain(users.iter().filter_map(|u| u.avatar));
         let mut fetches: Vec<ClientMsg> = hashes.filter_map(|h| shared.images.want(h, &internal_tx)).collect();
         // Soundboard clips up front, so a sound plays as soon as someone plays it.
         fetches.extend(shared.audio.fetch_sounds(&info.sounds));
-        let welcomed = (info.clone(), users.clone());
+        let welcomed = (info.clone(), users.clone(), roles.clone(), channels.clone());
         let event = ServerEvent::Connected { version, session, info, roles, channels, users, categories };
-        (shared.sink)(Event::Server { server, event });
+        anyhow::ensure!(report(shared, uid, stage, server, event), "closed while signing in");
+        // Not before: one that's no longer wanted would take voice from the one that replaced it.
+        // Nothing needs it sooner, as no message is read from the server until this returns.
+        let conn = crate::voice::link_id(&link);
+        let (info, users, roles, channels) = &welcomed;
+        shared.audio.connected(server, link, session, roles, channels, users, &info.sounds);
+        // Unregisters from voice routing however the connection ends, aborts included.
+        let voice = VoiceGuard { shared: shared.clone(), server, conn };
 
         let (self_mute, self_deaf) = shared.audio.self_voice();
         if self_mute || self_deaf {
@@ -232,9 +269,9 @@ impl Welcome {
         // Direct messages: send what's queued for people here, and stop when this connection ends.
         let identity = shared.identity.read().unwrap();
         anyhow::ensure!(identity.uid() == uid, "switched identities");
-        shared.files.connected(server, link, version, &welcomed.0, internal_tx.clone());
-        shared.dms.connected(server, link, &welcomed.0, &welcomed.1, internal_tx.clone(), &identity);
-        Ok((internal_tx, internal_rx))
+        shared.files.connected(server, conn, version, info, internal_tx.clone(), uploads.clone());
+        shared.dms.connected(server, conn, info, users, internal_tx.clone(), &identity);
+        Ok((voice, (Out { control: internal_tx, bulk: uploads }, internal_rx)))
     }
 }
 
@@ -257,13 +294,14 @@ async fn run<W, R>(
     version: u32,
     uid: fireside_identity::Uid,
     rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
-    internal: (mpsc::UnboundedSender<ClientMsg>, mpsc::UnboundedReceiver<ClientMsg>),
+    internal: Internal,
 ) -> anyhow::Result<End>
 where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin + MaybeSend + 'static,
 {
-    let (internal_tx, mut internal_rx) = internal;
+    let (out, mut internal_rx) = internal;
+    let bulk = out.bulk.clone();
     let (ended_tx, ended) = oneshot::channel::<String>();
     // Aborted however this function exits, so a cancelled connection stops delivering events.
     let _reader = AbortOnDrop(rt::spawn({
@@ -275,7 +313,7 @@ where
                         if let ServerMsg::RolesUpdated(roles) = &mut msg {
                             fireside_proto::perms::upgrade_roles(version, roles);
                         }
-                        deliver(&shared, server, uid, msg, &internal_tx)
+                        deliver(&shared, server, uid, msg, &out)
                     }
                     // Most likely something from a newer server: leave it be.
                     Err(FrameError::Unknown(why)) => tracing::debug!("skipped an unknown message: {why}"),
@@ -286,7 +324,7 @@ where
             let _ = ended_tx.send(reason);
         }
     }));
-    pump(send, version, rx, &mut internal_rx, ended).await
+    pump(send, bulk, version, rx, &mut internal_rx, ended).await
 }
 
 /// How long a closing connection waits for the server to have read everything it was sent. Less
@@ -362,6 +400,7 @@ impl Drop for AbortOnDrop {
 
 async fn pump<W: AsyncWrite + Unpin>(
     send: &mut W,
+    bulk: Option<mpsc::UnboundedSender<ClientMsg>>,
     version: u32,
     rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
     internal_rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
@@ -372,7 +411,12 @@ async fn pump<W: AsyncWrite + Unpin>(
         tokio::select! {
             Some(msg) = internal_rx.recv() => write_frame(send, &msg).await?,
             msg = rx.recv() => match msg {
-                Some(msg) if understood(&msg, version) => write_frame(send, &msg).await?,
+                Some(msg) if understood(&msg, version) => match &bulk {
+                    Some(bulk) if matches!(msg, ClientMsg::Admin(AdminAction::AddSound { .. })) => {
+                        let _ = bulk.send(msg);
+                    }
+                    _ => write_frame(send, &msg).await?,
+                },
                 Some(_) => {}
                 None => return Ok(End::Closed),
             },
@@ -390,17 +434,11 @@ fn understood(msg: &ClientMsg, version: u32) -> bool {
 }
 
 /// Hands one server message to whatever needs it, and to the UI if it should see it.
-fn deliver(
-    shared: &Shared,
-    server: ServerId,
-    uid: fireside_identity::Uid,
-    msg: ServerMsg,
-    internal_tx: &mpsc::UnboundedSender<ClientMsg>,
-) {
+fn deliver(shared: &Shared, server: ServerId, uid: fireside_identity::Uid, msg: ServerMsg, out: &Out) {
     shared.audio.message(server, &msg);
     #[cfg(not(web))]
     shared.video.message(server, &msg);
-    let msg = shared.files.observe(server, msg).and_then(|msg| handle_images(shared, msg, internal_tx));
+    let msg = shared.files.observe(server, msg).and_then(|msg| handle_images(shared, msg, out));
     let msg = msg.and_then(|msg| {
         let identity = shared.identity.read().unwrap();
         // Closing after a switch: this connection's DMs are the old identity's.
@@ -413,13 +451,14 @@ fn deliver(
 
 /// Deals with image and sound traffic so the UI never sees raw bytes. Returns the message if the UI should
 /// get it.
-fn handle_images(shared: &Shared, msg: ServerMsg, out: &mpsc::UnboundedSender<ClientMsg>) -> Option<ServerMsg> {
+fn handle_images(shared: &Shared, msg: ServerMsg, to: &Out) -> Option<ServerMsg> {
+    let out = &to.control;
     want_pictures(&shared.images, &msg, out);
     match &msg {
         ServerMsg::NeedImage { hash } => {
             match shared.images.bytes(hash) {
                 Some(bytes) => {
-                    let _ = out.send(ClientMsg::UploadImage { bytes });
+                    let _ = to.bulk.as_ref().unwrap_or(out).send(ClientMsg::UploadImage { bytes });
                 }
                 None => tracing::warn!("server asked for an image this client doesn't have"),
             }
@@ -474,9 +513,168 @@ fn server_images(info: &fireside_proto::ServerInfo) -> impl Iterator<Item = fire
 
 #[cfg(test)]
 mod tests {
-    use fireside_proto::Presence;
+    use std::sync::{Mutex, RwLock};
+
+    use fireside_identity::Identity;
+    use fireside_proto::{Presence, RejectReason};
 
     use super::*;
+    use crate::store::{ImageStore, Paths};
+
+    /// The core's state for a new identity, and what it tells the UI about servers.
+    fn core(name: &str) -> (Arc<Shared>, std::sync::mpsc::Receiver<ServerEvent>) {
+        let paths = Paths { dir: std::env::temp_dir().join(format!("fireside-test-{name}-{}", std::process::id())) };
+        let identity = Identity::generate("alpha").unwrap();
+        let (tx, events) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let sink: crate::Sink = Arc::new(move |event| {
+            if let Event::Server { event, .. } = event {
+                let _ = tx.lock().unwrap().send(event);
+            }
+        });
+        let shared = Shared {
+            idle: Default::default(),
+            images: crate::Images::new(ImageStore::new(paths.images()), sink.clone()),
+            profile: Default::default(),
+            audio: crate::voice::Voice::start(
+                &Default::default(),
+                (true, true),
+                sink.clone(),
+                ImageStore::sounds(paths.sounds()),
+            ),
+            dms: crate::dm::Dms::load(paths.dms(identity.uid()), sink.clone()),
+            files: Default::default(),
+            video: crate::video::Video::new(sink.clone()),
+            identity: RwLock::new(identity),
+            paths,
+            sink,
+        };
+        (Arc::new(shared), events)
+    }
+
+    /// Signs in to a server that says `answer`. `meanwhile` happens once that has been read, or
+    /// before if it's a refusal, which is reported as it's read.
+    async fn sign_in(shared: &Arc<Shared>, answer: ServerMsg, meanwhile: impl FnOnce(&Shared, &Stage)) -> bool {
+        let uid = shared.identity.read().unwrap().uid();
+        let stage = Stage::default();
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &answer).await.unwrap();
+        if matches!(answer, ServerMsg::Rejected(_)) {
+            meanwhile(shared, &stage);
+            assert!(matches!(read_reply(&mut &wire[..], shared, 1, uid, &stage).await, Ok(Reply::Ended(_))));
+            return false;
+        }
+        let Ok(Reply::Welcomed(welcome)) = read_reply(&mut &wire[..], shared, 1, uid, &stage).await else {
+            panic!("not welcomed")
+        };
+        meanwhile(shared, &stage);
+        let (link, _endpoints) = crate::voice::tests::link().await;
+        welcome.start(&mut Vec::new(), shared, 1, link, uid, &stage, None).await.is_ok()
+    }
+
+    /// Lets you in, as session 1.
+    fn welcome(users: Vec<UserInfo>) -> ServerMsg {
+        let server = ServerInfo {
+            name: "Test".into(),
+            motd: String::new(),
+            min_security_level: 0,
+            icon: None,
+            emoji: Vec::new(),
+            direct_messages: false,
+            sounds: Vec::new(),
+            attachments: None,
+        };
+        let (roles, channels, categories) = Default::default();
+        ServerMsg::Welcome { version: PROTOCOL_VERSION, session: 1, server, roles, channels, users, categories }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_finishes_too_late_isnt_reported() {
+        let (shared, events) = core("late-sign-in");
+        let refusal = || ServerMsg::Rejected(RejectReason::Banned { reason: "spam".into() });
+        let switch = |shared: &Shared, _: &Stage| {
+            *shared.identity.write().unwrap() = Identity::generate("beta").unwrap();
+        };
+        let close = |_: &Shared, stage: &Stage| stage.closed.store(true, Ordering::Relaxed);
+
+        assert!(sign_in(&shared, welcome(Vec::new()), |_, _| {}).await);
+        assert!(matches!(events.try_recv(), Ok(ServerEvent::Connected { .. })));
+        sign_in(&shared, refusal(), |_, _| {}).await;
+        assert!(matches!(events.try_recv(), Ok(ServerEvent::Rejected(_))));
+        for answer in [welcome(Vec::new()), refusal()] {
+            assert!(!sign_in(&shared, answer.clone(), switch).await);
+            assert!(!sign_in(&shared, answer, close).await);
+            assert!(events.try_recv().is_err());
+        }
+    }
+
+    /// It would take voice from the one that replaced it, and off again as it ends.
+    #[tokio::test]
+    async fn a_sign_in_that_finishes_too_late_leaves_voice_to_the_one_after_it() {
+        let (shared, _events) = core("late-voice");
+        let me = UserInfo {
+            session: 1,
+            uid: "me".into(),
+            nickname: "me".into(),
+            avatar: None,
+            roles: Vec::new(),
+            first_seen: 0,
+            voice_channel: Some(1),
+            voice: Default::default(),
+            security_level: 8,
+            profile: Default::default(),
+            public_key: [0; 32],
+            presence: Default::default(),
+            idle: false,
+            entry_sound: None,
+        };
+        let (link, _endpoints) = crate::voice::tests::link().await;
+        shared.audio.connected(1, link, 1, &[], &[], std::slice::from_ref(&me), &[]);
+        let in_use = |shared: &Shared| shared.audio.stats().map(|s| s.remote);
+        let before = in_use(&shared);
+        assert!(before.is_some());
+        let close = |_: &Shared, stage: &Stage| stage.closed.store(true, Ordering::Relaxed);
+        let switch = |shared: &Shared, _: &Stage| {
+            *shared.identity.write().unwrap() = Identity::generate("beta").unwrap();
+        };
+        assert!(!sign_in(&shared, welcome(vec![me.clone()]), close).await);
+        assert_eq!(in_use(&shared), before);
+        assert!(!sign_in(&shared, welcome(vec![me.clone()]), switch).await);
+        assert_eq!(in_use(&shared), before);
+        // One that's wanted takes over, and leaves nothing behind.
+        assert!(sign_in(&shared, welcome(vec![me]), |_, _| {}).await);
+        assert_eq!(in_use(&shared), None);
+    }
+
+    /// `Connecting` after that would leave the server showing it for good.
+    #[tokio::test]
+    async fn a_connection_that_starts_too_late_says_nothing() {
+        let (shared, events) = core("late-start");
+        // Nobody answers there.
+        let nobody = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let start = || {
+            let params = Params {
+                server: 1,
+                address: nobody.local_addr().unwrap().to_string(),
+                fingerprint: None,
+                privilege_key: None,
+            };
+            spawn(params, shared.clone())
+        };
+        // Neither runs before this waits for something.
+        let switched = start();
+        *shared.identity.write().unwrap() = Identity::generate("beta").unwrap();
+        assert!(switched.ended.await.is_err(), "it's over");
+        let closed = start();
+        closed.stage.closed.store(true, Ordering::Relaxed);
+        assert!(closed.ended.await.is_err());
+        assert!(events.try_recv().is_err());
+        let wanted = start();
+        while events.try_recv().map(|e| assert!(matches!(e, ServerEvent::Connecting))).is_err() {
+            tokio::task::yield_now().await;
+        }
+        wanted.close();
+    }
 
     #[test]
     fn servers_too_old_for_statuses_dont_get_them() {

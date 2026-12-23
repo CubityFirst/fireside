@@ -10,7 +10,8 @@ publish.workspace = true
 [dependencies]
 fireside-proto = { workspace = true }
 # OpenH264 compiled from source with the `cc` crate: no cmake, no system libraries, the same
-# codec on every platform. Assembly kernels are used when `nasm` happens to be installed.
+# codec on every platform. On x86_64 its assembly is only built when `nasm` is installed; release
+# builds check that it was.
 openh264 = "0.9"
 # SIMD scaling and colour conversion (pure Rust, so still no C toolchain needs beyond OpenH264).
 fast_image_resize = "6"

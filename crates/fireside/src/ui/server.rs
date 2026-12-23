@@ -169,7 +169,8 @@ fn sidebar(s: &State, server: &Server, p: &Palette) -> El {
 }
 
 /// `unread`: new messages since you last looked, shown in bold white. `pings`: unread mentions
-/// of you there, shown as a badge. `private`: hidden from `@everyone`.
+/// of you there, shown as a badge. `private`: hidden from `@everyone`. `muted`: no message there
+/// alerts you.
 #[allow(clippy::too_many_arguments)]
 fn channel_row(
     key: String,
@@ -178,6 +179,7 @@ fn channel_row(
     active: bool,
     selected: bool,
     private: bool,
+    muted: bool,
     unread: bool,
     pings: u32,
     p: &Palette,
@@ -206,6 +208,9 @@ fn channel_row(
         );
     if private {
         r = r.child(icon(&icons::LOCK, 13.0).color(p.faint));
+    }
+    if muted {
+        r = r.child(icon(&icons::BELL_OFF, 13.0).color(p.faint));
     }
     if pings > 0 {
         r = r.child(ping_badge(pings, p));
@@ -364,6 +369,8 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
                 1 => format!("{} text channel, 1 unread mention", c.name),
                 n => format!("{} text channel, {n} unread mentions", c.name),
             };
+            let muted = super::notifications::muted(s, server, id);
+            let label = if muted { format!("{label}, muted") } else { label };
             channel_row(
                 format!("channel-{id}"),
                 &icons::HASH,
@@ -371,6 +378,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
                 false,
                 server.text_channel == Some(id),
                 private,
+                muted,
                 unread,
                 pings,
                 p,
@@ -386,8 +394,11 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
                 (false, false) => "You don't have permission to join",
             };
             let open = server.text_channel == Some(id);
-            channel_row(format!("channel-{id}"), &icons::SPEAKER, &c.name, here, open, private, false, 0, p)
-                .label(format!("{} voice channel", c.name))
+            // Its chat, that is: the call sounds the same.
+            let muted = server.has_chat(c) && super::notifications::muted(s, server, id);
+            let label = format!("{} voice channel{}", c.name, if muted { ", chat muted" } else { "" });
+            channel_row(format!("channel-{id}"), &icons::SPEAKER, &c.name, here, open, private, muted, false, 0, p)
+                .label(label)
                 .help(format!("{} kbps. {action}", c.voice.bitrate / 1000))
                 .on_press(move |s: &mut State| s.toggle_voice(id))
                 .children(super::voice_chat::row_button(server, c, p))
@@ -635,6 +646,9 @@ pub(super) fn chips<'a>(server: &'a Server, people: &'a [&'a str], m: &TextMessa
 
 /// With less room than this the chat's header leaves out the topic and packs its buttons.
 const TIGHT_HEADER: f32 = 480.0;
+/// With less than this, beside a panel in the smallest window, the bell goes too: the channel's
+/// menu has the same. Beside a call it stays, as the title there is short.
+const BELL_ROOM: f32 = 350.0;
 
 /// How wide the chat is in a window `window` wide.
 fn chat_room(s: &State, server: &Server, window: f32) -> f32 {
@@ -669,10 +683,14 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
             Some(c) => (&icons::SPEAKER, c.name.as_str()),
             None => (&icons::HASH, c.name.as_str()),
         };
-        header = header
-            .child(icon(glyph, 20.0).color(p.faint))
-            .child(text(title.to_owned()).font(theme::TITLE).color(p.text).single_line().truncate_fade().shrink());
-        if let Some(badge) = super::slow_mode::header_badge(c, p) {
+        let badge = super::slow_mode::header_badge(c, p);
+        header = header.child(icon(glyph, 20.0).color(p.faint));
+        // In the narrowest pane, "Chat" doesn't fit next to the badge and the buttons.
+        if !(beside_call && badge.is_some() && room < BELL_ROOM) {
+            let title = text(title.to_owned()).font(theme::TITLE).color(p.text);
+            header = header.child(title.single_line().truncate_fade().shrink());
+        }
+        if let Some(badge) = badge {
             header = header.child(badge);
         }
     }
@@ -683,10 +701,12 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
     } else {
         header = header.child(spacer());
     }
+    let bell = channel.filter(|_| beside_call || room >= BELL_ROOM);
     let mut buttons = row()
         .gap(if tight { 2.0 } else { 10.0 })
         .center_y()
         .children(voice.filter(|_| !beside_call).and_then(|c| super::voice_chat::join_button(server, c, p)))
+        .children(bell.map(|c| super::notifications::bell(s, server, c.id, p)))
         .children(super::search::button(s, server, p))
         .children(super::mentions::button(s, server, p))
         .children(super::pins::button(s, server, p));

@@ -20,6 +20,7 @@ mod images;
 pub mod invite;
 pub mod link_images;
 pub mod message_link;
+pub mod notifications;
 mod rt;
 mod sounds;
 pub mod store;

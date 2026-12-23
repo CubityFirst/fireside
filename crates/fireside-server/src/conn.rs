@@ -10,7 +10,7 @@ use fireside_identity::PublicIdentity;
 use fireside_proto::perms::{MANAGE_SOUNDBOARD_SINCE, OWNER_SINCE, permission_info};
 use fireside_proto::{
     AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, AttachmentId, CategoryId, Channel, ChannelId, ChannelKind,
-    ClientMsg, EVERYONE_NAME, Hierarchy, ImageHash, JoinMethod, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS,
+    ClientMsg, EVERYONE_NAME, FrameError, Hierarchy, ImageHash, JoinMethod, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS,
     MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS, MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PINS, MAX_PRUNE_DAYS,
     MAX_ROLE_NAME_CHARS, MAX_ROLES, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member,
     MessageId, Overwrite, PROTOCOL_VERSION, Permissions, Presence, READS_SINCE, RejectReason, Reply, Role, RoleId,
@@ -304,7 +304,9 @@ where
         let msg = ClientMsg::SetProfile { nickname: nickname.clone(), avatar: Some(hash), profile };
         client.await_image(hash, msg);
     }
-    let result = client.run(&mut recv).await;
+    // Browsers keep everything on the control stream (see `web::transport`).
+    let bulk = link.native().filter(|_| version >= fireside_proto::bulk::SINCE);
+    let result = client.run(&mut recv, bulk).await;
     if tx.has_overflowed() {
         // It stopped reading while messages for it kept coming: cut off rather than queued for
         // without end, as the IRC gateway cuts off a client past its SendQ.
@@ -395,24 +397,45 @@ impl Client {
 
     /// Serves the client's requests until it leaves, or until it's so far behind on reading
     /// that its queue overflowed (the caller disconnects it).
-    async fn run(&mut self, recv: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<()> {
+    ///
+    /// `bulk` is the connection, if files and pictures get streams of their own on it (see
+    /// [`fireside_proto::bulk`]).
+    async fn run(
+        &mut self,
+        recv: &mut (impl AsyncRead + Unpin),
+        bulk: Option<&quinn::Connection>,
+    ) -> anyhow::Result<()> {
         // Fetches of pictures and sound clips are answered off to one side (see `send_stored`).
         // As many may wait as the app ever asks for at once.
         let (stored, fetches) = mpsc::channel(Costly::Image.allowance().0 as usize);
-        let answered = send_stored(self.ctx.clone(), self.session, self.tx.clone(), fetches);
+        let answered = send_stored(self.ctx.clone(), self.session, self.tx.clone(), bulk, fetches);
+        let (upload, uploads) = mpsc::channel(1);
+        let uploading = async {
+            if let Some(conn) = bulk {
+                crate::bulk::receive(conn, upload).await;
+            }
+            std::future::pending().await
+        };
         tokio::select! {
             biased;
-            ended = self.serve(recv, &stored) => ended,
+            ended = self.serve(recv, uploads, &stored) => ended,
             // Never first: it has no end while `stored` is here to ask it for more.
             () = answered => Ok(()),
+            ended = uploading => ended,
         }
     }
 
     async fn serve(
         &mut self,
         recv: &mut (impl AsyncRead + Unpin),
+        mut uploads: mpsc::Receiver<Result<ClientMsg, FrameError>>,
         stored: &mpsc::Sender<(Stored, Instant)>,
     ) -> anyhow::Result<()> {
+        // Kept while something else is dealt with: a read dropped midway loses its place.
+        async fn next<R: AsyncRead + Unpin>(recv: &mut R) -> (Result<ClientMsg, FrameError>, &mut R) {
+            (read_frame(recv).await, recv)
+        }
+        let mut control = std::pin::pin!(next(recv));
         let outbox = self.tx.clone();
         loop {
             // Watched while waiting for a request: a client that sends nothing and reads nothing
@@ -421,13 +444,17 @@ impl Client {
             let read = tokio::select! {
                 biased;
                 () = outbox.overflowed() => bail!("outbound queue overflowed"),
-                read = read_frame(recv) => read,
+                (read, recv) = &mut control => {
+                    control.set(next(recv));
+                    read
+                }
+                Some(read) = uploads.recv() => read,
             };
-            let msg: ClientMsg = match read {
+            let msg = match read {
                 Ok(msg) => msg,
-                Err(fireside_proto::FrameError::Closed) => return Ok(()),
+                Err(FrameError::Closed) => return Ok(()),
                 // Most likely a request from a newer client. Say so rather than leave it waiting.
-                Err(fireside_proto::FrameError::Unknown(why)) => {
+                Err(FrameError::Unknown(why)) => {
                     tracing::debug!(session = self.session, "skipped an unknown message: {why}");
                     self.send(ServerMsg::Error {
                         message: "this server doesn't understand that yet (it may be older than your client)".into(),
@@ -440,7 +467,11 @@ impl Client {
                 // Only a flood waits here: for room among the fetches already waiting.
                 let now = Instant::now();
                 let turn = now + self.throttle.take(fetch.kind(), now);
-                let _ = stored.send((fetch, turn)).await;
+                tokio::select! {
+                    // They may be waiting for the client to read, which it mightn't ever.
+                    () = outbox.overflowed() => {}
+                    _ = stored.send((fetch, turn)) => {}
+                }
                 continue;
             }
             self.pace(&msg).await?;
@@ -675,6 +706,8 @@ impl Client {
                         return Ok(());
                     }
                 };
+                // Takes the place of one still waiting for its picture, which would undo it.
+                self.awaiting.retain(|(_, m)| !matches!(m, ClientMsg::SetProfile { .. }));
                 if self.have_image(avatar, &msg).await? {
                     ctx.db.set_avatar(&self.uid, &nickname, avatar.as_ref()).await?;
                     ctx.db.set_profile(&self.uid, &profile).await?;
@@ -1103,6 +1136,8 @@ impl Client {
                     return Ok(());
                 }
                 check!(self.may_require_level(min_security_level).await?);
+                // As with SetProfile.
+                self.awaiting.retain(|(_, m)| !matches!(m, ClientMsg::Admin(AdminAction::UpdateServer { .. })));
                 if !self.have_image(icon, msg).await? {
                     return Ok(());
                 }
@@ -2262,8 +2297,16 @@ impl Stored {
 /// Answers one connection's fetches of pictures and sound clips, each at its turn in what
 /// [`Throttle`] allows and once the client has read most of what it was sent already. The app
 /// asks for every one it lacks at once, so they wait here as hashes, where they don't hold up
-/// whatever it sends next.
-async fn send_stored(ctx: Arc<Ctx>, session: SessionId, tx: Sender, mut fetches: mpsc::Receiver<(Stored, Instant)>) {
+/// whatever it sends next. The answers go on the bulk stream of `bulk` if it's given, which paces
+/// them itself, and otherwise in the queue.
+async fn send_stored(
+    ctx: Arc<Ctx>,
+    session: SessionId,
+    tx: Sender,
+    bulk: Option<&quinn::Connection>,
+    mut fetches: mpsc::Receiver<(Stored, Instant)>,
+) {
+    let mut bulk = bulk.map(crate::bulk::Answers::new);
     while let Some((fetch, turn)) = fetches.recv().await {
         let wait = turn.saturating_duration_since(Instant::now());
         // Even a sleep of nothing lasts until the timer next ticks, which adds up over the many
@@ -2286,7 +2329,10 @@ async fn send_stored(ctx: Arc<Ctx>, session: SessionId, tx: Sender, mut fetches:
             tracing::warn!("couldn't read what a client fetched: {e:#}");
             fetch.missing()
         });
-        let _ = tx.send(answer);
+        match &mut bulk {
+            Some(bulk) => bulk.send(&answer).await,
+            None => drop(tx.send(answer)),
+        }
     }
 }
 
@@ -2409,7 +2455,7 @@ pub(crate) mod tests {
     /// A server with a fresh database in a temp file, removed when the guard drops.
     pub(crate) struct Server {
         pub(crate) ctx: Arc<Ctx>,
-        path: std::path::PathBuf,
+        pub(crate) path: std::path::PathBuf,
     }
 
     impl Drop for Server {
@@ -4071,6 +4117,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_late_picture_doesnt_undo_a_newer_change() {
+        let s = server().await;
+        let png = "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489\
+                   0000000d49444154789c6360f8cfc0f01f0005000180a5a4c1ef0000000049454e44ae426082";
+        let bytes = hex::decode(png).unwrap();
+        let hash = image::validate(&bytes).unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let profile = |nickname: &str, avatar| ClientMsg::SetProfile {
+            nickname: nickname.into(),
+            avatar,
+            profile: Default::default(),
+        };
+        let server = |name: &str, icon| {
+            let (name, motd, min_security_level) = (name.into(), String::new(), 0);
+            ClientMsg::Admin(AdminAction::UpdateServer { name, motd, icon, min_security_level })
+        };
+        admin.send(profile("old", Some(hash))).await;
+        admin.send(server("Old", Some(hash))).await;
+        admin.send(profile("new", None)).await;
+        admin.send(server("New", None)).await;
+        admin.send(ClientMsg::UploadImage { bytes }).await;
+
+        let me = admin.client.me().unwrap();
+        assert_eq!((me.nickname.as_str(), me.avatar), ("new", None));
+        let config = s.ctx.config();
+        assert_eq!((config.name.as_str(), &config.icon), ("New", &None));
+    }
+
+    #[tokio::test]
     async fn manage_soundboard_is_only_given_by_those_who_have_it() {
         use Permissions as P;
         let s = server().await;
@@ -4311,7 +4386,7 @@ pub(crate) mod tests {
         let Device { mut client, rx } = device;
         let (stream, mut requests) = tokio::io::duplex(64 * 1024);
         let queue = client.tx.clone();
-        let served = tokio::spawn(async move { client.run(&mut requests).await });
+        let served = tokio::spawn(async move { client.run(&mut requests, None).await });
         (stream, queue, rx, served)
     }
 
@@ -4452,7 +4527,7 @@ pub(crate) mod tests {
         let s = server().await;
         let (tx, mut rx) = outbox::channel();
         let (stored, fetches) = mpsc::channel(4);
-        let sent = tokio::spawn(send_stored(s.ctx.clone(), 0, tx, fetches));
+        let sent = tokio::spawn(send_stored(s.ctx.clone(), 0, tx, None, fetches));
         let turn = Instant::now() + Duration::from_millis(400);
         stored.send((Stored::Image([1; 32]), turn)).await.unwrap();
 
@@ -4469,7 +4544,7 @@ pub(crate) mod tests {
         let s = server().await;
         let (tx, mut rx) = outbox::channel();
         let (stored, fetches) = mpsc::channel(4);
-        let sent = tokio::spawn(send_stored(s.ctx.clone(), 0, tx, fetches));
+        let sent = tokio::spawn(send_stored(s.ctx.clone(), 0, tx, None, fetches));
         s.ctx.db.pool.close().await;
         for hash in [[1; 32], [2; 32]] {
             stored.send((Stored::Image(hash), Instant::now())).await.unwrap();

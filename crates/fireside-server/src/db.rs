@@ -13,7 +13,7 @@ use fireside_proto::{
     Permissions, Pin, Presence, Reaction, Reply, Role, RoleColor, RoleId, SoundId, TextMessage, UserProfile,
     VoiceCodec, VoiceSettings,
 };
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous};
 
 /// How many recent messages `FetchHistory` returns.
 pub const HISTORY_LIMIT: i64 = 50;
@@ -276,6 +276,12 @@ pub struct Db {
     pub(crate) pool: SqlitePool,
     /// For searches, which can run long (see [`crate::search`]).
     pub(crate) search: SqlitePool,
+    /// For writing what people have read, and nothing else. It doesn't wait for the disk, so a
+    /// power cut (not a restart or a crash of the server) can lose the last second or so of it (see
+    /// [`crate::reads::Flush`]). What `pool` writes is always on the disk, with everything written
+    /// before it.
+    pub(crate) reads: SqlitePool,
+    pub(crate) reads_flush: std::sync::Arc<crate::reads::Flush>,
 }
 
 pub fn now() -> i64 {
@@ -294,9 +300,12 @@ impl Db {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true);
-        let pool = SqlitePoolOptions::new().max_connections(4).connect_with(options).await?;
+        let pool = SqlitePoolOptions::new().max_connections(4).connect_with(options.clone()).await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
-        let db = Self { pool, search: crate::search::pool(path) };
+        let options = options.synchronous(SqliteSynchronous::Normal);
+        let reads = SqlitePoolOptions::new().max_connections(1).connect_lazy_with(options);
+        let reads_flush = std::sync::Arc::new(crate::reads::Flush::new(path));
+        let db = Self { pool, search: crate::search::pool(path), reads, reads_flush };
         db.seed_channels().await?;
         Ok(db)
     }
@@ -1657,6 +1666,16 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn only_what_was_read_doesnt_wait_for_the_disk() {
+        let (db, _guard) = open().await;
+        let (full, normal) = (2, 1);
+        for (pool, expected) in [(&db.pool, full), (&db.reads, normal)] {
+            let (synchronous,): (i64,) = sqlx::query_as("PRAGMA synchronous").fetch_one(pool).await.unwrap();
+            assert_eq!(synchronous, expected);
+        }
     }
 
     #[tokio::test]

@@ -148,29 +148,29 @@ pub(super) async fn serve(
     conn.export_keying_material(&mut keying, AUTH_EXPORTER_LABEL, b"")
         .map_err(|_| anyhow!("TLS keying material export failed"))?;
     write_frame(&mut send, &super::hello(shared, uid, &keying, params.privilege_key)?).await?;
-    let welcome = match super::read_reply(&mut recv, shared, server, stage).await? {
+    let welcome = match super::read_reply(&mut recv, shared, server, uid, stage).await? {
         Reply::Welcomed(welcome) => *welcome,
         Reply::Ended(reason) => return Ok(reason),
     };
     let (my_session, version) = (welcome.session, welcome.version);
-    shared.audio.connected(
-        server,
-        conn.clone(),
-        my_session,
-        &welcome.roles,
-        &welcome.channels,
-        &welcome.users,
-        &welcome.info.sounds,
-    );
-    // Unregisters from voice routing however this function exits, aborts included.
-    let voice = super::VoiceGuard { shared: shared.clone(), server, conn: conn.stable_id() };
-    let (internal_tx, internal_rx) = welcome.start(&mut send, shared, server, conn.stable_id(), uid).await?;
+    // Pictures and files go on streams of their own, apart from the chat, if the server has them.
+    let has_bulk = version >= fireside_proto::bulk::SINCE;
+    let (uploads, uploads_rx) = mpsc::unbounded_channel();
+    let bulk_tx = has_bulk.then(|| AbortOnDrop(rt::spawn(super::bulk::send(conn.clone(), uploads_rx))));
+    let uploads = has_bulk.then_some(uploads);
+    let (voice, (out, internal_rx)) =
+        welcome.start(&mut send, shared, server, conn.clone(), uid, stage, uploads).await?;
     let dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: conn.stable_id() };
     // Screen sharing: registered for this connection's life, frames on their own task.
-    let video = shared.video.connected(server, conn.clone(), my_session, internal_tx.clone());
-    // Both receivers are aborted however this function exits, as [`super::run`]'s reader is: what
+    let video = shared.video.connected(server, conn.clone(), my_session, out.control.clone());
+    // The receivers are aborted however this function exits, as [`super::run`]'s reader is: what
     // comes over a connection that's gone mustn't reach the one that replaces it.
     let video_rx = AbortOnDrop(rt::spawn(crate::video::receive(conn.clone(), shared.video.clone(), server)));
+    let bulk_rx = has_bulk.then(|| {
+        let (shared, out) = (shared.clone(), out.clone());
+        let deliver = move |msg| super::deliver(&shared, server, uid, msg, &out);
+        AbortOnDrop(rt::spawn(super::bulk::receive(conn.clone(), deliver)))
+    });
     // Voice packets: played by the audio engine, and they drive the speaking indicators.
     let voice_rx = AbortOnDrop(rt::spawn(super::receive_voice(
         {
@@ -184,8 +184,8 @@ pub(super) async fn serve(
         server,
     )));
 
-    let end = super::run(&mut send, recv, shared, server, version, uid, &mut rx, (internal_tx, internal_rx)).await;
-    drop((voice_rx, video_rx));
+    let end = super::run(&mut send, recv, shared, server, version, uid, &mut rx, (out, internal_rx)).await;
+    drop((voice_rx, video_rx, bulk_rx, bulk_tx));
     let reason = match end? {
         End::Closed => {
             drop((voice, dms, video));

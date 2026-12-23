@@ -82,6 +82,16 @@ impl Paths {
     pub fn dms(&self, uid: Uid) -> PathBuf {
         self.dir.join("dms").join(uid_hex(uid))
     }
+
+    /// Notification settings, one file per identity (see [`crate::notifications`]).
+    pub fn notifications_dir(&self) -> PathBuf {
+        self.dir.join("notifications")
+    }
+
+    /// The notification settings of the identity with this UID.
+    pub fn notifications(&self, uid: Uid) -> PathBuf {
+        self.notifications_dir().join(format!("{}.toml", uid_hex(uid)))
+    }
 }
 
 /// A UID as a file name: its hex bytes, since base64url UIDs differ only by case on
@@ -211,9 +221,10 @@ pub struct Settings {
     /// Load images linked in chat automatically. Off by default: fetching a link shows its host
     /// your IP address. When off, each image is a placeholder that loads on click.
     pub show_link_images: bool,
-    /// Play a chime when someone mentions you (`@you` or `you:`) in chat.
+    /// Play a chime when a message alerts you: a mention, unless [`crate::notifications`] says
+    /// otherwise.
     pub mention_sound: bool,
-    /// Flash the taskbar button when someone mentions you while the window is in the background.
+    /// Flash the taskbar button when one does while the window is in the background.
     pub mention_flash: bool,
     /// Show the member list beside a server's chat. Toggled from the chat header.
     pub show_members: bool,
@@ -601,9 +612,18 @@ pub fn delete_saved_identity(paths: &Paths, uid: Uid) -> anyhow::Result<()> {
     fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))
 }
 
-/// Deletes a saved identity and its direct messages.
+/// Deletes a saved identity, its direct messages and its notification settings.
 pub fn forget_identity(paths: &Paths, uid: Uid) -> anyhow::Result<()> {
     delete_saved_identity(paths, uid)?;
+    // With any damaged ones set aside.
+    let notifications = paths.notifications(uid);
+    for file in fs::entries(&paths.notifications_dir()) {
+        if file.file_stem() == notifications.file_stem()
+            && let Err(e) = fs::remove_file(&file)
+        {
+            tracing::warn!("deleting {}: {e}", file.display());
+        }
+    }
     let dms = paths.dms(uid);
     match fs::remove_dir_all(&dms) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
