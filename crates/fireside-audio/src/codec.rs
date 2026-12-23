@@ -38,7 +38,15 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn new(settings: VoiceSettings) -> Self {
-        let settings = settings.clamped();
+        Self::build(settings.clamped())
+    }
+
+    /// An encoder for a stream's sound: Opus Music's settings, at any bitrate.
+    pub fn stereo(bitrate: u32) -> Self {
+        Self::build(VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate })
+    }
+
+    fn build(settings: VoiceSettings) -> Self {
         let application = match settings.codec {
             VoiceCodec::OpusVoice => Application::Voip,
             VoiceCodec::OpusMusic => Application::Audio,

@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 
-use fireside_core::video::{CaptureSource, FRAME_RATES, Resolution, RunId, SharingStatus, SourceId, VideoTarget};
+use fireside_core::video::{
+    CaptureSource, FRAME_RATES, Resolution, RunId, ShareSound, SharingStatus, SourceId, VideoTarget, check_sound,
+};
 use fireside_core::{Command, Event};
 use fireside_proto::video::{SCREEN_STREAM, StreamId};
 use rune::Pixels;
@@ -19,12 +21,25 @@ pub struct Picker {
     pub sources: Option<Result<Vec<CaptureSource>, String>>,
     pub thumbnails: HashMap<SourceId, Pixels>,
     pub selected: Option<SourceId>,
+    /// Send the selected window's sound too. Off for every new pick.
+    pub sound: bool,
+    /// Whether the selected window's sound can be sent, or why not.
+    pub sound_check: Result<(), String>,
 }
 
 impl Picker {
     pub fn selected_source(&self) -> Option<&CaptureSource> {
         let selected = self.selected?;
         self.sources.as_ref()?.as_ref().ok()?.iter().find(|s| s.id == selected)
+    }
+
+    fn select(&mut self, id: SourceId) {
+        if self.selected != Some(id) {
+            self.selected = Some(id);
+            // Agreeing to send one program's sound isn't agreeing to send another's.
+            self.sound = false;
+            self.sound_check = check_sound(id);
+        }
     }
 }
 
@@ -38,18 +53,29 @@ pub struct MyShare {
     /// What's being sent, small, straight from this device. Each share gets its own, so an
     /// earlier one's last pictures never show here.
     pub preview: Pixels,
+    /// Its application's sound was asked for, and hasn't been turned off since.
+    pub with_sound: bool,
     /// Latest numbers; `None` until the first report.
     pub status: Option<SharingStatus>,
 }
 
 impl MyShare {
     /// A new share of `source`, and the command that starts it.
-    fn start(server: u64, source: CaptureSource, fps: u32, resolution: Resolution) -> (Self, Command) {
+    fn start(server: u64, source: CaptureSource, fps: u32, resolution: Resolution, sound: bool) -> (Self, Command) {
         let target = VideoTarget::Screen { source: source.id, size: (source.width, source.height) };
         let (run, stream, preview) = (RunId::new(), SCREEN_STREAM, Pixels::new());
         let output = Some(output_to(&preview));
-        let command = Command::StartVideo { run, server, stream, target, fps, resolution, preview: output };
-        (Self { run, server, stream, name: source.name, preview, status: None }, command)
+        let command = Command::StartVideo { run, server, stream, target, fps, resolution, preview: output, sound };
+        (Self { run, server, stream, name: source.name, preview, with_sound: sound, status: None }, command)
+    }
+
+    /// What's happening with its sound.
+    pub fn sound(&self) -> ShareSound {
+        match &self.status {
+            _ if !self.with_sound => ShareSound::Off,
+            Some(status) => status.sound.clone(),
+            None => ShareSound::Starting,
+        }
     }
 
     /// Whether the first picture has arrived.
@@ -62,7 +88,14 @@ impl State {
     /// Opens the picker for the server you're in voice on.
     pub fn open_share_picker(&mut self) {
         let Some(server) = self.voice_server().map(|s| s.bookmark.id) else { return };
-        self.video.picker = Some(Picker { server, sources: None, thumbnails: HashMap::new(), selected: None });
+        self.video.picker = Some(Picker {
+            server,
+            sources: None,
+            thumbnails: HashMap::new(),
+            selected: None,
+            sound: false,
+            sound_check: Ok(()),
+        });
         self.command(Command::ListScreenSources);
     }
 
@@ -72,7 +105,44 @@ impl State {
 
     pub fn pick_source(&mut self, id: SourceId) {
         if let Some(picker) = &mut self.video.picker {
-            picker.selected = Some(id);
+            picker.select(id);
+        }
+    }
+
+    /// Why the picker can't offer the selected source's sound, if it can't.
+    pub fn no_share_sound(&self, picker: &Picker) -> Option<String> {
+        let Some(SourceId::Window(_)) = picker.selected else {
+            return Some(
+                "Choose a window to share its sound too. A whole screen has none: that would be everything playing \
+                 on this computer, other calls included."
+                    .into(),
+            );
+        };
+        if self.video.limits_for(picker.server).max_sound_bitrate == 0 {
+            return Some("This server doesn't carry sound with screen shares.".into());
+        }
+        if let Err(why) = &picker.sound_check {
+            let mut rest = why.chars();
+            let first = rest.next()?.to_uppercase();
+            return Some(format!("{first}{}.", rest.as_str()));
+        }
+        let server = self.servers.iter().find(|s| s.bookmark.id == picker.server)?;
+        (!server.may_speak(server.me()?)).then(|| "You need permission to speak in this channel to send sound.".into())
+    }
+
+    pub fn toggle_share_sound(&mut self) {
+        let refused = self.video.picker.as_ref().is_none_or(|p| self.no_share_sound(p).is_some());
+        if let Some(picker) = &mut self.video.picker {
+            picker.sound = !picker.sound && !refused;
+        }
+    }
+
+    /// Stops sending your share's sound. Its picture goes on.
+    pub fn stop_share_sound(&mut self) {
+        if let Some(share) = &mut self.video.sharing {
+            share.with_sound = false;
+            let stream = share.stream;
+            self.command(Command::StopStreamSound { stream });
         }
     }
 
@@ -107,8 +177,9 @@ impl State {
         let Some(picker) = &self.video.picker else { return };
         let Some(source) = picker.selected_source().cloned() else { return };
         let server = picker.server;
+        let sound = picker.sound && self.no_share_sound(picker).is_none();
         let (fps, resolution) = self.share_choices(server);
-        let (share, start) = MyShare::start(server, source, fps, resolution);
+        let (share, start) = MyShare::start(server, source, fps, resolution, sound);
         self.command(start);
         self.video.sharing = Some(share);
         self.video.picker = None;
@@ -142,8 +213,9 @@ impl State {
         let Some(picker) = &mut self.video.picker else { return };
         match event {
             Event::ScreenSources(sources) => {
-                if picker.selected.is_none() {
-                    picker.selected = sources.as_ref().ok().and_then(|list| list.first()).map(|s| s.id);
+                let first = sources.as_ref().ok().and_then(|list| list.first()).map(|s| s.id);
+                if let (None, Some(first)) = (picker.selected, first) {
+                    picker.select(first);
                 }
                 picker.sources = Some(sources);
             }
@@ -235,10 +307,145 @@ mod tests {
 
     #[test]
     fn starting_a_share_asks_for_its_own_pictures() {
-        let (share, command) = MyShare::start(1, source(11, "One"), 30, Resolution::P1080);
+        let (share, command) = MyShare::start(1, source(11, "One"), 30, Resolution::P1080, false);
         let Command::StartVideo { preview: Some(output), .. } = command else { panic!("no preview asked for") };
         (output.0)(picture(9));
         assert_eq!(share.preview.rgba(), vec![9; 32]);
+    }
+
+    /// The picker open on two windows, with sound possible, and the commands sent from here on.
+    fn picking() -> (State, impl FnMut() -> Vec<Command>) {
+        let mut s = sharing();
+        s.stop_share();
+        let (core, mut rx) = fireside_core::CoreHandle::detached();
+        s.core = Some(core);
+        s.apply(server_event(ServerEvent::Message(ServerMsg::VideoLimits(fireside_proto::video::Limits {
+            max_sound_bitrate: 128_000,
+            ..Default::default()
+        }))));
+        s.open_share_picker();
+        s.apply(Event::ScreenSources(Ok(vec![source(11, "One"), source(12, "Two")])));
+        pick(&mut s, 11);
+        (s, move || std::iter::from_fn(|| rx.try_recv().ok()).collect())
+    }
+
+    /// Picks a window that isn't really there, as if it were.
+    fn pick(s: &mut State, window: usize) {
+        s.pick_source(SourceId::Window(window));
+        s.video.picker.as_mut().unwrap().sound_check = Ok(());
+    }
+
+    /// Whether the last share that was started asked for sound.
+    fn asked_for_sound(commands: Vec<Command>) -> Option<bool> {
+        commands.into_iter().rev().find_map(|c| match c {
+            Command::StartVideo { sound, .. } => Some(sound),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn sound_is_off_until_its_asked_for_each_time() {
+        let (mut s, mut sent) = picking();
+        s.start_share();
+        assert_eq!(asked_for_sound(sent()), Some(false));
+        assert_eq!(s.video.sharing.as_ref().unwrap().sound(), ShareSound::Off);
+
+        let (mut s, mut sent) = picking();
+        s.toggle_share_sound();
+        s.start_share();
+        assert_eq!(asked_for_sound(sent()), Some(true));
+        assert_eq!(s.video.sharing.as_ref().unwrap().sound(), ShareSound::Starting);
+        // The next time, it's off again.
+        s.open_share_picker();
+        s.apply(Event::ScreenSources(Ok(vec![source(11, "One")])));
+        pick(&mut s, 11);
+        s.start_share();
+        assert_eq!(asked_for_sound(sent()), Some(false));
+    }
+
+    #[test]
+    fn picking_something_else_turns_sound_off() {
+        let (mut s, mut sent) = picking();
+        s.toggle_share_sound();
+        pick(&mut s, 11);
+        assert!(s.video.picker.as_ref().unwrap().sound, "it's the same window");
+        pick(&mut s, 12);
+        assert!(!s.video.picker.as_ref().unwrap().sound);
+        s.start_share();
+        assert_eq!(asked_for_sound(sent()), Some(false));
+    }
+
+    #[test]
+    fn sound_is_only_offered_where_it_can_be_sent() {
+        let offered = |change: fn(&mut State)| {
+            let (mut s, mut sent) = picking();
+            s.toggle_share_sound();
+            // What was agreed to doesn't count once it's no longer possible.
+            change(&mut s);
+            let why = s.no_share_sound(s.video.picker.as_ref().unwrap());
+            s.start_share();
+            assert_eq!(asked_for_sound(sent()), Some(why.is_none()), "{why:?}");
+            why.unwrap_or_default()
+        };
+        assert_eq!(offered(|_| {}), "");
+        assert!(
+            offered(|s| s.video.picker.as_mut().unwrap().sound_check = Err("it's gone".into()))
+                .starts_with("It's gone")
+        );
+        // An older server's limits say nothing about sound.
+        let old = |s: &mut State| {
+            let limits = ServerMsg::VideoLimits(Default::default());
+            s.apply(server_event(ServerEvent::Message(limits)));
+        };
+        assert!(offered(old).contains("doesn't carry sound"));
+        // Nobody may speak in this channel.
+        let hushed = |s: &mut State| {
+            s.servers[0].channels = vec![fireside_proto::Channel {
+                id: 3,
+                name: "Stage".into(),
+                kind: fireside_proto::ChannelKind::Voice,
+                position: 0,
+                voice: Default::default(),
+                topic: String::new(),
+                category: None,
+                slow_mode_secs: 0,
+                overwrites: Vec::new(),
+            }];
+        };
+        assert!(offered(hushed).contains("permission to speak"));
+
+        let (mut s, _) = picking();
+        s.video.picker.as_mut().unwrap().select(SourceId::Monitor(1));
+        assert!(s.no_share_sound(s.video.picker.as_ref().unwrap()).unwrap().contains("whole screen"));
+        s.toggle_share_sound();
+        assert!(!s.video.picker.as_ref().unwrap().sound);
+    }
+
+    #[test]
+    fn sound_can_be_turned_off_while_sharing() {
+        let (mut s, mut sent) = picking();
+        s.toggle_share_sound();
+        s.start_share();
+        let share = s.video.sharing.as_ref().unwrap();
+        let status = |sound| {
+            Event::Sharing(SharingStatus {
+                run: share.run,
+                server: 1,
+                stream: share.stream,
+                stats: Default::default(),
+                accepted: None,
+                viewers: 0,
+                sound,
+            })
+        };
+        let (on, late) = (status(ShareSound::On { quiet: false }), status(ShareSound::On { quiet: true }));
+        s.apply(on);
+        assert_eq!(s.video.sharing.as_ref().unwrap().sound(), ShareSound::On { quiet: false });
+        s.stop_share_sound();
+        assert!(sent().iter().any(|c| matches!(c, Command::StopStreamSound { stream: SCREEN_STREAM })));
+        // A report from just before doesn't bring the indicator back.
+        s.apply(late);
+        assert_eq!(s.video.sharing.as_ref().unwrap().sound(), ShareSound::Off);
     }
 
     #[test]
@@ -347,7 +554,7 @@ mod tests {
     #[test]
     fn a_running_share_moves_with_nobody_watching_and_keeps_its_shape() {
         for (size, want) in [((1600, 400), (640, 160)), ((400, 800), (180, 360))] {
-            let (share, command) = MyShare::start(1, source(11, "One"), 30, Resolution::P720);
+            let (share, command) = MyShare::start(1, source(11, "One"), 30, Resolution::P720, false);
             let Command::StartVideo { preview: Some(output), .. } = command else { panic!("no preview asked for") };
             let limits = fireside_proto::video::Limits::default().screen;
             let config = ShareConfig { fps: 30, resolution: Resolution::P720, limits };

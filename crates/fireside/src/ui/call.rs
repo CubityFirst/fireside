@@ -3,14 +3,22 @@
 //! stream can also go full screen or into its own window. Plus the camera dialog, and the camera
 //! controls in the voice panel and channel list.
 
-use fireside_core::video::{CAMERA_FRAME_RATES, Resolution};
+use fireside_core::store::LocalUser;
+#[cfg(not(target_arch = "wasm32"))]
+use fireside_core::video::{CAMERA_FRAME_RATES, Resolution, ShareSound};
 use fireside_proto::video::ShareSource;
 use fireside_proto::{SessionId, UserInfo};
-use rune::{Color, Cx, El, Pixels, SharedWindowSpec, SurfaceFit, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, Cx, Drag, El, Phase, Pixels, SharedWindowSpec, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 
-use super::screen_share::{bitrate, live_badge, my_share_picture};
+use super::live::{bitrate, live_badge};
+#[cfg(not(target_arch = "wasm32"))]
+use super::screen_share::my_share_picture;
+#[cfg(target_arch = "wasm32")]
+pub use super::screen_share::{camera_picker, cameras_row, video_buttons};
 use super::server::BESIDE;
-use super::widgets::{Kind, button, icon_button, segment, segments, user_picture, wide_button};
+use super::widgets::{Kind, button, icon_button, user_picture};
+#[cfg(not(target_arch = "wasm32"))]
+use super::widgets::{segment, segments, wide_button};
 use crate::icons;
 use crate::state::{Server, State};
 use crate::theme::{self, Palette, palette};
@@ -23,6 +31,10 @@ const GAP: f32 = 10.0;
 const STRIP_W: f32 = 192.0;
 const STRIP_H: f32 = 108.0;
 const STRIP_MIN_W: f32 = 96.0;
+/// The volume slider beside a stream's title.
+const VOLUME_W: f32 = 96.0;
+/// How wide a stream has to be shown for that.
+const ROOM_FOR_VOLUME: f32 = 480.0;
 /// Background behind video.
 pub(super) fn stage_fill() -> Color {
     rune::oklch(0.12, 0.0, 0.0)
@@ -42,8 +54,10 @@ enum Tile {
     /// Someone else's camera or screen share.
     Stream { session: SessionId, stream: u8 },
     /// One of your cameras that's on (index into `video.cameras`).
+    #[cfg(not(target_arch = "wasm32"))]
     MyCamera(usize),
     /// Your own screen share.
+    #[cfg(not(target_arch = "wasm32"))]
     MyShare,
     /// Someone with no camera on.
     Person(SessionId),
@@ -59,7 +73,9 @@ fn tiles(s: &State, server: &Server) -> Vec<Tile> {
         let here = server.session == Some(u.session);
         let before = tiles.len();
         if here {
+            #[cfg(not(target_arch = "wasm32"))]
             let mine = s.video.cameras.iter().enumerate().filter(|(_, c)| c.server == id);
+            #[cfg(not(target_arch = "wasm32"))]
             tiles.extend(mine.map(|(i, _)| Tile::MyCamera(i)));
         } else {
             let mut cameras: Vec<u8> =
@@ -72,6 +88,7 @@ fn tiles(s: &State, server: &Server) -> Vec<Tile> {
         }
         if here {
             // From this device's own state, so it comes and goes with the share, not a round trip later.
+            #[cfg(not(target_arch = "wasm32"))]
             if s.video.sharing.as_ref().is_some_and(|sh| sh.server == id) {
                 tiles.push(Tile::MyShare);
             }
@@ -114,6 +131,7 @@ fn tile_el(s: &State, server: &Server, tile: Tile, size: (f32, f32), p: &Palette
                 .child(user_picture(s, u, picture, false, p))
                 .child(name_overlay(&u.nickname, None, p))
         }
+        #[cfg(not(target_arch = "wasm32"))]
         Tile::MyCamera(i) => {
             let Some(camera) = s.video.cameras.get(i) else { return base(format!("tile-me-{i}")) };
             let me = server.session.and_then(|me| server.user(me));
@@ -127,13 +145,17 @@ fn tile_el(s: &State, server: &Server, tile: Tile, size: (f32, f32), p: &Palette
             video_tile(base(format!("tile-me-{}", camera.stream)), &camera.self_view, me, &label, talking, s, p)
                 .help(format!("Your camera: {}", camera.name))
         }
+        #[cfg(not(target_arch = "wasm32"))]
         Tile::MyShare => {
             let tile = base("tile-my-share".into());
             let Some(share) = &s.video.sharing else { return tile };
             if share.has_picture() {
+                let sound = matches!(share.sound(), ShareSound::Waiting | ShareSound::On { .. });
+                let (label, with) =
+                    if sound { ("Your share, with sound", " and its sound") } else { ("Your share", "") };
                 return my_share_picture(tile, share)
-                    .help(format!("You're sharing {}", share.name))
-                    .child(name_overlay("Your share", Some(&icons::SCREEN_SHARE), p));
+                    .help(format!("You're sharing {}{with}", share.name))
+                    .child(name_overlay(label, Some(&icons::SCREEN_SHARE), p));
             }
             tile.center().fill(stage_fill()).child(
                 col()
@@ -240,7 +262,7 @@ pub fn view(s: &State, server: &Server, window: (f32, f32), beside: Option<(El, 
     }
     let channel = server.my_voice_channel().and_then(|id| server.channel(id));
     let people = server.users.iter().filter(|u| u.voice_channel == channel.map(|c| c.id)).count();
-    let header = row()
+    let mut header = row()
         .key("call/header")
         .w_full()
         .h(48.0)
@@ -268,11 +290,14 @@ pub fn view(s: &State, server: &Server, window: (f32, f32), beside: Option<(El, 
             .truncate_fade()
             .grow(1.0)
             .shrink(),
-        )
-        .child(camera_button(s, false, p).key("call/camera"))
-        .child(super::screen_share::share_button(s, false, p).key("call/share-screen"))
-        .children(super::voice_chat::call_button(s, server, p))
-        .child(back_button(server, p));
+        );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        header = header
+            .child(camera_button(s, false, p).key("call/camera"))
+            .child(super::screen_share::share_button(s, false, p).key("call/share-screen"));
+    }
+    header = header.children(super::voice_chat::call_button(s, server, p)).child(back_button(server, p));
 
     let tiles = tiles(s, server);
     let (w, h) = (
@@ -292,7 +317,8 @@ pub fn view(s: &State, server: &Server, window: (f32, f32), beside: Option<(El, 
             let tw = ((w + 8.0 - GAP * (n - 1.0)) / n).clamp(STRIP_MIN_W, STRIP_W);
             let strip: Vec<El> =
                 strip.into_iter().map(|t| tile_el(s, server, t, (tw, tw * STRIP_H / STRIP_W), p)).collect();
-            let mut body = col().grow(1.0).shrink().gap(GAP).child(stage(s, key, false, false, 0.0, p));
+            let mut body =
+                col().grow(1.0).shrink().gap(GAP).child(stage(s, key, false, false, (w + 2.0 * 16.0, 0.0), p));
             if !strip.is_empty() {
                 body = body.child(
                     row()
@@ -335,12 +361,12 @@ pub fn view(s: &State, server: &Server, window: (f32, f32), beside: Option<(El, 
 
 /// The focused stream filling the whole main window (full screen). `trailing` keeps the header
 /// clear of the window's caption buttons, which show until the window is really full screen.
-pub fn theater(s: &State, trailing: f32, p: &Palette) -> Option<El> {
+pub fn theater(s: &State, window: f32, trailing: f32, p: &Palette) -> Option<El> {
     if !s.video.theater {
         return None;
     }
     let focus = s.video.focus.as_ref()?;
-    Some(stage(s, focus.key, true, false, trailing, p))
+    Some(stage(s, focus.key, true, false, (window, trailing), p))
 }
 
 /// View function of the pop-out window.
@@ -348,7 +374,7 @@ pub fn popout_view(s: &State, cx: &mut Cx<State>) -> El {
     let p = palette();
     // Only while popped out: brought back or switched, the main window shows it instead.
     match s.video.focus.as_ref().filter(|f| f.popped_out) {
-        Some(focus) => stage(s, focus.key, cx.is_full_screen(), true, 0.0, &p),
+        Some(focus) => stage(s, focus.key, cx.is_full_screen(), true, (cx.window_size().0, 0.0), &p),
         None => col()
             .w_full()
             .h_full()
@@ -399,15 +425,18 @@ fn leave_full(s: &mut State, tx: &mut Tx) {
     tx.set_full_screen(false);
 }
 
-/// Header with who and how, then the picture.
-fn stage(s: &State, key: FeedKey, full: bool, popout: bool, trailing: f32, p: &Palette) -> El {
+/// Header with who and how, then the picture. `room` is how wide all of it is, and how much of the
+/// header's end to keep free.
+fn stage(s: &State, key: FeedKey, full: bool, popout: bool, (room, trailing): (f32, f32), p: &Palette) -> El {
     let (server_id, session, stream) = key;
     let server = s.servers.iter().find(|sv| sv.bookmark.id == server_id);
     let nick = server.and_then(|sv| sv.user(session)).map_or("Someone", |u| u.nickname.as_str());
     let source = s.video.stream(server_id, session, stream).map_or(ShareSource::Screen, |st| st.source);
     let what = noun(source);
     let feed = s.video.feeds.get(&key);
+    let failed = feed.and_then(|f| f.failed.as_deref());
     let stats = match feed.and_then(|f| f.stats.as_ref()) {
+        _ if failed.is_some() => String::new(),
         Some(st) if st.frames > 0 => {
             let mut line = format!("{}×{} · {:.0} fps · {}", st.width, st.height, st.fps, bitrate(st.bitrate));
             if let Some(ms) = st.latency_ms {
@@ -429,7 +458,12 @@ fn stage(s: &State, key: FeedKey, full: bool, popout: bool, trailing: f32, p: &P
         .child(badge)
         .child(text(format!("{nick}'s {what}")).font(theme::TITLE).color(p.text).single_line().truncate_fade().shrink())
         .child(text(stats).font(theme::LABEL).color(p.faint).single_line().truncate_fade().grow(1.0).shrink());
-    if !popout {
+    let volume = stream_volume(s, key, nick, room < ROOM_FOR_VOLUME, p).filter(|_| failed.is_none());
+    // Beside the chat in a small window there's only room for it on a line of its own.
+    let (volume, below) = if room < ROOM_FOR_VOLUME { (None, volume) } else { (volume, None) };
+    header = header.children(volume);
+    // A browser page has only the one window.
+    if !popout && cfg!(not(target_arch = "wasm32")) {
         header = header.child(
             icon_button("stage/pop-out", &icons::POP_OUT, "Open in a new window", p.muted, p).on_press(open_popout),
         );
@@ -449,6 +483,7 @@ fn stage(s: &State, key: FeedKey, full: bool, popout: bool, trailing: f32, p: &P
             }),
         );
 
+    let waiting = failed.map_or_else(|| format!("Waiting for {nick}'s {what}…"), str::to_owned);
     let picture = match feed.filter(|f| f.pixels.size().0 > 0) {
         Some(feed) => el()
             .key("stage/video")
@@ -464,31 +499,86 @@ fn stage(s: &State, key: FeedKey, full: bool, popout: bool, trailing: f32, p: &P
             .grow(1.0)
             .shrink()
             .center()
-            .child(text(format!("Waiting for {nick}'s {what}…")).font(theme::BODY).color(p.faint).single_line()),
+            .padding(24.0)
+            .child(text(waiting).font(theme::BODY).color(p.faint).wrap()),
     };
-    let mut stage = col().key("stage").grow(1.0).shrink().w_full().h_full().fill(stage_fill()).child(header).child(
-        el().w_full()
-            .grow(1.0)
-            .shrink()
-            .px(if full { 0.0 } else { 12.0 })
-            .pb(if full { 0.0 } else { 12.0 })
-            .child(col().w_full().h_full().child(picture)),
-    );
+    let mut stage =
+        col().key("stage").grow(1.0).shrink().w_full().h_full().fill(stage_fill()).child(header).children(below).child(
+            el().w_full()
+                .grow(1.0)
+                .shrink()
+                .px(if full { 0.0 } else { 12.0 })
+                .pb(if full { 0.0 } else { 12.0 })
+                .child(col().w_full().h_full().child(picture)),
+        );
     if full {
         stage = stage.on_escape(leave_full);
     }
     stage
 }
 
+/// Mute and volume (0 to 200%) for a stream's sound, if it has any. `line`: on a line of its own.
+fn stream_volume(s: &State, key: FeedKey, nick: &str, line: bool, p: &Palette) -> Option<El> {
+    if !s.video.stream(key.0, key.1, key.2).is_some_and(|st| st.sound) {
+        return None;
+    }
+    let server = s.servers.iter().find(|sv| sv.bookmark.id == key.0)?;
+    let deafened = server.session.and_then(|me| server.user(me)).is_some_and(|u| u.voice.deafened());
+    let now = s.stream_volume(key);
+    let silent = now.muted || now.volume == 0.0;
+    let percent = format!("{:.0}%", now.volume * 100.0);
+    let (glyph, help) = match (silent, deafened) {
+        (_, true) => (&icons::SPEAKER_OFF, "You're deafened, so you don't hear this either".to_owned()),
+        (true, _) => (&icons::SPEAKER_OFF, format!("Unmute the sound of {nick}'s share")),
+        (false, _) => (&icons::SPEAKER, format!("Mute the sound of {nick}'s share (their voice stays)")),
+    };
+    let mute = icon_button("stage/mute", glyph, &help, if silent || deafened { p.danger } else { p.muted }, p)
+        .on_press(move |s: &mut State| {
+            let mut volume = s.stream_volume(key);
+            volume.muted = !volume.muted;
+            if volume.volume == 0.0 {
+                volume = Default::default();
+            }
+            s.set_stream_volume(key, volume, true)
+        });
+    let fraction = if now.muted { 0.0 } else { (now.volume / 2.0).clamp(0.0, 1.0) };
+    let slider = row()
+        .key("stage/volume")
+        .role("slider")
+        .label(format!("Volume of {nick}'s share"))
+        .help(format!("Volume of {nick}'s share: {percent}"))
+        .w(VOLUME_W)
+        .h(32.0)
+        .center_y()
+        .child(el().grow(fraction).h(4.0).radius(2.0).fill(p.accent))
+        .child(el().size(14.0, 14.0).radius(7.0).fill(p.text))
+        .child(el().grow(1.0 - fraction).h(4.0).radius(2.0).fill(p.raised))
+        .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| {
+            let volume = 2.0 * (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+            // In steps of 5%, so 100% is easy to find.
+            let volume = LocalUser { muted: false, volume: (volume * 20.0).round() / 20.0 };
+            s.set_stream_volume(key, volume, d.phase == Phase::Up)
+        });
+    let label = text(if now.muted { "Muted".into() } else { percent }).font(theme::LABEL).color(p.muted).single_line();
+    let controls = row().center_y().gap(6.0);
+    Some(if line {
+        controls.w_full().px(12.0).pb(8.0).child(mute).child(slider.grow(1.0).shrink()).child(label.w(44.0))
+    } else {
+        controls.child(mute).child(slider).child(label.w(44.0))
+    })
+}
+
 // ---------------------------------------------------------------------------------------------
 // Voice panel and channel list
 
 /// The voice panel's Camera and Screen buttons.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn video_buttons(s: &State, p: &Palette) -> Option<El> {
     Some(row().w_full().gap(8.0).child(camera_button(s, true, p)).child(super::screen_share::share_button(s, true, p)))
 }
 
 /// Camera button: a wide one in the voice panel, an icon in the call header.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn camera_button(s: &State, wide: bool, p: &Palette) -> El {
     let (help, color) = match s.video.cameras.len() {
         0 => ("Turn on your camera", p.muted),
@@ -506,6 +596,7 @@ pub fn camera_button(s: &State, wide: bool, p: &Palette) -> El {
 }
 
 /// Your cameras while any is on: how many, how they're doing, and a button to turn them off.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn cameras_row(s: &State, p: &Palette) -> Option<El> {
     let first = s.video.cameras.first()?;
     let count = s.video.cameras.len();
@@ -562,11 +653,7 @@ pub fn cameras_row(s: &State, p: &Palette) -> Option<El> {
 pub fn voice_user(s: &State, server: &Server, session: SessionId, r: El, p: &Palette) -> El {
     let id = server.bookmark.id;
     let here = server.session == Some(session);
-    let on = if here {
-        s.video.cameras.iter().any(|c| c.server == id)
-    } else {
-        s.video.streams_of(id, session).any(|st| st.source.is_camera())
-    };
+    let on = if here { s.any_camera_on(id) } else { s.video.streams_of(id, session).any(|st| st.source.is_camera()) };
     if !on {
         return r;
     }
@@ -612,6 +699,7 @@ impl State {
 // Camera dialog
 
 /// The camera dialog over everything, while it's open.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn camera_picker(s: &State, p: &Palette) -> Option<El> {
     let picker = s.video.camera_picker.as_ref()?;
     let server = s.servers.iter().find(|sv| sv.bookmark.id == picker.server);
@@ -805,6 +893,7 @@ pub fn camera_picker(s: &State, p: &Palette) -> Option<El> {
 }
 
 /// Width of the camera dialog.
+#[cfg(not(target_arch = "wasm32"))]
 const PICKER_W: f32 = 560.0;
 
 #[cfg(test)]

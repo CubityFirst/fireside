@@ -162,7 +162,7 @@ pub(super) async fn serve(
         welcome.start(&mut send, shared, server, conn.clone(), uid, stage, uploads).await?;
     let dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: conn.stable_id() };
     // Screen sharing: registered for this connection's life, frames on their own task.
-    let video = shared.video.connected(server, conn.clone(), my_session, out.control.clone());
+    let video = stage.if_wanted(|| shared.video.connected(server, conn.clone(), my_session, out.control.clone()));
     // The receivers are aborted however this function exits, as [`super::run`]'s reader is: what
     // comes over a connection that's gone mustn't reach the one that replaces it.
     let video_rx = AbortOnDrop(rt::spawn(crate::video::receive(conn.clone(), shared.video.clone(), server)));

@@ -85,7 +85,6 @@ impl Server {
     }
 
     /// What closing the call view leads to.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn behind_call(&self) -> Option<&Channel> {
         let open = self.text_channel.filter(|id| self.my_voice_channel() != Some(*id));
         self.channel(open.or_else(|| self.landing_channel())?)
@@ -174,7 +173,6 @@ impl State {
     }
 
     /// Leaves the call view, not the call, for the channel you were in before.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn back_from_call(&mut self) {
         self.close_call_chat();
         self.close_call();

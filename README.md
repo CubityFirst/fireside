@@ -358,12 +358,29 @@ screen or into its own window. The voice panel shows what you're sending: a smal
 resolution, frame rate, bitrate and viewers. In the call view your share's tile shows the picture
 instead.
 
+When you share a window you can also **share the program's sound**. It's off every time you open
+the dialog. While it's on, the voice panel says so, with a button that turns the sound off and
+leaves the picture. People watching get everything that program plays: all its windows and tabs,
+and any program it started. Your microphone's mute, push to talk and voice activity don't affect
+it. Each viewer has a mute and a volume (0 to 200%) above the picture, remembered for each person
+and separate from the volume of their voice. Deafening yourself silences it too.
+
 - **Capture:** Windows.Graphics.Capture on Windows 10 1903 and later. macOS and Linux build, but
   sharing from them isn't supported yet (watching works everywhere).
+- **Sound:** Windows 10 2004 (build 19041) and later, using Windows' process loopback, which
+  records one program and the programs it started. Elsewhere the dialog says why there's none. A
+  whole screen never has sound, as that would be everything playing on the computer, other calls
+  included. Fireside refuses to share its own windows' sound, or that of a program that started
+  Fireside, so viewers never hear themselves. File Explorer's is refused too, since it starts
+  most other programs.
+- **Sound and picture in step:** sound goes as stereo Opus in 20 ms datagrams, stamped with the
+  same clock as the frames. It plays when its picture does. When sound takes longer to arrive,
+  pictures wait for it, for up to 120 ms.
 - **Your own preview:** a copy of at most 640x360, about 15 times a second, made on your machine
   from the frames already being sent. It works with nobody watching and never counts as a viewer.
-- **Nobody watching:** encoding and uploading stop within a few seconds, for cameras too. Whoever
-  comes next starts with the picture that's there at that moment.
+- **Nobody watching:** encoding and uploading stop within a few seconds, for cameras too, and a
+  program's sound isn't captured at all. Whoever comes next starts with the picture that's there
+  at that moment, and the sound from then on.
 - **Codec:** H.264 through OpenH264, compiled from source by the `openh264` crate. That needs
   only a C compiler, so every platform the release workflow builds can both encode and decode.
   On x86_64, install [NASM](https://www.nasm.us) too: without it OpenH264 silently builds without
@@ -374,7 +391,11 @@ instead.
   A viewer who falls behind skips to the next keyframe. Viewers ask for a keyframe when they join
   or lose data.
 - **Server:** relays only to viewers in the sharer's channel, never decodes, keeps a short queue
-  per viewer, and drops frames from a sharer that goes over the bitrate cap.
+  per viewer, and drops frames from a sharer that goes over the bitrate cap. Sound has a cap of
+  its own. It goes only to viewers who aren't deafened, and only while the sharer may speak in the
+  channel and no moderator has muted them there.
+- **Older versions:** an older app shows the picture without sound. An app on an older server
+  doesn't offer sound.
 
 Limits go in the server's `config.toml`:
 
@@ -384,6 +405,7 @@ max_width = 1920
 max_height = 1080
 max_fps = 60
 max_bitrate_kbps = 8000
+max_sound_kbps = 128      # a share's sound, on top of the picture: 32 to 256, or 0 for none
 ```
 
 ### Browsers (optional)
@@ -423,7 +445,8 @@ cloudflared tunnel route dns <tunnel> chat.example.com
 - **Auth:** browsers can't read TLS keying material, so they ask for a nonce first and sign it,
   bound to `domain` (see `fireside_proto::web_auth_material`). Identities and security levels
   work the same way.
-- Browsers can't share or watch screens or cameras yet.
+- **Video:** browsers can watch screens and cameras, but not share them. Each frame goes on a
+  WebTransport stream of its own, as it does on a QUIC stream to the app.
 
 ### The app in a browser
 
@@ -483,12 +506,17 @@ microphone 20 ms at a time and plays what the mixer renders, and voice travels a
 datagrams. The browser picks the microphone and speaker, so the device lists are empty, and the
 first join asks for the microphone. It also cleans the microphone up itself: the noise suppression
 and echo cancellation switches ask it to, and its gain control is always on. Headphones are best:
-the browser's echo cancellation may not catch the call's own audio. Call stats show voice's counters
-only, as browsers don't give the connection's (ping, packets lost, MTU).
+the browser's echo cancellation may not catch the call's own audio or a stream's. Call stats show
+voice's counters only, as browsers don't give the connection's (ping, packets lost, MTU).
+
+Watching screen shares and cameras works too, with a share's sound and volume. The browser's own
+H.264 decoder ([WebCodecs](https://developer.mozilla.org/docs/Web/API/WebCodecs_API)) does the
+decoding. In a browser without one, or on a server too old to send browsers video, the stream says
+so instead of showing a picture.
 
 Not in the browser yet:
 
-- screen sharing and cameras (the controls are hidden)
+- sharing a screen or a camera (the controls are hidden), and a stream in its own window
 - GIF search and images from links (they show an error)
 - global keybinds: push to talk and the rest only work while the tab has focus
 - updates: the browser loads whatever the site serves, so the Updates page is hidden. Updating
@@ -509,8 +537,8 @@ separately, and changing one in a call doesn't interrupt it.
     [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet). It uses more of the processor and adds
     about 30 ms of delay. If your computer can't keep up, Fireside goes down to Standard and says so.
     The setting stays on Strong, which is tried again when you ask for it there or next start Fireside.
-- **Echo cancellation** takes what Fireside plays on your speakers (people, sounds and chimes) out
-  of your microphone: WebRTC's AEC3, ported to Rust in [sonora](https://github.com/dignifiedquire/sonora).
+- **Echo cancellation** takes what Fireside plays on your speakers (people, streams, sounds and
+  chimes) out of your microphone: WebRTC's AEC3, ported to Rust in [sonora](https://github.com/dignifiedquire/sonora).
   It can't know what other apps play. Adds about 9 ms.
 
 Browsers have only the two switches, and do the cleaning up themselves.
@@ -902,6 +930,7 @@ notarised yet, so the first launch needs right-click → Open.
 - [x] Speaking indicators, per-user volume
 - [x] Channel categories and topics, edited from the sidebar (right-click, drag to reorder)
 - [x] Screen sharing on Windows (H.264 over QUIC streams)
+- [x] The sound of a shared window on Windows, with its own volume for each viewer
 - [x] Cameras on Windows, several per person, in a call view
 - [ ] Screen and camera capture on macOS and Linux, and hardware video encoding
 - [x] Roles and permissions, `@mentions` of people, roles, `@everyone` and `@here`
@@ -918,6 +947,7 @@ notarised yet, so the first launch needs right-click → Open.
 - [x] Browser build of the client engine (`fireside-core` on wasm32)
 - [x] The app in a browser (Rune on wasm32)
 - [x] Voice in the browser
+- [x] Watching screen shares and cameras in the browser
 - [ ] Post-quantum TLS key exchange (switch rustls from ring to aws-lc-rs)
 - [x] End-to-end encrypted direct messages
 - [ ] Forward secrecy for direct messages (a ratchet)

@@ -17,6 +17,7 @@ use crate::device;
 use crate::enhance::Enhancer;
 use crate::microphone::Microphone;
 use crate::mixer::Mixer;
+use crate::stream_sound::StreamSounds;
 use crate::strong::{Pace, Strong};
 use crate::voice_message::{End, Player, QUIET_AFTER, Recorder, VoiceMessage};
 use crate::{AudioEvent, AudioSettings, LocalUser, NoiseSuppression, SAMPLE_RATE, Source, TransmitMode};
@@ -397,9 +398,12 @@ impl Audio {
     /// Whether received voice is played (in a voice channel and not deafened).
     pub fn set_playback(&self, on: bool) {
         if self.state.playback.swap(on, Ordering::Relaxed) != on {
+            let mut mixer = self.state.mixer.lock().unwrap();
+            mixer.play_stream_sounds(on);
             if !on {
-                self.state.mixer.lock().unwrap().clear_audio();
+                mixer.clear_audio();
             }
+            drop(mixer);
             let _ = self.ctl.send(Ctl::Reconcile);
         }
     }
@@ -456,6 +460,11 @@ impl Audio {
     /// Records who a sender is, so their per-UID settings apply.
     pub fn set_source_uid(&self, source: Source, uid: String) {
         self.state.mixer.lock().unwrap().set_uid(source, uid);
+    }
+
+    /// Where to play the sounds of screen shares. They follow [`Self::set_playback`].
+    pub fn stream_sounds(&self) -> StreamSounds {
+        self.state.mixer.lock().unwrap().stream_sounds()
     }
 
     /// Forgets a sender who left.

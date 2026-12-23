@@ -61,3 +61,15 @@ tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"
 rcgen = { workspace = true }
 tracing-subscriber = { workspace = true }
 fireside-video = { workspace = true }
+
+# The test program of the `stream_sound` example: a window that flashes and beeps.
+[target.'cfg(windows)'.dev-dependencies]
+cpal = { workspace = true }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

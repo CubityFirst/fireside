@@ -28,6 +28,7 @@
 //!   real (only point that at a test server you run yourself). `PROBE_FPS` (default 30) and
 //!   `PROBE_RES` (`720p`, `1080p`, `1440p`, `source`; default 1080p) pick the settings. Prints how
 //!   many pictures the share's own preview got, and how many differed from the one before.
+//!   `PROBE_SOUND=1` sends sound with it: a generated tone for the pattern (monitors have none).
 //! - `PROBE_CAMERAS=2` also sends that many cameras (generated 1280x720 pictures, streams 1, 2,
 //!   ...); `PROBE_CAMERAS=device:0` turns on the first real camera instead.
 //! - `PROBE_WATCH=1` watches every stream others send in the voice channel and prints what each
@@ -190,6 +191,7 @@ fn main() -> anyhow::Result<()> {
                     st.encode_ms,
                     status.viewers
                 );
+                println!("SOUND #{} {:?}", status.stream, status.sound);
                 if status.stream == fireside_proto::video::SCREEN_STREAM {
                     let seen = previews.lock().unwrap();
                     println!(
@@ -210,6 +212,9 @@ fn main() -> anyhow::Result<()> {
                     stats.frames,
                     stats.keyframe_requests
                 );
+                if let Some(sound) = stats.sound {
+                    println!("SOUND {session}#{stream} {sound:?}");
+                }
                 continue;
             }
             _ => println!("{event:?}"),
@@ -231,8 +236,8 @@ fn main() -> anyhow::Result<()> {
                         seen.size = (picture.width, picture.height);
                         Some(std::mem::replace(&mut seen.last, picture.rgba))
                     })));
-                    let run = RunId::new();
-                    core.send(Command::StartVideo { run, server: 1, stream, target, fps, resolution, preview });
+                    let (run, sound) = (RunId::new(), std::env::var_os("PROBE_SOUND").is_some());
+                    core.send(Command::StartVideo { run, server: 1, stream, target, fps, resolution, preview, sound });
                 }
                 for (i, target) in cameras.iter().enumerate() {
                     core.send(Command::StartVideo {
@@ -243,6 +248,7 @@ fn main() -> anyhow::Result<()> {
                         fps: 30,
                         resolution: Resolution::P720,
                         preview: None,
+                        sound: false,
                     });
                 }
             }
@@ -256,7 +262,8 @@ fn main() -> anyhow::Result<()> {
                         let spare = last.lock().unwrap().replace(picture);
                         spare.map(|p| p.rgba)
                     }));
-                    core.send(Command::WatchVideo { server: 1, session: st.session, stream: st.stream, output });
+                    let (session, stream, volume) = (st.session, st.stream, Default::default());
+                    core.send(Command::WatchVideo { server: 1, session, stream, output, volume });
                 }
             }
             ServerEvent::Connected { session, channels, roles, users, .. } => {

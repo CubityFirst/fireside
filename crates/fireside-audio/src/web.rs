@@ -28,9 +28,12 @@ use web_sys::{
 use crate::capture::{Controls, Output, Processor, Record, Takes};
 use crate::cues::{self, Cue};
 use crate::mixer::{Mixer, TICK_LEN};
+use crate::stream_sound::StreamSounds;
 use crate::voice_message::{End, Player, QUIET_AFTER, Recorder, VoiceMessage};
 use crate::web_state::{self, Answer, Cleanup, Generations, Requests, Setup};
-use crate::{AudioEvent, AudioSettings, FRAME_SAMPLES, LocalUser, NoiseSuppression, SAMPLE_RATE, Source, TransmitMode};
+use crate::{
+    AudioEvent, AudioSettings, FRAME_MS, FRAME_SAMPLES, LocalUser, NoiseSuppression, SAMPLE_RATE, Source, TransmitMode,
+};
 
 /// Mixed ticks the worklet should hold: enough to ride out a busy page without adding much delay.
 const TARGET_BUFFERED: u64 = 3;
@@ -341,6 +344,7 @@ impl Audio {
                 i.clear_worklet();
             }
             i.playback = on;
+            i.mixer.play_stream_sounds(on);
         });
     }
 
@@ -396,6 +400,11 @@ impl Audio {
     /// Records who a sender is, so their per-UID settings apply.
     pub fn set_source_uid(&self, source: Source, uid: String) {
         self.inner.borrow_mut().mixer.set_uid(source, uid);
+    }
+
+    /// Where to play the sounds of screen shares. They follow [`Self::set_playback`].
+    pub fn stream_sounds(&self) -> StreamSounds {
+        self.inner.borrow().mixer.stream_sounds()
     }
 
     /// Forgets a sender who left.
@@ -576,7 +585,10 @@ impl Inner {
             // busy undercounts what has played, so it can only hold back a tick, never pile
             // up delay.
             let sent = self.device.context.as_ref().map_or(0, |c| c.sent);
-            for _ in 0..TARGET_BUFFERED.saturating_sub(sent.saturating_sub(finished)) {
+            let held = sent.saturating_sub(finished);
+            let after = self.device.context.as_ref().map_or(std::time::Duration::ZERO, |c| latency(&c.context));
+            for queued in held..TARGET_BUFFERED {
+                self.mixer.set_delay(after + std::time::Duration::from_millis(queued * u64::from(FRAME_MS)));
                 let mut tick = vec![0.0f32; TICK_LEN];
                 self.mixer.render(&mut tick);
                 self.send_tick(&tick);
@@ -667,6 +679,14 @@ async fn open_context(me: Weak<RefCell<Inner>>) {
     let outputs = guard.reconcile();
     drop(guard);
     inner.borrow().emit(outputs);
+}
+
+/// How long the browser and its device take to play what the worklet puts out, where it says.
+fn latency(context: &AudioContext) -> std::time::Duration {
+    let secs = |name: &str| js_sys::Reflect::get(context, &name.into()).ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let total = secs("baseLatency") + secs("outputLatency");
+    // Some report nonsense until playback is under way.
+    std::time::Duration::from_secs_f64(if total.is_finite() { total.clamp(0.0, 0.5) } else { 0.0 })
 }
 
 async fn context() -> Result<(AudioContext, AudioWorkletNode), String> {

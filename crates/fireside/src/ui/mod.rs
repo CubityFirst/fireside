@@ -3,10 +3,6 @@
 mod add;
 mod attachments;
 mod bans;
-#[cfg(not(target_arch = "wasm32"))]
-mod call;
-#[cfg(target_arch = "wasm32")]
-#[path = "call_web.rs"]
 mod call;
 mod call_stats;
 mod channel_dialog;
@@ -21,6 +17,7 @@ pub mod emoji_picker;
 pub mod gif_picker;
 pub mod integrations;
 mod leave_dialog;
+mod live;
 pub mod markdown;
 mod members;
 mod mentions;
@@ -85,7 +82,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(titlebar(s, insets.leading, insets.trailing, &p))
             .child(welcome::page(w, &p).grow(1.0).shrink());
     }
-    if let Some(stage) = call::theater(s, insets.trailing, &p) {
+    if let Some(stage) = call::theater(s, cx.window_size().0, insets.trailing, &p) {
         return stage;
     }
     crate::notify::wake(s, cx);

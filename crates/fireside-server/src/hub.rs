@@ -516,6 +516,43 @@ impl Hub {
             .filter_map(|(_, s)| s.conn.clone())
             .collect()
     }
+
+    /// Where to send the sound of a stream `sharer` sends: to those of `listeners` that are still in
+    /// its voice channel and aren't deafened, if `sharer` `may_speak` and no moderator has muted or deafened them. Muting
+    /// themselves is about their microphone, so it doesn't matter here.
+    pub fn stream_listeners(
+        &self,
+        sharer: SessionId,
+        listeners: &std::collections::BTreeSet<SessionId>,
+        may_speak: impl FnOnce(&UserInfo) -> bool,
+    ) -> Vec<Link> {
+        let sessions = self.sessions.lock().unwrap();
+        hearing(&sessions, sharer, listeners, may_speak).into_iter().filter_map(|s| s.conn.clone()).collect()
+    }
+
+    /// [`Self::stream_listeners`], for sessions without a connection.
+    #[cfg(test)]
+    pub fn hears_stream(&self, sharer: SessionId, listeners: &std::collections::BTreeSet<SessionId>) -> Vec<SessionId> {
+        let sessions = self.sessions.lock().unwrap();
+        hearing(&sessions, sharer, listeners, |_| true).iter().map(|s| s.info.session).collect()
+    }
+}
+
+/// The rules of [`Hub::stream_listeners`].
+fn hearing<'a>(
+    sessions: &'a Sessions,
+    sharer: SessionId,
+    listeners: &std::collections::BTreeSet<SessionId>,
+    may_speak: impl FnOnce(&UserInfo) -> bool,
+) -> Vec<&'a Session> {
+    let Some(sender) = sessions.get(&sharer).map(|s| &s.info) else { return Vec::new() };
+    if sender.voice.server_mute || sender.voice.server_deaf || !may_speak(sender) {
+        return Vec::new();
+    }
+    let hears = |s: &&Session| {
+        s.info.voice_channel.is_some() && s.info.voice_channel == sender.voice_channel && !s.info.voice.deafened()
+    };
+    listeners.iter().filter_map(|id| sessions.get(id)).filter(hears).collect()
 }
 
 /// Everyone someone signed in as `viewer` can see, as they see them, sorted by session.
@@ -677,6 +714,46 @@ mod tests {
     fn server_voice(hub: &Hub, session: SessionId) -> (bool, bool) {
         let voice = hub.user(session).unwrap().voice;
         (voice.server_mute, voice.server_deaf)
+    }
+
+    #[test]
+    fn a_streams_sound_stops_with_a_moderators_mute_but_not_their_own() {
+        let hub = Hub::default();
+        let (ash, _a) = join(&hub, "ash", "Ash");
+        let (misty, _b) = join(&hub, "misty", "Misty");
+        let (brock, _c) = join(&hub, "brock", "Brock");
+        let hears = |may_speak: bool| {
+            let sessions = hub.sessions.lock().unwrap();
+            let listeners = [misty, brock].into();
+            hearing(&sessions, ash, &listeners, |_| may_speak).iter().map(|s| s.info.session).collect::<Vec<_>>()
+        };
+        let set = |session, voice| hub.sessions.lock().unwrap().get_mut(&session).unwrap().info.voice = voice;
+        let place = |session, at| hub.sessions.lock().unwrap().get_mut(&session).unwrap().info.voice_channel = at;
+        assert!(hears(true).is_empty(), "nobody is in a call");
+        [ash, misty, brock].into_iter().for_each(|session| place(session, Some(3)));
+        assert_eq!(hears(true), [misty, brock]);
+        assert!(hears(false).is_empty());
+        // Someone who has just left is still down as a listener for a moment.
+        for elsewhere in [None, Some(4)] {
+            place(brock, elsewhere);
+            assert_eq!(hears(true), [misty]);
+            place(brock, Some(3));
+            place(ash, elsewhere);
+            assert!(hears(true).is_empty());
+            place(ash, Some(3));
+        }
+        set(ash, VoiceState { self_mute: true, self_deaf: true, ..Default::default() });
+        assert_eq!(hears(true), [misty, brock]);
+        for blocked in [
+            VoiceState { server_mute: true, ..Default::default() },
+            VoiceState { server_deaf: true, ..Default::default() },
+        ] {
+            set(ash, blocked);
+            assert!(hears(true).is_empty());
+        }
+        set(ash, VoiceState::default());
+        set(misty, VoiceState { self_deaf: true, ..Default::default() });
+        assert_eq!(hears(true), [brock]);
     }
 
     #[test]

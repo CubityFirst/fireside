@@ -147,6 +147,7 @@ impl State {
             fps,
             resolution,
             preview: Some(output_to(&camera.self_view)),
+            sound: false,
         });
     }
 

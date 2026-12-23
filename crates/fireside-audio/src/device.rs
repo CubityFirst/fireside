@@ -318,18 +318,23 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels.max(1) as usize;
-    let mut resampler = Resampler::with_channels(SAMPLE_RATE, config.sample_rate, 2);
+    let rate = config.sample_rate;
+    let mut resampler = Resampler::with_channels(SAMPLE_RATE, rate, 2);
     // Interleaved stereo at the device rate.
     let mut pending: VecDeque<f32> = VecDeque::with_capacity(TICK_LEN * 4);
     let mut tick = vec![0.0f32; TICK_LEN];
     device.build_output_stream::<T, _, _>(
         config,
-        move |data: &mut [T], _| {
+        move |data: &mut [T], info| {
             let needed = data.len() / channels * 2;
             if pending.len() < needed {
                 // A poisoned lock means a panic elsewhere already; play silence rather than die.
                 if let Ok(mut mixer) = mixer.lock() {
+                    let time = info.timestamp();
+                    let device = time.playback.checked_duration_since(time.callback).unwrap_or_default();
                     while pending.len() < needed {
+                        let queued = Duration::from_secs_f64((pending.len() / 2) as f64 / f64::from(rate));
+                        mixer.set_delay(device + queued);
                         mixer.render(&mut tick);
                         resampler.process(&tick, &mut pending);
                     }

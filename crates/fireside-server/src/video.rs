@@ -13,6 +13,10 @@
 //! - **Limits:** requests are clamped to the screen or camera [`VideoLimits`] from `config.toml`,
 //!   and a token bucket per stream drops frames from a sender that goes well over the bitrate or
 //!   frame rate cap.
+//! - **Sound:** a screen share's sound comes in datagrams ([`fireside_proto::stream_sound`]). It
+//!   goes to the viewers that asked for it and aren't deafened, while the sharer may speak in the
+//!   channel and no moderator has muted them. Muting themselves doesn't silence it. It has a
+//!   bucket of its own, on top of the picture's.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,8 +24,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use fireside_proto::stream_sound;
 use fireside_proto::video::{self, Frame, Limits, ShareRequest, StreamId, VideoLimits, VideoStream};
-use fireside_proto::{Channel, ChannelId, Permissions, Role, ServerMsg, SessionId, UserInfo};
+use fireside_proto::{Channel, ChannelId, Permissions, Role, ServerMsg, SessionId, UserInfo, voice};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::Ctx;
@@ -56,17 +61,31 @@ pub struct ScreenShareConfig {
     pub max_fps: u32,
     /// Per sharer, in kilobits per second.
     pub max_bitrate_kbps: u32,
+    /// For the sound of a shared application, on top of the picture. 0 allows none.
+    pub max_sound_kbps: u32,
 }
 
 impl Default for ScreenShareConfig {
     fn default() -> Self {
-        Self { max_width: 1920, max_height: 1080, max_fps: 60, max_bitrate_kbps: 8_000 }
+        Self {
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            max_bitrate_kbps: 8_000,
+            max_sound_kbps: stream_sound::DEFAULT_BITRATE / 1000,
+        }
     }
 }
 
 impl ScreenShareConfig {
     pub fn limits(&self) -> VideoLimits {
         clamp_limits(self.max_width, self.max_height, self.max_fps, self.max_bitrate_kbps)
+    }
+
+    /// Bits per second for a share's sound, 0 for none.
+    fn sound_bitrate(&self) -> u32 {
+        let (least, most) = stream_sound::BITRATES.into_inner();
+        if self.max_sound_kbps == 0 { 0 } else { self.max_sound_kbps.saturating_mul(1000).clamp(least, most) }
     }
 }
 
@@ -113,7 +132,13 @@ fn clamp_limits(max_width: u32, max_height: u32, max_fps: u32, max_bitrate_kbps:
 
 /// Everything clients are told about, from the `[screen_share]` and `[camera]` tables.
 pub fn limits(screen: &ScreenShareConfig, camera: &CameraConfig) -> Limits {
-    Limits { screen: screen.limits(), camera: camera.limits(), max_cameras: camera.max_per_person.min(16) }
+    Limits {
+        screen: screen.limits(),
+        camera: camera.limits(),
+        max_cameras: camera.max_per_person.min(16),
+        max_sound_bitrate: screen.sound_bitrate(),
+        browsers: true,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -144,6 +169,16 @@ struct ShareState {
     channel: ChannelId,
     request: ShareRequest,
     viewers: BTreeSet<SessionId>,
+    /// The viewers that asked for its sound.
+    listeners: BTreeSet<SessionId>,
+}
+
+impl ShareState {
+    /// Whether they were watching.
+    fn remove(&mut self, viewer: SessionId) -> bool {
+        self.listeners.remove(&viewer);
+        self.viewers.remove(&viewer)
+    }
 }
 
 /// One stream: its sender and which of their streams it is.
@@ -197,11 +232,13 @@ impl Registry {
         } else if others > 0 {
             return Err(ShareError::AlreadySharingScreen);
         }
-        let request = limits.for_source(request.source).clamp(request);
+        let mut request = limits.for_source(request.source).clamp(request);
+        request.sound &= !request.source.is_camera() && limits.max_sound_bitrate > 0;
         match self.shares.get_mut(&(sharer, stream)) {
             Some(share) if share.channel == channel => share.request = request,
             _ => {
-                self.shares.insert((sharer, stream), ShareState { channel, request, viewers: BTreeSet::new() });
+                let (viewers, listeners) = Default::default();
+                self.shares.insert((sharer, stream), ShareState { channel, request, viewers, listeners });
             }
         }
         Ok(request)
@@ -229,8 +266,18 @@ impl Registry {
         Ok(share.viewers.insert(viewer))
     }
 
+    /// Whether a viewer wants the stream's sound too.
+    pub fn listen(&mut self, viewer: SessionId, key: Key, wants: bool) {
+        let Some(share) = self.shares.get_mut(&key).filter(|s| s.viewers.contains(&viewer)) else { return };
+        if wants {
+            share.listeners.insert(viewer);
+        } else {
+            share.listeners.remove(&viewer);
+        }
+    }
+
     pub fn unwatch(&mut self, viewer: SessionId, key: Key) -> bool {
-        self.shares.get_mut(&key).is_some_and(|s| s.viewers.remove(&viewer))
+        self.shares.get_mut(&key).is_some_and(|s| s.remove(viewer))
     }
 
     /// A session's voice channel is now `channel`. Its streams end if it left their channel, and
@@ -247,7 +294,7 @@ impl Registry {
         }
         let mut unwatched = Vec::new();
         for (&key, share) in self.shares.iter_mut() {
-            if Some(share.channel) != channel && share.viewers.remove(&session) {
+            if Some(share.channel) != channel && share.remove(session) {
                 unwatched.push(key);
             }
         }
@@ -262,6 +309,11 @@ impl Registry {
 
     pub fn request(&self, key: Key) -> Option<ShareRequest> {
         self.shares.get(&key).map(|s| s.request)
+    }
+
+    /// Who asked for a stream's sound, if it has any.
+    pub fn listeners(&self, key: Key) -> Option<&BTreeSet<SessionId>> {
+        self.shares.get(&key).filter(|s| s.request.sound).map(|s| &s.listeners)
     }
 
     /// Who should receive a stream's frames. (The relay keeps its own per-viewer links.)
@@ -285,6 +337,7 @@ impl Registry {
                 width: s.request.width,
                 height: s.request.height,
                 fps: s.request.fps,
+                sound: s.request.sound,
                 viewers: s.viewers.iter().copied().collect(),
             })
             .collect()
@@ -334,6 +387,12 @@ impl Budget {
     }
 }
 
+/// What a share's sound may use, as a [`Budget`] counts it.
+fn sound_limits(limits: &Limits) -> VideoLimits {
+    let max_fps = stream_sound::PACKETS_PER_SECOND;
+    VideoLimits { max_width: 0, max_height: 0, max_fps, max_bitrate: limits.max_sound_bitrate }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Relay
 
@@ -353,6 +412,7 @@ struct Link {
 
 struct Live {
     budget: Budget,
+    sound_budget: Budget,
     links: HashMap<SessionId, Link>,
     last_key_request: Option<Instant>,
 }
@@ -371,7 +431,7 @@ pub struct Video {
 
 impl Video {
     /// Starts or updates one of `sharer`'s streams and announces it.
-    pub fn start(&self, ctx: &Ctx, key: Key, request: ShareRequest, limits: &Limits) -> Result<(), ShareError> {
+    pub fn start(&self, ctx: &Ctx, key: Key, mut request: ShareRequest, limits: &Limits) -> Result<(), ShareError> {
         let hub = &ctx.hub;
         // Frames arrive on QUIC streams, which browsers and IRC sessions don't have.
         if hub.handle(key.0).and_then(|(_, link, _)| link?.native().cloned()).is_none() {
@@ -380,18 +440,26 @@ impl Video {
         let (accepted, stream_limits) = {
             let mut state = self.state.lock().unwrap();
             // Read under the lock, so a voice change can't slip in between and miss this stream.
-            let channel = hub.user(key.0).and_then(|u| u.voice_channel);
+            let user = hub.user(key.0);
+            let channel = user.as_ref().and_then(|u| u.voice_channel);
+            request.sound &= user.is_some_and(|u| ctx.may_speak(&u));
+            let before = state.registry.request(key);
             let accepted = state.registry.start(key, channel, request, limits)?;
             let stream_limits = limits.for_source(accepted.source);
             let now = Instant::now();
             let live = state.live.entry(key).or_insert_with(|| Live {
                 budget: Budget::new(&stream_limits, accepted.fps, now),
+                sound_budget: Budget::new(&sound_limits(limits), stream_sound::PACKETS_PER_SECOND, now),
                 links: HashMap::new(),
                 last_key_request: None,
             });
             live.budget.update(&stream_limits, accepted.fps);
-            // A restarted encoder begins with a keyframe; until then nobody can decode.
-            for link in live.links.values() {
+            live.sound_budget.update(&sound_limits(limits), stream_sound::PACKETS_PER_SECOND);
+            // A restarted encoder begins with a keyframe; until then nobody can decode. Turning
+            // the sound off doesn't restart it.
+            let only_sound =
+                before.is_some_and(|b| b.sound != accepted.sound && ShareRequest { sound: b.sound, ..accepted } == b);
+            for link in live.links.values().filter(|_| !only_sound) {
                 link.need_key.store(true, Ordering::Relaxed);
             }
             (accepted, stream_limits)
@@ -418,15 +486,16 @@ impl Video {
         }
     }
 
-    pub fn watch(&self, ctx: &Arc<Ctx>, viewer: SessionId, key: Key) -> Result<(), ShareError> {
+    pub fn watch(&self, ctx: &Arc<Ctx>, viewer: SessionId, key: Key, sound: bool) -> Result<(), ShareError> {
         let hub = &ctx.hub;
-        // IRC sessions and browsers have no QUIC connection to send video on.
-        let Some(conn) = hub.handle(viewer).and_then(|(_, link, _)| link?.native().cloned()) else { return Ok(()) };
+        // IRC sessions have no connection to send video on.
+        let Some(conn) = hub.handle(viewer).and_then(|(_, link, _)| link) else { return Ok(()) };
         let added = {
             let mut state = self.state.lock().unwrap();
             // Read under the lock, so a voice change can't slip in between and miss this viewer.
             let channel = hub.user(viewer).and_then(|u| u.voice_channel);
             let added = state.registry.watch(viewer, channel, key)?;
+            state.registry.listen(viewer, key, sound);
             if added {
                 let (tx, rx) = mpsc::channel(VIEWER_QUEUE);
                 let need_key = Arc::new(AtomicBool::new(true));
@@ -555,15 +624,47 @@ impl Video {
             let mut state = self.state.lock().unwrap();
             let channel = ctx.hub.user(viewer).and_then(|u| u.voice_channel);
             state.registry.watch(viewer, channel, key)?;
+            state.registry.listen(viewer, key, true);
         }
         self.announce(ctx);
         Ok(())
+    }
+
+    /// Who a stream's sound goes to.
+    #[cfg(test)]
+    pub fn heard_by(&self, ctx: &Ctx, key: Key) -> Vec<SessionId> {
+        let state = self.state.lock().unwrap();
+        state.registry.listeners(key).map_or_else(Vec::new, |l| ctx.hub.hears_stream(key.0, l))
     }
 
     /// Every stream and who's watching it.
     #[cfg(test)]
     pub fn streams(&self) -> Vec<VideoStream> {
         self.state.lock().unwrap().registry.list()
+    }
+
+    /// Forwards a packet of a share's sound to the viewers that should hear it.
+    pub fn relay_sound(&self, ctx: &Ctx, sharer: SessionId, packet: &[u8]) {
+        let Some(sound) = stream_sound::decode_outgoing(packet) else { return };
+        let key = (sharer, sound.stream);
+        let listeners = {
+            let mut state = self.state.lock().unwrap();
+            let State { registry, live } = &mut *state;
+            let (Some(listeners), Some(live)) = (registry.listeners(key), live.get_mut(&key)) else { return };
+            // The rate may have been changed (or the sound turned off) since the share started.
+            let limits = ctx.video_limits();
+            live.sound_budget.update(&sound_limits(&limits), stream_sound::PACKETS_PER_SECOND);
+            if limits.max_sound_bitrate == 0 || !live.sound_budget.take(sound.opus.len(), Instant::now()) {
+                return;
+            }
+            ctx.hub.stream_listeners(sharer, listeners, |u| ctx.may_speak(u))
+        };
+        if !listeners.is_empty() {
+            let relayed = Bytes::from(voice::relay(sharer, packet));
+            for link in listeners {
+                link.send_datagram(relayed.clone());
+            }
+        }
     }
 
     /// Forwards one frame from `sharer` to the viewers of the stream it belongs to.
@@ -656,7 +757,7 @@ fn visible_streams(streams: &[VideoStream], channels: &[Channel], roles: &[Role]
 
 /// Sends one stream's frames to one viewer until the link is dropped.
 async fn forward(
-    conn: quinn::Connection,
+    conn: crate::link::Link,
     mut rx: mpsc::Receiver<Arc<RelayFrame>>,
     need_key: Arc<AtomicBool>,
     want_keyframe: impl Fn() + Send + Sync + 'static,
@@ -742,14 +843,15 @@ mod tests {
 
     const LIMITS: VideoLimits = VideoLimits { max_width: 1920, max_height: 1080, max_fps: 30, max_bitrate: 4_000_000 };
     const CAMERA: VideoLimits = VideoLimits { max_width: 1280, max_height: 720, max_fps: 30, max_bitrate: 2_000_000 };
-    const ALL: Limits = Limits { screen: LIMITS, camera: CAMERA, max_cameras: 2 };
+    const ALL: Limits =
+        Limits { screen: LIMITS, camera: CAMERA, max_cameras: 2, max_sound_bitrate: 128_000, browsers: true };
 
     fn request(width: u32, height: u32, fps: u32) -> ShareRequest {
-        ShareRequest { source: ShareSource::Screen, width, height, fps }
+        ShareRequest { source: ShareSource::Screen, width, height, fps, sound: false }
     }
 
     fn camera(width: u32, height: u32, fps: u32) -> ShareRequest {
-        ShareRequest { source: ShareSource::Camera, width, height, fps }
+        ShareRequest { source: ShareSource::Camera, width, height, fps, sound: false }
     }
 
     #[test]
@@ -821,6 +923,69 @@ mod tests {
         assert!(!r.is_watching(2, (1, 0)));
         assert_eq!(r.stop((1, 1)).map(|v| v.len()), Some(1));
         assert!(r.request((1, 0)).is_some());
+    }
+
+    #[test]
+    fn sound_goes_only_to_viewers_that_asked_for_it() {
+        let loud = ShareRequest { sound: true, ..request(1280, 720, 30) };
+        let mut r = Registry::default();
+        assert_eq!(r.start((1, 0), Some(10), loud, &ALL), Ok(loud));
+        assert!(r.list()[0].sound);
+        // Watching doesn't bring the sound by itself (older apps don't ask), and asking for it
+        // without watching doesn't either.
+        r.watch(2, Some(10), (1, 0)).unwrap();
+        r.watch(3, Some(10), (1, 0)).unwrap();
+        r.listen(3, (1, 0), true);
+        r.listen(4, (1, 0), true);
+        let listeners = |r: &Registry| r.listeners((1, 0)).map(|l| l.iter().copied().collect::<Vec<_>>());
+        assert_eq!(listeners(&r), Some(vec![3]));
+        // It ends with the watching, however that ends.
+        r.unwatch(3, (1, 0));
+        assert_eq!(listeners(&r), Some(vec![]));
+        r.listen(2, (1, 0), true);
+        r.moved(2, Some(20));
+        r.watch(2, Some(10), (1, 0)).unwrap();
+        assert_eq!(listeners(&r), Some(vec![]));
+        // Turned off while sharing: there's none to pass on, though they still ask for it.
+        r.listen(2, (1, 0), true);
+        r.start((1, 0), Some(10), request(1280, 720, 30), &ALL).unwrap();
+        assert_eq!(listeners(&r), None);
+        assert_eq!(r.viewers((1, 0)).count(), 1);
+    }
+
+    #[test]
+    fn sound_needs_a_screen_share_and_a_server_that_allows_it() {
+        let mut r = Registry::default();
+        let with_sound = |r: ShareRequest| ShareRequest { sound: true, ..r };
+        let camera = r.start((1, 1), Some(10), with_sound(camera(640, 480, 30)), &ALL).unwrap();
+        assert!(!camera.sound);
+        let off = ScreenShareConfig { max_sound_kbps: 0, ..Default::default() };
+        let off = limits(&off, &CameraConfig::default());
+        assert_eq!(off.max_sound_bitrate, 0);
+        assert!(!r.start((1, 0), Some(10), with_sound(request(640, 480, 30)), &off).unwrap().sound);
+        // On by default, and kept to what fits a packet.
+        let rate =
+            |kbps| limits(&ScreenShareConfig { max_sound_kbps: kbps, ..Default::default() }, &CameraConfig::default());
+        assert_eq!(limits(&ScreenShareConfig::default(), &CameraConfig::default()).max_sound_bitrate, 128_000);
+        assert_eq!((rate(1).max_sound_bitrate, rate(u32::MAX).max_sound_bitrate), (32_000, 256_000));
+        // An older config file has no such setting.
+        let old: ScreenShareConfig = toml::from_str("max_bitrate_kbps = 5000").unwrap();
+        assert_eq!((old.max_bitrate_kbps, old.max_sound_kbps), (5000, 128));
+    }
+
+    #[test]
+    fn sound_has_a_budget_of_its_own() {
+        let start = Instant::now();
+        let packets = |len: usize, per_second: u64| {
+            let mut b = Budget::new(&sound_limits(&ALL), stream_sound::PACKETS_PER_SECOND, start);
+            let sent =
+                (0..per_second * 10).filter(|i| b.take(len, start + Duration::from_micros(i * 1_000_000 / per_second)));
+            sent.count()
+        };
+        // What an app sends at the full rate all gets through; four times that doesn't.
+        assert_eq!(packets(320, 50), 500);
+        assert!((500..800).contains(&packets(320, 200)));
+        assert!((125..200).contains(&packets(1000 + 280, 50)));
     }
 
     #[test]

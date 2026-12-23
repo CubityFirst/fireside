@@ -311,16 +311,17 @@ type Scene = fn(&mut State);
 /// The chat takes room from the people and streams, never from what controls the call.
 #[test]
 fn the_chat_never_covers_the_calls_controls() {
-    let scenes: [(&str, Scene); 6] = [
+    let scenes: [(&str, Scene); 7] = [
         ("cameras", scenes::beside_call),
         ("a screen share", scenes::watching),
+        ("a screen share with sound", scenes::watching_sound),
         ("a screen share and cameras", scenes::watching_cameras),
         ("long names", scenes::long_names),
         ("search", scenes::search),
         ("gifs", scenes::gifs),
     ];
     for (what, scene) in scenes {
-        for size in [(1240.0, 780.0), (940.0, 560.0), (1600.0, 600.0)] {
+        for size in [(1240.0, 780.0), (940.0, 560.0), (1240.0, 560.0), (1600.0, 600.0)] {
             let mut s = crate::offline_state();
             scene(&mut s);
             let mut rt = Runtime::new(s, crate::ui::view, size, Env::new(true, 1.0));
@@ -345,6 +346,14 @@ fn the_chat_never_covers_the_calls_controls() {
                 if let Some(picker) = rect("gif-picker") {
                     assert!(picker[1] >= y + h, "{what} at {size:?}: the picker covers {key}");
                 }
+            }
+            if what.ends_with("sound") {
+                let [mute, slider, video] = ["stage/mute", "stage/volume", "stage/video"].map(|key| rect(key).unwrap());
+                assert!(mute[0] >= 320.0 && mute[0] + mute[2] <= slider[0], "{size:?}: {mute:?}");
+                assert!(slider[2] >= 90.0 && slider[0] + slider[2] <= pane[0], "{size:?}: {slider:?}");
+                assert!(slider[1] + slider[3] <= video[1] + 0.5, "{size:?}: the picture covers the volume");
+                let end = rect("stage/pop-out").unwrap();
+                assert!(slider[0] + slider[2] <= end[0] || slider[1] >= end[1] + end[3], "{size:?}: under a button");
             }
             // A wide picture in a short window doesn't push these out of it.
             let below = ["me", "chat/compose", "stage/video", "call/strip"];

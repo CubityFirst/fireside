@@ -267,7 +267,6 @@ impl State {
             let here = server.my_voice_channel() == Some(channel);
             let allowed = here || server.can_in(channel, Permissions::CONNECT_VOICE);
             menu = if here {
-                #[cfg(not(target_arch = "wasm32"))]
                 let menu = menu.item(PopupItem::new("call", "Open call"));
                 menu.item(PopupItem::new("leave", "Leave voice"))
             } else {
@@ -305,7 +304,6 @@ impl State {
             }
             Some("chat") => s.select_text_channel(channel),
             Some("voice") => s.toggle_voice(channel),
-            #[cfg(not(target_arch = "wasm32"))]
             Some("call") => s.open_call(),
             Some("leave") => s.leave_voice(),
             Some("edit") => s.open_channel_dialog(DialogKind::EditChannel(channel)),

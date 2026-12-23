@@ -50,10 +50,6 @@ mod state;
 mod theme;
 mod typing;
 mod ui;
-#[cfg(not(target_arch = "wasm32"))]
-mod video;
-#[cfg(target_arch = "wasm32")]
-#[path = "video_web.rs"]
 mod video;
 mod voice_chat;
 mod voice_messages;
@@ -206,7 +202,15 @@ const SCENES: &[Scene] = &[
     ("gifs-privacy", gifs_privacy),
     ("gifs-sent", gifs_sent),
     ("share-picker", share_picker),
+    ("share-picker-sound", share_picker_sound),
+    ("share-picker-screen", share_picker_screen),
+    ("share-sound", share_sound),
+    ("share-sound-waiting", share_sound_waiting),
+    ("share-sound-failed", share_sound_failed),
+    ("share-sound-blocked", share_sound_blocked),
     ("watching", watching),
+    ("watching-sound", watching_sound),
+    ("watching-sound-muted", watching_sound_muted),
     ("watching-full", watching_full),
     ("call", call_grid),
     ("call-focus", call_focus),
@@ -305,6 +309,7 @@ const SCENES: &[Scene] = &[
     ("voice-chat", voice_chat::scenes::beside_call),
     ("voice-chat-unread", voice_chat::scenes::unread),
     ("voice-chat-watching", voice_chat::scenes::watching),
+    ("voice-chat-watching-sound", voice_chat::scenes::watching_sound),
     ("voice-chat-watching-cameras", voice_chat::scenes::watching_cameras),
     ("voice-chat-read-only", voice_chat::scenes::read_only),
     ("voice-chat-long", voice_chat::scenes::long_names),
@@ -3463,7 +3468,9 @@ fn auto_check_enabled() -> bool {
 use {
     demo as share_picker, demo as watching, demo as watching_full, demo as call_grid, demo as call_focus,
     demo as camera_picker, demo as share_chat, demo as share_call, demo as share_call_camera,
-    demo as watching_in_a_full_call,
+    demo as watching_in_a_full_call, demo as share_picker_sound, demo as share_picker_screen, demo as share_sound,
+    demo as share_sound_waiting, demo as share_sound_failed, demo as share_sound_blocked, demo as watching_sound,
+    demo as watching_sound_muted,
 };
 
 /// The generated test picture at `w` x `h`, `t_ms` into its animation, scaled into a
@@ -3517,6 +3524,89 @@ fn share_picker(s: &mut State) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// The picker on a server that carries sound, with a window's switched on.
+fn share_picker_sound(s: &mut State) {
+    share_picker(s);
+    sound_allowed(s);
+    let picker = s.video.picker.as_mut().unwrap();
+    // There's no such window here to look at.
+    picker.sound_check = Ok(());
+    s.toggle_share_sound();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The same with a whole screen picked, which has no sound.
+fn share_picker_screen(s: &mut State) {
+    share_picker(s);
+    sound_allowed(s);
+    s.pick_source(fireside_core::video::SourceId::Monitor(1));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sound_allowed(s: &mut State) {
+    let limits = fireside_proto::video::Limits { max_sound_bitrate: 128_000, ..Default::default() };
+    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(ServerMsg::VideoLimits(limits)) });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Browsing chat while you share a window with its sound, and someone watches.
+fn share_sound(s: &mut State) {
+    share_chat(s);
+    share_with(s, fireside_core::video::ShareSound::On { quiet: false });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The same before anyone watches.
+fn share_sound_waiting(s: &mut State) {
+    share_chat(s);
+    share_with(s, fireside_core::video::ShareSound::Waiting);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn share_sound_failed(s: &mut State) {
+    share_chat(s);
+    share_with(s, fireside_core::video::ShareSound::Failed("the application closed".into()));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Sharing a window's sound after a moderator muted you.
+fn share_sound_blocked(s: &mut State) {
+    share_sound(s);
+    if let Some(me) = s.servers[0].users.iter_mut().find(|u| u.session == 1) {
+        me.voice.server_mute = true;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn share_with(s: &mut State, sound: fireside_core::video::ShareSound) {
+    let share = s.video.sharing.as_mut().unwrap();
+    share.name = "Blender 4.2".into();
+    share.with_sound = true;
+    let status = share.status.as_mut().unwrap();
+    if matches!(sound, fireside_core::video::ShareSound::On { .. }) {
+        status.viewers = 1;
+        let stats = &mut status.stats;
+        (stats.paused, stats.fps, stats.bitrate) = (false, 30.0, 4_200_000);
+    }
+    status.sound = sound;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Watching a share that has sound, turned down a little.
+fn watching_sound(s: &mut State) {
+    use fireside_core::store::LocalUser;
+    watching(s);
+    s.video.streams.get_mut(&1).unwrap()[0].sound = true;
+    s.set_stream_volume((1, 2, 0), LocalUser { muted: false, volume: 0.7 }, false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn watching_sound_muted(s: &mut State) {
+    watching_sound(s);
+    s.set_stream_volume((1, 2, 0), fireside_core::store::LocalUser { muted: true, volume: 0.7 }, false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 /// A live stream for the scenes.
 fn stream(
     session: u32,
@@ -3525,7 +3615,17 @@ fn stream(
     viewers: Vec<u32>,
 ) -> fireside_proto::video::VideoStream {
     let (width, height) = if source.is_camera() { (1280, 720) } else { (1920, 1080) };
-    fireside_proto::video::VideoStream { session, stream, channel: 3, source, width, height, fps: 30, viewers }
+    fireside_proto::video::VideoStream {
+        session,
+        stream,
+        channel: 3,
+        source,
+        width,
+        height,
+        fps: 30,
+        sound: false,
+        viewers,
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3559,6 +3659,7 @@ fn watching(s: &mut State) {
         stream: 0,
         name: "fireside — Visual Studio Code".into(),
         preview: rune::Pixels::new(),
+        with_sound: false,
         status: None,
     });
     let stats = ShareStats {
@@ -3582,6 +3683,7 @@ fn watching(s: &mut State) {
         stats,
         accepted: None,
         viewers: 1,
+        sound: Default::default(),
     }));
     s.focus_stream(2, 0);
     s.sync_feeds();
@@ -3597,6 +3699,7 @@ fn watching(s: &mut State) {
         latency_ms: Some(34.0),
         frames: 1_204,
         keyframe_requests: 1,
+        sound: None,
     };
     s.apply(fireside_core::Event::WatchStats { server: 1, session: 2, stream: 0, stats });
 }
@@ -3651,6 +3754,7 @@ fn call_grid(s: &mut State) {
         stats,
         accepted: None,
         viewers: 2,
+        sound: Default::default(),
     }));
     s.video.call_open = Some(1);
     s.sync_feeds();
@@ -3685,8 +3789,15 @@ fn share_screen(s: &mut State, w: u32, h: u32) {
     let (pw, ph, rgba) = test_picture(w, h, 4_200, 640, 360);
     let preview = rune::Pixels::from_rgba(pw, ph, rgba);
     let run = RunId::new();
-    s.video.sharing =
-        Some(screen_share::MyShare { run, server: 1, stream: 0, name: "Screen 1".into(), preview, status: None });
+    s.video.sharing = Some(screen_share::MyShare {
+        run,
+        server: 1,
+        stream: 0,
+        name: "Screen 1".into(),
+        preview,
+        with_sound: false,
+        status: None,
+    });
     let stats =
         ShareStats { width: w, height: h, source_width: w, source_height: h, paused: true, ..Default::default() };
     s.apply(fireside_core::Event::Sharing(SharingStatus {
@@ -3696,6 +3807,7 @@ fn share_screen(s: &mut State, w: u32, h: u32) {
         stats,
         accepted: None,
         viewers: 0,
+        sound: Default::default(),
     }));
 }
 

@@ -8,7 +8,7 @@
 //! - **Voice**: unreliable QUIC datagrams (see [`voice`]). A late voice packet is useless, so
 //!   nothing is retransmitted.
 //! - **Video** (screen shares and cameras): one QUIC unidirectional stream per encoded video
-//!   frame (see [`video`]).
+//!   frame (see [`video`]). A screen share's sound goes in datagrams (see [`stream_sound`]).
 //! - **Files, pictures and sound clips**: a lower-priority stream each way, so chat doesn't wait
 //!   behind them (see [`bulk`]). With older peers, and browsers, they're on the control stream.
 //!
@@ -82,6 +82,7 @@ pub mod scheduled;
 pub mod search;
 pub mod slow_mode;
 pub mod sound;
+pub mod stream_sound;
 pub mod video;
 pub mod voice;
 
@@ -697,6 +698,9 @@ pub enum ClientMsg {
     WatchVideo {
         session: SessionId,
         stream: video::StreamId,
+        /// Send its sound too, if it has any (see [`stream_sound`]).
+        #[serde(default)]
+        sound: bool,
     },
     UnwatchVideo {
         session: SessionId,

@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+#[cfg(not(web))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -349,6 +351,10 @@ pub(crate) struct Voice {
     /// Where the microphone currently sends. Used by the capture thread per packet.
     upload: Arc<Mutex<Upload>>,
     sent: Arc<SentCounters>,
+    /// Whether the server passes on the sound of what you share: your own mute doesn't matter
+    /// for that, a moderator's does.
+    #[cfg(not(web))]
+    pub passed_on: Arc<AtomicBool>,
     sounds: Sounds,
     /// Things for tests to do at moments that are otherwise hard to hit.
     #[cfg(test)]
@@ -417,6 +423,8 @@ impl Voice {
             conns: Mutex::new(Conns { self_voice, ..Conns::default() }),
             upload,
             sent,
+            #[cfg(not(web))]
+            passed_on: Arc::default(),
             sounds: Sounds::new(sounds),
             #[cfg(test)]
             meanwhile: Mutex::default(),
@@ -695,7 +703,8 @@ impl Voice {
         let server_mute = target.is_some_and(|c| c.state.server_mute);
         // Nobody would hear it: the server drops voice from anyone muted or without `SPEAK`.
         let may_speak = target.is_some_and(ConnVoice::may_speak);
-        let transmit = in_voice && may_speak && !self_mute && !self_deaf && !server_mute && !server_deaf;
+        let passed_on = in_voice && may_speak && !server_mute && !server_deaf;
+        let transmit = passed_on && !self_mute && !self_deaf;
         let playback = in_voice && !self_deaf && !server_deaf;
         if let Some(c) = target {
             self.audio.set_codec(c.settings());
@@ -717,6 +726,8 @@ impl Voice {
         drop(upload);
         #[cfg(test)]
         self.meanwhile("before telling the engine");
+        #[cfg(not(web))]
+        self.passed_on.store(passed_on, Ordering::Relaxed);
         self.audio.set_transmit(transmit);
         if !transmit {
             self.upload.lock().unwrap().held.clear();
@@ -813,7 +824,7 @@ pub(crate) mod tests {
     }
 
     /// A connection on this machine, and the server's end of it.
-    async fn link_and_far_end() -> (Link, Link, [quinn::Endpoint; 2]) {
+    pub(crate) async fn link_and_far_end() -> (Link, Link, [quinn::Endpoint; 2]) {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let made = rcgen::generate_simple_self_signed(vec!["test".to_owned()]).unwrap();
@@ -1112,6 +1123,33 @@ pub(crate) mod tests {
         assert!(!voice.audio.may_send());
         voice.set_self_voice(false, false);
         assert!(!voice.audio.may_send());
+    }
+
+    /// What you share is heard whatever you do with your microphone, but not when a moderator
+    /// silences you or you leave.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shared_sound_goes_by_the_servers_rules_only() {
+        let (voice, me, _endpoints) = in_voice().await;
+        let passed_on = || voice.passed_on.load(Ordering::Relaxed);
+        assert!(passed_on());
+        voice.set_self_voice(true, true);
+        voice.audio.set_monitor(true);
+        assert!(passed_on() && !voice.audio.may_send());
+        for silenced in [
+            VoiceState { server_mute: true, ..VoiceState::default() },
+            VoiceState { server_deaf: true, ..VoiceState::default() },
+        ] {
+            voice.message(1, &ServerMsg::UserUpdated(UserInfo { voice: silenced, ..me.clone() }));
+            assert!(!passed_on());
+            voice.message(1, &ServerMsg::UserUpdated(me.clone()));
+            assert!(passed_on() && !voice.audio.may_send());
+        }
+        voice.message(1, &ServerMsg::RolesUpdated(vec![role(EVERYONE_ROLE, Permissions::NONE)]));
+        assert!(!passed_on());
+        voice.message(1, &ServerMsg::RolesUpdated(vec![role(EVERYONE_ROLE, Permissions::DEFAULT_EVERYONE)]));
+        assert!(passed_on());
+        voice.message(1, &ServerMsg::UserUpdated(UserInfo { voice_channel: None, ..me }));
+        assert!(!passed_on());
     }
 
     #[test]

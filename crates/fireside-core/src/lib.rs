@@ -30,8 +30,12 @@ mod tls;
 pub use fireside_update as update;
 #[cfg(not(web))]
 pub mod video;
+#[cfg(web)]
+#[path = "video_web.rs"]
+pub mod video;
 mod voice;
 pub mod voice_messages;
+mod watch;
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -41,7 +45,6 @@ use std::time::Duration;
 use anyhow::Context;
 
 use fireside_identity::SearchProgress;
-#[cfg(not(web))]
 use fireside_proto::video::StreamId;
 use fireside_proto::{
     Category, Channel, ClientMsg, ImageHash, RejectReason, Role, ServerInfo, ServerMsg, SessionId, UserInfo,
@@ -251,6 +254,14 @@ pub enum Command {
         fps: u32,
         resolution: video::Resolution,
         preview: Option<video::VideoOutput>,
+        /// Send the shared application's sound too, to the people watching. Only for windows, and
+        /// only where the server takes it; [`Event::Sharing`] says what became of it.
+        sound: bool,
+    },
+    /// Stops sending a stream's sound; its picture goes on.
+    #[cfg(not(web))]
+    StopStreamSound {
+        stream: StreamId,
     },
     #[cfg(not(web))]
     StopVideo {
@@ -258,14 +269,21 @@ pub enum Command {
     },
     /// Starts receiving one of `session`'s streams on `server`; decoded pictures go to `output`
     /// on the decoder thread. [`Event::WatchStats`] reports on it every second.
-    #[cfg(not(web))]
     WatchVideo {
         server: ServerId,
         session: SessionId,
         stream: StreamId,
         output: video::VideoOutput,
+        /// Your volume for its sound, apart from that person's voice.
+        volume: store::LocalUser,
     },
-    #[cfg(not(web))]
+    /// Changes your volume for a stream you're watching.
+    SetStreamVolume {
+        server: ServerId,
+        session: SessionId,
+        stream: StreamId,
+        volume: store::LocalUser,
+    },
     UnwatchVideo {
         server: ServerId,
         session: SessionId,
@@ -385,12 +403,19 @@ pub enum Event {
         reason: Option<String>,
     },
     /// A stream you're watching, every second.
-    #[cfg(not(web))]
     WatchStats {
         server: ServerId,
         session: SessionId,
         stream: StreamId,
         stats: video::WatchStats,
+    },
+    /// A stream you're watching can't be shown in this browser, and why.
+    #[cfg(web)]
+    WatchFailed {
+        server: ServerId,
+        session: SessionId,
+        stream: StreamId,
+        reason: String,
     },
     /// Direct messages.
     Dm(dm::DmEvent),
@@ -530,7 +555,6 @@ pub(crate) struct Shared {
     /// The audio engine and voice routing.
     pub audio: voice::Voice,
     /// Video: the streams you send and the ones you watch.
-    #[cfg(not(web))]
     pub video: Arc<video::Video>,
     /// Direct message history and delivery.
     pub dms: dm::Dms,
@@ -699,22 +723,26 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
     let avatar = profile.avatar_hash();
     // The browser's audio engine lives on the page's one thread, so there `Shared` isn't `Send`.
     #[cfg_attr(web, allow(clippy::arc_with_non_send_sync))]
+    let audio = voice::Voice::start(
+        &config.audio,
+        (config.self_mute, config.self_deaf),
+        sink.clone(),
+        store::ImageStore::sounds(config.paths.sounds()),
+    );
+    #[cfg_attr(web, allow(clippy::arc_with_non_send_sync))]
     let shared = Arc::new(Shared {
+        #[cfg(not(web))]
+        video: video::Video::new(sink.clone(), audio.audio.stream_sounds(), audio.passed_on.clone()),
+        #[cfg(web)]
+        video: video::Video::new(sink.clone(), audio.audio.stream_sounds()),
         identity: RwLock::new(config.identity),
         idle: Default::default(),
         images: Images::new(store::ImageStore::new(config.paths.images()), sink.clone()),
         profile: Mutex::new(profile),
-        audio: voice::Voice::start(
-            &config.audio,
-            (config.self_mute, config.self_deaf),
-            sink.clone(),
-            store::ImageStore::sounds(config.paths.sounds()),
-        ),
+        audio,
         dms: dm::Dms::load(config.paths.dms(uid), sink.clone()),
         files: Default::default(),
         paths: config.paths,
-        #[cfg(not(web))]
-        video: video::Video::new(sink.clone()),
         sink: sink.clone(),
     });
     if let Some(avatar) = avatar {
@@ -971,10 +999,10 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
             // In order on the video worker, so a quick Stop can't overtake its Start (or an
             // Unwatch a later Watch).
             #[cfg(not(web))]
-            Command::StartVideo { run, server, stream, target, fps, resolution, preview } => {
+            Command::StartVideo { run, server, stream, target, fps, resolution, preview, sound } => {
                 let (video, sink) = (shared.video.clone(), sink.clone());
                 shared.video.in_order(move || {
-                    if let Err(e) = video.start(run, server, stream, target, fps, resolution, preview) {
+                    if let Err(e) = video.start(run, server, stream, target, fps, resolution, preview, sound) {
                         sink(Event::VideoEnded { run, server, stream, reason: Some(e) });
                     }
                 });
@@ -985,11 +1013,18 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 shared.video.in_order(move || video.stop(stream));
             }
             #[cfg(not(web))]
-            Command::WatchVideo { server, session, stream, output } => {
+            Command::StopStreamSound { stream } => {
                 let video = shared.video.clone();
-                shared.video.in_order(move || video.watch(server, (session, stream), output));
+                shared.video.in_order(move || video.stop_sound(stream));
             }
-            #[cfg(not(web))]
+            Command::WatchVideo { server, session, stream, output, volume } => {
+                let video = shared.video.clone();
+                shared.video.in_order(move || video.watch(server, (session, stream), output, volume));
+            }
+            Command::SetStreamVolume { server, session, stream, volume } => {
+                let video = shared.video.clone();
+                shared.video.in_order(move || video.set_volume(server, (session, stream), volume));
+            }
             Command::UnwatchVideo { server, session, stream } => {
                 let video = shared.video.clone();
                 shared.video.in_order(move || video.unwatch(server, (session, stream)));

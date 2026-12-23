@@ -5,8 +5,10 @@
 //! to RGBA and shown. A viewer whose CPU can't keep up falls back to the next keyframe instead of
 //! drifting further behind.
 
+use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::codec::Decoder;
 
@@ -35,9 +37,11 @@ struct Input {
     data: Vec<u8>,
     keyframe: bool,
     captured_us: u64,
+    /// Not to be decoded before.
+    due: Instant,
 }
 
-/// Decodes one share. Dropping it stops the thread.
+/// Decodes one share. Dropping it stops the thread, without waiting for frames that are held back.
 pub struct Player {
     tx: Option<mpsc::Sender<Input>>,
     thread: Option<JoinHandle<()>>,
@@ -55,8 +59,14 @@ impl Player {
 
     /// Queues the next frame, in order.
     pub fn push(&self, data: Vec<u8>, keyframe: bool, captured_us: u64) {
+        self.push_later(data, keyframe, captured_us, Duration::ZERO);
+    }
+
+    /// Queues the next frame, in order, to be decoded once `hold` has passed (the stream's sound
+    /// takes that much longer).
+    pub fn push_later(&self, data: Vec<u8>, keyframe: bool, captured_us: u64, hold: Duration) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Input { data, keyframe, captured_us });
+            let _ = tx.send(Input { data, keyframe, captured_us, due: Instant::now() + hold });
         }
     }
 }
@@ -82,9 +92,26 @@ fn run(rx: mpsc::Receiver<Input>, mut sink: impl PictureSink) {
     let mut broken = true;
     let mut rgba = Vec::new();
     let mut batch = Vec::new();
-    while let Ok(first) = rx.recv() {
+    let mut waiting = VecDeque::new();
+    while let Some(first) = waiting.pop_front().or_else(|| rx.recv().ok()) {
+        loop {
+            let wait = first.due.saturating_duration_since(Instant::now());
+            // Even a wait of nothing gives up this thread's turn, and frames pile up on a busy system.
+            if wait.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(wait) {
+                Ok(next) => waiting.push_back(next),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
         batch.push(first);
-        batch.extend(rx.try_iter());
+        waiting.extend(rx.try_iter());
+        let now = Instant::now();
+        while let Some(next) = waiting.pop_front_if(|f| f.due <= now) {
+            batch.push(next);
+        }
         if batch.len() > MAX_BACKLOG {
             // Too far behind to catch up: keep only from the newest keyframe on.
             match batch.iter().rposition(|f| f.keyframe) {
@@ -149,6 +176,49 @@ mod tests {
         fn need_keyframe(&mut self) {
             let _ = self.0.send(Seen::NeedKey);
         }
+    }
+
+    #[test]
+    fn held_frames_keep_their_order_and_pace() {
+        let (w, h) = (160u32, 96u32);
+        let mut pattern = TestPattern::new(w, h);
+        let mut enc = Encoder::new(w, h, 30, 500_000).unwrap();
+        let mut i420 = Vec::new();
+        let (tx, rx) = std_mpsc::channel();
+        let player = Player::new(Tap(tx));
+        let start = Instant::now();
+        let hold = Duration::from_millis(150);
+        for i in 0..8u64 {
+            convert::bgra_to_i420(&pattern.render(i * 40), w, h, w as usize * 4, &mut i420);
+            let frame = enc.encode(&i420, i == 0, i * 40).unwrap().unwrap();
+            player.push_later(frame.data, frame.keyframe, i + 1, hold);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        // Each comes that much later, and none is skipped for the ones already waiting behind it.
+        for i in 0..8u64 {
+            let Seen::Picture(n) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("lost track") };
+            assert_eq!(n, i + 1);
+        }
+        assert!(start.elapsed() >= hold + Duration::from_millis(7 * 30));
+    }
+
+    #[test]
+    fn dropping_it_doesnt_wait_for_held_frames() {
+        let mut enc = Encoder::new(64, 64, 30, 500_000).unwrap();
+        let mut i420 = Vec::new();
+        convert::bgra_to_i420(&TestPattern::new(64, 64).render(0), 64, 64, 64 * 4, &mut i420);
+        let (tx, rx) = std_mpsc::channel();
+        let player = Player::new(Tap(tx));
+        for i in 0..8 {
+            let frame = enc.encode(&i420, true, i * 40).unwrap().unwrap();
+            player.push_later(frame.data, true, i, Duration::from_secs(3));
+        }
+        // Let it start waiting for the first.
+        std::thread::sleep(Duration::from_millis(100));
+        let dropping = Instant::now();
+        drop(player);
+        assert!(dropping.elapsed() < Duration::from_secs(1), "{:?}", dropping.elapsed());
+        assert_eq!(rx.iter().count(), 0, "showed what wasn't due");
     }
 
     #[test]

@@ -248,6 +248,12 @@ impl Ctx {
         Some(user.channel_permissions(&self.roles(), channel))
     }
 
+    /// May `user` speak in the voice channel they're in?
+    pub fn may_speak(&self, user: &UserInfo) -> bool {
+        let perms = user.voice_channel.and_then(|c| self.channel_permissions(user, c));
+        perms.is_some_and(|p| p.has(Permissions::SPEAK))
+    }
+
     /// May `user` see `channel` and what's said in it?
     pub fn can_view(&self, user: &UserInfo, channel: ChannelId) -> bool {
         self.channel_permissions(user, channel).is_some_and(|p| p.has(Permissions::VIEW_CHANNELS))

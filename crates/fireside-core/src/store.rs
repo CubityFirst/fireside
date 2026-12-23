@@ -218,6 +218,8 @@ pub struct Settings {
     /// Take out more of it, with more work: see [`Self::noise_suppression_level`]. Not in browsers.
     pub strong_noise_suppression: bool,
     pub local_users: std::collections::BTreeMap<String, LocalUser>,
+    /// The same for the sound of what each person shares, apart from their voice.
+    pub stream_volumes: std::collections::BTreeMap<String, LocalUser>,
     /// Load images linked in chat automatically. Off by default: fetching a link shows its host
     /// your IP address. When off, each image is a placeholder that loads on click.
     pub show_link_images: bool,
@@ -287,6 +289,7 @@ impl Default for Settings {
             noise_suppression: true,
             strong_noise_suppression: false,
             local_users: Default::default(),
+            stream_volumes: Default::default(),
             show_link_images: false,
             mention_sound: true,
             mention_flash: true,
@@ -309,6 +312,11 @@ impl Settings {
 
     pub fn local_user(&self, uid: &str) -> LocalUser {
         self.local_users.get(uid).copied().unwrap_or_default()
+    }
+
+    /// Your volume for the sound of what `uid` shares.
+    pub fn stream_volume(&self, uid: &str) -> LocalUser {
+        self.stream_volumes.get(uid).copied().unwrap_or_default()
     }
 }
 

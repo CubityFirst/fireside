@@ -17,7 +17,7 @@ use fireside_proto::{
     MessageId, Overwrite, PROTOCOL_VERSION, Permissions, Presence, READS_SINCE, RejectReason, Reply, Role, RoleIcon,
     RoleId, ServerMsg, SessionId, TextMessage, UserInfo, UserProfile, VOICE_CHAT_SINCE, VoiceState, attachment,
     channel_link, clean_color, clean_name, clean_nickname, clean_topic, emoji, image, integration, mention, profile,
-    reaction, read_frame, role_icon, sound, voice, write_frame,
+    reaction, read_frame, role_icon, sound, stream_sound, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -275,13 +275,15 @@ where
         let (link, ctx) = (link.clone(), ctx.clone());
         async move {
             while let Some(packet) = link.read_datagram().await {
-                if voice::decode_outgoing(&packet).is_none() || packet.len() > 2 + voice::MAX_OPUS_PAYLOAD {
+                let Some((_, payload)) = voice::decode_outgoing(&packet) else { continue };
+                if stream_sound::is_sound(payload) {
+                    ctx.video.relay_sound(&ctx, session, &packet);
                     continue;
                 }
-                let peers = ctx.hub.voice_peers(session, |u| {
-                    let perms = u.voice_channel.and_then(|c| ctx.channel_permissions(u, c));
-                    perms.is_some_and(|p| p.has(Permissions::SPEAK))
-                });
+                if payload.len() > voice::MAX_OPUS_PAYLOAD {
+                    continue;
+                }
+                let peers = ctx.hub.voice_peers(session, |u| ctx.may_speak(u));
                 if peers.is_empty() {
                     continue;
                 }
@@ -798,8 +800,8 @@ impl Client {
                 }
             }
             ClientMsg::StopVideo { stream } => ctx.video.stop(&ctx, (self.session, stream), None),
-            ClientMsg::WatchVideo { session, stream } => {
-                if let Err(e) = ctx.video.watch(&ctx, self.session, (session, stream)) {
+            ClientMsg::WatchVideo { session, stream, sound } => {
+                if let Err(e) = ctx.video.watch(&ctx, self.session, (session, stream), sound) {
                     self.error(e.to_string());
                 }
             }
@@ -4377,7 +4379,7 @@ pub(crate) mod tests {
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         admin.send(ClientMsg::JoinVoice { channel: lounge }).await;
-        let request = ShareRequest { source: ShareSource::Screen, width: 1280, height: 720, fps: 30 };
+        let request = ShareRequest { source: ShareSource::Screen, width: 1280, height: 720, fps: 30, sound: false };
         s.ctx.video.start_unlinked(&s.ctx, (admin.session(), SCREEN_STREAM), request);
         assert_eq!(last_shares(&ash.received()), Some(vec![admin.session()]));
 
