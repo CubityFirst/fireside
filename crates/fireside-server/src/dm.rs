@@ -249,13 +249,6 @@ impl Db {
         Ok(query.build().execute(&self.pool).await?.rows_affected())
     }
 
-    /// Deletes every undelivered DM `sender` left for anyone, when they're banned.
-    pub async fn drop_dms_from(&self, sender: &str) -> anyhow::Result<u64> {
-        let done =
-            sqlx::query("DELETE FROM direct_messages WHERE sender_uid = ?").bind(sender).execute(&self.pool).await?;
-        Ok(done.rows_affected())
-    }
-
     /// Deletes DMs stored before `cutoff` (Unix seconds), and any whose sender is banned: a ban
     /// drops them itself now, so those are from bans made by an older server.
     pub async fn purge_dms(&self, cutoff: i64) -> anyhow::Result<u64> {

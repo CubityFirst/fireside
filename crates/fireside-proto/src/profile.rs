@@ -124,7 +124,7 @@ impl std::error::Error for LinkError {}
 
 /// Unicode bidirectional embedding, override and isolate controls. They aren't `is_control`, but
 /// they can make text read differently from how it's stored, so profiles refuse them.
-fn is_bidi_control(c: char) -> bool {
+pub(crate) fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 

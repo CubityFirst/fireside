@@ -13,12 +13,13 @@ use fireside_proto::mention;
 use fireside_proto::perms::{self, Hierarchy};
 use fireside_proto::{
     AdminAction, Category, CategoryId, Channel, ChannelId, ChannelKind, ClientMsg, EVERYONE_ROLE, ImageHash,
-    JoinMethod, MEMBER_LIST_VERSION, MassMention, Member, MessageId, PRESENCE_VERSION, Permissions, Presence, Role,
-    RoleColor, RoleId, ServerInfo, ServerMsg, ServerUpdateState, SessionId, TextMessage, UserInfo, VoiceSettings,
+    JoinMethod, MEMBER_LIST_VERSION, MassMention, Member, MessageId, PRESENCE_VERSION, Permissions, Presence,
+    RejectReason, Role, RoleColor, RoleId, ServerInfo, ServerMsg, ServerUpdateState, SessionId, TextMessage, UserInfo,
+    VoiceSettings,
 };
 use rune::{
-    AppHandle, Color, FileDialogOptions, ImageCache, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, Shortcut,
-    ShortcutId, Taskbar, TextEdit, Tx, WindowHandle,
+    AppHandle, Color, FileDialogOptions, ImageCache, Key, KeyEvent, PointerPress, PopupAnchor, PopupItem, PopupMenu,
+    Shortcut, ShortcutId, Taskbar, TextEdit, Tx, WindowHandle,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use rune::{GlobalShortcutEvent, ShortcutPhase};
@@ -76,6 +77,8 @@ pub enum ServerTab {
     Roles,
     /// Everyone who has connected, online or not, and their roles.
     Members,
+    /// Who is banned, and lifting it.
+    Bans,
     /// Which messages here alert you.
     Notifications,
     /// Per-server options that only affect this client.
@@ -151,6 +154,10 @@ pub struct Server {
     /// What the server last said about updating itself, once an administrator asked. `Some(None)`
     /// while an answer is on its way.
     pub server_update: Option<Option<ServerUpdateState>>,
+    /// Who's banned, while the Bans tab needs it.
+    pub bans: crate::bans::BanList,
+    /// You were kicked or banned, and haven't tried to connect since.
+    pub removed: Option<crate::bans::Removed>,
 }
 
 /// What a prune would cover: members unseen for `days`, and whether those holding roles count.
@@ -244,6 +251,8 @@ impl Server {
             retry: Default::default(),
             scheduled: Vec::new(),
             server_update: None,
+            bans: Default::default(),
+            removed: None,
         }
     }
 
@@ -321,6 +330,7 @@ impl Server {
             ServerTab::Channels,
             ServerTab::Roles,
             ServerTab::Members,
+            ServerTab::Bans,
             ServerTab::Emoji,
             ServerTab::Soundboard,
             ServerTab::Integrations,
@@ -349,6 +359,7 @@ impl Server {
             ServerTab::Integrations => self.can_integrate(),
             ServerTab::Roles => self.can(Permissions::MANAGE_ROLES) || self.is_mine(),
             ServerTab::Members => self.can(Permissions::ASSIGN_ROLES) || self.is_mine(),
+            ServerTab::Bans => self.can(Permissions::BAN_MEMBERS) && self.supports(fireside_proto::bans::SINCE),
             ServerTab::Notifications | ServerTab::Local => true,
         }
     }
@@ -628,6 +639,9 @@ pub struct ServerForm {
     pub member_page_size: usize,
     /// Members ticked for bulk role changes, by UID.
     pub member_selection: HashSet<String>,
+    /// The Bans tab's search box, and how many rows it draws.
+    pub ban_filter: TextEdit,
+    pub bans_shown: usize,
     /// Why the server refused the last change made on this page, until dismissed.
     pub notice: Option<String>,
     /// That unsaved role edits can't be saved now, when the role editor isn't there to say it
@@ -869,6 +883,8 @@ impl ServerForm {
             member_page_for: (String::new(), MemberSort::default()),
             member_page_size: MEMBER_PAGE_SIZES[0],
             member_selection: HashSet::new(),
+            ban_filter: TextEdit::new(""),
+            bans_shown: crate::bans::BANS_SHOWN,
             notice: None,
             lost_edits: None,
         }
@@ -940,6 +956,9 @@ pub struct State {
     pub channel_dialog: ChannelDialog,
     /// Bookmark id of the server whose "Leave server?" confirmation is showing.
     pub confirm_leave: Option<u64>,
+    /// The "Kick, ban or unban them?" dialog, and the reason typed into it.
+    pub moderation: Option<crate::bans::Moderation>,
+    pub moderation_reason: TextEdit,
     /// Sidebar drag in progress, and where dropping it would put it.
     pub dragging: Option<Dragged>,
     pub drop_slot: Option<DropSlot>,
@@ -1209,6 +1228,8 @@ impl State {
             call_stats: CallStats::default(),
             channel_dialog: ChannelDialog::default(),
             confirm_leave: None,
+            moderation: None,
+            moderation_reason: TextEdit::new(""),
             dragging: None,
             drop_slot: None,
             embeds: Default::default(),
@@ -1386,6 +1407,8 @@ impl State {
                 member_page_for: (String::new(), MemberSort::default()),
                 member_page_size: MEMBER_PAGE_SIZES[0],
                 member_selection: HashSet::new(),
+                ban_filter: TextEdit::new(""),
+                bans_shown: crate::bans::BANS_SHOWN,
                 notice: None,
                 lost_edits: None,
             });
@@ -1411,6 +1434,13 @@ impl State {
             form.role = pick.map(|r| server.edit_role(r));
         }
         self.page = Page::ServerSettings(tab);
+        if let Some(index) = self.selected {
+            // Opening the tab again is another try at a list that didn't all come.
+            if tab == ServerTab::Bans && self.servers[index].bans.failed {
+                self.fetch_bans(index, None);
+            }
+            self.sync_bans(index);
+        }
     }
 
     /// The server settings form, for text field bindings. Always present while the page shows.
@@ -1430,6 +1460,7 @@ impl State {
     pub fn connect(&mut self, index: usize) {
         let Some(server) = self.servers.get_mut(index) else { return };
         server.status = Status::Connecting;
+        server.removed = None;
         server.retry.attempting();
         let command = Command::Connect {
             server: server.bookmark.id,
@@ -1538,6 +1569,7 @@ impl State {
         // Your draft goes along to the server that shows instead.
         self.hold_command();
         self.confirm_leave = None;
+        self.moderation.take_if(|m| m.server == id);
         if self.channel_dialog.open.is_some_and(|(server, _)| server == id) {
             self.channel_dialog.open = None;
         }
@@ -2821,17 +2853,10 @@ impl State {
             if disconnect {
                 menu = menu.item(PopupItem::new("disconnect-voice", "Disconnect from voice"));
             }
-            let kick = server.can(Permissions::KICK_MEMBERS);
-            let ban = server.can(Permissions::BAN_MEMBERS);
-            if kick || ban {
-                menu = menu.separator();
-            }
-            if kick {
-                menu = menu.item(PopupItem::new("kick", format!("Kick {}", user.nickname)).destructive(true));
-            }
-            if ban {
-                menu = menu.item(PopupItem::new("ban", format!("Ban {}", user.nickname)).destructive(true));
-            }
+        }
+        let moderate = server.moderation_items(&user.uid, &user.nickname);
+        if !moderate.is_empty() {
+            menu = menu.separator().items(moderate);
         }
         menu = menu.separator().item(PopupItem::new("copy-uid", "Copy identity UID"));
         let uid = user.uid.clone();
@@ -2856,8 +2881,7 @@ impl State {
                     server_deaf: !voice.server_deaf,
                 }),
                 "disconnect-voice" => s.admin(AdminAction::DisconnectVoice { session }),
-                "kick" => s.admin(AdminAction::Kick { session, reason: String::new() }),
-                "ban" => s.admin(AdminAction::Ban { session, reason: String::new() }),
+                "kick" | "ban" => s.moderation_pick(pick, &uid, tx),
                 "copy-uid" => tx.copy(uid.clone()),
                 "message" => s.message_user(server_id, uid.clone()),
                 other => {
@@ -2988,8 +3012,9 @@ impl State {
         }
     }
 
-    /// A member row's ⋮ menu: their roles, copy UID, and kick or ban while they're online.
-    pub fn member_menu(&mut self, uid: String, anchor: &str, tx: &mut Tx) {
+    /// Someone's menu by identity, online or not: a member row's ⋮ in settings, or a right-click
+    /// on someone offline. Their roles, copy UID, and kick or ban.
+    pub fn member_menu(&mut self, uid: String, anchor: impl Into<PopupAnchor>, tx: &mut Tx) {
         let Some(server) = self.current() else { return };
         let Some(member) = server.members.iter().flatten().find(|m| m.uid == uid) else { return };
         let mut menu = PopupMenu::new().item(
@@ -2999,31 +3024,19 @@ impl State {
             menu = menu.separator().submenu("Roles", roles);
         }
         menu = menu.separator().item(PopupItem::new("copy-uid", "Copy identity UID"));
-        let online = server.users.iter().find(|u| u.uid == uid);
-        let session = online.map(|u| u.session);
-        if let Some(user) = online.filter(|u| server.outranks(u)) {
-            let kick = server.can(Permissions::KICK_MEMBERS);
-            let ban = server.can(Permissions::BAN_MEMBERS);
-            if kick || ban {
-                menu = menu.separator();
-            }
-            if kick {
-                menu = menu.item(PopupItem::new("kick", format!("Kick {}", user.nickname)).destructive(true));
-            }
-            if ban {
-                menu = menu.item(PopupItem::new("ban", format!("Ban {}", user.nickname)).destructive(true));
-            }
+        let moderate = server.moderation_items(&uid, &member.nickname);
+        if !moderate.is_empty() {
+            menu = menu.separator().items(moderate);
         }
         if server.new_owner(&uid).is_some() {
             menu =
                 menu.separator().item(PopupItem::new(crate::owner::TRANSFER, "Transfer ownership…").destructive(true));
         }
-        tx.popup_menu(menu, anchor.to_owned(), move |s: &mut State, pick, tx| match (pick, session) {
-            (Some("copy-uid"), _) => tx.copy(uid.clone()),
-            (Some(crate::owner::TRANSFER), _) => s.confirm_transfer(&uid),
-            (Some("kick"), Some(session)) => s.admin(AdminAction::Kick { session, reason: String::new() }),
-            (Some("ban"), Some(session)) => s.admin(AdminAction::Ban { session, reason: String::new() }),
-            (Some(other), _) => {
+        tx.popup_menu(menu, anchor, move |s: &mut State, pick, tx| match pick {
+            Some("copy-uid") => tx.copy(uid.clone()),
+            Some(crate::owner::TRANSFER) => s.confirm_transfer(&uid),
+            Some(pick @ ("kick" | "ban")) => s.moderation_pick(pick, &uid, tx),
+            Some(other) => {
                 if let Some((id, granted)) = parse_role_pick(other) {
                     s.set_member_role(&uid, id, granted);
                 }
@@ -3459,6 +3472,9 @@ impl State {
         // What's on screen may have been read: its messages arrived, or how far you'd read them.
         let read = matches!(&event, ServerEvent::Message(ServerMsg::History { .. } | ServerMsg::ReadState(_)));
         let mut mentioned: Option<TextMessage> = None;
+        // You were kicked or banned; true if it just happened, not from an earlier ban.
+        let mut removal: Option<(crate::bans::Removed, bool)> = None;
+        let mut more_bans = None;
         let mut connected = false;
         let mut channels_changed = false;
         // The channel in front of you, where mentions don't need to wait for you.
@@ -3480,6 +3496,9 @@ impl State {
             .map(|id| (id, self.servers[index].channel(id).map(voice_chat::name)));
         {
             let s = &mut self.servers[index];
+            if let ServerEvent::Message(msg) = &event {
+                more_bans = s.bans.saw(msg);
+            }
             match event {
                 ServerEvent::Connecting => s.status = Status::Connecting,
                 ServerEvent::Connected { version, session, info, roles, channels, users, categories } => {
@@ -3488,6 +3507,8 @@ impl State {
                         save = true;
                     }
                     s.status = Status::Online;
+                    s.removed = None;
+                    s.bans = Default::default();
                     s.protocol = version;
                     s.retry.connected();
                     s.session = Some(session);
@@ -3683,9 +3704,7 @@ impl State {
                         owner_told = true;
                     }
                     ServerMsg::Kicked { reason, banned } => {
-                        let what = if banned { "Banned" } else { "Kicked" };
-                        s.status = Status::Failed(format!("{what}: {reason}"));
-                        s.retry.give_up();
+                        removal = Some((crate::bans::Removed::new(banned, &reason), true));
                     }
                     // The update taking you out of voice follows; the audio side already knows.
                     ServerMsg::VoiceMovedElsewhere { .. } => {
@@ -3711,9 +3730,12 @@ impl State {
                     }
                     _ => {}
                 },
+                ServerEvent::Rejected(RejectReason::Banned { reason }) => {
+                    removal = Some((crate::bans::Removed::new(true, &reason), false));
+                }
                 ServerEvent::Rejected(reason) => {
                     // A full server may have room later; the other refusals won't change.
-                    if reason != fireside_proto::RejectReason::ServerFull {
+                    if reason != RejectReason::ServerFull {
                         s.retry.give_up();
                     }
                     s.status = Status::Failed(reason.to_string());
@@ -3751,6 +3773,13 @@ impl State {
         {
             self.select_text_channel(now);
         }
+        if let Some((removed, live)) = removal {
+            self.was_removed(index, removed, live);
+        }
+        if more_bans.is_some() {
+            self.fetch_bans(index, more_bans);
+        }
+        self.sync_bans(index);
         if save {
             self.save_bookmarks();
         }

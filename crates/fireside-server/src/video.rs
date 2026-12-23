@@ -532,10 +532,38 @@ impl Video {
     /// Registers and announces a stream for a test session, which has no video link to start one.
     #[cfg(test)]
     pub fn start_unlinked(&self, ctx: &Ctx, key: Key, request: ShareRequest) {
-        let channel = ctx.hub.user(key.0).and_then(|u| u.voice_channel);
+        self.try_start_unlinked(ctx, key, request).unwrap();
+    }
+
+    /// The same, reading their channel as [`Self::start`] does.
+    #[cfg(test)]
+    pub fn try_start_unlinked(&self, ctx: &Ctx, key: Key, request: ShareRequest) -> Result<(), ShareError> {
         let limits = ctx.video_limits();
-        self.state.lock().unwrap().registry.start(key, channel, request, &limits).unwrap();
+        {
+            let mut state = self.state.lock().unwrap();
+            let channel = ctx.hub.user(key.0).and_then(|u| u.voice_channel);
+            state.registry.start(key, channel, request, &limits)?;
+        }
         self.announce(ctx);
+        Ok(())
+    }
+
+    /// The same for watching, as [`Self::watch`] does.
+    #[cfg(test)]
+    pub fn watch_unlinked(&self, ctx: &Ctx, viewer: SessionId, key: Key) -> Result<(), ShareError> {
+        {
+            let mut state = self.state.lock().unwrap();
+            let channel = ctx.hub.user(viewer).and_then(|u| u.voice_channel);
+            state.registry.watch(viewer, channel, key)?;
+        }
+        self.announce(ctx);
+        Ok(())
+    }
+
+    /// Every stream and who's watching it.
+    #[cfg(test)]
+    pub fn streams(&self) -> Vec<VideoStream> {
+        self.state.lock().unwrap().registry.list()
     }
 
     /// Forwards one frame from `sharer` to the viewers of the stream it belongs to.

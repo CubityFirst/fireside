@@ -1,11 +1,12 @@
 //! The profile card: a popover anchored to whoever was clicked, like Discord's.
 
-use fireside_proto::{ImageHash, Permissions, Presence, Role, RoleId, SessionId, UserInfo, UserProfile, VoiceState};
+use fireside_proto::{ImageHash, Permissions, Presence, Role, RoleId, UserInfo, UserProfile, VoiceState};
 use rune::{Align, Color, Drag, El, Icon, Phase, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 
 use super::widgets::{self, Kind, button, toggle};
+use crate::bans::Action;
 use crate::icons;
-use crate::profile::{Confirm, Lookup, OfflineAuthor, ago, short_uid};
+use crate::profile::{Lookup, OfflineAuthor, ago, short_uid};
 use crate::state::{Server, State};
 use crate::theme::{self, Palette};
 
@@ -146,8 +147,8 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                 },
             ),
         )),
-        Some(u) => Some(actions(s, server, &u.uid, Some(u), card.confirm, p)),
-        None => offline.map(|author| actions(s, server, &author.uid, None, card.confirm, p)),
+        Some(u) => Some(actions(s, server, &u.uid, Some(u), p)),
+        None => offline.map(|author| actions(s, server, &author.uid, None, p)),
     };
     if let Some(actions) = actions {
         body = body.child(el().w_full().h(1.0).fill(p.separator)).child(actions);
@@ -400,35 +401,31 @@ pub fn card_body(s: &State, data: &CardData, copied: bool, p: &Palette) -> El {
     col().w_full().child(top).child(content)
 }
 
-/// Local mute and volume for everyone; server mute, deafen, disconnect, kick and ban while
-/// they're `online`, for people ranked below you, each with its permission. The same things the
-/// right-click menu offers.
-fn actions(
-    s: &State,
-    server: &Server,
-    uid: &str,
-    online: Option<&UserInfo>,
-    confirm: Option<Confirm>,
-    p: &Palette,
-) -> El {
+/// Local mute and volume for everyone; for people ranked below you, each with its permission,
+/// server mute, deafen, disconnect and kick while they're `online`, and ban either way. The same
+/// things the right-click menu offers.
+fn actions(s: &State, server: &Server, uid: &str, online: Option<&UserInfo>, p: &Palette) -> El {
     let local = s.local_user(uid);
     let slider = volume_slider(uid.to_owned(), local.volume, p);
-    let uid = uid.to_owned();
+    let mute_uid = uid.to_owned();
     let mut list = col().w_full().px(16.0).py(12.0).gap(4.0).child(
         toggle("profile-card/local-mute", "Mute for me", local.muted, p)
-            .on_press(move |s: &mut State| s.toggle_local_mute(&uid)),
+            .on_press(move |s: &mut State| s.toggle_local_mute(&mute_uid)),
     );
     list = list.child(slider);
     // Moderation, for people ranked below you: each control needs its own permission.
+    let moderate = [Action::Kick, Action::Ban].into_iter().filter(|what| server.cant_moderate(*what, uid).is_none());
+    let moderate: Vec<El> = moderate.map(|what| moderate_button(what, uid, p)).collect();
+    let line = || el().w_full().h(1.0).fill(p.separator).my(8.0);
+    let mut ruled = false;
     if let Some(u) = online.filter(|u| server.outranks(u)) {
         let (session, voice) = (u.session, u.voice);
         let (mute, deaf) = (server.can(Permissions::MUTE_MEMBERS), server.can(Permissions::DEAFEN_MEMBERS));
         let disconnect = server.can(Permissions::DISCONNECT_MEMBERS) && u.voice_channel.is_some();
-        let (kick, ban) = (server.can(Permissions::KICK_MEMBERS), server.can(Permissions::BAN_MEMBERS));
-        if !(mute || deaf || disconnect || kick || ban) {
-            return list;
+        if mute || deaf || disconnect {
+            list = list.child(line());
+            ruled = true;
         }
-        list = list.child(el().w_full().h(1.0).fill(p.separator).my(8.0));
         if mute {
             list = list.child(toggle("profile-card/server-mute", "Server mute", voice.server_mute, p).on_press(
                 move |s: &mut State| {
@@ -459,43 +456,25 @@ fn actions(
                     .on_press(move |s: &mut State| s.admin(fireside_proto::AdminAction::DisconnectVoice { session })),
             );
         }
-        if kick || ban {
-            let mut buttons = row().w_full().gap(8.0).pt(8.0);
-            if kick {
-                buttons = buttons.child(moderate_button(session, Confirm::Kick, confirm, p));
-            }
-            if ban {
-                buttons = buttons.child(moderate_button(session, Confirm::Ban, confirm, p));
-            }
-            list = list.child(buttons);
-        }
     }
-    list
+    if moderate.is_empty() {
+        return list;
+    }
+    if !ruled {
+        list = list.child(line());
+    }
+    list.child(row().w_full().gap(8.0).pt(8.0).children(moderate))
 }
 
-fn moderate_button(session: SessionId, action: Confirm, confirm: Option<Confirm>, p: &Palette) -> El {
-    let armed = confirm == Some(action);
-    let (key, label) = match (action, armed) {
-        (Confirm::Kick, false) => ("profile-card/kick", "Kick"),
-        (Confirm::Kick, true) => ("profile-card/kick", "Confirm kick"),
-        (Confirm::Ban, false) => ("profile-card/ban", "Ban"),
-        (Confirm::Ban, true) => ("profile-card/ban", "Confirm ban"),
+fn moderate_button(what: Action, uid: &str, p: &Palette) -> El {
+    let (key, label) = match what {
+        Action::Kick => ("profile-card/kick", "Kick…"),
+        _ => ("profile-card/ban", "Ban…"),
     };
-    let (fill, hover, color) =
-        if armed { (p.danger, p.danger, p.on_accent) } else { (Color::TRANSPARENT, p.hover, p.danger) };
-    el().key(key)
-        .role("button")
-        .label(label)
-        .help(if armed { "Press again to confirm" } else { "Asks once more before acting" })
-        .h(32.0)
+    let uid = uid.to_owned();
+    button(key, label, Kind::Danger, p)
         .grow(1.0)
-        .center()
-        .radius(8.0)
-        .fill(fill)
-        .hover_fill(hover)
-        .border(1.0, p.danger)
-        .child(text(label).font(theme::LABEL).color(color).single_line())
-        .on_press(move |s: &mut State| s.card_moderate(session, action))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.ask_moderation(what, &uid, tx))
 }
 
 /// Playback volume for one person, 0 to 200%.

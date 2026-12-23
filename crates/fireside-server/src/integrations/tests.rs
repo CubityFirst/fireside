@@ -720,6 +720,7 @@ fn older_clients_are_told_in_the_name() {
     assert_eq!(for_older_client(ServerMsg::Available(Available::default())), None);
     assert_eq!(for_older_client(ServerMsg::CommandDone { id: 1, posted: false, error: None }), None);
     assert_eq!(for_older_client(ServerMsg::IntegrationDone { id: 1, error: None, secret: None }), None);
+    assert_eq!(for_older_client(ServerMsg::BanLifted { uid: "ash".into() }), None);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1287,4 +1288,143 @@ async fn slow_mode_remembers_commands_and_messages_across_a_restart() {
     let kept: Vec<(String,)> =
         sqlx::query_as("SELECT uid FROM last_commands ORDER BY uid").fetch_all(&s.ctx.db.pool).await.unwrap();
     assert_eq!(kept, [("ash".to_owned(),), ("rook".to_owned(),)]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bans (see `crate::bans`)
+
+fn ban(uid: &str) -> ClientMsg {
+    ClientMsg::Admin(AdminAction::BanMember { uid: uid.into(), reason: "spam".into() })
+}
+
+fn unban(uid: &str) -> ClientMsg {
+    ClientMsg::Admin(AdminAction::Unban { uid: uid.into() })
+}
+
+/// Connected or not, and by whichever of the two ways the app bans, someone banned takes what they
+/// answer for along, and it's back when the ban is lifted. Whoever has the settings open is told to
+/// look again both times.
+#[tokio::test]
+async fn a_ban_pauses_what_someone_answers_for_until_its_lifted() {
+    let s = server().await;
+    let port = serve(&s);
+    let general = text_channel(&s.ctx).await;
+    let bots = manager_role(&s.ctx).await;
+    let (address, _got) = app(|| reply(200, r#"{"text":"9"}"#)).await;
+    allow(&s.ctx, &[address]);
+    let mut admin = Device::connect(&s.ctx, "admin", true).await;
+    let mut birch = Device::with_roles(&s.ctx, "birch", &[bots]).await;
+    let mut misty = Device::with_roles(&s.ctx, "misty", &[bots]).await;
+    let (_, url) = made(&mut misty, general, "CI bot").await;
+    let (dice, _) = added(&mut misty, setup(&[general], &format!("http://{address}/"), &["roll"])).await;
+    let (_, kept) = made(&mut birch, general, "Weather").await;
+
+    let told = |msgs: Vec<ServerMsg>| msgs.iter().filter(|m| matches!(m, ServerMsg::Available(_))).count();
+    for connected in [true, false] {
+        admin.received();
+        birch.received();
+        if connected {
+            let ban = AdminAction::Ban { session: misty.session(), reason: String::new() };
+            admin.send(ClientMsg::Admin(ban)).await;
+        } else {
+            admin.send(ban("misty")).await;
+        }
+        assert!(s.ctx.db.ban_reason("misty").await.unwrap().is_some(), "{:?}", errors(&admin.received()));
+        assert_eq!(told(birch.received()), 1);
+        birch.send(ClientMsg::FetchIntegrations).await;
+        let list = listed(&birch.received());
+        let why = |uid: &str| {
+            let hooks = list.webhooks.iter().map(|w| (&w.owner_uid, &w.paused));
+            let all = hooks.chain(list.apps.iter().map(|a| (&a.owner_uid, &a.paused)));
+            all.filter(|(owner, _)| *owner == uid).map(|(_, why)| why.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(why("misty"), vec![Some("its owner is banned".to_owned()); 2]);
+        assert_eq!(why("birch"), [None]);
+        assert_eq!((say(port, &url, "one").await, say(port, &kept, "two").await), (403, 200));
+        let (_, error) = ran(&mut birch, run(general, dice, "roll", "")).await;
+        assert_eq!(error.as_deref(), Some("Dice is paused: its owner is banned"));
+
+        birch.received();
+        admin.send(unban("misty")).await;
+        assert_eq!(told(birch.received()), 1);
+        birch.send(ClientMsg::FetchIntegrations).await;
+        let list = listed(&birch.received());
+        assert!(list.webhooks.iter().all(|w| w.paused.is_none()) && list.apps[0].paused.is_none());
+        assert_eq!(say(port, &url, "three").await, 200);
+        assert_eq!(ran(&mut birch, run(general, dice, "roll", "")).await.1, None);
+    }
+
+    // Nobody has to look again over someone who answers for none.
+    Device::connect(&s.ctx, "ash", false).await.disconnect();
+    birch.received();
+    admin.send(ban("ash")).await;
+    assert_eq!(told(birch.received()), 0);
+}
+
+/// An app may still be thinking when whoever ran its command, or whoever answers for it, is banned.
+/// What it says then isn't posted.
+#[tokio::test]
+async fn a_ban_while_an_app_is_thinking_keeps_its_answer_out() {
+    let s = server().await;
+    let general = text_channel(&s.ctx).await;
+    let bots = manager_role(&s.ctx).await;
+    let mut admin = Device::connect(&s.ctx, "admin", true).await;
+    let mut misty = Device::with_roles(&s.ctx, "misty", &[bots]).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    allow(&s.ctx, &[address]);
+    let (dice, _) = added(&mut misty, setup(&[general], &format!("http://{address}/"), &["roll"])).await;
+
+    for whose in ["ash", "misty"] {
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        ash.send(run(general, dice, "roll", "")).await;
+        let (tcp, _) = listener.accept().await.unwrap();
+        admin.received();
+        admin.send(ban(whose)).await;
+        assert!(s.ctx.db.ban_reason(whose).await.unwrap().is_some());
+        let (tx, _got) = mpsc::unbounded_channel();
+        tokio::spawn(answer_on(TokioIo::new(tcp), tx, || reply(200, r#"{"text":"too late"}"#)));
+        let msgs = until(&mut ash, |m| matches!(m, ServerMsg::CommandDone { .. })).await;
+        assert!(matches!(msgs.last(), Some(ServerMsg::CommandDone { posted: false, error: Some(_), .. })), "{whose}");
+        assert!(texts(&admin.received()).is_empty(), "{whose}");
+        // Nor can someone who's out run another before their connection closes.
+        if whose == "ash" {
+            ash.send(run(general, dice, "roll", "")).await;
+            assert_eq!(ash.received(), []);
+        }
+        admin.send(unban(whose)).await;
+    }
+    assert!(s.ctx.db.history(general).await.unwrap().is_empty());
+}
+
+/// A message that was let through is stored before the ban is made, or not at all: the ban waits
+/// for it, and so does whoever made it before they're told it's done.
+#[tokio::test]
+async fn a_ban_waits_for_whats_being_posted() {
+    let s = server().await;
+    let mut admin = Device::connect(&s.ctx, "admin", true).await;
+    let _ash = Device::connect(&s.ctx, "ash", false).await;
+    let posting = s.ctx.integrations.hold().await;
+    let mut banning = Box::pin(admin.send(ban("ash")));
+    assert!(tokio::time::timeout(Duration::from_millis(500), &mut banning).await.is_err(), "it didn't wait");
+    assert_eq!(s.ctx.db.ban_reason("ash").await.unwrap(), None);
+    drop(posting);
+    banning.await;
+    assert_eq!(s.ctx.db.ban_reason("ash").await.unwrap().as_deref(), Some("spam"));
+}
+
+/// They aren't people: naming one bans nobody, least of all whoever set it up.
+#[tokio::test]
+async fn a_webhook_cant_be_banned() {
+    let s = server().await;
+    let general = text_channel(&s.ctx).await;
+    let mut admin = Device::connect(&s.ctx, "admin", true).await;
+    let mut misty = Device::with_roles(&s.ctx, "misty", &[manager_role(&s.ctx).await]).await;
+    let (id, _) = made(&mut misty, general, "CI bot").await;
+    for uid in [AuthorKind::Webhook.uid(id), AuthorKind::App.uid(id)] {
+        admin.received();
+        admin.send(ban(&uid)).await;
+        assert_eq!(errors(&admin.received()), ["Nobody with that UID has been here."]);
+    }
+    assert!(s.ctx.db.bans(None, 10).await.unwrap().is_empty() && s.ctx.hub.user(misty.session()).is_some());
 }

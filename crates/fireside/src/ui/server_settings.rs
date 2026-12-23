@@ -24,6 +24,7 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
         (ServerTab::Integrations, "Webhooks and apps"),
         (ServerTab::Roles, "Roles"),
         (ServerTab::Members, "Members"),
+        (ServerTab::Bans, "Bans"),
         (ServerTab::Notifications, "Notifications"),
         (ServerTab::Local, "This device"),
     ];
@@ -53,6 +54,7 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
             // The members table gets the room it needs.
             return layout_width(nav, "Members", super::members::page(s, server, form, p), 1100.0, p);
         }
+        ServerTab::Bans => ("Bans", super::bans::page(s, server, form, p)),
         ServerTab::Notifications => ("Notifications", super::notifications::page(s, server, p)),
         ServerTab::Local => ("This device", local(server, p)),
     };

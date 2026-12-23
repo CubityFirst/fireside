@@ -64,6 +64,11 @@ pub fn for_older_client(mut msg: ServerMsg, channels: &[Channel]) -> Option<Serv
         | ServerMsg::MemberUpdated(_)
         | ServerMsg::MembersRemoved { .. }
         | ServerMsg::PruneResult { .. }
+        // Who is banned and why. Only people who may ban are sent these (see `crate::bans`), and
+        // only by version 46 (see `for_version`).
+        | ServerMsg::Bans { .. }
+        | ServerMsg::BanAdded(_)
+        | ServerMsg::BanLifted { .. }
         | ServerMsg::RolesUpdated(_)
         | ServerMsg::ServerUpdated(_)
         | ServerMsg::ServerOwner { .. }

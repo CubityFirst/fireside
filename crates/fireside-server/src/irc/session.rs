@@ -8,10 +8,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use fireside_identity::Uid;
 use fireside_proto::integration::author_kind;
 use fireside_proto::{
-    AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, Hierarchy, IDLE_AFTER_SECS, MAX_NICKNAME_CHARS, MessageId,
+    AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, IDLE_AFTER_SECS, MAX_NICKNAME_CHARS, MessageId,
     Permissions, Presence, Reply, Role, ServerInfo, ServerMsg, SessionId, TextLimit, TextMessage, UserInfo, VoiceState,
     mention,
 };
@@ -22,10 +21,9 @@ use super::line::{self, Line, LineReader, Message};
 use super::names::{self, fold};
 use super::store::{Pos, Stored};
 use super::{Note, Target, text};
-use crate::Ctx;
 use crate::conn::Client;
-use crate::db::Without;
 use crate::outbox::{self, Receiver};
+use crate::{Ctx, bans};
 
 const VERSION: &str = concat!("fireside-server-", env!("CARGO_PKG_VERSION"));
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -282,12 +280,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     fn leave(&mut self) -> bool {
         self.client = None;
         self.ctx.irc.remove(self.session);
-        // The hub tells whoever could see us.
-        if self.session != 0 && self.ctx.hub.remove(self.session).is_some() {
-            tracing::info!(peer = %self.peer, uid = %self.uid, session = self.session, "IRC user disconnected");
-            return true;
+        if self.session == 0 {
+            return false;
         }
-        false
+        // The hub tells whoever could see us, unless a kick or ban already took us out.
+        self.ctx.hub.remove(self.session);
+        tracing::info!(peer = %self.peer, uid = %self.uid, session = self.session, "IRC user disconnected");
+        true
     }
 
     // ---- Output ----
@@ -617,8 +616,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             return Ok(None);
         };
         if let Some(reason) = profile.ban_reason {
-            self.reply("465", &[], &format!("You are banned from this server: {reason}"));
-            self.fatal(&format!("Banned: {reason}"));
+            self.refuse_banned(&reason);
             return Ok(None);
         }
         let known = profile.known;
@@ -639,6 +637,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         // Held until the session is registered, so a role change can't land between reading their
         // roles and the hub knowing about them.
         let role_guard = ctx.role_lock.lock().await;
+        // Nor can a ban, which holds it too: one that landed since the check above is seen here,
+        // and a later one finds the session registered and ends it.
+        if let Some(reason) = ctx.db.ban_reason(&uid).await? {
+            self.refuse_banned(&reason);
+            return Ok(None);
+        }
         let roles = ctx.db.member_roles(&uid).await?;
         let first_seen = ctx.db.member(&uid).await?.map_or_else(crate::db::now, |m| m.first_seen);
         let presence = ctx.db.presence(&uid).await?;
@@ -668,16 +672,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             self.fatal("This server is full");
             return Ok(None);
         };
-        // A ban that landed after the check above swept the sessions before this one registered.
-        let banned = ctx.db.ban_reason(&uid).await;
-        if !matches!(banned, Ok(None)) {
-            ctx.hub.remove(session);
-            if let Some(reason) = banned? {
-                self.reply("465", &[], &format!("You are banned from this server: {reason}"));
-                self.fatal("Banned");
-            }
-            return Ok(None);
-        }
         self.session = session;
         self.uid = uid.clone();
         self.notes = Some(ctx.irc.add(session, &uid));
@@ -695,6 +689,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         self.client = Some(Client::new(session, uid.clone(), tx, ctx.clone()));
         tracing::info!(peer = %self.peer, %uid, session, "{} connected over IRC", known.nickname);
         Ok(Some((rx, server)))
+    }
+
+    fn refuse_banned(&mut self, reason: &str) {
+        self.reply("465", &[], &bans::with_reason("You are banned from this server", reason));
+        self.fatal(&bans::with_reason("Banned", reason));
     }
 
     // ---- Signed in ----
@@ -886,6 +885,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         let Some(msg) = line::parse(raw) else { return Ok(Flow::Continue) };
         let cost = if matches!(msg.command.as_str(), "PRIVMSG" | "NOTICE" | "EDIT") { MESSAGE_COST } else { 1.0 };
         self.throttle(cost).await;
+        // Kicked or banned: nothing they sent counts any more, and why is next in the queue.
+        if self.ctx.hub.user(self.session).is_none() {
+            return Ok(Flow::Continue);
+        }
         // What the person does themselves. Clients send NOTICE, AWAY and the rest on their own.
         if matches!(
             msg.command.as_str(),
@@ -1048,7 +1051,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             }
             ServerMsg::ChannelsUpdated(channels) => self.channels_updated(channels).await?,
             ServerMsg::Kicked { reason, banned } => {
-                self.fatal(&if banned { format!("Banned: {reason}") } else { reason });
+                self.fatal(&bans::with_reason(if banned { "Banned" } else { "Kicked" }, &reason));
                 return Ok(Flow::Quit);
             }
             ServerMsg::Error { message } => self.notice(&message),
@@ -1101,6 +1104,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::PinChanged(_)
             // Owning the server gives nothing over IRC, which can't edit roles.
             | ServerMsg::ServerOwner { .. }
+            // The ban list is asked for with MODE.
+            | ServerMsg::Bans { .. }
+            | ServerMsg::BanAdded(_)
+            | ServerMsg::BanLifted { .. }
             // Browsers only.
             | ServerMsg::Challenge { .. }
             // IRC pages history with CHATHISTORY instead.
@@ -2081,6 +2088,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             return Ok(());
         };
         let mut args = msg.params.iter().skip(2);
+        // What's left once every letter has its mask is the reason for the bans.
+        let masks = modes.chars().filter(|c| !matches!(c, '+' | '-')).take(4).filter(|c| matches!(c, 'b' | 'o' | 'v'));
+        let reason = msg.params.iter().skip(2 + masks.count()).map(String::as_str).collect::<Vec<_>>().join(" ");
+        let reason = text::plain(&reason);
         let mut adding = true;
         let mut listed = false;
         // MODES=4 in ISUPPORT: at most four mode letters per command, the rest are ignored.
@@ -2102,7 +2113,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     Some(_) if !self.can(Permissions::BAN_MEMBERS) => {
                         self.reply("482", &[&chan], "You need the Ban members permission to ban")
                     }
-                    Some(mask) if adding => self.ban(mask).await?,
+                    Some(mask) if adding => self.ban(mask, &reason).await?,
                     Some(mask) => self.unban(mask).await?,
                 },
                 'o' | 'v' => {
@@ -2130,76 +2141,68 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             self.reply("482", &[chan], "You need the Ban members permission to see the ban list");
             return Ok(());
         }
-        for (uid, _, _) in self.ctx.db.banned().await? {
-            let line = self.num("367").arg(chan).arg(&format!("*!*@{uid}")).done();
-            self.push(line);
+        let mut bans = self.ctx.db.bans(None, usize::MAX).await?;
+        bans.sort_by(|a, b| a.nickname.cmp(&b.nickname));
+        for ban in bans {
+            let mut line = self.num("367").arg(chan).arg(&format!("*!*@{}", ban.uid));
+            // Who and when come as a pair, so a ban from before both were recorded has neither.
+            // The reason goes after them, where clients that don't expect one ignore it.
+            if let (Some(at), Some(by)) = (ban.at, ban.by) {
+                let who = Self::hostmask(&names::sanitize_nick(&by.nickname), &by.uid);
+                line = line.arg(&who).arg(&at.to_string());
+                if !ban.reason.is_empty() {
+                    // Short enough that the line stays within IRC's 512 bytes.
+                    let line = line.text(text::split(&ban.reason, 240)[0]);
+                    self.push(line);
+                    continue;
+                }
+            }
+            self.push(line.done());
         }
         self.reply("368", &[chan], "End of channel ban list");
         Ok(())
     }
 
-    /// `MODE #any +b mask`: bans every connected identity the mask matches, or an absent one by
-    /// `*!*@<UID>`. Bans are server-wide, like Fireside's.
-    async fn ban(&mut self, mask: &str) -> anyhow::Result<()> {
+    /// `MODE #any +b mask [reason]`: bans every connected identity the mask matches, or an absent
+    /// one by `*!*@<UID>`. Bans are server-wide, like Fireside's.
+    async fn ban(&mut self, mask: &str, reason: &str) -> anyhow::Result<()> {
         let mask = if mask.contains(['!', '@']) { mask.to_owned() } else { format!("{mask}!*@*") };
-        let me = self.me();
-        // One ban per person: the server bans their identity, which removes all of its sessions.
-        let targets: Vec<SessionId> = self
+        // People, not sessions: the server bans their identity, which removes them all.
+        let mut targets: Vec<String> = self
             .people()
             .into_iter()
             .filter(|u| u.uid != self.uid && names::mask_matches(&mask, &self.mask_of(&u.uid)))
-            .map(|u| u.session)
+            .map(|u| u.uid.clone())
             .collect();
-        if !targets.is_empty() {
-            for session in targets {
-                let reason = format!("banned by {me}");
-                self.fireside(ClientMsg::Admin(AdminAction::Ban { session, reason })).await?;
-            }
-            return Ok(());
-        }
-        let uid = mask.rsplit('@').next().unwrap_or("");
-        if !uid.is_empty() && !uid.contains(['*', '?']) && uid != self.uid {
-            let known = self.ctx.db.find_users(uid).await?.into_iter().find(|(u, _)| u == uid);
-            if let Some((uid, nickname)) = known {
-                // The same checks a ban from the app runs, under the same lock as role changes.
-                let ctx = self.ctx.clone();
-                let _guard = ctx.role_lock.lock().await;
-                let roles = ctx.roles();
-                // My rank as the hub has it now, not as this connection last heard.
-                let Some(mine) = ctx.hub.user(self.session).map(|u| u.hierarchy(&roles)) else { return Ok(()) };
-                if !mine.perms.has(Permissions::BAN_MEMBERS) {
-                    self.notice("You need the Ban members permission to ban.");
-                    return Ok(());
-                }
-                let theirs = Hierarchy::of(&roles, &ctx.db.member_roles(&uid).await?);
-                if !mine.outranks_member(&theirs) {
-                    self.notice(&format!("{nickname} is ranked level with or above you, so you can't ban them."));
-                    return Ok(());
-                }
-                let without = Without { member: Some(&uid), ..Default::default() };
-                if ctx.db.admin_count(without).await? == 0 && ctx.db.admin_count(Without::default()).await? > 0 {
-                    self.notice(
-                        "That would leave nobody with the Administrator permission. Give it to someone else first.",
-                    );
-                    return Ok(());
-                }
-                let reason = format!("banned by {me}");
-                ctx.db.ban(&uid, &reason).await?;
-                tracing::info!(by = %self.uid, %uid, "banned over IRC");
-                // Tells member lists to drop them.
-                if let Some(member) = ctx.db.member(&uid).await? {
-                    ctx.hub.broadcast(&ServerMsg::MemberUpdated(member), None);
-                }
-                // Anyone who connected as them since this connection last looked.
-                for session in ctx.hub.sessions_of(&uid) {
-                    let _ = session.tx.send(ServerMsg::Kicked { reason: reason.clone(), banned: true });
-                    crate::conn::close_soon(session.conn, b"removed by an admin");
-                }
-                self.notice(&format!("Banned {nickname} ({uid})."));
-                return Ok(());
+        if targets.is_empty() {
+            let uid = mask.rsplit('@').next().unwrap_or("");
+            if uid != self.uid && self.ctx.db.member(uid).await?.is_some() {
+                targets.push(uid.to_owned());
             }
         }
-        self.notice(&format!("Nobody connected matches {mask}. To ban someone who isn't here, use *!*@<their UID>."));
+        if targets.is_empty() {
+            self.notice(&format!(
+                "Nobody connected matches {mask}. To ban someone who isn't here, use *!*@<their UID>."
+            ));
+        }
+        for uid in targets {
+            self.remove(&uid, reason, true).await?;
+        }
+        Ok(())
+    }
+
+    /// Kicks or bans the person `uid` from the whole server, as the app does.
+    async fn remove(&mut self, uid: &str, reason: &str, ban: bool) -> anyhow::Result<()> {
+        let ctx = self.ctx.clone();
+        let _guard = ctx.role_lock.lock().await;
+        match ctx.remove_member(self.session, uid, reason, ban).await? {
+            Ok(name) => {
+                let done = if ban { "Banned" } else { "Kicked" };
+                tracing::info!(by = %self.uid, %uid, "{} over IRC", done.to_lowercase());
+                self.notice(&format!("{done} {name} ({uid})."));
+            }
+            Err(why) => self.notice(&why),
+        }
         Ok(())
     }
 
@@ -2207,34 +2210,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     /// outranking them, so a ban on someone ranked level with or above you isn't yours to lift.
     async fn unban(&mut self, mask: &str) -> anyhow::Result<()> {
         let uid = mask.rsplit('@').next().unwrap_or(mask);
-        // The same checks a ban runs, under the same lock as role changes.
         let ctx = self.ctx.clone();
         let _guard = ctx.role_lock.lock().await;
-        let roles = ctx.roles();
-        // My rank as the hub has it now, not as this connection last heard.
-        let Some(mine) = ctx.hub.user(self.session).map(|u| u.hierarchy(&roles)) else { return Ok(()) };
-        if !mine.perms.has(Permissions::BAN_MEMBERS) {
-            self.notice("You need the Ban members permission to lift a ban.");
-            return Ok(());
-        }
-        // Only something that could be a UID is looked up.
-        let banned = match Uid::parse(uid) {
-            Some(_) => ctx.db.member(uid).await?.filter(|m| m.banned),
-            None => None,
-        };
-        let Some(member) = banned else {
-            self.notice(&format!("There's no ban on {mask}. Bans are by identity: *!*@<UID> (see MODE #channel +b)."));
-            return Ok(());
-        };
-        // Banned people keep their roles, and get them back with the ban lifted.
-        if !mine.outranks_member(&Hierarchy::of(&roles, &member.roles)) {
-            let name = &member.nickname;
-            self.notice(&format!("{name} is ranked level with or above you, so you can't lift their ban."));
-            return Ok(());
-        }
-        if ctx.db.unban(uid).await? {
-            tracing::info!(by = %self.uid, %uid, "unbanned over IRC");
-            self.notice(&format!("Lifted the ban on {uid}."));
+        match ctx.lift_ban(self.session, uid).await? {
+            Ok(Some(_)) => {
+                tracing::info!(by = %self.uid, %uid, "unbanned over IRC");
+                self.notice(&format!("Lifted the ban on {uid}."));
+            }
+            Ok(None) => self
+                .notice(&format!("There's no ban on {mask}. Bans are by identity: *!*@<UID> (see MODE #channel +b).")),
+            Err(why) => self.notice(&why),
         }
         Ok(())
     }
@@ -2248,7 +2233,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             self.reply("482", &[chan], "You need the Kick members permission to kick");
             return Ok(());
         }
-        let reason = msg.param(2).unwrap_or("").to_owned();
+        let reason = text::plain(msg.param(2).unwrap_or(""));
         for target in targets.split(',') {
             match self.session_by_nick(target) {
                 None => self.reply("401", &[target], "No such nick/channel"),
@@ -2257,7 +2242,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                 }
                 // Fireside kicks are from the whole server, so this is too.
                 Some(session) => {
-                    self.fireside(ClientMsg::Admin(AdminAction::Kick { session, reason: reason.clone() })).await?
+                    let Some(uid) = self.users.get(&session).map(|u| u.uid.clone()) else { continue };
+                    self.remove(&uid, &reason, false).await?;
                 }
             }
         }
@@ -2701,6 +2687,7 @@ impl Ref {
 
 #[cfg(test)]
 mod tests {
+    use fireside_identity::Uid;
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 
     use super::*;
@@ -3755,6 +3742,230 @@ mod tests {
              :fireside.local 482 brock #general :You need the Ban members permission to see the ban list\r\n"
         );
         assert!(is_banned(&s.ctx, &meowth).await);
+    }
+
+    /// A webhook's nickname and address on IRC name nobody, least of all whoever set it up. Bans and
+    /// unbans made here pause it and start it again.
+    #[tokio::test]
+    async fn a_webhook_cant_be_kicked_or_banned_but_follows_its_owner() {
+        use crate::conn::tests::Device;
+        use fireside_proto::integration::IntegrationAction;
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        let misty_uid = Uid::from_public_key(&[5; 32]).to_string();
+        let mut watcher = Device::connect(&s.ctx, "watcher", true).await;
+        let mut misty = Device::connect(&s.ctx, &misty_uid, true).await;
+        let create = IntegrationAction::CreateWebhook { channel: general, name: "CI bot".into(), avatar: None };
+        misty.send(ClientMsg::Admin(AdminAction::Integration { id: 1, action: create })).await;
+        // Below an administrator now, so one can ban them.
+        s.ctx.db.set_member_role(&misty_uid, ADMIN_ROLE, false).await.unwrap();
+        let hooks = s.ctx.db.create_role("Hooks", None, Permissions::MANAGE_WEBHOOKS, false, false).await.unwrap();
+        s.ctx.db.set_member_role(&misty_uid, hooks, true).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        s.ctx.hub.update_identity(&misty_uid, |u| u.roles = vec![hooks]);
+        let mut oak = connect_with(&s.ctx, "oak", &[ADMIN_ROLE]).await;
+
+        let nick = "CI_bot[webhook]";
+        let lines = oak.ask(&format!("KICK #general {nick}")).await;
+        assert!(lines.iter().any(|l| l.contains(" 401 ")), "{lines:#?}");
+        for mask in [nick, "CI_bot[webhook]!*@*", "*!*@webhook.1", "*!fs@webhook.*", "webhook.1"] {
+            let lines = oak.ask(&format!("MODE #general +b {mask} :spam")).await;
+            assert!(lines.len() == 1 && lines[0].contains("Nobody connected matches"), "{mask}: {lines:#?}");
+        }
+        assert!(s.ctx.db.bans(None, 10).await.unwrap().is_empty());
+        assert!(s.ctx.hub.user(misty.session()).is_some());
+
+        for (mode, paused) in [("+b", true), ("-b", false)] {
+            watcher.received();
+            oak.ask(&format!("MODE #general {mode} *!*@{misty_uid}")).await;
+            assert_eq!(is_banned(&s.ctx, &misty_uid).await, paused);
+            assert!(watcher.received().iter().any(|m| matches!(m, ServerMsg::Available(_))), "{mode}");
+            watcher.send(ClientMsg::FetchIntegrations).await;
+            let listed = watcher.received().into_iter().find_map(|m| match m {
+                ServerMsg::Integrations(list) => Some(list.webhooks[0].paused.is_some()),
+                _ => None,
+            });
+            assert_eq!(listed, Some(paused), "{mode}");
+        }
+    }
+
+    /// What someone sent before they heard they were removed does nothing, but they still hear why.
+    #[tokio::test]
+    async fn what_a_removed_connection_sent_does_nothing() {
+        let s = server().await;
+        let mut oak = connect_with(&s.ctx, "oak", &[ADMIN_ROLE]).await;
+        let general = Target::Channel(general(&s.ctx).await).key();
+        let marker = "timestamp=2026-01-02T03:04:05.678Z";
+        for round in 0..8 {
+            let mut ash = connect_with(&s.ctx, "ash", &[]).await;
+            sqlx::query("UPDATE users SET last_seen = 1 WHERE uid = 'ash'").execute(&s.ctx.db.pool).await.unwrap();
+            // Out of the hub already, and what they send next may be read before the reason is.
+            let session = s.ctx.hub.user_by_uid("ash").unwrap().session;
+            oak.send("KICK #general ash :bye").await;
+            while s.ctx.hub.user(session).is_some() {
+                tokio::task::yield_now().await;
+            }
+            let sent = ["AWAY :lunch", "MARKREAD oak ", "MARKREAD #general ", "NICK gone", "PING :x", "QUIT :me first"];
+            let sent = sent.map(|l| if l.starts_with("MARKREAD") { format!("{l}{marker}") } else { l.to_owned() });
+            let _ = ash.writer.write_all(format!("{}\r\n", sent.join("\r\n")).as_bytes()).await;
+            let lines = closed(&mut ash).await;
+            assert!(lines.last().is_some_and(|l| l.ends_with("Kicked: bye")), "round {round}: {lines:#?}");
+            assert!(!lines.iter().any(|l| l.contains(" 306 ") || l.contains("MARKREAD") || l.contains("PONG")));
+            assert_eq!(s.ctx.db.presence("ash").await.unwrap(), Presence::Online, "round {round}");
+            for target in [Target::User("oak".into()).key(), general.clone()] {
+                assert_eq!(s.ctx.db.read_marker("ash", &target).await.unwrap(), None, "round {round}");
+            }
+            // They were here until just now, which is what pruning goes by.
+            let seen = async {
+                while s.ctx.db.member("ash").await.unwrap().unwrap().last_seen == 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), seen).await.expect("when they left was noted");
+            oak.sync().await;
+        }
+    }
+
+    /// The same for each line on its own, and for one that was already waiting for the lock a kick
+    /// or ban is made under.
+    #[tokio::test]
+    async fn a_removed_connection_runs_no_command() {
+        let s = server().await;
+        let (_oak, _) = Client::connect(&s.ctx, "oak", "").await;
+        let _ash = crate::conn::tests::Device::connect(&s.ctx, "ash", false).await;
+        let me = s.ctx.hub.user_by_uid("ash").unwrap();
+        let (stream, _other_end) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(stream);
+        let mut irc = Irc::new(s.ctx.clone(), ([127, 0, 0, 1], 1).into(), true, LineReader::new(reader), writer);
+        (irc.session, irc.uid) = (me.session, me.uid.clone());
+        irc.users.insert(me.session, me.clone());
+        let oak = s.ctx.hub.user_by_uid("oak").unwrap();
+        irc.users.insert(oak.session, oak);
+        irc.nicks = irc.assign_nicks();
+        let (tx, _rx) = outbox::channel();
+        irc.client = Some(crate::conn::Client::new(me.session, me.uid.clone(), tx, s.ctx.clone()));
+        let status = async || s.ctx.db.presence("ash").await.unwrap();
+
+        // Waiting for the lock when they're taken out.
+        let guard = s.ctx.role_lock.lock().await;
+        let mut away = Box::pin(irc.command("AWAY :lunch"));
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut away).await.is_err(), "it waits its turn");
+        s.ctx.hub.remove(me.session);
+        drop(guard);
+        away.await.unwrap();
+        assert_eq!(status().await, Presence::Online);
+
+        irc.out.clear();
+        for line in ["AWAY :lunch", "MARKREAD oak timestamp=2026-01-02T03:04:05.678Z", "PING :x", "MOTD", "QUIT"] {
+            assert!(irc.command(line).await.unwrap() == Flow::Continue, "{line}: the reason comes next");
+            assert_eq!(irc.out, "", "{line}");
+        }
+        assert_eq!(status().await, Presence::Online);
+        assert_eq!(s.ctx.db.read_marker("ash", &Target::User("oak".into()).key()).await.unwrap(), None);
+    }
+
+    /// Reads until the server closes the connection.
+    async fn closed(client: &mut Client) -> Vec<String> {
+        let mut lines = Vec::new();
+        let read = async {
+            while let Ok(Some(line)) = client.reader.next_line().await {
+                lines.push(line);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), read).await.expect("it closed");
+        lines
+    }
+
+    #[tokio::test]
+    async fn bans_over_irc_carry_a_reason_and_reach_people_who_are_away() {
+        let s = server().await;
+        let mods = mods_role(&s.ctx).await;
+        let mut brock = connect_with(&s.ctx, "brock", &[mods]).await;
+        let mut ash = connect_with(&s.ctx, "ash", &[]).await;
+        let mut app = crate::conn::tests::Device::connect(&s.ctx, "ash", false).await;
+        until(&mut brock, "JOIN").await;
+        brock.send("MODE #general +b ash!*@* being \x02very\x02 \x0304,01loud").await;
+        until(&mut brock, "Banned ash (ash).").await;
+        assert_eq!(closed(&mut ash).await.last().unwrap(), "ERROR :Closing Link: Banned: being very loud");
+        assert!(app.received().contains(&ServerMsg::Kicked { reason: "being very loud".into(), banned: true }));
+
+        // Someone away, by UID.
+        s.ctx.db.upsert_user("misty", &[0; 32], "misty", 8).await.unwrap();
+        let said = brock.ask("MODE #general +b *!*@misty :spam links").await;
+        assert!(said.iter().any(|l| l.ends_with(":Banned misty (misty).")), "{said:#?}");
+        let said = brock.ask("MODE #general +b *!*@misty").await;
+        assert!(said.iter().any(|l| l.ends_with(":misty is already banned.")), "{said:#?}");
+        // The list says who, when and why; a ban from before that was kept has only the mask.
+        let old = banned(&s.ctx, "old", &[]).await;
+        let at = s.ctx.db.ban_of("misty").await.unwrap().unwrap().at.unwrap();
+        let list = brock.ask("MODE #general b").await;
+        let entry = format!(":fireside.local 367 brock #general *!*@misty brock!{IDENT}@brock {at} :spam links");
+        assert!(list.contains(&entry), "{list:#?}");
+        assert!(list.contains(&format!(":fireside.local 367 brock #general *!*@{old}")), "{list:#?}");
+        // Signing in again is refused, with the reason.
+        let token = password(&s.ctx, "misty").await;
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        tokio::spawn(run(theirs, "192.0.2.1:5000".parse().unwrap(), true, s.ctx.clone()));
+        let (reader, writer) = tokio::io::split(ours);
+        let mut misty = Client { reader: LineReader::new(reader), writer, syncs: 0 };
+        misty.send(&format!("PASS {token}")).await;
+        misty.send("NICK misty").await;
+        misty.send("USER misty 0 * :misty").await;
+        let refused = closed(&mut misty).await;
+        assert!(refused.iter().any(|l| l.ends_with(":You are banned from this server: spam links")), "{refused:#?}");
+    }
+
+    #[tokio::test]
+    async fn kicks_over_irc_follow_the_apps_rules() {
+        let s = server().await;
+        let mut oak = connect_with(&s.ctx, "oak", &[ADMIN_ROLE]).await;
+        let mut ash = connect_with(&s.ctx, "ash", &[]).await;
+        until(&mut oak, "JOIN").await;
+        s.ctx.db.set_owner(Some("ash")).await.unwrap();
+        let said = oak.ask("KICK #general ash :bye").await;
+        assert!(said.iter().any(|l| l.ends_with(":ash owns this server, so they can't be kicked.")), "{said:#?}");
+        let said = oak.ask("MODE #general +b ash").await;
+        assert!(said.iter().any(|l| l.ends_with(":ash owns this server, so they can't be banned.")), "{said:#?}");
+        ash.sync().await;
+
+        s.ctx.db.set_owner(None).await.unwrap();
+        oak.send("KICK #general ash :mind the \x02language\x02").await;
+        until(&mut oak, "Kicked ash (ash).").await;
+        assert_eq!(closed(&mut ash).await.last().unwrap(), "ERROR :Closing Link: Kicked: mind the language");
+        let _back = connect_with(&s.ctx, "ash", &[]).await;
+    }
+
+    #[tokio::test]
+    async fn an_unban_over_irc_shows_in_the_app() {
+        let s = server().await;
+        let mut admin = crate::conn::tests::Device::connect(&s.ctx, "admin", true).await;
+        let meowth = banned(&s.ctx, "meowth", &[]).await;
+        let mut oak = connect_with(&s.ctx, "oak", &[ADMIN_ROLE]).await;
+        oak.ask(&format!("MODE #general -b *!*@{meowth}")).await;
+        let heard = admin.received();
+        assert!(heard.contains(&ServerMsg::BanLifted { uid: meowth.clone() }));
+        assert!(heard.iter().any(|m| matches!(m, ServerMsg::MemberUpdated(m) if m.uid == meowth && !m.banned)));
+    }
+
+    /// A ban landing anywhere in someone's sign-in leaves them out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_ban_during_sign_in_leaves_nobody_connected() {
+        let s = server().await;
+        let mut admin = crate::conn::tests::Device::connect(&s.ctx, "admin", true).await;
+        for i in 0..40u64 {
+            let uid = format!("ash{i}");
+            s.ctx.db.upsert_user(&uid, &[0; 32], &uid, 8).await.unwrap();
+            let token = password(&s.ctx, &uid).await;
+            let (ours, theirs) = tokio::io::duplex(1 << 16);
+            let session = tokio::spawn(run(theirs, "192.0.2.1:5000".parse().unwrap(), true, s.ctx.clone()));
+            let (_reader, mut writer) = tokio::io::split(ours);
+            writer.write_all(format!("PASS {token}\r\nNICK {uid}\r\nUSER {uid} 0 * :x\r\n").as_bytes()).await.unwrap();
+            // From before it starts to well after it's done.
+            tokio::time::sleep(Duration::from_micros(i * 250)).await;
+            admin.send(ClientMsg::Admin(AdminAction::BanMember { uid: uid.clone(), reason: String::new() })).await;
+            let _ = tokio::time::timeout(Duration::from_secs(10), session).await.expect("the session ended").unwrap();
+            assert!(s.ctx.hub.sessions_of(&uid).is_empty() && is_banned(&s.ctx, &uid).await);
+        }
     }
 
     /// Syncs until a line containing `needle` has come, and returns everything that came. A
