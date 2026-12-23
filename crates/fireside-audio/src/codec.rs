@@ -3,7 +3,7 @@
 //! - **Encoding** takes 20 ms of audio at a time. Opus Voice codes it mono, Opus Music stereo.
 //!   Up to [`VoiceSettings::MAX_20MS_BITRATE`] that's one 20 ms packet; above it, two 10 ms
 //!   packets, so no packet outgrows [`MAX_OPUS_PAYLOAD`].
-//! - **Loss:** Opus Voice packets carry in-band FEC, a rough copy of the packet before, to rebuild
+//! - **Loss:** Opus Voice packets can carry in-band FEC, a rough copy of the one before, to rebuild
 //!   a lost one from. Only Opus's speech modes can do that, so Opus Music goes without: it's coded
 //!   in CELT, Opus's music mode, and a lost packet is concealed.
 //! - **Decoding** is always to stereo. Each packet's TOC byte says how long it is and how many
@@ -349,7 +349,7 @@ pub(crate) mod tests {
         let mut enc = Encoder::new(VoiceSettings::new(64_000));
         let mut dec = Decoder::new();
         let mut frames = 0..;
-        for kbps in [64, 96, 384, 510, 64, 510, 128, 32, 96] {
+        for kbps in [64, 96, 384, 510, 64, 510, 128, 95, 96] {
             let settings = VoiceSettings::new(kbps * 1000);
             enc.update(settings);
             for n in 0..20 {
