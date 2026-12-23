@@ -8,12 +8,20 @@
 //! Everything is about the asker's own identity, and only channels it can see. Access is checked
 //! again after reading the database, so nothing about a channel slips out as it's hidden, and
 //! positions are written under the locks that changes to access take.
+//!
+//! A message in a quiet channel has everyone looking at it mark it read at about the same moment.
+//! One write each would hold up whatever is said next, so what's marked while a write is under way
+//! waits, and goes into the next one together (see [`Marks`]).
 
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use anyhow::Context;
 use fireside_proto::reads::{MAX_COUNT, MENTIONS_PAGE};
 use fireside_proto::{ChannelId, ChannelRead, MAX_CHANNELS, MassMention, MessageId, RoleId, ServerMsg};
 use fireside_proto::{SessionId, TextMessage, UserInfo};
+use tokio::sync::oneshot;
 
 use crate::Ctx;
 use crate::db::Db;
@@ -24,16 +32,69 @@ use crate::irc::{Note, Target};
 /// what it has and where to carry on from.
 const SCAN: i64 = 10_000;
 
+/// Positions written at once, unless one device alone marks more: a big server's worth takes
+/// several writes, with room for messages between them.
+const BATCH: usize = 500;
+
 /// Held while an identity's read state is read and queued for its devices, so what each of them
-/// hears last is the newest. Several identities may share one.
-#[derive(Default)]
-pub struct Locks([tokio::sync::Mutex<()>; 16]);
+/// hears last is the newest. Several identities may share one, and then can't be written together:
+/// there are enough that few do.
+pub struct Locks(Box<[tokio::sync::Mutex<()>]>);
+
+impl Default for Locks {
+    fn default() -> Self {
+        Self((0..256).map(|_| Default::default()).collect())
+    }
+}
 
 impl Locks {
     async fn of(&self, uid: &str) -> tokio::sync::MutexGuard<'_, ()> {
         let mut hasher = DefaultHasher::new();
         uid.hash(&mut hasher);
         self.0[hasher.finish() as usize % self.0.len()].lock().await
+    }
+}
+
+/// What's been marked read and waits to be written. A connection waits for its own before it asks
+/// for anything else, so there's never more than one for each, and what it asks next counts it.
+#[derive(Default)]
+pub struct Marks {
+    waiting: Mutex<Vec<Mark>>,
+    /// Held while some of them are written.
+    writing: tokio::sync::Mutex<()>,
+}
+
+/// What `session` has marked read.
+struct Mark {
+    session: SessionId,
+    channels: Vec<(ChannelId, MessageId)>,
+    done: oneshot::Sender<anyhow::Result<Marked>>,
+}
+
+/// What became of a [`Mark`].
+#[derive(Default)]
+struct Marked {
+    /// The channels in it that they can see.
+    seen: Vec<ChannelId>,
+    /// Those whose IRC read marker it moved.
+    moved: Vec<ChannelId>,
+}
+
+impl Marks {
+    fn waiting(&self) -> MutexGuard<'_, Vec<Mark>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The oldest, up to [`BATCH`] positions of them.
+    fn next(&self) -> Vec<Mark> {
+        let mut waiting = self.waiting();
+        let mut positions = 0;
+        let fit = waiting.iter().take_while(|m| {
+            positions += m.channels.len();
+            positions <= BATCH
+        });
+        let count = fit.count().max(1).min(waiting.len());
+        waiting.drain(..count).collect()
     }
 }
 
@@ -201,37 +262,42 @@ impl Db {
         Ok(rows.into_iter().map(read).collect())
     }
 
-    /// Moves how far `uid` has read each channel forward to that message, or to the last one before
-    /// it that's in the channel. Returns those whose IRC read marker it moved, with the marker.
-    async fn mark_read(&self, uid: &str, channels: &[(ChannelId, MessageId)]) -> anyhow::Result<Vec<(ChannelId, i64)>> {
+    /// Moves how far each `(uid, channel, message)` has read forward to that message, or to the last
+    /// one before it that's in the channel. Returns those whose IRC read marker it moved, with the
+    /// marker. Whoever isn't a member (any more) is passed over.
+    async fn mark_read(&self, marks: &[(&str, ChannelId, MessageId)]) -> anyhow::Result<Vec<(String, ChannelId, i64)>> {
+        if marks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = serde_json::to_string(marks)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let sql = forward!(
             "SELECT * FROM (
-                 SELECT ?1, json_extract(value, '$[0]') AS channel,
-                        MAX((SELECT m.id FROM messages m WHERE m.channel_id = json_extract(value, '$[0]')
-                             AND m.id <= json_extract(value, '$[1]') ORDER BY m.id DESC LIMIT 1)) AS id
-                 FROM json_each(?2) GROUP BY 2
+                 SELECT u.uid, json_extract(value, '$[1]') AS channel,
+                        MAX((SELECT m.id FROM messages m WHERE m.channel_id = json_extract(value, '$[1]')
+                             AND m.id <= json_extract(value, '$[2]') ORDER BY m.id DESC LIMIT 1)) AS id
+                 FROM json_each(?1) CROSS JOIN users u ON u.uid = json_extract(value, '$[0]') GROUP BY 1, 2
              ) WHERE id IS NOT NULL"
         );
-        sqlx::query(sql).bind(uid).bind(json_pairs(channels)).execute(&mut *tx).await?;
-        let moved: Vec<(String, i64)> = sqlx::query_as(
+        sqlx::query(sql).bind(&marks).execute(&mut *tx).await?;
+        let moved: Vec<(String, String, i64)> = sqlx::query_as(
             "INSERT INTO read_markers (uid, target, read_ms)
-             SELECT ?1, 'c:' || channel, ms FROM (
-                 SELECT channel, (SELECT sent_ms FROM messages m WHERE m.channel_id = channel AND m.id <= upto
-                                  ORDER BY m.id DESC LIMIT 1) AS ms
-                 FROM (SELECT json_extract(value, '$[0]') AS channel, MAX(json_extract(value, '$[1]')) AS upto
-                       FROM json_each(?2) GROUP BY 1)
+             SELECT uid, 'c:' || channel, ms FROM (
+                 SELECT uid, channel, (SELECT sent_ms FROM messages m WHERE m.channel_id = channel AND m.id <= upto
+                                       ORDER BY m.id DESC LIMIT 1) AS ms
+                 FROM (SELECT u.uid AS uid, json_extract(value, '$[1]') AS channel,
+                              MAX(json_extract(value, '$[2]')) AS upto
+                       FROM json_each(?1) CROSS JOIN users u ON u.uid = json_extract(value, '$[0]') GROUP BY 1, 2)
              ) WHERE ms IS NOT NULL
              ON CONFLICT(uid, target) DO UPDATE SET read_ms = excluded.read_ms WHERE excluded.read_ms > read_ms
-             RETURNING target, read_ms",
+             RETURNING uid, target, read_ms",
         )
-        .bind(uid)
-        .bind(json_pairs(channels))
+        .bind(&marks)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
         let channel = |target: &str| target.strip_prefix("c:").and_then(|id| id.parse().ok());
-        Ok(moved.into_iter().filter_map(|(target, ms)| Some((channel(&target)?, ms))).collect())
+        Ok(moved.into_iter().filter_map(|(uid, target, ms)| Some((uid, channel(&target)?, ms))).collect())
     }
 
     /// The newest [`MENTIONS_PAGE`] messages below `before` that mention `uid`, who has `roles`,
@@ -314,28 +380,79 @@ pub async fn answer(ctx: &Ctx, session: SessionId) -> anyhow::Result<()> {
 
 /// Answers `session`'s [`ClientMsg::MarkRead`](fireside_proto::ClientMsg::MarkRead), and tells the
 /// identity's other devices and IRC connections what moved.
-pub async fn mark(ctx: &Ctx, session: SessionId, mut channels: Vec<(ChannelId, MessageId)>) -> anyhow::Result<()> {
+pub async fn mark(ctx: &Arc<Ctx>, session: SessionId, mut channels: Vec<(ChannelId, MessageId)>) -> anyhow::Result<()> {
     let Some(me) = ctx.hub.user(session) else { return Ok(()) };
     channels.truncate(MAX_CHANNELS);
     let _guard = ctx.reads.of(&me.uid).await;
-    let access = settled(ctx).await;
+    let (done, marked) = oneshot::channel();
+    ctx.marks.waiting().push(Mark { session, channels, done });
+    // On its own, as others' may be written with it: this connection may close meanwhile. There's
+    // one of these for each that waits, so none is left behind.
+    tokio::spawn({
+        let ctx = ctx.clone();
+        async move { write_marks(&ctx).await }
+    });
+    let Marked { seen, moved } = marked.await.context("what was read wasn't stored")??;
     let Some(me) = ctx.hub.user(session) else { return Ok(()) };
-    let seen = visible(ctx, &me);
-    // A channel they can't see is passed over like one that doesn't exist.
-    channels.retain(|(channel, _)| seen.contains(channel));
-    let moved = ctx.db.mark_read(&me.uid, &channels).await?;
-    for (channel, ms) in &moved {
-        ctx.irc.notify(&me.uid, session, &Note::ReadMarker { target: Target::Channel(*channel), ms: *ms });
-    }
-    drop(access);
-    let asked: Vec<ChannelId> = channels.iter().map(|(channel, _)| *channel).collect();
-    let mut reads = state(ctx, &me, Some(&asked)).await?;
+    let mut reads = state(ctx, &me, Some(&seen)).await?;
     if let Some((tx, ..)) = ctx.hub.handle(session) {
         let _ = tx.send(ServerMsg::ReadState(reads.clone()));
     }
-    reads.retain(|r| moved.iter().any(|(channel, _)| *channel == r.channel));
+    reads.retain(|r| moved.contains(&r.channel));
     tell(ctx, &me.uid, session, reads);
     Ok(())
+}
+
+/// Writes what's waiting in [`Marks`], or the oldest of it, all in one go. Does nothing if that has
+/// been done already.
+async fn write_marks(ctx: &Ctx) {
+    let _writing = ctx.marks.writing.lock().await;
+    if ctx.marks.waiting().is_empty() {
+        return;
+    }
+    let access = settled(ctx).await;
+    // Taken only now, with whatever came while this waited.
+    let mut marks = Vec::new();
+    for mut mark in ctx.marks.next() {
+        let Some(me) = ctx.hub.user(mark.session) else {
+            let _ = mark.done.send(Ok(Marked::default()));
+            continue;
+        };
+        let seen = visible(ctx, &me);
+        // A channel they can't see is passed over like one that doesn't exist.
+        mark.channels.retain(|(channel, _)| seen.contains(channel));
+        marks.push((me.uid, mark));
+    }
+    let all: Vec<_> =
+        marks.iter().flat_map(|(uid, m)| m.channels.iter().map(|(c, upto)| (uid.as_str(), *c, *upto))).collect();
+    let moved = match ctx.db.mark_read(&all).await {
+        Ok(moved) => moved,
+        Err(e) => {
+            let why = format!("{e:#}");
+            for (_, mark) in marks {
+                let _ = mark.done.send(Err(anyhow::anyhow!("couldn't store what was read: {why}")));
+            }
+            return;
+        }
+    };
+    let mut markers: HashMap<String, Vec<(ChannelId, i64)>> = HashMap::new();
+    for (uid, channel, ms) in moved {
+        markers.entry(uid).or_default().push((channel, ms));
+    }
+    let mut written = Vec::with_capacity(marks.len());
+    for (uid, mark) in marks {
+        let seen: Vec<ChannelId> = mark.channels.iter().map(|(channel, _)| *channel).collect();
+        let mut moved = Vec::new();
+        for (channel, ms) in markers.get(&uid).into_iter().flatten().filter(|(channel, _)| seen.contains(channel)) {
+            ctx.irc.notify(&uid, mark.session, &Note::ReadMarker { target: Target::Channel(*channel), ms: *ms });
+            moved.push(*channel);
+        }
+        written.push((mark.done, Marked { seen, moved }));
+    }
+    drop(access);
+    for (done, marked) in written {
+        let _ = done.send(Ok(marked));
+    }
 }
 
 /// `session`, an IRC connection, has read `channel` up to `ms`. Tells the identity's devices and
@@ -431,7 +548,6 @@ pub fn here(ctx: &Ctx, channel: ChannelId, author: &str, mass: Option<MassMentio
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::Arc;
     use std::time::Duration;
 
     use fireside_proto::{AdminAction, ChannelKind, ClientMsg, EVERYONE_ROLE, Permissions};
@@ -748,6 +864,103 @@ pub(crate) mod tests {
             Some(ServerMsg::Mentions { id: 3, messages, next: None }) if messages.is_empty() => {}
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Starts `marking`, which has to wait for something the test holds.
+    async fn started<T>(marking: &mut (impl Future<Output = T> + Unpin)) {
+        assert!(tokio::time::timeout(Duration::from_millis(20), marking).await.is_err(), "it didn't wait");
+    }
+
+    /// How many transactions were stored since the write-ahead log was last emptied: each one's last
+    /// frame says how big the database is after it.
+    fn commits(server: &Server) -> usize {
+        const PAGE: usize = 4096;
+        let wal = std::fs::read(format!("{}-wal", server.path.display())).unwrap();
+        wal.get(32..).unwrap_or_default().chunks_exact(24 + PAGE).filter(|frame| frame[4..8] != [0; 4]).count()
+    }
+
+    #[tokio::test]
+    async fn what_many_read_at_once_is_written_together() {
+        let s = server().await;
+        let here = general(&s.ctx);
+        let mut devices = Vec::new();
+        for i in 0..20 {
+            devices.push(Device::connect(&s.ctx, &format!("viewer-{i}"), false).await);
+        }
+        let id = post(&s.ctx, here, "misty", Pings::default()).await;
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&s.ctx.db.pool).await.unwrap();
+        assert_eq!(commits(&s), 0);
+
+        let changing = s.ctx.role_lock.lock().await;
+        let marking = devices.iter().map(|d| super::mark(&s.ctx, d.session(), vec![(here, id)]));
+        let mut marking = Box::pin(futures_util::future::join_all(marking));
+        started(&mut marking).await;
+        drop(changing);
+        assert!(marking.await.into_iter().all(|marked| marked.is_ok()));
+        // One, and one more for each time some of them share a lock.
+        let commits = commits(&s);
+        assert!((1..=4).contains(&commits), "{commits} writes");
+        for (i, device) in devices.iter_mut().enumerate() {
+            assert_eq!(heard(device).unwrap()[0].read, id);
+            assert_eq!(agreed(&s.ctx.db, &format!("viewer-{i}"), here).await, id);
+        }
+    }
+
+    #[tokio::test]
+    async fn those_written_together_dont_affect_each_other() {
+        let s = server().await;
+        let (staff, role) = role_channel(&s.ctx, "staff").await;
+        let mut ash = Device::with_roles(&s.ctx, "ash", &[role]).await;
+        let mut misty = Device::with_roles(&s.ctx, "misty", &[role]).await;
+        let mut gone = Device::with_roles(&s.ctx, "gone", &[role]).await;
+        let left = Device::with_roles(&s.ctx, "left", &[role]).await;
+        let closed = Device::with_roles(&s.ctx, "closed", &[role]).await;
+        let id = post(&s.ctx, staff, "brock", Pings::default()).await;
+        for device in [&mut ash, &mut misty, &mut gone] {
+            device.received();
+        }
+
+        let changing = s.ctx.role_lock.lock().await;
+        let mark = |device: &Device| Box::pin(super::mark(&s.ctx, device.session(), vec![(staff, id)]));
+        let (mut a, mut b, mut c) = (mark(&ash), mark(&misty), mark(&gone));
+        let (mut d, mut e) = (mark(&left), mark(&closed));
+        for marking in [&mut a, &mut b, &mut c, &mut d, &mut e] {
+            started(marking).await;
+        }
+        // One can't see the channel any more, one is removed from the server, one disconnects, and
+        // one's connection is dropped as it waits.
+        s.ctx.hub.update_identity("ash", |u| u.roles.clear());
+        sqlx::query("DELETE FROM users WHERE uid = 'gone'").execute(&s.ctx.db.pool).await.unwrap();
+        s.ctx.hub.remove(left.session());
+        drop(e);
+        drop(changing);
+        for marked in [a.await, b.await, c.await, d.await] {
+            marked.unwrap();
+        }
+        assert_eq!(heard(&mut ash), Some(Vec::new()));
+        assert_eq!(heard(&mut misty).unwrap()[0].read, id);
+        assert_eq!(heard(&mut gone), Some(Vec::new()));
+        for (uid, read) in [("ash", 0), ("misty", id), ("left", 0)] {
+            assert_eq!(agreed(&s.ctx.db, uid, staff).await, read, "{uid}");
+        }
+        assert!(s.ctx.marks.waiting().is_empty());
+    }
+
+    #[test]
+    fn a_big_servers_marks_take_several_writes() {
+        let marks = Marks::default();
+        let add = |session, positions| {
+            let mark = Mark { session, channels: vec![(1, 1); positions], done: oneshot::channel().0 };
+            marks.waiting().push(mark);
+        };
+        let next = || marks.next().iter().map(|m| m.session).collect::<Vec<_>>();
+        add(1, BATCH - 1);
+        add(2, 1);
+        add(3, 1);
+        // Even if it's too much, or nothing at all.
+        add(4, BATCH + 1);
+        add(5, 0);
+        assert_eq!([next(), next(), next(), next(), next()], [vec![1, 2], vec![3], vec![4], vec![5], vec![]]);
     }
 
     #[tokio::test]
@@ -1101,7 +1314,7 @@ pub(crate) mod tests {
         let ms = db.message_ms(7, new).await.unwrap().unwrap();
         for (uid, _, read) in people {
             assert_eq!(agreed(&db, uid, 7).await, read, "{uid}");
-            db.mark_read(uid, &[(7, 4)]).await.unwrap();
+            db.mark_read(&[(uid, 7, 4)]).await.unwrap();
             assert_eq!(agreed(&db, uid, 7).await, read.max(4), "{uid}");
             db.set_read_marker(uid, "c:7", 4_500).await.unwrap();
             assert_eq!(agreed(&db, uid, 7).await, read.max(4), "{uid}");
@@ -1110,7 +1323,7 @@ pub(crate) mod tests {
             db.set_read_marker(uid, "c:7", ms).await.unwrap();
         }
         for (uid, ..) in &people[3..] {
-            db.mark_read(uid, &[(7, new)]).await.unwrap();
+            db.mark_read(&[(uid, 7, new)]).await.unwrap();
         }
         for (uid, ..) in people {
             assert_eq!(agreed(&db, uid, 7).await, new, "{uid}");

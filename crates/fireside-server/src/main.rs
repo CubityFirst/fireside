@@ -132,6 +132,8 @@ pub struct Ctx {
     pub irc: irc::Peers,
     /// Keeps what an identity's devices hear about its read state in order.
     pub reads: reads::Locks,
+    /// What people have read that's about to be stored.
+    pub marks: reads::Marks,
     /// Files attached to messages.
     pub attachments: attachments::Store,
     /// Wakes the scheduled message loop when a message is scheduled.
@@ -165,6 +167,7 @@ impl Ctx {
             video: Default::default(),
             irc: Default::default(),
             reads: Default::default(),
+            marks: Default::default(),
             scheduler: Default::default(),
             updater: Default::default(),
             integrations: Default::default(),
