@@ -771,6 +771,7 @@ Windows (x64), Linux (x64 and arm64) and macOS (Apple silicon). Each release has
 
 - `fireside-<target>[.exe]`: the client
 - `fireside-server-<target>[.exe]`: the server
+- the same programs compressed, with `.xz` on the end, which updates download
 - `fireside-web.tar.gz`: the browser client, as the folder a server's `site_dir` serves
 - `SHA256SUMS`
 
@@ -782,7 +783,7 @@ prereleases.
 
 **Updating:** release builds of the client check GitHub for a newer release on startup. You can
 also press the version label at the bottom of the server rail to check. When one is available,
-a banner offers **Update**: the client downloads the binary for its platform, verifies it against
+a banner offers **Update**: the client downloads the program for its platform, verifies it against
 `SHA256SUMS`, replaces itself, and offers **Restart now**. Set `FIRESIDE_NO_UPDATE_CHECK=1` to
 turn the automatic check off; debug builds only check with `FIRESIDE_UPDATE_CHECK=1`.
 
