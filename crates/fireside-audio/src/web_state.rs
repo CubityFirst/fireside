@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use crate::capture::Takes;
 use crate::{MOST_LATE, SAMPLE_RATE, UNSAID};
 
 /// Browsers queue the microphone's sound for Web Audio, up to about this long while all runs
@@ -19,15 +20,15 @@ pub fn delay(latency: Option<f64>) -> usize {
     (seconds * f64::from(SAMPLE_RATE)).ceil() as usize
 }
 
-/// Numbers the sound a worklet hands over, so that what it captured before a change in what may be
-/// sent is told from what it captured after, however long its messages wait. The page announces
+/// Numbers the sound a worklet hands over, so that what it captured before a change in where it
+/// goes is told from what it captured after, however long its messages wait. The page announces
 /// each generation to the worklet, which starts a new frame and marks what follows with it. Only
 /// sound of the latest is used, so once sending stops, whatever is still on its way is refused.
 #[derive(Default)]
 pub struct Generations {
     latest: u32,
-    /// Its sound may be sent.
-    allowed: bool,
+    /// Where its sound goes.
+    takes: Takes,
     /// Samples of it that have arrived.
     arrived: usize,
     /// Samples the open microphone's sound takes to reach the worklet.
@@ -44,10 +45,10 @@ impl Generations {
         self.latest
     }
 
-    /// Whether sound captured from now on may be sent. Returns the generation to announce if
-    /// that's a change.
-    pub fn allow(&mut self, allowed: bool) -> Option<u32> {
-        (allowed != std::mem::replace(&mut self.allowed, allowed)).then(|| self.next())
+    /// Where sound captured from now on goes. Returns the generation to announce if that's a
+    /// change.
+    pub fn takes(&mut self, takes: Takes) -> Option<u32> {
+        (takes != std::mem::replace(&mut self.takes, takes)).then(|| self.next())
     }
 
     /// A microphone was connected where there was none, or it was closed (with no `delay`).
@@ -55,6 +56,11 @@ impl Generations {
     pub fn restart(&mut self, delay: usize) -> u32 {
         self.delay = delay;
         self.next()
+    }
+
+    /// `samples` more of the latest generation aren't to be used either.
+    pub fn wait(&mut self, samples: usize) {
+        self.longest += samples;
     }
 
     /// Another microphone took over from the open one. The sound goes on as it was, but this one's
@@ -235,8 +241,8 @@ mod tests {
         let mut g = Generations::default();
         assert_eq!(g.accept(0, 960), Some(0), "nothing was announced, and nothing may be sent");
         let muted = g.restart(480);
-        assert_eq!(g.allow(false), None, "no change");
-        let talking = g.allow(true).unwrap();
+        assert_eq!(g.takes(Takes::Nothing), None, "no change");
+        let talking = g.takes(Takes::Call).unwrap();
         // One from before that waited, then new ones, which start with sound that was still on
         // its way from the microphone.
         assert_eq!(g.accept(muted, 960), None);
@@ -244,13 +250,27 @@ mod tests {
         assert_eq!(g.accept(talking, 960), Some(180));
         assert_eq!(g.accept(talking, 960), Some(0));
         // Let go: what's still on its way was marked before the worklet heard of it.
-        let muted = g.allow(false).unwrap();
+        let muted = g.takes(Takes::Nothing).unwrap();
         assert_eq!(g.accept(talking, 960), None);
         // Pressed again at once.
-        let again = g.allow(true).unwrap();
+        let again = g.takes(Takes::Call).unwrap();
         assert_eq!(g.accept(talking, 960), None);
         assert_eq!(g.accept(muted, 200), None);
         assert_eq!(g.accept(again, 960), Some(480));
+    }
+
+    #[test]
+    fn a_call_waits_longer_after_a_recording() {
+        let mut g = Generations::default();
+        g.restart(480);
+        let recording = g.takes(Takes::Recording).unwrap();
+        assert_eq!(g.accept(recording, 960), Some(480));
+        let call = g.takes(Takes::Call).unwrap();
+        g.wait(960);
+        assert_eq!(g.accept(recording, 960), None);
+        assert_eq!(g.accept(call, 960), Some(960));
+        assert_eq!(g.accept(call, 960), Some(480));
+        assert_eq!(g.accept(call, 960), Some(0));
     }
 
     #[test]
@@ -259,7 +279,7 @@ mod tests {
         // A test, which closes the microphone as it ends. Then it opens again for a call.
         let test = g.restart(480);
         g.restart(0);
-        let call = g.allow(true).unwrap();
+        let call = g.takes(Takes::Call).unwrap();
         let opened = g.restart(480);
         assert_eq!(g.accept(test, 960), None);
         assert_eq!(g.accept(call, 960), None);
@@ -272,7 +292,7 @@ mod tests {
         // Pressed with 10 ms of delay, and replaced 15 ms later by one with 50.
         let mut g = Generations::default();
         g.restart(ms(10));
-        let pressed = g.allow(true).unwrap();
+        let pressed = g.takes(Takes::Call).unwrap();
         assert_eq!(g.accept(pressed, ms(15)), Some(ms(10)));
         g.replaced(ms(50));
         assert_eq!(g.accept(pressed, ms(20)), Some(ms(20)), "all from before the press");
@@ -283,16 +303,16 @@ mod tests {
         g.replaced(ms(90));
         assert_eq!(g.accept(pressed, ms(20)), Some(0));
         // The next press goes by it too.
-        g.allow(false);
-        let pressed = g.allow(true).unwrap();
+        g.takes(Takes::Nothing);
+        let pressed = g.takes(Takes::Call).unwrap();
         assert_eq!(g.accept(pressed, ms(100)), Some(ms(90)));
         // One that's quicker, while the other's sound is still on its way.
-        g.allow(false);
-        let pressed = g.allow(true).unwrap();
+        g.takes(Takes::Nothing);
+        let pressed = g.takes(Takes::Call).unwrap();
         g.replaced(ms(10));
         assert_eq!(g.accept(pressed, ms(100)), Some(ms(90)));
-        g.allow(false);
-        let pressed = g.allow(true).unwrap();
+        g.takes(Takes::Nothing);
+        let pressed = g.takes(Takes::Call).unwrap();
         assert_eq!(g.accept(pressed, ms(100)), Some(ms(10)));
     }
 
@@ -318,7 +338,7 @@ mod tests {
         let mut g = Generations::default();
         g.restart(delay(Some(0.01)));
         g.replaced(delay(Some(0.6)));
-        let pressed = g.allow(true).unwrap();
+        let pressed = g.takes(Takes::Call).unwrap();
         let refused: usize = (0..50).map(|_| g.accept(pressed, 960).unwrap()).sum();
         assert!(refused >= 28_800, "{refused}");
         assert_eq!(g.accept(pressed, 960), Some(0), "and no longer");
@@ -357,7 +377,8 @@ mod tests {
                 most.set(most.get().max(delay(said)));
                 (delay(said), really + random(960))
             };
-            // On the page: since when sending has been allowed, and the open microphone.
+            // On the page: since when sound goes where it does now, and the open microphone.
+            let mut takes = Takes::Nothing;
             let mut since: Option<usize> = None;
             let mut mic: Option<usize> = None;
             // On their way: (arrives, generation) and (arrives, generation, when captured).
@@ -391,8 +412,16 @@ mod tests {
                             announce(g.restart(delay), random(slow));
                         }
                         _ => {
-                            since = if since.is_some() { None } else { Some(now) };
-                            announce(g.allow(since.is_some()).expect("a change"), random(slow));
+                            // Often nowhere; to a call or a recording, sometimes one right after the other.
+                            takes = match (takes, random(4)) {
+                                (Takes::Nothing, 0) => Takes::Recording,
+                                (Takes::Nothing, _) => Takes::Call,
+                                (Takes::Call, 0) => Takes::Recording,
+                                (Takes::Recording, 0) => Takes::Call,
+                                _ => Takes::Nothing,
+                            };
+                            since = (takes != Takes::Nothing).then_some(now);
+                            announce(g.takes(takes).expect("a change"), random(slow));
                         }
                     }
                 }
@@ -413,7 +442,7 @@ mod tests {
                     let Some(refused) = g.accept(id, captured.len()) else { continue };
                     let Some(since) = since else { continue };
                     let accepted = &captured[refused..];
-                    assert!(accepted.iter().all(|&at| at >= since), "captured before it was allowed");
+                    assert!(accepted.iter().all(|&at| at >= since), "captured before it was allowed, or for the other");
                     sent += accepted.len();
                     // Allowed for longer than any delay: whole, microphone replaced or not.
                     if captured.iter().all(|&at| at >= since + most.get()) {
@@ -439,6 +468,56 @@ mod tests {
         r.opened();
         assert_eq!(r.next(), None);
         r
+    }
+
+    /// Recording during a call, in the order the app has it: the browser isn't asked for the
+    /// microphone again, and the call gets no sound at any step.
+    #[test]
+    fn recording_in_a_call_keeps_the_microphone_open() {
+        use crate::TransmitMode;
+        use crate::capture::{Controls, Record};
+        type Step = fn(&mut Controls);
+        let (held, on): (Step, Step) = (|c| c.record = Record::Held, |c| c.record = Record::On);
+        let (mute, unmute): (Step, Step) = (|c| c.transmit = false, |c| c.transmit = true);
+        let release: Step = |c| c.record = Record::Off;
+        for (mode, push_to_talk) in [(TransmitMode::VoiceActivity, false), (TransmitMode::PushToTalk, true)] {
+            let mut controls = Controls { mode, push_to_talk, transmit: true, ..Controls::default() };
+            let mut requests = open();
+            let mut generations = Generations::default();
+            generations.restart(0);
+            let mut generation = generations.takes(Takes::Call).unwrap();
+            // Each as the engine takes it in. How often the microphone was closed.
+            let mut run = |steps: &[Step]| {
+                let mut closed = 0;
+                for (i, step) in steps.iter().enumerate() {
+                    step(&mut controls);
+                    generation = generations.takes(controls.takes()).unwrap_or(generation);
+                    assert!(!controls.may_send() || i + 1 == steps.len(), "step {i}");
+                    assert!(controls.takes() != Takes::Call || i + 1 == steps.len(), "step {i}");
+                    requests.want(controls.wants_input());
+                    if !controls.wants_input() && requests.open.is_some() {
+                        requests.closed();
+                        closed += 1;
+                    }
+                    if requests.next().is_some() {
+                        assert_eq!(requests.answered(true, true), Answer::Connect);
+                        requests.opened();
+                    }
+                }
+                (closed, requests.open.is_some())
+            };
+            // Starting a recording is `Held` and then `On`.
+            assert_eq!(run(&[held, on, mute]), (0, true), "{mode:?}");
+            assert_eq!(run(&[unmute, held, release]), (0, true), "{mode:?}");
+            // Muting first gives it up: what this is about.
+            assert_eq!(run(&[mute, held, held, on]), (1, true), "{mode:?}");
+            // It's full, or the call has to wait: nothing needs the microphone.
+            assert_eq!(run(&[held]), (1, false), "{mode:?}");
+            // Another before you talk again.
+            assert_eq!(run(&[held, on]), (0, true), "{mode:?}");
+            assert_eq!(run(&[held]), (1, false), "{mode:?}");
+            assert_eq!(run(&[unmute, release]), (0, true), "{mode:?}");
+        }
     }
 
     #[test]

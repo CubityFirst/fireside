@@ -1006,6 +1006,8 @@ pub struct State {
     pub attach: crate::attach::Attach,
     /// Which messages alert you.
     pub notify: crate::notify::Notify,
+    /// Voice messages being recorded, waiting to be sent, and playing.
+    pub voice_messages: crate::voice_messages::VoiceMessages,
 }
 
 /// One row of the `@` list.
@@ -1241,6 +1243,7 @@ impl State {
             replies: Default::default(),
             attach: Default::default(),
             notify: Default::default(),
+            voice_messages: Default::default(),
         }
     }
 
@@ -2121,12 +2124,14 @@ impl State {
         self.send_voice_state();
     }
 
-    /// Tells the servers. The microphone test counts as muted, so nobody hears you testing.
+    /// Tells the servers. The microphone test and recording a voice message count as muted, so
+    /// nobody hears you.
     pub(crate) fn send_voice_state(&self) {
         self.command(Command::SetVoiceState {
             self_mute: self.settings.self_mute
                 || self.settings.self_deaf
                 || self.mic_test.is_some()
+                || self.voice_messages.mutes()
                 || self.held_mute
                 || self.held_deaf,
             self_deaf: self.settings.self_deaf || self.held_deaf,
@@ -3345,7 +3350,9 @@ impl State {
                 self.slow_mode_event(index, &event);
                 self.integrations_event(index, &event);
                 self.attach_event(index, &event);
+                let talking_to = self.talking_to();
                 self.apply_server(index, event);
+                self.chat_taken(talking_to);
                 self.scan_link_images(index, scan);
                 if let Some(connected) = files {
                     self.attach_after(server, connected);
@@ -3368,7 +3375,12 @@ impl State {
                     self.images.load(cache, hash, bytes);
                 }
             }
-            Event::Error(message) | Event::AudioError(message) => self.error = Some(message),
+            Event::Error(message) => self.error = Some(message),
+            Event::AudioError(message) => {
+                if !self.playing_failed(&message) {
+                    self.error = Some(message);
+                }
+            }
             Event::LocalSpeaking(speaking) => self.local_speaking = speaking,
             Event::InputLevel { db, raw_db } => self.mic_level(db, raw_db),
             Event::MicError(why) => self.mic_failed(why),
@@ -3391,6 +3403,7 @@ impl State {
             | Event::WatchStats { .. }) => self.apply_video(event),
             Event::Dm(event) => self.apply_dm(event),
             Event::File(event) => self.apply_file(event),
+            Event::VoiceMessage(event) => self.apply_voice_message(event),
         }
     }
 

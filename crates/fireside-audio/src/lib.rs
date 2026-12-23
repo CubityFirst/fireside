@@ -37,6 +37,7 @@ pub mod ring;
 mod settings;
 pub mod sound;
 pub mod vad;
+pub mod voice_message;
 #[cfg(target_arch = "wasm32")]
 mod web;
 #[cfg(any(test, target_arch = "wasm32"))]

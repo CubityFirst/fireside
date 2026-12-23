@@ -31,6 +31,7 @@ pub use fireside_update as update;
 #[cfg(not(web))]
 pub mod video;
 mod voice;
+pub mod voice_messages;
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -50,6 +51,8 @@ use tokio::sync::mpsc;
 
 /// Making soundboard clips from audio files ([`sound::from_file`]).
 pub use fireside_audio::sound;
+/// The files voice messages are ([`voice_message::VoiceMessage`]).
+pub use fireside_audio::voice_message;
 pub use fireside_identity::{DEFAULT_SECURITY_LEVEL, Identity, Uid};
 pub use voice::{AudioConfig, Traffic, VoiceStats};
 
@@ -276,6 +279,8 @@ pub enum Command {
     Dm(dm::DmCommand),
     /// Files attached to messages.
     File(files::FileCommand),
+    /// Recording and playing voice messages.
+    VoiceMessage(voice_messages::VoiceMessageCommand),
 }
 
 #[derive(Debug, Clone)]
@@ -385,6 +390,8 @@ pub enum Event {
     Dm(dm::DmEvent),
     /// Files being sent or fetched.
     File(files::FileEvent),
+    /// Voice messages being recorded or played.
+    VoiceMessage(voice_messages::VoiceMessageEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -901,6 +908,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
             Command::PreviewSound(clip) => shared.audio.preview_sound(clip),
             Command::MonitorInputLevel(on) => shared.audio.audio.set_monitor(on),
             Command::HearMicrophone(on) => shared.audio.audio.set_hear(on),
+            Command::VoiceMessage(command) => voice_messages::run(command, &shared.audio.audio),
             Command::WatchVoiceStats(on) => {
                 if on && !watching_stats {
                     stats_ticker.reset_immediately();

@@ -98,6 +98,8 @@ pub struct Outgoing {
     pub files: Vec<Draft>,
     pub body: String,
     pub stage: Stage,
+    /// It's a voice message, on its own.
+    voice: bool,
     what: What,
 }
 
@@ -355,7 +357,7 @@ impl State {
         self.dms.current().map(|c| Spot::Dm(c.contact.uid.clone()))
     }
 
-    fn spot_on_screen(&self) -> Option<Spot> {
+    pub(crate) fn spot_on_screen(&self) -> Option<Spot> {
         match self.page {
             Page::Server => self.channel_spot(),
             Page::Dms => self.dm_spot(),
@@ -561,10 +563,36 @@ impl State {
 
     fn start_job(&mut self, spot: Spot, body: String, what: What) {
         let files = self.attach.take(&spot);
+        self.send_files(spot, files, false, body, what);
+    }
+
+    fn send_files(&mut self, spot: Spot, files: Vec<Draft>, voice: bool, body: String, what: What) {
         self.attach.last_job += 1;
         let job = self.attach.last_job;
-        self.attach.outgoing.push(Outgoing { job, spot, files, body, stage: Stage::Posting, what });
+        self.attach.outgoing.push(Outgoing { job, spot, files, body, stage: Stage::Posting, voice, what });
         self.run_job(job);
+    }
+
+    /// Sends a voice message from the message box on screen, answering what that answers. The
+    /// rest of what's in it stays.
+    pub(crate) fn post_voice(&mut self, spot: &Spot, file: Draft) {
+        let what = match spot {
+            Spot::Channel(..) => {
+                let reply = self.current_reply().cloned();
+                let (_, answered) = self.take_reply();
+                What::Post { pings: answered.into_iter().collect(), role_pings: Vec::new(), reply, chosen: Vec::new() }
+            }
+            Spot::Dm(_) => {
+                let reply = self.current_dm_reply();
+                self.cancel_dm_reply();
+                What::Dm { reply }
+            }
+        };
+        self.send_files(spot.clone(), vec![file], true, String::new(), what);
+        if matches!(spot, Spot::Channel(..)) {
+            // Sent from further back: go to where it lands.
+            self.show_latest();
+        }
     }
 
     fn run_job(&mut self, job: JobId) {
@@ -626,7 +654,11 @@ impl State {
                 d.file.id = id;
             }
         }
-        if let Some(why) = self.cant_go_back(&o) {
+        let why = self.cant_go_back(&o).or_else(|| {
+            let kept = !o.voice || o.files.first().is_some_and(|d| self.keep_again(&o.spot, &d.file));
+            (!kept).then(|| "you stopped it, and there's another voice message here now.".to_owned())
+        });
+        if let Some(why) = why {
             o.stage = Stage::Failed(why);
             // A new job, so nothing still to come about the stopped one is taken for its.
             self.attach.last_job += 1;
@@ -647,7 +679,9 @@ impl State {
             (Spot::Dm(peer), What::Dm { reply: Some(id) }) => self.replies.dm = Some((peer.clone(), id)),
             _ => {}
         }
-        self.attach.drafts.entry(o.spot).or_default().splice(0..0, o.files);
+        if !o.voice {
+            self.attach.drafts.entry(o.spot).or_default().splice(0..0, o.files);
+        }
     }
 
     /// Why a message can't go back in its message box without losing something of one of them.
@@ -655,7 +689,9 @@ impl State {
         if self.spot_on_screen().as_ref() != Some(&o.spot) {
             return Some("you stopped it.".into());
         }
-        if o.files.len() + self.attach.drafts(&o.spot).len() + self.attach.reading(&o.spot) > MAX_PER_MESSAGE {
+        if !o.voice
+            && o.files.len() + self.attach.drafts(&o.spot).len() + self.attach.reading(&o.spot) > MAX_PER_MESSAGE
+        {
             return Some(format!(
                 "you stopped it, and with the files in the message box now it would have more than {MAX_PER_MESSAGE}."
             ));
@@ -826,11 +862,13 @@ impl State {
                 if *id == server && s.is_none_or(|s| s.lost_chat(*channel)))
         };
         let jobs: Vec<JobId> = self.attach.outgoing.iter().filter(|o| gone(&o.spot)).map(|o| o.job).collect();
+        let voice: Vec<Spot> = self.voice_messages.spots().filter(|spot| gone(spot)).cloned().collect();
         let a = &mut self.attach;
         a.drafts.retain(|spot, _| !gone(spot));
         a.problems.retain(|spot, _| !gone(spot));
         a.reading.retain(|spot, _| !gone(spot));
         jobs.into_iter().for_each(|job| self.discard_job(job));
+        voice.iter().for_each(|spot| self.discard_voice(spot));
     }
 
     /// Drops the pictures of messages that are gone, or not loaded any more. A file being saved
@@ -864,6 +902,7 @@ impl State {
             a.viewer = None;
         }
         stop.into_iter().for_each(|key| self.command(Command::File(FileCommand::CancelFetch(key))));
+        self.forget_voice_files(kept);
     }
 
     /// Drops everything about a server that was removed from the rail.
@@ -883,8 +922,9 @@ impl State {
     // -----------------------------------------------------------------------------------------
     // Files on messages
 
-    fn wanted(&self, key: &FileKey) -> bool {
-        matches!(self.attach.picture(key), Some(Shown::Loading))
+    pub(crate) fn wanted(&self, key: &FileKey) -> bool {
+        self.voice_messages.wants(key)
+            || matches!(self.attach.picture(key), Some(Shown::Loading))
             || self.attach.saving.contains_key(key)
             || self.attach.viewer.as_ref().is_some_and(|v| matches!(v.shown, Shown::Loading) && v.source.key() == *key)
     }
@@ -1031,6 +1071,7 @@ impl State {
     }
 
     fn fetched(&mut self, key: FileKey, result: Result<Arc<[u8]>, String>) {
+        self.voice_fetched(&key, &result);
         if let Some(saving) = self.attach.saving.remove(&key) {
             match &result {
                 Ok(bytes) => self.write_saved(key.clone(), saving.to, bytes),
@@ -1673,6 +1714,7 @@ mod tests {
                 files: vec![],
                 body: "look".into(),
                 stage,
+                voice: false,
                 what,
             });
             s.servers[0].detached.insert(1, 0);

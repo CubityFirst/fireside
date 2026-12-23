@@ -386,12 +386,21 @@ impl Voice {
         let audio = Audio::start(
             settings,
             move |event| {
+                let event = match crate::voice_messages::event(event) {
+                    Ok(event) => return sink(event),
+                    Err(other) => other,
+                };
                 sink(match event {
                     AudioEvent::LocalSpeaking(on) => Event::LocalSpeaking(on),
                     AudioEvent::InputLevel { db, raw_db } => Event::InputLevel { db, raw_db },
                     AudioEvent::Devices { inputs, outputs } => Event::AudioDevices { inputs, outputs },
                     AudioEvent::Error(e) => Event::AudioError(e),
                     AudioEvent::MicError(e) => Event::MicError(e),
+                    // Told already.
+                    AudioEvent::Recording(_)
+                    | AudioEvent::Recorded(_)
+                    | AudioEvent::MessagePlaying { .. }
+                    | AudioEvent::MessageEnded { .. } => return,
                 })
             },
             {

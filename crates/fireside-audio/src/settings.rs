@@ -1,6 +1,7 @@
 //! What the engine reports and starts with, the same in both builds.
 
 use crate::TransmitMode;
+use crate::voice_message::{End, Progress, Recording};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioEvent {
@@ -14,6 +15,14 @@ pub enum AudioEvent {
         /// silence, which is also all that some systems give an app without permission.
         raw_db: f32,
     },
+    /// How a recording is going, about 16 times a second.
+    Recording(Progress),
+    /// A recording ended: asked to ([`crate::Audio::finish_recording`]), or full.
+    Recorded(Recording),
+    /// How far a voice message has played, about 10 times a second.
+    MessagePlaying { run: u64, ms: u32 },
+    /// It isn't playing any more, without having been stopped.
+    MessageEnded { run: u64, end: End },
     /// Answer to [`crate::Audio::list_devices`].
     Devices { inputs: Vec<String>, outputs: Vec<String> },
     /// The speakers couldn't be opened or failed while running. Reported once per failure; the

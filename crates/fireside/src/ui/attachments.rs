@@ -6,6 +6,7 @@ use fireside_proto::attachment::size_label;
 use rune::{Color, El, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 
 use super::embeds::{MAX_W, fit};
+use super::voice_messages;
 use super::widgets::{Kind, button, icon_button};
 use crate::attach::{AUTO_LOAD_BYTES, Draft, Item, Outgoing, Shown, Spot, Stage};
 use crate::icons;
@@ -52,13 +53,15 @@ pub fn attach_button(s: &State, spot: &Spot, enabled: bool, p: &Palette) -> Opti
 pub fn tray(s: &State, spot: &Spot, p: &Palette) -> Option<El> {
     let outgoing: Vec<&Outgoing> = s.attach.outgoing.iter().filter(|o| o.spot == *spot).collect();
     let (drafts, reading, problem) = (s.attach.drafts(spot), s.attach.reading(spot), s.attach.problem(spot));
-    if outgoing.is_empty() && drafts.is_empty() && reading == 0 && problem.is_none() {
+    let voice = voice_messages::bar(s, spot, p);
+    if outgoing.is_empty() && drafts.is_empty() && reading == 0 && problem.is_none() && voice.is_none() {
         return None;
     }
     let mut tray = col().key("attach/tray").w_full().px(16.0).pb(8.0).gap(6.0);
     for o in outgoing {
         tray = tray.child(outgoing_row(o, p));
     }
+    tray = tray.children(voice);
     if let Some(problem) = problem {
         let close = spot.clone();
         tray = tray.child(
@@ -268,6 +271,9 @@ pub fn under_message(s: &State, key: &str, items: Vec<Item>, p: &Palette) -> Opt
 }
 
 fn on_message(s: &State, key: String, item: Item, p: &Palette) -> El {
+    if let Some(ms) = crate::voice_messages::is_voice_message(&item) {
+        return voice_messages::card(s, key, item, ms, p);
+    }
     if !item.is_picture() {
         return card(s, key, item, None, p);
     }
@@ -364,7 +370,7 @@ fn card(s: &State, key: String, item: Item, note: Option<String>, p: &Palette) -
     r.child(save_or_cancel(&key, item, file, saving.is_some(), p))
 }
 
-fn save_or_cancel(key: &str, item: Item, file: FileKey, saving: bool, p: &Palette) -> El {
+pub(super) fn save_or_cancel(key: &str, item: Item, file: FileKey, saving: bool, p: &Palette) -> El {
     if saving {
         return icon_button(&format!("{key}/stop"), &icons::CLOSE, "Stop downloading", p.muted, p)
             .on_press(move |s: &mut State| s.cancel_save(&file));
