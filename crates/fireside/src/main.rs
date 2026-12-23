@@ -211,6 +211,10 @@ const SCENES: &[Scene] = &[
     ("roles-lost-owner", roles_lost_owner),
     ("roles-refused", roles_refused),
     ("roles-reconnecting", roles_reconnecting),
+    ("roles-everyone", roles_everyone),
+    ("roles-long", roles_long),
+    ("roles-long-locked", roles_long_locked),
+    ("roles-long-refused", roles_long_refused),
     ("members-owner", members_owner),
     ("members-owner-plain", members_owner_plain),
     ("owner-transfer", owner_transfer),
@@ -742,6 +746,51 @@ fn roles_lost_owner(s: &mut State) {
     });
 }
 
+/// The owner on @everyone, which has no name or colour to edit.
+fn roles_everyone(s: &mut State) {
+    demo(s);
+    own_server(s);
+    s.open_server_settings(ServerTab::Roles);
+    s.select_role(EVERYONE_ROLE);
+}
+
+/// Names as long as they go, with and without spaces, and one of them open with unsaved changes.
+fn roles_long(s: &mut State) {
+    demo(s);
+    let mut roles = demo_roles();
+    roles[1].name = "Community Administrators & Hosts".into();
+    roles[2].name = "InternationalTournamentOrganizer".into();
+    set_roles(s, roles, &[ADMIN]);
+    own_server(s);
+    s.open_server_settings(ServerTab::Roles);
+    s.select_role(MODERATOR);
+    s.toggle_role_permission(Permissions::BAN_MEMBERS);
+}
+
+/// The top one of those, for someone who no longer owns the server: locked.
+fn roles_long_locked(s: &mut State) {
+    roles_long(s);
+    lose_server(s);
+    s.select_role(ADMIN);
+}
+
+/// The longest the save bar's message gets: every permission given as the owner, by someone who's
+/// left with Manage roles alone.
+fn roles_long_refused(s: &mut State) {
+    demo(s);
+    let mut roles = demo_roles();
+    roles[0].permissions = Permissions::NONE;
+    roles[2].permissions = Permissions::MANAGE_ROLES;
+    set_roles(s, roles, &[MODERATOR]);
+    own_server(s);
+    s.open_server_settings(ServerTab::Roles);
+    s.select_role(MEMBER);
+    for info in fireside_proto::PERMISSIONS.iter().filter(|i| !i.is_parent) {
+        s.toggle_role_permission(info.perm);
+    }
+    lose_server(s);
+}
+
 /// An owner with no roles lost the server while handing it on, with a role edit unsaved.
 fn owner_lost(s: &mut State) {
     roles_top_owner_plain(s);
@@ -759,6 +808,14 @@ fn own_server(s: &mut State) {
     s.apply(fireside_core::Event::Server {
         server: 1,
         event: ServerEvent::Message(fireside_proto::ServerMsg::ServerOwner { uid }),
+    });
+}
+
+/// Takes the server from its owner.
+fn lose_server(s: &mut State) {
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Message(fireside_proto::ServerMsg::ServerOwner { uid: None }),
     });
 }
 
@@ -3218,6 +3275,7 @@ fn watching(s: &mut State) {
         keyframes: 4,
         skipped: 0,
         encode_ms: 9.0,
+        paused: false,
     };
     s.apply(fireside_core::Event::Sharing(SharingStatus {
         run,
@@ -3331,7 +3389,8 @@ fn share_screen(s: &mut State, w: u32, h: u32) {
     let run = RunId::new();
     s.video.sharing =
         Some(screen_share::MyShare { run, server: 1, stream: 0, name: "Screen 1".into(), preview, status: None });
-    let stats = ShareStats { width: w, height: h, fps: 30.0, bitrate: 1_420_000, ..Default::default() };
+    let stats =
+        ShareStats { width: w, height: h, source_width: w, source_height: h, paused: true, ..Default::default() };
     s.apply(fireside_core::Event::Sharing(SharingStatus {
         run,
         server: 1,

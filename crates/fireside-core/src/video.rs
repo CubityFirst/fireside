@@ -6,7 +6,8 @@
 //!   everything about a stream is addressed as `(session, stream)`.
 //! - **Upload:** one QUIC unidirectional stream per frame. The sharer only encodes a frame when
 //!   the upload isn't backed up (see [`Uploader`]), so a slow uplink lowers the frame rate rather
-//!   than adding delay.
+//!   than adding delay. While the server says nobody watches a stream, nothing is encoded or
+//!   uploaded for it (see [`Sharer::set_watched`]).
 //! - **Receive:** frames of one stream can complete out of order (each is its own QUIC stream),
 //!   so [`Reorder`] puts them back in sequence. A gap that doesn't fill in time, or a frame the
 //!   decoder chokes on, means waiting for a keyframe and asking the sender for one. A keyframe
@@ -511,6 +512,11 @@ impl Video {
                 s.streams = list.clone();
                 // Streams that ended take their players with them.
                 s.watching.retain(|key, _| list.iter().any(|st| (st.session, st.stream) == *key));
+                for (&stream, active) in self.streams.lock().unwrap().iter() {
+                    if active.conn == s.conn.stable_id() {
+                        active.sharer.set_watched(!unwatched(list, (s.session, stream)));
+                    }
+                }
             }
             ServerMsg::VideoAccepted { stream, request, limits } => {
                 let mut streams = self.streams.lock().unwrap();
@@ -830,6 +836,12 @@ impl Video {
     }
 }
 
+/// Whether `list` says for certain that nobody watches `key`. A stream that isn't in it (the server
+/// hasn't started it yet, or won't show it to us) may well have viewers.
+fn unwatched(list: &[VideoStream], key: Key) -> bool {
+    list.iter().any(|st| (st.session, st.stream) == key && st.viewers.is_empty())
+}
+
 /// Unregisters a connection when dropped.
 pub(crate) struct VideoGuard {
     video: Arc<Video>,
@@ -1090,6 +1102,25 @@ mod tests {
         assert_eq!(video.runs(|_| true), [(video::SCREEN_STREAM, share)]);
         assert_eq!((sent(&mut old), sent(&mut new)), (vec!["start", "stop"], vec!["start"]));
         assert_eq!(ended(&events), [(camera, Some("disconnected from the server".into()))]);
+    }
+
+    #[test]
+    fn a_stream_is_unwatched_only_when_the_server_lists_it_without_viewers() {
+        let stream = |session, stream, viewers| VideoStream {
+            session,
+            stream,
+            channel: 3,
+            source: ShareSource::Camera,
+            width: 64,
+            height: 64,
+            fps: 30,
+            viewers,
+        };
+        let list = [stream(1, 0, vec![]), stream(1, 1, vec![2]), stream(2, 1, vec![])];
+        assert!(unwatched(&list, (1, 0)));
+        assert!(!unwatched(&list, (1, 1)));
+        assert!(!unwatched(&list, (1, 2)), "not listed (yet)");
+        assert!(!unwatched(&[], (1, 0)));
     }
 
     #[test]
