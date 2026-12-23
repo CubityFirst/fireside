@@ -39,6 +39,10 @@ const IDLE_WAIT: Duration = Duration::from_millis(100);
 /// this long. The news that they are is right behind it, unless they've left again.
 const REQUEST_COUNTS_FOR: Duration = Duration::from_secs(3);
 
+/// How long the encoder may go on skipping the last picture of a still screen. After that it's
+/// made a keyframe, which is never skipped.
+const MAX_SKIPPING: Duration = Duration::from_millis(300);
+
 /// Size and frame rate choices for a share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShareConfig {
@@ -149,14 +153,13 @@ enum Source {
 }
 
 impl Source {
-    fn next(&mut self, fps: u32) -> Next {
+    fn next(&mut self, wait: Duration) -> Next {
         match self {
-            Source::Capture { capture, .. } => capture.slot().wait(IDLE_WAIT),
+            Source::Capture { capture, .. } => capture.slot().wait(wait),
             Source::Pattern { pattern, started, buffer } => {
                 let (width, height) = pattern.size();
                 let mut bgra = std::mem::take(buffer);
                 pattern.render_into(started.elapsed().as_millis() as u64, &mut bgra);
-                let _ = fps;
                 Next::Frame(CapturedFrame {
                     width,
                     height,
@@ -316,14 +319,17 @@ fn run(
     let mut encoder: Option<(Encoder, ShareConfig)> = None;
     let mut scaled = Vec::new();
     let mut i420 = Vec::new();
-    // The last converted picture, re-encoded as a keyframe if someone asks while the screen is
-    // still (capture only delivers frames when something changes).
-    let mut last: Option<(u32, u32)> = None;
+    // The last converted picture: its size and when it was captured. While the screen is still
+    // (capture only delivers frames when something changes) it's encoded again if the encoder
+    // skipped it, or as a keyframe if someone asks.
+    let mut last: Option<(u32, u32, u64)> = None;
     // The last picture sent, for the preview: `last`, unless the encoder skipped that one. Then
     // it's still in `before`, which only screen shares keep: cameras show a self-view instead.
     let mut sent: Option<(u32, u32, u64)> = None;
     let mut before = Vec::new();
     let mut last_sent = false;
+    // Since when the encoder has been skipping `last`, if it did.
+    let mut skipping: Option<Instant> = None;
     // A capture that arrived while the upload was backed up. Kept (replaced by newer ones) so the
     // final picture still goes out if the screen then stays still. The same goes for one that
     // arrived while nobody was watching.
@@ -348,8 +354,11 @@ fn run(
         // Pace without bursting to catch up after a stall.
         next_at = (next_at + interval).max(Instant::now() - interval);
 
+        // A skipped picture gets another try every frame interval, unless a newer one comes first.
+        // To the encoder each try is a frame's worth of bitrate saved, so faster would overspend.
+        let wait = if skipping.is_some() { interval.min(IDLE_WAIT) } else { IDLE_WAIT };
         let mut new = false;
-        let mut frame = match source.next(config.fps) {
+        let mut frame = match source.next(wait) {
             Next::Frame(frame) => {
                 new = true;
                 if let Some(preview) = control.preview.lock().unwrap().as_mut() {
@@ -396,6 +405,13 @@ fn run(
                 // Newer than anything sent, so the preview mustn't go back to that.
                 sent = None;
             }
+            // Nobody needs the picture the encoder skipped any more, but your own preview does.
+            if skipping.take().is_some() && frame.is_none() {
+                (sent, last_sent) = (last, true);
+                if let (Some((w, h, at)), Some(preview)) = (last, control.share_preview.lock().unwrap().as_mut()) {
+                    preview.sent(&i420, (w, h), at, Duration::ZERO, interval);
+                }
+            }
             (stats.fps, stats.bitrate, stats.encode_ms, stats.paused) = (0.0, 0, 0.0, true);
             *control.stats.lock().unwrap() = stats;
             if let Some(preview) = control.share_preview.lock().unwrap().as_mut() {
@@ -423,7 +439,7 @@ fn run(
             window_start = Instant::now();
         }
         let want_key = control.keyframe.load(Ordering::Relaxed);
-        let resend = want_key && last.is_some();
+        let resend = skipping.is_some() || (want_key && last.is_some());
         if (frame.is_none() && !resend) || !sink.ready() {
             held = frame;
             // Time to spare: the preview catches up with the last frame sent.
@@ -455,10 +471,12 @@ fn run(
             stats.source_width = frame.width;
             stats.source_height = frame.height;
             source.recycle(frame.bgra);
-            last = Some((ow, oh));
+            last = Some((ow, oh, captured_us));
+            skipping = None;
         } else {
-            (ow, oh) = last.expect("checked above");
-            captured_us = capture::now_us();
+            let at;
+            (ow, oh, at) = last.expect("checked above");
+            captured_us = if skipping.is_some() { at } else { capture::now_us() };
         }
 
         // A new size, frame rate or server cap needs a new encoder (which starts with a keyframe).
@@ -483,7 +501,8 @@ fn run(
         }
         let (enc, _) = encoder.as_mut().expect("made above");
         let key_due = last_key.is_none_or(|t| t.elapsed() >= MIN_KEYFRAME_INTERVAL);
-        let force = fresh || (want_key && key_due);
+        let overdue = skipping.is_some_and(|since| since.elapsed() >= MAX_SKIPPING);
+        let force = fresh || ((want_key || overdue) && key_due);
         let at_ms = started.elapsed().as_millis() as u64;
         let encoded = enc.encode(&i420, force, at_ms);
         let went = matches!(encoded, Ok(Some(_)));
@@ -491,6 +510,7 @@ fn run(
             Ok(Some(out)) => {
                 sent = Some((ow, oh, captured_us));
                 last_sent = true;
+                skipping = None;
                 if out.keyframe {
                     last_key = Some(Instant::now());
                     control.keyframe.store(false, Ordering::Relaxed);
@@ -509,8 +529,9 @@ fn run(
                 };
                 sink.send(EncodedFrame { header, data: out.data });
             }
-            // Skipped to stay within the bitrate.
-            Ok(None) => {}
+            // Skipped to stay within the bitrate. Nothing's missing if this picture went before.
+            Ok(None) if last_sent => {}
+            Ok(None) => skipping = skipping.or(Some(t0)),
             Err(e) => {
                 on_event(SharerEvent::Ended(e));
                 return;
@@ -556,6 +577,21 @@ mod tests {
     impl FrameSink for Collect {
         fn ready(&mut self) -> bool {
             self.ready.load(Ordering::Relaxed)
+        }
+        fn send(&mut self, frame: EncodedFrame) {
+            let _ = self.tx.send(frame);
+        }
+    }
+
+    /// Takes this many tries at encoding a frame, then says the network is backed up.
+    struct Limited {
+        tx: mpsc::Sender<EncodedFrame>,
+        tries: Arc<AtomicU32>,
+    }
+
+    impl FrameSink for Limited {
+        fn ready(&mut self) -> bool {
+            self.tries.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
         }
         fn send(&mut self, frame: EncodedFrame) {
             let _ = self.tx.send(frame);
@@ -627,6 +663,62 @@ mod tests {
     }
 
     #[test]
+    fn a_still_screen_ends_on_its_last_picture_when_the_encoder_skipped_it() {
+        let (w, h) = (640u32, 360u32);
+        for ask in [false, true] {
+            let slot = Arc::new(capture::FrameSlot::default());
+            let source = Source::Capture { capture: Capture::new(slot.clone(), Box::new(|| {})), gone: "" };
+            let (tx, rx) = mpsc::channel();
+            let mut config = config();
+            config.limits.max_bitrate = 100_000;
+            let tries = Arc::new(AtomicU32::new(100_000));
+            let sink = Limited { tx, tries: tries.clone() };
+            let sharer = Sharer::spawn(SCREEN_STREAM, source, config, sink, |_| {});
+            let mut viewer = codec::Decoder::new().unwrap();
+            let mut seen = Vec::new();
+
+            // Noise, which uses up the bitrate. Then the last change, a plain light page.
+            let mut seed = 1u32;
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            for px in bgra.as_chunks_mut::<4>().0 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                px[..3].fill((seed >> 25) as u8);
+            }
+            let stride = w as usize * 4;
+            slot.put(CapturedFrame { width: w, height: h, stride, bgra, captured_us: 1 });
+            let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            viewer.decode(&first.data, Some(&mut seen)).unwrap();
+            let before = tries.load(Ordering::Relaxed);
+            if ask {
+                sharer.request_keyframe();
+            }
+            let bgra = vec![230u8; (w * h * 4) as usize];
+            slot.put(CapturedFrame { width: w, height: h, stride, bgra, captured_us: 2 });
+
+            let mut last = first.header;
+            let mut key = false;
+            while let Ok(f) = rx.recv_timeout(Duration::from_secs(1)) {
+                if last.captured_us == 1 {
+                    // Skipped, but not for longer than allowed (at 30 fps).
+                    let tries = before - tries.load(Ordering::Relaxed);
+                    assert!((2..=12).contains(&tries), "{tries} tries");
+                }
+                viewer.decode(&f.data, Some(&mut seen)).unwrap();
+                key |= f.header.keyframe;
+                last = f.header;
+            }
+            assert!(last.captured_us >= 2, "the last picture never went out");
+            let off = seen.as_chunks::<4>().0.iter().filter(|px| px[0].abs_diff(230) > 12).count();
+            assert!(off < (w * h / 100) as usize, "the viewer has an older picture: {off} pixels are off");
+            assert!(key || !ask);
+            // Sent, so there are no more tries.
+            let after = tries.load(Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(tries.load(Ordering::Relaxed), after);
+        }
+    }
+
+    #[test]
     fn your_own_preview_leaves_out_what_the_encoder_skipped() {
         let (w, h) = (640u32, 360u32);
         // Noise in one colour (B, G or R), far too much for the bitrate; flat grey without one.
@@ -650,7 +742,9 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let mut config = ShareConfig { fps: 60, ..config() };
             config.limits.max_bitrate = 100_000;
-            let sink = Collect { tx, ready: Arc::new(AtomicBool::new(true)) };
+            // One try for each picture.
+            let tries = Arc::new(AtomicU32::new(3));
+            let sink = Limited { tx, tries: tries.clone() };
             let sharer = Sharer::spawn(stream, source, config, sink, |_| {});
             let (ptx, pictures) = mpsc::channel();
             let preview = SharePreview::new(move |p| {
@@ -673,13 +767,21 @@ mod tests {
                 sharer.set_share_preview(preview.take());
                 std::thread::sleep(Duration::from_millis(500));
             }
-            drop(sharer);
             let shown: Vec<_> = pictures.try_iter().collect();
             assert_eq!(shown.iter().map(|p| p.captured_us).collect::<Vec<_>>(), want, "stream {stream}, early {early}");
             if let Some(last) = shown.last() {
                 let px = &last.rgba[..4];
                 assert!(px[1] > 100 && px[0] < 60, "the green one, not the red one: {px:?}");
             }
+            // With more tries the red one is sent, and shown.
+            tries.store(100_000, Ordering::Relaxed);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap().header.captured_us, 3);
+            std::thread::sleep(Duration::from_millis(500));
+            drop(sharer);
+            let shown: Vec<_> = pictures.try_iter().collect();
+            assert_eq!(shown.iter().map(|p| p.captured_us).collect::<Vec<_>>(), [3], "stream {stream}, early {early}");
+            let px = &shown[0].rgba[..4];
+            assert!(px[0] > 100 && px[1] < 60, "the red one, not the green one: {px:?}");
         }
     }
 
