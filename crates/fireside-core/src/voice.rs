@@ -835,7 +835,7 @@ pub(crate) mod tests {
     }
 
     /// A connection on this machine, and the server's end of it.
-    pub(crate) async fn link_and_far_end() -> (Link, Link, [quinn::Endpoint; 2]) {
+    pub(crate) async fn link_and_far_end() -> (Link, quinn::Connection, [quinn::Endpoint; 2]) {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let made = rcgen::generate_simple_self_signed(vec!["test".to_owned()]).unwrap();
@@ -866,7 +866,7 @@ pub(crate) mod tests {
     }
 
     /// [`in_voice`] with these others connected, and the server's end of the connection.
-    async fn in_voice_with(others: &[UserInfo]) -> (Arc<Voice>, UserInfo, Link, [quinn::Endpoint; 2]) {
+    async fn in_voice_with(others: &[UserInfo]) -> (Arc<Voice>, UserInfo, quinn::Connection, [quinn::Endpoint; 2]) {
         let config = AudioConfig {
             input_device: Some("no such microphone".into()),
             output_device: Some("no such speakers".into()),
@@ -908,7 +908,7 @@ pub(crate) mod tests {
     }
 
     /// The sequence number of the next packet the server gets.
-    async fn arrives(server: &Link) -> u16 {
+    async fn arrives(server: &quinn::Connection) -> u16 {
         let packet = tokio::time::timeout(Duration::from_secs(10), server.read_datagram()).await;
         fireside_proto::voice::decode_outgoing(&packet.expect("nothing arrived").unwrap()).unwrap().0
     }
