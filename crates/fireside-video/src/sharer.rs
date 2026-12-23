@@ -400,7 +400,8 @@ fn run(
             *control.stats.lock().unwrap() = stats;
             if let Some(preview) = control.share_preview.lock().unwrap().as_mut() {
                 match (&frame, size, sent) {
-                    (Some(frame), Some(size), _) => preview.unsent(frame, size, new),
+                    // One held back by the network until now hasn't been shown either.
+                    (Some(frame), Some(size), _) => preview.unsent(frame, size, new || !was_paused),
                     (_, _, Some((w, h, at))) => preview.idle(if last_sent { &i420 } else { &before }, (w, h), at),
                     _ => {}
                 }
@@ -687,6 +688,8 @@ mod tests {
         slot: Arc<capture::FrameSlot>,
         sharer: Sharer,
         sent: mpsc::Receiver<EncodedFrame>,
+        /// The network keeps up.
+        ready: Arc<AtomicBool>,
         events: mpsc::Receiver<SharerEvent>,
         previews: mpsc::Receiver<crate::Picture>,
     }
@@ -697,14 +700,15 @@ mod tests {
             let source = Source::Capture { capture: Capture::new(slot.clone(), Box::new(|| {})), gone: "" };
             let (tx, sent) = mpsc::channel();
             let (say, events) = mpsc::channel();
-            let sink = Collect { tx, ready: Arc::new(AtomicBool::new(true)) };
+            let ready = Arc::new(AtomicBool::new(true));
+            let sink = Collect { tx, ready: ready.clone() };
             let sharer = Sharer::spawn(SCREEN_STREAM, source, config(), sink, move |e| drop(say.send(e)));
             let (ptx, previews) = mpsc::channel();
             sharer.set_share_preview(Some(SharePreview::new(move |p| {
                 let _ = ptx.send(p);
                 None
             })));
-            Self { slot, sharer, sent, events, previews }
+            Self { slot, sharer, sent, ready, events, previews }
         }
 
         /// The screen turns `grey` all over.
@@ -760,7 +764,6 @@ mod tests {
         screen.expect_key(160);
         assert!(!screen.sharer.stats().paused);
         // Nor did anything move while nobody watched this time.
-        std::thread::sleep(MIN_KEYFRAME_INTERVAL);
         screen.sharer.set_watched(false);
         screen.expect_nothing();
         screen.sharer.set_watched(true);
@@ -768,11 +771,23 @@ mod tests {
     }
 
     #[test]
+    fn your_own_preview_shows_what_the_network_held_back_when_the_last_viewer_left() {
+        let screen = Screen::share();
+        screen.show(640, 360, 40);
+        screen.expect_key(40);
+        screen.expect_preview(40);
+        screen.ready.store(false, Ordering::Relaxed);
+        screen.show(640, 360, 80);
+        screen.expect_nothing();
+        screen.sharer.set_watched(false);
+        screen.expect_preview(80);
+    }
+
+    #[test]
     fn a_keyframe_request_counts_as_a_viewer_for_a_while() {
         let screen = Screen::share();
         screen.show(640, 360, 40);
         screen.expect_key(40);
-        std::thread::sleep(MIN_KEYFRAME_INTERVAL);
         screen.sharer.set_watched(false);
         screen.show(640, 360, 80);
         screen.expect_nothing();
