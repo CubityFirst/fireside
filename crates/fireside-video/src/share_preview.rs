@@ -1,6 +1,6 @@
 //! Showing your own screen share: a small copy of the pictures being sent. It's made from what
 //! the encoder was just given, so there's no second capture, no decoding and no server involved,
-//! and it works with nobody watching.
+//! and it works with nobody watching: nothing is encoded then, so it's made from what was captured.
 //!
 //! The share comes first. A picture is made only after its frame has been sent, at most every
 //! [`EVERY`], and hardly at all while encoding takes the whole frame interval. Nothing queues:
@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::capture::CapturedFrame;
 use crate::convert;
 use crate::player::Picture;
 
@@ -63,15 +64,35 @@ impl SharePreview {
         }
     }
 
+    /// Nobody is watching, so `frame` isn't sent. Shows it as it would look at the `size` it would
+    /// be sent at. `new` unless it's the one from last time.
+    pub(crate) fn unsent(&mut self, frame: &CapturedFrame, size: (u32, u32), new: bool) {
+        self.behind |= new;
+        if self.behind && self.due(EVERY) {
+            let (width, height) = picture_size(size.0, size.1);
+            self.make(width, height, frame.captured_us, |_, rgba| {
+                convert::scale(&frame.bgra, frame.width, frame.height, width, height, rgba);
+                convert::bgra_to_rgba(rgba);
+            });
+        }
+    }
+
     fn due(&self, every: Duration) -> bool {
         self.shown.is_none_or(|t| t.elapsed() >= every)
     }
 
     fn show(&mut self, i420: &[u8], w: u32, h: u32, captured_us: u64) {
-        let started = Instant::now();
         let (width, height) = picture_size(w, h);
+        self.make(width, height, captured_us, |planes, rgba| {
+            convert::i420_to_small_rgba(i420, (w, h), (width, height), planes, rgba);
+        });
+    }
+
+    /// Shows the picture `draw` makes, given the scratch planes and the buffer to fill.
+    fn make(&mut self, width: u32, height: u32, captured_us: u64, draw: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>)) {
+        let started = Instant::now();
         let mut rgba = std::mem::take(&mut self.rgba);
-        convert::i420_to_small_rgba(i420, (w, h), (width, height), &mut self.planes, &mut rgba);
+        draw(&mut self.planes, &mut rgba);
         self.rgba = (self.sink)(Picture { width, height, rgba, captured_us }).unwrap_or_default();
         self.behind = false;
         self.shown = Some(started);
