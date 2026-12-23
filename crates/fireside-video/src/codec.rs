@@ -4,7 +4,7 @@
 //! bitrate rate control, threaded slices, and keyframes on demand.
 
 use openh264::encoder::{
-    BitRate, Complexity, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, RateControlMode, UsageType,
+    BitRate, Complexity, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, QpRange, RateControlMode, UsageType,
 };
 use openh264::formats::{YUVSlices, YUVSource};
 use openh264::{OpenH264API, Timestamp};
@@ -12,6 +12,11 @@ use openh264_sys2::{ENCODER_OPTION_BITRATE, ENCODER_OPTION_MAX_BITRATE, SBitrate
 
 /// Largest slice the encoder makes. Several slices per frame is what lets it use threads.
 const SLICE_BYTES: u32 = 16_000;
+
+/// How finely a camera may be encoded (lower is finer). Below the minimum, the bits mostly go on
+/// sensor noise. The maximum is what OpenH264 uses when no range is set, as for screens; it has to
+/// be given because setting only a minimum would raise it.
+const CAMERA_QP: QpRange = QpRange::new(24, 42);
 
 /// Encoder threads: a quarter of the cores, 1 to 4, leaving room for capture and the app.
 fn encoder_threads() -> u16 {
@@ -35,13 +40,24 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    /// An encoder for a screen or window, which may spend the whole bitrate on sharp text.
     pub fn new(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self, String> {
+        Self::with_qp(width, height, fps, bitrate, QpRange::default())
+    }
+
+    /// An encoder for a camera, which stays under the bitrate once the picture is good enough.
+    pub fn camera(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self, String> {
+        Self::with_qp(width, height, fps, bitrate, CAMERA_QP)
+    }
+
+    fn with_qp(width: u32, height: u32, fps: u32, bitrate: u32, qp: QpRange) -> Result<Self, String> {
         let config = EncoderConfig::new()
             // Screen-content mode compresses text better but encodes 3-6x slower without
             // OpenH264's assembly, too slow for 1080p at 30+ fps. Camera mode keeps up.
             .usage_type(UsageType::CameraVideoRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
             .bitrate(BitRate::from_bps(bitrate))
+            .qp(qp)
             .max_frame_rate(FrameRate::from_hz(fps as f32))
             .complexity(Complexity::Low)
             // A safety-net keyframe every 10 seconds; viewers that lose data ask for one sooner.
@@ -283,6 +299,29 @@ mod tests {
         for f in &frames[start..] {
             assert_eq!(dec.decode(&f.data, None).unwrap(), Some((w, h)));
         }
+    }
+
+    /// Bytes `enc` makes of a still picture with sensor noise, given far more bitrate than it needs.
+    fn noise_bytes(mut enc: Encoder) -> usize {
+        let (w, h) = enc.size();
+        let mut rng = 1u32;
+        let mut i420 = vec![128u8; (w * h * 3 / 2) as usize];
+        let mut bytes = 0;
+        for i in 0..30u64 {
+            for (at, y) in i420[..(w * h) as usize].iter_mut().enumerate() {
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *y = (60 + at as u32 % w / 4 + (rng >> 24) % 9) as u8;
+            }
+            bytes += enc.encode(&i420, false, i * 33).unwrap().map_or(0, |out| out.data.len());
+        }
+        bytes
+    }
+
+    #[test]
+    fn cameras_dont_spend_the_bitrate_on_noise() {
+        let screen = noise_bytes(Encoder::new(320, 192, 30, 4_000_000).unwrap());
+        let camera = noise_bytes(Encoder::camera(320, 192, 30, 4_000_000).unwrap());
+        assert!(camera * 2 < screen, "camera {camera} bytes, screen {screen}");
     }
 
     #[test]

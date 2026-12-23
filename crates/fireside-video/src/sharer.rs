@@ -495,7 +495,8 @@ fn run(
         let wanted = codec::bitrate_for(ow, oh, config.fps, config.limits.max_bitrate);
         let bitrate = sink.bitrate(wanted).min(wanted);
         if fresh {
-            match Encoder::new(ow, oh, config.fps, bitrate) {
+            let new_encoder = if stream == SCREEN_STREAM { Encoder::new } else { Encoder::camera };
+            match new_encoder(ow, oh, config.fps, bitrate) {
                 Ok(enc) => {
                     encoder = Some((enc, config));
                 }
@@ -670,6 +671,22 @@ mod tests {
             let seqs: Vec<u32> = (0..10).map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap().header.seq).collect();
             assert!(seqs.windows(2).all(|w| w[1] == w[0].wrapping_add(1)), "{seqs:?}");
         }
+    }
+
+    #[test]
+    fn only_cameras_get_the_camera_encoder() {
+        // Side by side, so both see the same load. There's far more bitrate than either needs.
+        let limits = VideoLimits { max_bitrate: 50_000_000, ..config().limits };
+        let streams = [SCREEN_STREAM, SCREEN_STREAM + 1].map(|id| {
+            let (tx, rx) = mpsc::channel();
+            let sink = Collect { tx, ready: Arc::new(AtomicBool::new(true)) };
+            (Sharer::test_pattern(id, 320, 180, ShareConfig { limits, ..config() }, sink, |_| {}), rx)
+        });
+        let [screen, camera] = streams.map(|(_sharer, rx)| {
+            (0..40).map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap().data.len()).sum::<usize>()
+        });
+        // About a quarter less. The same encoder twice would differ by a few percent.
+        assert!(camera * 10 < screen * 9, "camera {camera} bytes, screen {screen}");
     }
 
     #[test]
