@@ -2,7 +2,6 @@
 //! server by the SHA-256 fingerprint from its invite link, or on first use when there is none.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
@@ -77,12 +76,7 @@ pub fn client_config(expected: Option<String>) -> anyhow::Result<(quinn::ClientC
     // The legacy protocol is offered only to recognise an old server and say so (see conn.rs).
     crypto.alpn_protocols = vec![fireside_proto::ALPN.to_vec(), fireside_proto::LEGACY_ALPN.to_vec()];
 
-    let mut transport = quinn::TransportConfig::default();
-    transport
-        .keep_alive_interval(Some(Duration::from_secs(10)))
-        .max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
-
     let mut config = quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(crypto)?));
-    config.transport_config(Arc::new(transport));
+    config.transport_config(Arc::new(fireside_net::transport()));
     Ok((config, seen))
 }

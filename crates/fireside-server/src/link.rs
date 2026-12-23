@@ -4,10 +4,12 @@
 use std::net::SocketAddr;
 
 use bytes::{BufMut, Bytes, BytesMut};
+use fireside_net::VoiceLink;
 
 #[derive(Clone)]
 pub struct Link {
     conn: quinn::Connection,
+    voice: VoiceLink,
     /// WebTransport datagrams start with the session's quarter stream ID (a QUIC varint). Native
     /// connections send voice packets bare.
     datagram_prefix: Option<Bytes>,
@@ -17,11 +19,16 @@ pub struct Link {
 
 impl Link {
     pub fn quic(conn: quinn::Connection) -> Self {
-        Self { conn, datagram_prefix: None, session_stream: None }
+        Self { voice: VoiceLink::new(conn.clone()), conn, datagram_prefix: None, session_stream: None }
     }
 
     pub fn webtransport(conn: quinn::Connection, session_stream: u64) -> Self {
-        Self { conn, datagram_prefix: Some(varint(session_stream / 4)), session_stream: Some(session_stream) }
+        Self {
+            voice: VoiceLink::new(conn.clone()),
+            conn,
+            datagram_prefix: Some(varint(session_stream / 4)),
+            session_stream: Some(session_stream),
+        }
     }
 
     pub fn is_web(&self) -> bool {
@@ -51,7 +58,7 @@ impl Link {
         self.conn.remote_address()
     }
 
-    /// Fire and forget: a full buffer or a closed connection just drops the packet.
+    /// Fire and forget: a packet that can't leave in time, or a closed connection, just drops it.
     pub fn send_datagram(&self, payload: Bytes) {
         let packet = match &self.datagram_prefix {
             None => payload,
@@ -62,7 +69,7 @@ impl Link {
                 packet.freeze()
             }
         };
-        let _ = self.conn.send_datagram(packet);
+        self.voice.send(packet);
     }
 
     /// The next voice packet, without any WebTransport prefix. `None` once the connection is gone.

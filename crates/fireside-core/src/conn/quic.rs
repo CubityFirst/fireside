@@ -158,10 +158,12 @@ pub(super) async fn serve(
     let (uploads, uploads_rx) = mpsc::unbounded_channel();
     let bulk_tx = has_bulk.then(|| AbortOnDrop(rt::spawn(super::bulk::send(conn.clone(), uploads_rx))));
     let uploads = has_bulk.then_some(uploads);
+    // All of the connection's datagrams: voice, and the sound of a screen share.
+    let link = fireside_net::VoiceLink::new(conn.clone());
     let (links, (out, internal_rx)) =
-        welcome.start(&mut send, shared, server, conn.clone(), uid, stage, uploads).await?;
+        welcome.start(&mut send, shared, server, link.clone(), uid, stage, uploads).await?;
     // Screen sharing: registered for this connection's life, frames on their own task.
-    let video = stage.if_wanted(|| shared.video.connected(server, conn.clone(), my_session, out.control.clone()));
+    let video = stage.if_wanted(|| shared.video.connected(server, link, my_session, out.control.clone()));
     // The receivers are aborted however this function exits, as [`super::run`]'s reader is: what
     // comes over a connection that's gone mustn't reach the one that replaces it.
     let video_rx = AbortOnDrop(rt::spawn(crate::video::receive(conn.clone(), shared.video.clone(), server)));

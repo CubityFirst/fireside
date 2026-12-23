@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/fireside-identity",
     "crates/fireside-proto",
+    "crates/fireside-net",
     "crates/fireside-audio",
     "crates/fireside-video",
     "crates/fireside-core",
@@ -23,6 +24,7 @@ publish = false
 # Internal crates.
 fireside-identity = { path = "crates/fireside-identity" }
 fireside-proto = { path = "crates/fireside-proto" }
+fireside-net = { path = "crates/fireside-net" }
 fireside-core = { path = "crates/fireside-core" }
 fireside-audio = { path = "crates/fireside-audio" }
 fireside-video = { path = "crates/fireside-video" }
@@ -49,6 +51,8 @@ ndarray = "0.17"
 # multi-threaded runtime.
 tokio = { version = "1.54", default-features = false }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+# Only for a type quinn's congestion controller trait needs but quinn doesn't re-export.
+quinn-proto = { version = "0.11", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 rcgen = "0.14"
 # DNS SRV lookups (`_fireside._udp.<host>`) for invite links without a port.

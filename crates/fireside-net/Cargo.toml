@@ -1,0 +1,19 @@
+[package]
+name = "fireside-net"
+description = "How both ends of a Fireside connection send over QUIC: congestion control and voice queueing."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+quinn = { workspace = true }
+quinn-proto = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+bytes = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+rustls = { workspace = true }
+rcgen = { workspace = true }

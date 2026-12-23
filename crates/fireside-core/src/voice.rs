@@ -40,30 +40,31 @@ struct LinkStats {
 
 /// Where voice datagrams go: a QUIC connection natively.
 #[cfg(not(web))]
-pub(crate) type Link = quinn::Connection;
+pub(crate) use fireside_net::VoiceLink as Link;
 
 #[cfg(not(web))]
 pub(crate) fn link_id(link: &Link) -> usize {
-    link.stable_id()
+    link.conn().stable_id()
 }
 
-/// Fire and forget: a full send buffer just drops the frame.
+/// Fire and forget: a frame that can't leave in time is dropped.
 #[cfg(not(web))]
 fn send(link: &Link, datagram: Vec<u8>) -> bool {
-    link.send_datagram(datagram.into()).is_ok()
+    link.send(datagram.into())
 }
 
 #[cfg(not(web))]
 fn round_trip(link: &Link) -> Duration {
-    link.rtt()
+    link.conn().rtt()
 }
 
 #[cfg(not(web))]
 fn link_stats(link: &Link) -> LinkStats {
-    let quic = link.stats();
+    let conn = link.conn();
+    let quic = conn.stats();
     LinkStats {
-        remote: Some(link.remote_address()),
-        local_ip: link.local_ip(),
+        remote: Some(conn.remote_address()),
+        local_ip: conn.local_ip(),
         rtt: quic.path.rtt,
         min_rtt: quic.path.min_rtt,
         udp_sent: Traffic { packets: quic.udp_tx.datagrams, bytes: quic.udp_tx.bytes },
@@ -854,7 +855,7 @@ pub(crate) mod tests {
         let connecting = client.connect_with(config, server.local_addr().unwrap(), "test").unwrap();
         let accepting = async { server.accept().await.unwrap().await.unwrap() };
         let (link, far) = tokio::join!(connecting, accepting);
-        (link.unwrap(), far, [server, client])
+        (Link::new(link.unwrap()), far, [server, client])
     }
 
     /// Someone in a voice channel, free to speak. No device is opened: there are none by these
