@@ -114,8 +114,8 @@ struct Picture {
     shown: Shown,
     /// The file as it was downloaded, for opening or saving it. See [`State::original`].
     original: Option<Arc<[u8]>>,
-    /// Whether to keep the file when it arrives. Not if it was asked for before
-    /// [`Attach::drop_originals`].
+    /// Whether to keep the file when it arrives. Not if it may have been asked for before
+    /// [`Attach::drop_originals`]: asking again joins a download that's under way.
     keep: bool,
     /// It was in sight when last heard of. See [`Attach::on_screen`].
     seen: bool,
@@ -794,14 +794,13 @@ impl State {
             let place = matches!(&key.place, Place::Server(s) if *s == server) || matches!(key.place, Place::Dm(_));
             if place && matches!(p.shown, Shown::Failed(_)) {
                 if on_screen {
-                    (p.shown, p.keep) = (Shown::Loading, true);
                     again.push(p.source.clone());
                 }
                 return on_screen;
             }
             true
         });
-        again.into_iter().for_each(|source| self.command(Command::File(FileCommand::Fetch(source))));
+        again.iter().for_each(|source| self.load_picture(source));
     }
 
     /// Whether to run [`Self::attach_after`] after an event, and whether it's a new connection.
@@ -915,7 +914,7 @@ impl State {
             source: source.clone(),
             shown: Shown::Loading,
             original: None,
-            keep: true,
+            keep: !self.wanted(&source.key()),
             seen: true,
             drawn: self.attach.view.clone(),
             used: self.attach.clock,
@@ -945,11 +944,14 @@ impl State {
     pub fn open_picture(&mut self, item: &Item) {
         let held = self.original(&item.source);
         let shown = held.as_ref().map_or(Shown::Loading, |bytes| self.decode(bytes, VIEWER_SIZE, VIEWER_SCALE));
+        let key = item.source.key();
+        if !self.wanted(&key)
+            && let Some(p) = self.attach.pictures.get_mut(&key)
+        {
+            p.keep = true;
+        }
         self.attach.viewer = Some(Viewer { source: item.source.clone(), name: item.name.clone(), shown });
         if held.is_none() {
-            if let Some(p) = self.attach.pictures.get_mut(&item.source.key()) {
-                p.keep = true;
-            }
             self.command(Command::File(FileCommand::Fetch(item.source.clone())));
         }
     }
@@ -2140,6 +2142,25 @@ mod tests {
             s.apply(Event::File(FileEvent::Fetched { key: key.clone(), result }));
             assert!(matches!(s.attach.picture(&key), Some(Shown::Ready(_))), "{why}");
             assert!(open_downloads(s, &item, &mut asked), "{why}");
+        }
+        // Nor is one that was being saved then, though the picture was asked for since.
+        let dir = Scratch::new("overlap");
+        for ((why, lose), open) in lost.into_iter().flat_map(|l| [(l, false), (l, true)]) {
+            let mut rt = app(crate::dms);
+            let (item, mut asked) = shared(&mut rt.state);
+            let s = &mut rt.state;
+            let key = item.source.key();
+            let to = FileHandle::from_path(dir.0.join("a.png"));
+            s.attach.saving.insert(key.clone(), Saving { to, received: 0 });
+            lose(s);
+            if open {
+                s.open_picture(&item);
+            } else {
+                s.load_picture(&item.source);
+            }
+            s.apply(Event::File(FileEvent::Fetched { key: key.clone(), result: Ok(original_png().into()) }));
+            assert!(s.attach.is_saved(&key), "{why}");
+            assert!(open_downloads(s, &item, &mut asked), "{why}, opened: {open}");
         }
     }
 
