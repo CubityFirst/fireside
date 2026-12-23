@@ -457,7 +457,7 @@ impl Files {
     }
 
     /// Those of `servers` that know about files, whether or not they take new ones.
-    fn holders(&self, servers: &[ServerId]) -> Vec<ServerId> {
+    pub fn holders(&self, servers: &[ServerId]) -> Vec<ServerId> {
         let inner = self.inner.lock().unwrap();
         servers.iter().copied().filter(|s| inner.links.contains_key(s)).collect()
     }
