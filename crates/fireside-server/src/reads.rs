@@ -11,7 +11,8 @@
 //!
 //! A message in a quiet channel has everyone looking at it mark it read at about the same moment.
 //! One write each would hold up whatever is said next, so what's marked while a write is under way
-//! waits, and goes into the next one together (see [`Marks`]).
+//! waits, and goes into the next one together (see [`Marks`]). Those writes don't wait for the disk
+//! (see [`Db::reads`]).
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -270,7 +271,7 @@ impl Db {
             return Ok(Vec::new());
         }
         let marks = serde_json::to_string(marks)?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.reads.begin_with("BEGIN IMMEDIATE").await?;
         let sql = forward!(
             "SELECT * FROM (
                  SELECT u.uid, json_extract(value, '$[1]') AS channel,
@@ -876,7 +877,13 @@ pub(crate) mod tests {
     fn commits(server: &Server) -> usize {
         const PAGE: usize = 4096;
         let wal = std::fs::read(format!("{}-wal", server.path.display())).unwrap();
-        wal.get(32..).unwrap_or_default().chunks_exact(24 + PAGE).filter(|frame| frame[4..8] != [0; 4]).count()
+        wal.get(32..)
+            .unwrap_or_default()
+            .as_chunks::<{ 24 + PAGE }>()
+            .0
+            .iter()
+            .filter(|frame| frame[4..8] != [0; 4])
+            .count()
     }
 
     #[tokio::test]
