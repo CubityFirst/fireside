@@ -599,11 +599,17 @@ mod tests {
     struct Limited {
         tx: mpsc::Sender<EncodedFrame>,
         tries: Arc<AtomicU32>,
+        /// Changes its mind about the bitrate at every frame.
+        swings: bool,
     }
 
     impl FrameSink for Limited {
         fn ready(&mut self) -> bool {
             self.tries.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+        }
+        fn bitrate(&mut self, wanted: u32) -> u32 {
+            let low = self.swings && self.tries.load(Ordering::Relaxed).is_multiple_of(2);
+            if low { wanted / 2 } else { wanted }
         }
         fn send(&mut self, frame: EncodedFrame) {
             let _ = self.tx.send(frame);
@@ -677,14 +683,14 @@ mod tests {
     #[test]
     fn a_still_screen_ends_on_its_last_picture_when_the_encoder_skipped_it() {
         let (w, h) = (640u32, 360u32);
-        for ask in [false, true] {
+        for (ask, swings) in [(false, false), (true, false), (false, true)] {
             let slot = Arc::new(capture::FrameSlot::default());
             let source = Source::Capture { capture: Capture::new(slot.clone(), Box::new(|| {})), gone: "" };
             let (tx, rx) = mpsc::channel();
             let mut config = config();
             config.limits.max_bitrate = 100_000;
             let tries = Arc::new(AtomicU32::new(100_000));
-            let sink = Limited { tx, tries: tries.clone() };
+            let sink = Limited { tx, tries: tries.clone(), swings };
             let sharer = Sharer::spawn(SCREEN_STREAM, source, config, sink, |_| {});
             let mut viewer = codec::Decoder::new().unwrap();
             let mut seen = Vec::new();
@@ -761,7 +767,7 @@ mod tests {
             config.limits.max_bitrate = 100_000;
             // One try for each picture.
             let tries = Arc::new(AtomicU32::new(3));
-            let sink = Limited { tx, tries: tries.clone() };
+            let sink = Limited { tx, tries: tries.clone(), swings: false };
             let sharer = Sharer::spawn(stream, source, config, sink, |_| {});
             let (ptx, pictures) = mpsc::channel();
             let preview = SharePreview::new(move |p| {
