@@ -5,6 +5,7 @@
 //! frame, the pipeline takes one per frame interval, and when the network says it's backed up
 //! ([`FrameSink::ready`]) the frame isn't encoded at all. That lowers the frame rate instead of
 //! adding delay, and the encoder's references stay intact, so no keyframe is needed afterwards.
+//! The network also says how many bits per second it has room for ([`FrameSink::bitrate`]).
 //!
 //! While nobody is watching ([`Sharer::set_watched`]) nothing is encoded or sent either, once a
 //! first frame has gone out. Capture and your own preview carry on, and the newest picture is kept,
@@ -64,6 +65,11 @@ pub trait FrameSink: Send + 'static {
     /// `false` while the network is backed up. The frame is then skipped before encoding.
     fn ready(&mut self) -> bool;
     fn send(&mut self, frame: EncodedFrame);
+    /// Bits per second there's room for now, for a stream that would use `wanted` if it could.
+    /// Asked before each frame is encoded.
+    fn bitrate(&mut self, wanted: u32) -> u32 {
+        wanted
+    }
     /// A frame sent earlier was abandoned. The sharer then sends a keyframe, so viewers recover
     /// even if nothing on screen changes again.
     fn take_lost(&mut self) -> bool {
@@ -486,12 +492,12 @@ fn run(
             }
             None => true,
         };
+        let wanted = codec::bitrate_for(ow, oh, config.fps, config.limits.max_bitrate);
+        let bitrate = sink.bitrate(wanted).min(wanted);
         if fresh {
-            let bitrate = codec::bitrate_for(ow, oh, config.fps, config.limits.max_bitrate);
             match Encoder::new(ow, oh, config.fps, bitrate) {
                 Ok(enc) => {
                     encoder = Some((enc, config));
-                    stats.target_bitrate = bitrate;
                 }
                 Err(e) => {
                     on_event(SharerEvent::Ended(e));
@@ -500,6 +506,12 @@ fn run(
             }
         }
         let (enc, _) = encoder.as_mut().expect("made above");
+        if enc.bitrate() != bitrate
+            && let Err(e) = enc.set_bitrate(bitrate)
+        {
+            tracing::warn!("kept the old bitrate: {e}");
+        }
+        stats.target_bitrate = enc.bitrate();
         let key_due = last_key.is_none_or(|t| t.elapsed() >= MIN_KEYFRAME_INTERVAL);
         let overdue = skipping.is_some_and(|since| since.elapsed() >= MAX_SKIPPING);
         let force = fresh || ((want_key || overdue) && key_due);

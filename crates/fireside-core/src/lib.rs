@@ -29,6 +29,8 @@ mod tls;
 #[cfg(not(web))]
 pub use fireside_update as update;
 #[cfg(not(web))]
+mod uplink;
+#[cfg(not(web))]
 pub mod video;
 #[cfg(web)]
 #[path = "video_web.rs"]

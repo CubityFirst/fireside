@@ -8,6 +8,7 @@ use openh264::encoder::{
 };
 use openh264::formats::{YUVSlices, YUVSource};
 use openh264::{OpenH264API, Timestamp};
+use openh264_sys2::{ENCODER_OPTION_BITRATE, ENCODER_OPTION_MAX_BITRATE, SBitrateInfo, SPATIAL_LAYER_0};
 
 /// Largest slice the encoder makes. Several slices per frame is what lets it use threads.
 const SLICE_BYTES: u32 = 16_000;
@@ -25,11 +26,12 @@ pub struct Encoded {
     pub keyframe: bool,
 }
 
-/// An H.264 encoder for one size, frame rate and bitrate. Make a new one to change any of them.
+/// An H.264 encoder for one size and frame rate. Make a new one to change either.
 pub struct Encoder {
     inner: openh264::encoder::Encoder,
     width: u32,
     height: u32,
+    bitrate: u32,
 }
 
 impl Encoder {
@@ -53,11 +55,42 @@ impl Encoder {
 
         let inner = openh264::encoder::Encoder::with_api_config(OpenH264API::from_source(), config)
             .map_err(|e| format!("couldn't start the H.264 encoder: {e}"))?;
-        Ok(Self { inner, width, height })
+        Ok(Self { inner, width, height, bitrate })
     }
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Bits per second it aims for.
+    pub fn bitrate(&self) -> u32 {
+        self.bitrate
+    }
+
+    /// Changes the bitrate from the next frame on, without a keyframe. An encoder that hasn't
+    /// encoded anything yet refuses.
+    pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), String> {
+        let bps = i32::try_from(bitrate.max(1)).map_err(|_| format!("{bitrate} bits per second is too many"))?;
+        // The most it may send, kept equal to its aim as `new` has it. It must never be the lower
+        // of the two, so which goes first depends on the direction.
+        let mut order = [ENCODER_OPTION_MAX_BITRATE, ENCODER_OPTION_BITRATE];
+        if bitrate < self.bitrate {
+            order.reverse();
+        }
+        for option in order {
+            let mut info = SBitrateInfo { iLayer: SPATIAL_LAYER_0, iBitrate: bps };
+            // SAFETY: both options read one `SBitrateInfo` through the pointer and keep no copy of
+            // it, and `&mut self` means no other call into the encoder is running. OpenH264 checks
+            // that it's initialised and that the values are valid, and returns an error if not.
+            // `inner` remembers its first bitrate only to set up again for another picture size,
+            // which `encode` never gives it.
+            let failed = unsafe { self.inner.raw_api().set_option(option, (&raw mut info).cast()) };
+            if failed != 0 {
+                return Err(format!("the H.264 encoder refused {bitrate} bits per second (error {failed})"));
+            }
+        }
+        self.bitrate = bitrate;
+        Ok(())
     }
 
     /// Encodes one I420 frame (`width * height * 3 / 2` bytes). `None` when the encoder skipped
@@ -157,6 +190,77 @@ mod tests {
         let err: u64 = src.iter().zip(&rgba).map(|(a, b)| (*a as i64 - *b as i64).unsigned_abs()).sum();
         let mean = err as f64 / src.len() as f64;
         assert!(mean < 12.0, "mean error {mean}");
+    }
+
+    #[test]
+    fn the_bitrate_changes_while_running_without_a_keyframe() {
+        let (w, h, fps) = (640u32, 360u32, 30u32);
+        let mut enc = Encoder::new(w, h, fps, 2_000_000).unwrap();
+        assert!(enc.set_bitrate(1_000_000).is_err(), "nothing to change before the first frame");
+        assert_eq!(enc.bitrate(), 2_000_000);
+        let mut dec = Decoder::new().unwrap();
+        // Coarse noise that changes every frame, so the encoder always wants more than it has.
+        let mut seed = 1u32;
+        let (mut frame, mut encoded) = (0u64, 0u32);
+        let mut second = |enc: &mut Encoder| {
+            let mut bytes = 0;
+            for _ in 0..fps {
+                let mut i420 = vec![128u8; (w * h * 3 / 2) as usize];
+                for y in 0..h as usize {
+                    for x in (0..w as usize).step_by(8) {
+                        if y % 8 == 0 {
+                            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            i420[y * w as usize + x..][..8].fill(96 + (seed >> 26) as u8);
+                        } else {
+                            let at = y * w as usize + x;
+                            i420.copy_within(at - w as usize..at - w as usize + 8, at);
+                        }
+                    }
+                }
+                if let Some(out) = enc.encode(&i420, false, frame * 1000 / u64::from(fps)).unwrap() {
+                    // Only the first and the safety net's.
+                    assert_eq!(out.keyframe, encoded.is_multiple_of(fps * 10), "frame {frame}, {encoded} encoded");
+                    encoded += 1;
+                    assert_eq!(dec.decode(&out.data, None).unwrap(), Some((w, h)));
+                    bytes += out.data.len() as u32;
+                }
+                frame += 1;
+            }
+            bytes * 8
+        };
+        // Down, down to a crawl, and back up to more than it started with.
+        for bitrate in [2_000_000, 1_000_000, 300_000, 3_000_000] {
+            if bitrate != enc.bitrate() {
+                enc.set_bitrate(bitrate).unwrap();
+            }
+            assert_eq!(enc.bitrate(), bitrate);
+            second(&mut enc);
+            // Few frames fit in a second at the lowest one, so it's only right on average.
+            let sent = (0..3).map(|_| second(&mut enc)).sum::<u32>() / 3;
+            assert!((bitrate / 2..bitrate / 4 * 5).contains(&sent), "sent {sent} aiming for {bitrate}");
+        }
+    }
+
+    #[test]
+    fn viewers_can_join_after_the_bitrate_went_up() {
+        // Started small, then far past what its H.264 level was picked for.
+        let (w, h) = (320u32, 192u32);
+        let mut pattern = TestPattern::new(w, h);
+        let mut enc = Encoder::new(w, h, 30, 100_000).unwrap();
+        let mut early = Decoder::new().unwrap();
+        let mut late = Decoder::new().unwrap();
+        let mut i420 = Vec::new();
+        for i in 0..12u64 {
+            convert::bgra_to_i420(&pattern.render(i * 33), w, h, w as usize * 4, &mut i420);
+            if i == 4 {
+                enc.set_bitrate(20_000_000).unwrap();
+            }
+            let Some(out) = enc.encode(&i420, i == 8, i * 33).unwrap() else { continue };
+            assert_eq!(early.decode(&out.data, None).unwrap(), Some((w, h)), "frame {i}");
+            if i >= 8 {
+                assert_eq!(late.decode(&out.data, None).unwrap(), Some((w, h)), "frame {i}, joined late");
+            }
+        }
     }
 
     #[test]

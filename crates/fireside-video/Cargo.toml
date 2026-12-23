@@ -13,6 +13,8 @@ fireside-proto = { workspace = true }
 # codec on every platform. On x86_64 its assembly is only built when `nasm` is installed; release
 # builds check that it was.
 openh264 = "0.9"
+# Its C types, for the one call `openh264` has no safe version of (see `Encoder::set_bitrate`).
+openh264-sys2 = "0.9"
 # SIMD scaling and colour conversion (pure Rust, so still no C toolchain needs beyond OpenH264).
 fast_image_resize = "6"
 yuvutils-rs = "0.8"

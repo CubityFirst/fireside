@@ -1284,6 +1284,7 @@ dependencies = [
  "fast_image_resize",
  "fireside-proto",
  "openh264",
+ "openh264-sys2",
  "tracing",
  "windows",
  "windows-capture",

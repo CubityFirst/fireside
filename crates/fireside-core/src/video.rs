@@ -5,9 +5,9 @@
 //!   on one server. Each is a [`StreamId`] the UI picks ([`video::SCREEN_STREAM`] for the screen);
 //!   everything about a stream is addressed as `(session, stream)`.
 //! - **Upload:** one QUIC unidirectional stream per frame. The sharer only encodes a frame when
-//!   the upload isn't backed up (see [`Uploader`]), so a slow uplink lowers the frame rate rather
-//!   than adding delay. While the server says nobody watches a stream, nothing is encoded or
-//!   uploaded for it (see [`Sharer::set_watched`]).
+//!   the upload isn't backed up, and at a bitrate the connection has room for (see [`Uplink`]), so
+//!   a slow uplink costs quality and frames rather than adding delay. While the server says nobody
+//!   watches a stream, nothing is encoded or uploaded for it (see [`Sharer::set_watched`]).
 //! - **Receive:** frames of one stream can complete out of order (each is its own QUIC stream),
 //!   so [`Reorder`] puts them back in sequence. A gap that doesn't fill in time, or a frame the
 //!   decoder chokes on, means waiting for a keyframe and asking the sender for one. A keyframe
@@ -48,14 +48,13 @@ pub use fireside_audio::stream_sound::SoundStats;
 pub use crate::watch::{Picture, VideoOutput, WatchStats};
 
 use crate::store::LocalUser;
+use crate::uplink::Uplink;
 use crate::voice::local_user;
 use crate::watch::{FRAME_TIMEOUT, Key, Reorder, STATS_EVERY};
 use crate::{Event, ServerId, Sink};
 
 /// Uploads still unacknowledged after this are abandoned.
 const UPLOAD_STALE: Duration = Duration::from_millis(1500);
-/// Encoding pauses while the oldest unacknowledged upload is older than this (or 2 RTTs).
-const UPLOAD_BACKLOG: Duration = Duration::from_millis(200);
 /// The camera picker's preview fits this box: small, so it opens fast.
 const PREVIEW_SIZE: (u32, u32) = (640, 360);
 
@@ -158,11 +157,13 @@ pub struct SharingStatus {
 struct Uploader {
     tx: mpsc::UnboundedSender<EncodedFrame>,
     conn: quinn::Connection,
+    stream: StreamId,
     state: Arc<UploadState>,
 }
 
-#[derive(Default)]
 struct UploadState {
+    /// Shared with the other streams on this connection.
+    uplink: Arc<Mutex<Uplink>>,
     /// Frames handed over but not yet written.
     queued: AtomicU64,
     /// Send time of each frame not yet acknowledged, oldest first.
@@ -176,17 +177,23 @@ impl FrameSink for Uploader {
         if self.queued.load(Ordering::Relaxed) > 1 {
             return false;
         }
-        let mut in_flight = self.state.in_flight.lock().unwrap();
-        while in_flight.front().is_some_and(|(_, done)| done.load(Ordering::Relaxed)) {
-            in_flight.pop_front();
-        }
-        let backlog = UPLOAD_BACKLOG.max(self.conn.rtt() * 2);
-        in_flight.front().is_none_or(|(sent, _)| sent.elapsed() < backlog)
+        let oldest = {
+            let mut in_flight = self.state.in_flight.lock().unwrap();
+            while in_flight.front().is_some_and(|(_, done)| done.load(Ordering::Relaxed)) {
+                in_flight.pop_front();
+            }
+            in_flight.front().map(|(sent, _)| sent.elapsed())
+        };
+        self.uplink.lock().unwrap().ready(self.stream, self.conn.rtt(), oldest, Instant::now())
     }
 
     fn send(&mut self, frame: EncodedFrame) {
         self.queued.fetch_add(1, Ordering::Relaxed);
         let _ = self.tx.send(frame);
+    }
+
+    fn bitrate(&mut self, wanted: u32) -> u32 {
+        self.uplink.lock().unwrap().bitrate(self.stream, wanted)
     }
 
     fn take_lost(&mut self) -> bool {
@@ -201,10 +208,27 @@ impl std::ops::Deref for Uploader {
     }
 }
 
+impl Drop for Uploader {
+    fn drop(&mut self) {
+        self.uplink.lock().unwrap().leave(self.stream);
+    }
+}
+
 impl Uploader {
-    fn start(conn: quinn::Connection, runtime: &tokio::runtime::Handle) -> Self {
+    fn start(
+        stream: StreamId,
+        conn: quinn::Connection,
+        uplink: Arc<Mutex<Uplink>>,
+        runtime: &tokio::runtime::Handle,
+    ) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<EncodedFrame>();
-        let state = Arc::new(UploadState::default());
+        uplink.lock().unwrap().join(stream);
+        let state = Arc::new(UploadState {
+            uplink,
+            queued: AtomicU64::new(0),
+            in_flight: Mutex::default(),
+            lost: AtomicBool::new(false),
+        });
         runtime.spawn({
             let (conn, state) = (conn.clone(), state.clone());
             async move {
@@ -229,21 +253,25 @@ impl Uploader {
                         state.lost.store(true, Ordering::Relaxed);
                         continue;
                     }
+                    let bytes = prefix.len() + frame.data.len();
                     let done = Arc::new(AtomicBool::new(false));
+                    state.uplink.lock().unwrap().sent(stream, bytes, Instant::now());
                     state.in_flight.lock().unwrap().push_back((Instant::now(), done.clone()));
                     let state = state.clone();
                     tokio::spawn(async move {
                         // Anything but a full acknowledgement (`Ok(None)`) lost the frame.
-                        if !matches!(tokio::time::timeout(UPLOAD_STALE, send.stopped()).await, Ok(Ok(None))) {
+                        let arrived = matches!(tokio::time::timeout(UPLOAD_STALE, send.stopped()).await, Ok(Ok(None)));
+                        if !arrived {
                             let _ = send.reset(0u32.into());
                             state.lost.store(true, Ordering::Relaxed);
                         }
+                        state.uplink.lock().unwrap().done(if arrived { bytes } else { 0 }, Instant::now());
                         done.store(true, Ordering::Relaxed);
                     });
                 }
             }
         });
-        Self { tx, conn, state }
+        Self { tx, conn, stream, state }
     }
 }
 
@@ -288,6 +316,8 @@ struct ServerVideo {
     session: SessionId,
     /// Control messages on this connection.
     control: mpsc::UnboundedSender<ClientMsg>,
+    /// What your streams share of `conn`.
+    uplink: Arc<Mutex<Uplink>>,
     limits: Option<Limits>,
     streams: Vec<VideoStream>,
     watching: HashMap<Key, Watch>,
@@ -425,7 +455,15 @@ impl Video {
         control: mpsc::UnboundedSender<ClientMsg>,
     ) -> VideoGuard {
         let id = conn.stable_id();
-        let entry = ServerVideo { conn, session, control, limits: None, streams: Vec::new(), watching: HashMap::new() };
+        let entry = ServerVideo {
+            conn,
+            session,
+            control,
+            uplink: Arc::new(Mutex::new(Uplink::new(Instant::now()))),
+            limits: None,
+            streams: Vec::new(),
+            watching: HashMap::new(),
+        };
         let replaced = self.servers.lock().unwrap().insert(server, entry);
         let_go(replaced);
         VideoGuard { video: self.clone(), server, conn: id }
@@ -535,11 +573,12 @@ impl Video {
             }
         }
         let kind = target.kind();
-        let (conn, control, limits, sound_bitrate) = {
+        let (conn, control, uplink, limits, sound_bitrate) = {
             let servers = self.servers.lock().unwrap();
             let s = servers.get(&server).ok_or("not connected to that server")?;
             let limits = s.limits.unwrap_or_default();
-            (s.conn.clone(), s.control.clone(), limits.for_source(kind), limits.max_sound_bitrate)
+            let sound_bitrate = limits.max_sound_bitrate;
+            (s.conn.clone(), s.control.clone(), s.uplink.clone(), limits.for_source(kind), sound_bitrate)
         };
         let config = ShareConfig { fps: fps.clamp(1, limits.max_fps.max(1)), resolution, limits };
         let planned = match &target {
@@ -566,7 +605,7 @@ impl Video {
                 })
             }))
         });
-        let uploader = Uploader::start(conn, &tokio::runtime::Handle::current());
+        let uploader = Uploader::start(stream, conn, uplink, &tokio::runtime::Handle::current());
         let (say, news) = std::sync::mpsc::channel();
         let on_event = move |event| drop(say.send(event));
         let sharer = match &target {
