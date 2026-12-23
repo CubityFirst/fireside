@@ -48,18 +48,34 @@ impl Sounds {
         (!cached).then_some(ClientMsg::FetchSound { hash: clip })
     }
 
-    /// Plays `clip` when it arrives, if that's soon.
-    pub fn wait(&self, clip: ImageHash, from: Option<Source>) {
+    /// The clip, to play now, if this client has it. Otherwise it plays when it arrives, if
+    /// that's soon.
+    pub fn pcm_or_wait(&self, clip: ImageHash, from: Option<Source>) -> Option<Pcm> {
+        // Held while looking: the clip may be arriving on another stream right now, and is kept
+        // before `received` looks for who's waiting.
         let mut waiting = self.waiting.lock().unwrap();
-        let now = Instant::now();
-        waiting.retain(|(_, _, until)| *until > now);
-        waiting.push((clip, from, now + WAIT_AT_MOST));
+        let pcm = self.pcm(clip);
+        if pcm.is_none() {
+            let now = Instant::now();
+            waiting.retain(|(_, _, until)| *until > now);
+            waiting.push((clip, from, now + WAIT_AT_MOST));
+        }
+        pcm
     }
 
     /// A server answered a fetch. Keeps the clip if it's what was asked for, and returns the
     /// sounds that were waiting for it. Clips are decoded only to play: a full soundboard decoded
     /// would take about 90 MB.
     pub fn received(&self, clip: ImageHash, bytes: Option<&[u8]>) -> Vec<(Pcm, Option<Source>)> {
+        let bytes = bytes.filter(|bytes| {
+            let good = fireside_proto::sound::validate(bytes) == Ok(clip);
+            if !good {
+                tracing::warn!("server sent a bad sound for {}", image::to_hex(&clip));
+            } else if let Err(e) = self.store.put(bytes) {
+                tracing::warn!("caching a sound: {e:#}");
+            }
+            good
+        });
         let waiting: Vec<_> = {
             let mut waiting = self.waiting.lock().unwrap();
             let now = Instant::now();
@@ -67,17 +83,7 @@ impl Sounds {
             *waiting = rest;
             mine
         };
-        let Some(bytes) = bytes else { return Vec::new() };
-        if fireside_proto::sound::validate(bytes) != Ok(clip) {
-            tracing::warn!("server sent a bad sound for {}", image::to_hex(&clip));
-            return Vec::new();
-        }
-        if let Err(e) = self.store.put(bytes) {
-            tracing::warn!("caching a sound: {e:#}");
-        }
-        if waiting.is_empty() {
-            return Vec::new();
-        }
+        let Some(bytes) = bytes.filter(|_| !waiting.is_empty()) else { return Vec::new() };
         let Some(pcm) = fireside_audio::sound::decode(bytes).map(Pcm::from) else { return Vec::new() };
         self.decoded.lock().unwrap().insert(clip, pcm.clone());
         waiting.into_iter().map(|(_, from, _)| (pcm.clone(), from)).collect()
@@ -103,7 +109,7 @@ mod tests {
         assert_eq!(sounds.want(hash), Some(ClientMsg::FetchSound { hash }));
 
         let from = Source { server: 1, session: 2 };
-        sounds.wait(hash, Some(from));
+        assert!(sounds.pcm_or_wait(hash, Some(from)).is_none());
         // Something else, or not a clip at all, plays nothing.
         assert!(sounds.received([9; 32], Some(&bytes)).is_empty());
         let played = sounds.received(hash, Some(&bytes));
@@ -111,6 +117,8 @@ mod tests {
         assert_eq!(played[0].1, Some(from));
         assert_eq!(played[0].0.len(), 960 * 2);
         assert!(sounds.received(hash, Some(&bytes)).is_empty(), "nothing waiting any more");
+        assert!(sounds.pcm_or_wait(hash, Some(from)).is_some());
+        assert!(sounds.received(hash, Some(&bytes)).is_empty(), "played at once, not again when it comes");
 
         // One nobody is waiting for is kept but not decoded until it plays.
         let other = fireside_proto::sound::pack([&[31 << 3, 0xff, 0xfd][..]]);

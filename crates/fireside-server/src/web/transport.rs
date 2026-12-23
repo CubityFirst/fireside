@@ -1,6 +1,7 @@
 //! Browsers over WebTransport: an HTTP/3 connection on the server's UDP port, one WebTransport
 //! session at [`WEBTRANSPORT_PATH`], and inside it the same control stream and voice datagrams
-//! as the app.
+//! as the app. Files and pictures stay on the control stream here: browsers have no
+//! [`fireside_proto::bulk`] streams.
 //!
 //! This drives h3 directly rather than through `h3-webtransport`, because that crate keeps the
 //! session's CONNECT stream to itself and never notices the browser closing the session. A

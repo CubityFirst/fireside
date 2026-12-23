@@ -260,7 +260,7 @@ async fn session(
     let datagrams = transport.0.datagrams();
     let voice = VoiceLink { id: link, writer: datagrams.datagrams_writable().get_writer().map_err(js_error)? };
     let version = welcome.version;
-    let (voice, internal) = welcome.start(&mut send, shared, server, voice, uid, stage).await?;
+    let (voice, internal) = welcome.start(&mut send, shared, server, voice, uid, stage, None).await?;
     let dms = crate::dm::LinkGuard { shared: shared.clone(), server, conn: link };
     // Voice packets: played by the audio engine, and they drive the speaking indicators.
     let reader: ReadableStreamDefaultReader = datagrams.datagrams_readable().get_reader().unchecked_into();

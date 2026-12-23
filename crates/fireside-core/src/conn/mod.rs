@@ -5,6 +5,8 @@
 //! is shared and lives here.
 
 #[cfg(not(web))]
+mod bulk;
+#[cfg(not(web))]
 mod quic;
 #[cfg(web)]
 pub(crate) mod web;
@@ -17,8 +19,8 @@ use std::time::Duration;
 
 use anyhow::bail;
 use fireside_proto::{
-    Category, Channel, ClientMsg, FrameError, MIN_PROTOCOL_VERSION, PRESENCE_VERSION, PROTOCOL_VERSION, Role,
-    ServerInfo, ServerMsg, SessionId, UserInfo, read_frame, voice, write_frame,
+    AdminAction, Category, Channel, ClientMsg, FrameError, MIN_PROTOCOL_VERSION, PRESENCE_VERSION, PROTOCOL_VERSION,
+    Role, ServerInfo, ServerMsg, SessionId, UserInfo, read_frame, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
@@ -157,8 +159,8 @@ enum Reply {
     Ended(String),
 }
 
-/// The channel for messages the core sends on a connection itself.
-type Internal = (mpsc::UnboundedSender<ClientMsg>, mpsc::UnboundedReceiver<ClientMsg>);
+/// Where messages the core sends on a connection itself go, and those for the control stream.
+type Internal = (Out, mpsc::UnboundedReceiver<ClientMsg>);
 
 /// A successful sign-in.
 struct Welcome {
@@ -210,12 +212,22 @@ fn too_old_server(version: Option<u32>) -> String {
     )
 }
 
+/// Where the messages the core sends by itself go.
+#[derive(Clone)]
+struct Out {
+    /// The control stream. Separate from the UI's channel because the UI dropping its sender is
+    /// what closes the connection.
+    control: mpsc::UnboundedSender<ClientMsg>,
+    /// Pictures, sound clips and files: the bulk stream, if the server has those.
+    bulk: Option<mpsc::UnboundedSender<ClientMsg>>,
+}
+
 impl Welcome {
     /// Tells the UI, registers the connection for voice (over `link`) and direct messages, and sends
-    /// what the session starts with: voice state, idleness and image fetches. Returns what takes it
-    /// off voice again, and the channel for replies the core makes itself (image fetches and
-    /// uploads, DMs), separate from the UI's because the UI dropping its sender is what closes the
-    /// connection.
+    /// what the session starts with: voice state, idleness and image fetches. `uploads` leads to the
+    /// bulk stream, if the server has those. Returns what takes it off voice again, where the core's
+    /// own messages go (image fetches and uploads, DMs), and those for the control stream.
+    #[allow(clippy::too_many_arguments)]
     async fn start<W: AsyncWrite + Unpin>(
         self,
         send: &mut W,
@@ -224,6 +236,7 @@ impl Welcome {
         link: crate::voice::Link,
         uid: fireside_identity::Uid,
         stage: &Stage,
+        uploads: Option<mpsc::UnboundedSender<ClientMsg>>,
     ) -> anyhow::Result<(VoiceGuard, Internal)> {
         let Welcome { version, session, info, roles, channels, users, categories } = self;
         let (internal_tx, internal_rx) = mpsc::unbounded_channel::<ClientMsg>();
@@ -256,9 +269,9 @@ impl Welcome {
         // Direct messages: send what's queued for people here, and stop when this connection ends.
         let identity = shared.identity.read().unwrap();
         anyhow::ensure!(identity.uid() == uid, "switched identities");
-        shared.files.connected(server, conn, version, info, internal_tx.clone());
+        shared.files.connected(server, conn, version, info, internal_tx.clone(), uploads.clone());
         shared.dms.connected(server, conn, info, users, internal_tx.clone(), &identity);
-        Ok((voice, (internal_tx, internal_rx)))
+        Ok((voice, (Out { control: internal_tx, bulk: uploads }, internal_rx)))
     }
 }
 
@@ -287,7 +300,8 @@ where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin + MaybeSend + 'static,
 {
-    let (internal_tx, mut internal_rx) = internal;
+    let (out, mut internal_rx) = internal;
+    let bulk = out.bulk.clone();
     let (ended_tx, ended) = oneshot::channel::<String>();
     // Aborted however this function exits, so a cancelled connection stops delivering events.
     let _reader = AbortOnDrop(rt::spawn({
@@ -299,7 +313,7 @@ where
                         if let ServerMsg::RolesUpdated(roles) = &mut msg {
                             fireside_proto::perms::upgrade_roles(version, roles);
                         }
-                        deliver(&shared, server, uid, msg, &internal_tx)
+                        deliver(&shared, server, uid, msg, &out)
                     }
                     // Most likely something from a newer server: leave it be.
                     Err(FrameError::Unknown(why)) => tracing::debug!("skipped an unknown message: {why}"),
@@ -310,7 +324,7 @@ where
             let _ = ended_tx.send(reason);
         }
     }));
-    pump(send, version, rx, &mut internal_rx, ended).await
+    pump(send, bulk, version, rx, &mut internal_rx, ended).await
 }
 
 /// How long a closing connection waits for the server to have read everything it was sent. Less
@@ -386,6 +400,7 @@ impl Drop for AbortOnDrop {
 
 async fn pump<W: AsyncWrite + Unpin>(
     send: &mut W,
+    bulk: Option<mpsc::UnboundedSender<ClientMsg>>,
     version: u32,
     rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
     internal_rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
@@ -396,7 +411,12 @@ async fn pump<W: AsyncWrite + Unpin>(
         tokio::select! {
             Some(msg) = internal_rx.recv() => write_frame(send, &msg).await?,
             msg = rx.recv() => match msg {
-                Some(msg) if understood(&msg, version) => write_frame(send, &msg).await?,
+                Some(msg) if understood(&msg, version) => match &bulk {
+                    Some(bulk) if matches!(msg, ClientMsg::Admin(AdminAction::AddSound { .. })) => {
+                        let _ = bulk.send(msg);
+                    }
+                    _ => write_frame(send, &msg).await?,
+                },
                 Some(_) => {}
                 None => return Ok(End::Closed),
             },
@@ -414,17 +434,11 @@ fn understood(msg: &ClientMsg, version: u32) -> bool {
 }
 
 /// Hands one server message to whatever needs it, and to the UI if it should see it.
-fn deliver(
-    shared: &Shared,
-    server: ServerId,
-    uid: fireside_identity::Uid,
-    msg: ServerMsg,
-    internal_tx: &mpsc::UnboundedSender<ClientMsg>,
-) {
+fn deliver(shared: &Shared, server: ServerId, uid: fireside_identity::Uid, msg: ServerMsg, out: &Out) {
     shared.audio.message(server, &msg);
     #[cfg(not(web))]
     shared.video.message(server, &msg);
-    let msg = shared.files.observe(server, msg).and_then(|msg| handle_images(shared, msg, internal_tx));
+    let msg = shared.files.observe(server, msg).and_then(|msg| handle_images(shared, msg, out));
     let msg = msg.and_then(|msg| {
         let identity = shared.identity.read().unwrap();
         // Closing after a switch: this connection's DMs are the old identity's.
@@ -437,13 +451,14 @@ fn deliver(
 
 /// Deals with image and sound traffic so the UI never sees raw bytes. Returns the message if the UI should
 /// get it.
-fn handle_images(shared: &Shared, msg: ServerMsg, out: &mpsc::UnboundedSender<ClientMsg>) -> Option<ServerMsg> {
+fn handle_images(shared: &Shared, msg: ServerMsg, to: &Out) -> Option<ServerMsg> {
+    let out = &to.control;
     want_pictures(&shared.images, &msg, out);
     match &msg {
         ServerMsg::NeedImage { hash } => {
             match shared.images.bytes(hash) {
                 Some(bytes) => {
-                    let _ = out.send(ClientMsg::UploadImage { bytes });
+                    let _ = to.bulk.as_ref().unwrap_or(out).send(ClientMsg::UploadImage { bytes });
                 }
                 None => tracing::warn!("server asked for an image this client doesn't have"),
             }
@@ -554,7 +569,7 @@ mod tests {
         };
         meanwhile(shared, &stage);
         let (link, _endpoints) = crate::voice::tests::link().await;
-        welcome.start(&mut Vec::new(), shared, 1, link, uid, &stage).await.is_ok()
+        welcome.start(&mut Vec::new(), shared, 1, link, uid, &stage, None).await.is_ok()
     }
 
     /// Lets you in, as session 1.

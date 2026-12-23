@@ -569,12 +569,11 @@ impl Voice {
                     self.audio.play_cue(otherwise);
                 }
             }
-            Some(Chime::Sound { clip, from }) => match self.sounds.pcm(clip) {
-                Some(pcm) => {
+            Some(Chime::Sound { clip, from }) => {
+                if let Some(pcm) = self.sounds.pcm_or_wait(clip, from) {
                     self.audio.play_sound(&pcm, from);
                 }
-                None => self.sounds.wait(clip, from),
-            },
+            }
             None => {}
         }
         #[cfg(test)]
