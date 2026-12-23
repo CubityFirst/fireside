@@ -3698,9 +3698,6 @@ impl State {
         if save {
             self.save_bookmarks();
         }
-        if fetch_members {
-            self.command(Command::Send { server: id, msg: ClientMsg::FetchMembers });
-        }
         let roles_moved = !connected && self.servers[index].me().is_some_and(|me| Some(&me.roles) != my_roles.as_ref());
         if roles_moved {
             self.servers[index].reads.recount();
@@ -3726,6 +3723,10 @@ impl State {
             self.request_pins();
             // The channel on screen may have changed under you.
             self.mark_read();
+        }
+        // After the history: answers come in the order they're asked for, and this one can be long.
+        if fetch_members {
+            self.command(Command::Send { server: id, msg: ClientMsg::FetchMembers });
         }
         if self.selected == Some(index) {
             self.settle_draft();
