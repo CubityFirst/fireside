@@ -1426,6 +1426,8 @@ impl State {
         };
         let id = server.bookmark.id;
         self.share_disconnected(id);
+        // The core doesn't say that this ends the connection there was.
+        self.attach.drop_originals(id);
         self.command(command);
     }
 
