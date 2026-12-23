@@ -1136,6 +1136,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::Bans { .. }
             | ServerMsg::BanAdded(_)
             | ServerMsg::BanLifted { .. }
+            | ServerMsg::RoleUpdateDone { .. }
             // Browsers only.
             | ServerMsg::Challenge { .. }
             // IRC pages history with CHATHISTORY instead.

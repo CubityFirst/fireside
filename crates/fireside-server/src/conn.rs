@@ -14,10 +14,10 @@ use fireside_proto::{
     ClientMsg, EVERYONE_NAME, FrameError, Hierarchy, ImageHash, JoinMethod, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS,
     MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS, MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PINS, MAX_PRUNE_DAYS,
     MAX_ROLE_NAME_CHARS, MAX_ROLES, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member,
-    MessageId, Overwrite, PROTOCOL_VERSION, Permissions, Presence, READS_SINCE, RejectReason, Reply, Role, RoleId,
-    ServerMsg, SessionId, TextMessage, UserInfo, UserProfile, VOICE_CHAT_SINCE, VoiceState, attachment, channel_link,
-    clean_color, clean_name, clean_nickname, clean_topic, emoji, image, integration, mention, profile, reaction,
-    read_frame, sound, voice, write_frame,
+    MessageId, Overwrite, PROTOCOL_VERSION, Permissions, Presence, READS_SINCE, RejectReason, Reply, Role, RoleIcon,
+    RoleId, ServerMsg, SessionId, TextMessage, UserInfo, UserProfile, VOICE_CHAT_SINCE, VoiceState, attachment,
+    channel_link, clean_color, clean_name, clean_nickname, clean_topic, emoji, image, integration, mention, profile,
+    reaction, read_frame, role_icon, sound, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -512,10 +512,14 @@ impl Client {
     }
 
     /// Gives up on a message that was waiting for an upload. Someone is waiting to hear how a
-    /// change to webhooks or apps went.
+    /// change to webhooks or apps went, and that one to a role is over.
     fn give_up(&self, msg: ClientMsg, why: &str) {
-        if let ClientMsg::Admin(AdminAction::Integration { id, .. }) = msg {
-            self.send(ServerMsg::IntegrationDone { id, error: Some(why.to_owned()), secret: None });
+        match msg {
+            ClientMsg::Admin(AdminAction::Integration { id, .. }) => {
+                self.send(ServerMsg::IntegrationDone { id, error: Some(why.to_owned()), secret: None })
+            }
+            ClientMsg::Admin(AdminAction::UpdateRole { role, .. }) => self.send(ServerMsg::RoleUpdateDone { role }),
+            _ => {}
         }
     }
 
@@ -578,11 +582,21 @@ impl Client {
         if self.awaiting.len() >= MAX_AWAITING
             && let Some((_, msg)) = self.awaiting.pop_front()
         {
-            self.give_up(msg, "too much else is waiting for pictures");
+            let why = "too much else is waiting for pictures";
+            if matches!(msg, ClientMsg::Admin(AdminAction::UpdateRole { .. })) {
+                self.send(ServerMsg::Error { message: why.into() });
+            }
+            self.give_up(msg, why);
         }
         self.admin_log.parked = true;
         self.awaiting.push_back((hash, msg));
         self.send(ServerMsg::NeedImage { hash });
+    }
+
+    /// Drops a parked change to `role`, whose picture may still come.
+    fn forget_role_update(&mut self, role: RoleId) {
+        self.awaiting
+            .retain(|(_, m)| !matches!(m, ClientMsg::Admin(AdminAction::UpdateRole { role: r, .. }) if *r == role));
     }
 
     /// True if the image is stored (or there's no image). Otherwise parks `msg` and returns false.
@@ -730,10 +744,10 @@ impl Client {
                     Ok(hash) => hash,
                     Err(why) => {
                         // Forget whatever was waiting on it, or it would sit there forever.
+                        self.error(why);
                         for (_, msg) in std::mem::take(&mut self.awaiting) {
                             self.give_up(msg, why);
                         }
-                        self.error(why);
                         return Ok(());
                     }
                 };
@@ -1101,8 +1115,12 @@ impl Client {
     /// only once the checks are done: anyone can send one, with a megabyte of text in it.
     async fn admin(&mut self, action: AdminAction, msg: &ClientMsg) -> anyhow::Result<()> {
         let what = admin_summary(&action);
+        let saved = if let AdminAction::UpdateRole { role, .. } = action { Some(role) } else { None };
         self.admin_log.begin();
         let result = self.run_admin(action, msg).await;
+        if let Some(role) = saved.filter(|_| !self.admin_log.parked) {
+            self.send(ServerMsg::RoleUpdateDone { role });
+        }
         if let Some(line) = self.admin_log.finish(&what, std::time::Instant::now()) {
             tracing::info!(uid = %self.uid, "{line}");
         }
@@ -1415,7 +1433,11 @@ impl Client {
                     let info = ctx.update_config(|c| {
                         c.emoji.remove(&name);
                     })?;
+                    let left: Vec<_> = info.emoji.iter().map(|e| e.id).collect();
                     ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
+                    if ctx.db.drop_lost_role_icons(&left).await? {
+                        self.roles_changed().await?;
+                    }
                 }
             }
             AdminAction::AddSound { name, clip } => {
@@ -1524,13 +1546,13 @@ impl Client {
                 tracing::info!(uid = %self.uid, role = id, "created role '{name}'");
                 self.roles_changed().await?;
             }
-            AdminAction::UpdateRole { role, name, color, permissions, hoist, mentionable } => {
+            AdminAction::UpdateRole { role, name, color, permissions, hoist, mentionable, icon } => {
                 let owner = ctx.is_owner(&self.uid).await?;
                 let Some(old) = self.find_role(&roles, role) else { return Ok(()) };
                 check!(self.may_edit_role(&rank, old, owner));
-                // @everyone keeps its name, colour, hoist and mentionable; only its permissions change.
-                let (name, color, hoist, mentionable) = if old.is_everyone() {
-                    (old.name.clone(), old.color, old.hoist, old.mentionable)
+                // @everyone keeps all but its permissions.
+                let (name, color, hoist, mentionable, icon) = if old.is_everyone() {
+                    (old.name.clone(), old.color, old.hoist, old.mentionable, old.icon)
                 } else {
                     let Some(name) = clean_name(&name, MAX_ROLE_NAME_CHARS) else {
                         self.error("role name is empty or too long");
@@ -1540,7 +1562,9 @@ impl Client {
                         self.error("that isn't a valid colour");
                         return Ok(());
                     };
-                    (name, color, hoist, mentionable)
+                    // An older app doesn't know of the icon, so leaving it out means nothing.
+                    let icon = if self.version < role_icon::SINCE { old.icon } else { icon };
+                    (name, color, hoist, mentionable, icon)
                 };
                 // Known bits come from the client; the role's others stay put.
                 let known = self.known_permissions();
@@ -1550,8 +1574,12 @@ impl Client {
                 let loses_admin = old.permissions.contains(Permissions::ADMINISTRATOR)
                     && !permissions.contains(Permissions::ADMINISTRATOR);
                 check!(!loses_admin || self.keeps_an_admin(Without { role: Some(role), ..Default::default() }).await?);
-                if ctx.db.update_role(role, &name, color, permissions, hoist, mentionable).await? {
-                    tracing::info!(uid = %self.uid, role, "updated role '{name}'");
+                // As with SetProfile.
+                self.forget_role_update(role);
+                check!(icon == old.icon || self.role_icon_ok(icon, msg).await?);
+                let new = Role { id: role, name, color, permissions, position: old.position, hoist, mentionable, icon };
+                if ctx.db.update_role(&new).await? {
+                    tracing::info!(uid = %self.uid, role, "updated role '{}'", new.name);
                     self.roles_changed().await?;
                     let flipped = Permissions(permissions.0 ^ old.permissions.0);
                     if flipped.has(Permissions::MANAGE_EMOJI) && !known.has(Permissions::MANAGE_SOUNDBOARD) {
@@ -1573,6 +1601,7 @@ impl Client {
                 let admin = old.permissions.contains(Permissions::ADMINISTRATOR);
                 check!(!admin || self.keeps_an_admin(Without { role: Some(role), ..Default::default() }).await?);
                 if ctx.db.delete_role(role).await? {
+                    self.forget_role_update(role);
                     tracing::info!(uid = %self.uid, role, "deleted role '{}'", old.name);
                     // RolesUpdated tells clients to drop it from members too.
                     ctx.hub.strip_role(role);
@@ -1993,6 +2022,36 @@ impl Client {
         false
     }
 
+    /// True if a role may have `icon`; otherwise says why not, or parks `msg` until its picture is
+    /// here.
+    async fn role_icon_ok(&mut self, icon: Option<RoleIcon>, msg: &ClientMsg) -> anyhow::Result<bool> {
+        match icon {
+            None => {}
+            Some(RoleIcon::Emoji(id)) => {
+                if !self.ctx.config().custom_emoji().iter().any(|e| e.id == id) {
+                    self.error("that emoji isn't on this server, so it can't be a role's icon");
+                    return Ok(false);
+                }
+            }
+            Some(RoleIcon::Image(hash)) => {
+                if !self.have_image(Some(hash), msg).await? {
+                    return Ok(false);
+                }
+                let bytes = self.ctx.db.image(&hash).await?.unwrap_or_default();
+                if bytes.len() > role_icon::MAX_ICON_BYTES {
+                    self.error(format!("role icons can be at most {} KB", role_icon::MAX_ICON_BYTES / 1024));
+                    return Ok(false);
+                }
+                // The soundboard's clips are in the same store.
+                if let Err(why) = image::validate(&bytes) {
+                    self.error(why);
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn find_role<'a>(&self, roles: &'a [Role], id: RoleId) -> Option<&'a Role> {
         let role = roles.iter().find(|r| r.id == id);
         if role.is_none() {
@@ -2211,11 +2270,19 @@ fn admin_summary(action: &AdminAction) -> String {
             name.len(),
             permissions.0
         ),
-        AdminAction::UpdateRole { role, name, color: _, permissions, hoist, mentionable } => format!(
-            "update-role role={role} name_len={} permissions={:#x} hoist={hoist} mentionable={mentionable}",
-            name.len(),
-            permissions.0
-        ),
+        AdminAction::UpdateRole { role, name, color: _, permissions, hoist, mentionable, icon } => {
+            let icon = match icon {
+                None => "none".to_owned(),
+                Some(RoleIcon::Emoji(id)) => format!("emoji-{id}"),
+                Some(RoleIcon::Image(hash)) => image::to_hex(hash),
+            };
+            format!(
+                "update-role role={role} name_len={} permissions={:#x} hoist={hoist} mentionable={mentionable} \
+                 icon={icon}",
+                name.len(),
+                permissions.0
+            )
+        }
         AdminAction::DisconnectVoice { session } => format!("disconnect-voice session={session}"),
         AdminAction::AddEmoji { name, image } => {
             format!("add-emoji name={} image={}", id_or_len(name), image::to_hex(image))
@@ -2391,7 +2458,8 @@ fn for_version(mut msg: ServerMsg, version: u32, ctx: &Ctx) -> Option<ServerMsg>
     let unknown = version < reaction::SINCE && matches!(msg, ServerMsg::Reacted { .. })
         || version < READS_SINCE && matches!(msg, ServerMsg::ReadState(_))
         || version < OWNER_SINCE && matches!(msg, ServerMsg::ServerOwner { .. })
-        || version < BANS_SINCE && matches!(msg, ServerMsg::BanAdded(_) | ServerMsg::BanLifted { .. });
+        || version < BANS_SINCE && matches!(msg, ServerMsg::BanAdded(_) | ServerMsg::BanLifted { .. })
+        || version < role_icon::SINCE && matches!(msg, ServerMsg::RoleUpdateDone { .. });
     if unknown {
         return None;
     }
@@ -2522,7 +2590,9 @@ pub(crate) mod tests {
         /// only what was stored is left.
         pub(crate) async fn restart(&mut self) {
             let db = Db::open(&self.path).await.unwrap();
-            self.ctx = Arc::new(Ctx::new(test_config(&self.path), self.path.with_extension("toml"), db).await.unwrap());
+            let path = self.path.with_extension("toml");
+            let config = if path.exists() { Config::load_or_create(&path).unwrap() } else { test_config(&self.path) };
+            self.ctx = Arc::new(Ctx::new(config, path, db).await.unwrap());
         }
     }
 
@@ -2994,6 +3064,7 @@ pub(crate) mod tests {
                 permissions: bits,
                 hoist: false,
                 mentionable: false,
+                icon: None,
             },
             AdminAction::DisconnectVoice { session },
             AdminAction::AddEmoji { name: text(), image: [0xAB; 32] },
@@ -3464,6 +3535,7 @@ pub(crate) mod tests {
             permissions,
             hoist: false,
             mentionable: false,
+            icon: None,
         })
     }
 
@@ -4062,6 +4134,7 @@ pub(crate) mod tests {
             permissions,
             hoist: false,
             mentionable: false,
+            icon: None,
         })
     }
 
@@ -4125,7 +4198,8 @@ pub(crate) mod tests {
             ash
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
-        s.ctx.db.update_role(keepers, "Keepers", None, P::MANAGE_EMOJI, false, false).await.unwrap();
+        let old = s.ctx.roles().iter().find(|r| r.id == keepers).cloned().unwrap();
+        s.ctx.db.update_role(&Role { permissions: P::MANAGE_EMOJI, ..old }).await.unwrap();
         s.ctx.reload_roles().await.unwrap();
         drop(guard);
         let mut ash = adding.await.unwrap();

@@ -77,6 +77,7 @@ pub mod profile;
 pub mod reaction;
 pub mod reads;
 pub mod reply;
+pub mod role_icon;
 pub mod scheduled;
 pub mod search;
 pub mod slow_mode;
@@ -86,7 +87,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = channel_link::SINCE;
+pub const PROTOCOL_VERSION: u32 = role_icon::SINCE;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -171,6 +172,7 @@ pub use profile::{KnownUser, ProfileLink, UserProfile};
 pub use reaction::Reaction;
 pub use reads::{ChannelRead, READS_SINCE};
 pub use reply::{Original, Reply};
+pub use role_icon::RoleIcon;
 pub use scheduled::{ScheduleFailure, ScheduledId, ScheduledText};
 pub use search::{SEARCH_SINCE, SearchQuery};
 pub use slow_mode::{MAX_SLOW_MODE_SECS, TextLimit};
@@ -1037,7 +1039,8 @@ pub enum AdminAction {
     },
     /// Needs `MANAGE_ROLES` and to outrank the role. For `@everyone` only `permissions` is used.
     /// Permissions you lack can't be added (ones already on the role may stay). The server's owner
-    /// needs none of that: they may edit every role and add any permission.
+    /// needs none of that: they may edit every role and add any permission. Answered with
+    /// [`ServerMsg::RoleUpdateDone`] from [`role_icon::SINCE`].
     UpdateRole {
         role: RoleId,
         name: String,
@@ -1045,6 +1048,11 @@ pub enum AdminAction {
         permissions: Permissions,
         hoist: bool,
         mentionable: bool,
+        /// `None` takes the icon away, except from clients before [`role_icon::SINCE`], which
+        /// don't know of it: it stays as it is. A picture the server doesn't have triggers
+        /// [`ServerMsg::NeedImage`] first.
+        #[serde(default)]
+        icon: Option<RoleIcon>,
     },
     /// Take someone (any session of their identity) out of their voice channel. They stay
     /// connected and can join again.
@@ -1358,6 +1366,12 @@ pub enum ServerMsg {
     /// changes arrive as [`ServerMsg::UserUpdated`]; deleting a role also strips it from members
     /// without a separate update.
     RolesUpdated(Vec<Role>),
+    /// Answer to [`AdminAction::UpdateRole`], once it's over: any [`ServerMsg::RolesUpdated`] it
+    /// brought, or [`ServerMsg::Error`] that says why it was refused, came before this. Only
+    /// clients from [`role_icon::SINCE`] are sent this.
+    RoleUpdateDone {
+        role: RoleId,
+    },
     /// A message was deleted.
     MessageDeleted {
         channel: ChannelId,

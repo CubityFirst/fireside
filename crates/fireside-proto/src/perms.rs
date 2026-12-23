@@ -642,6 +642,10 @@ pub struct Role {
     /// Anyone may ping it with `@Name`. Without this only `MENTION_EVERYONE` can. Never set on
     /// `@everyone`, which `@everyone` itself covers.
     pub mentionable: bool,
+    /// Shown after the name of whoever holds it (see [`crate::role_icon`]). `None` from servers
+    /// before [`crate::role_icon::SINCE`]. Never set on `@everyone`.
+    #[serde(default)]
+    pub icon: Option<crate::RoleIcon>,
 }
 
 impl Role {
@@ -729,7 +733,8 @@ mod tests {
     use super::*;
 
     fn role(id: RoleId, position: i32, permissions: Permissions) -> Role {
-        Role { id, name: format!("r{id}"), color: None, permissions, position, hoist: false, mentionable: false }
+        let name = format!("r{id}");
+        Role { id, name, color: None, permissions, position, hoist: false, mentionable: false, icon: None }
     }
 
     #[test]

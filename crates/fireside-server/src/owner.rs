@@ -165,6 +165,7 @@ async fn describe(db: &Db, uid: Option<String>) -> anyhow::Result<String> {
 pub(crate) mod tests {
     use fireside_proto::{
         AdminAction, ClientMsg, EVERYONE_NAME, EVERYONE_ROLE, PERMISSIONS, Permissions, Role, RoleId, ServerMsg,
+        role_icon,
     };
 
     use super::*;
@@ -179,8 +180,8 @@ pub(crate) mod tests {
     }
 
     fn update(role: Role) -> ClientMsg {
-        let Role { id, name, color, permissions, hoist, mentionable, .. } = role;
-        ClientMsg::Admin(AdminAction::UpdateRole { role: id, name, color, permissions, hoist, mentionable })
+        let Role { id, name, color, permissions, hoist, mentionable, icon, .. } = role;
+        ClientMsg::Admin(AdminAction::UpdateRole { role: id, name, color, permissions, hoist, mentionable, icon })
     }
 
     fn transfer(uid: &str) -> ClientMsg {
@@ -271,13 +272,13 @@ pub(crate) mod tests {
         assert_eq!(heard(&mut owner).0, [""; 0]);
     }
 
-    /// Nothing in the answer to a role change names it, so the app asks something harmless right
-    /// after, and takes the answer to that as the change being over.
+    /// Before [`role_icon::SINCE`] nothing in the answer to a role change names it, so those apps ask
+    /// something harmless right after, and take the answer to that as the change being over.
     #[tokio::test]
     async fn a_question_after_a_role_change_is_answered_after_it() {
         let s = owned_by("owner").await;
-        let mut owner = Device::with_roles(&s.ctx, "owner", &[]).await;
-        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        let mut owner = Device::with_roles(&s.ctx, "owner", &[]).await.speaking(role_icon::SINCE - 1);
+        let mut ash = Device::connect(&s.ctx, "ash", false).await.speaking(role_icon::SINCE - 1);
         let top = role(&s.ctx, ADMIN_ROLE);
         let changed = Role { name: "Keepers".into(), ..top.clone() };
         // Taken, changing nothing, refused, and for a role that's gone.

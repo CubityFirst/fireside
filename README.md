@@ -763,13 +763,17 @@ they have their own setting, and a mute that runs out leaves everything as it wa
 channel this is about its chat; the call sounds the same. Unread marks and mention counts show
 either way. These settings stay on your device, separately for each identity.
 
-Roles work like Discord's. Server settings → Roles creates them, with a colour, a place in the
+Roles work like Discord's. Server settings → Roles creates them, with a colour, an icon, a place in the
 member list, whether anyone may `@mention` them, and their permissions, grouped as server,
 channel, text, voice and member management. A role can only be managed by someone ranked above
 it (the server's [owner](#the-servers-owner-optional) can edit any), and moderation (mute, kick, ban, disconnect from voice, giving roles) only reaches people
 ranked below you. Server settings → Members lists everyone who has joined, online or not, with
 their roles, and can prune people who haven't been seen in a while. Every server starts with
 an Admin role, which the first privilege key grants.
+
+A role's icon is one of the server's own emoji or an uploaded picture (PNG, JPEG, WebP or GIF, up to
+256 KB). It shows right after members' names in chat and the member list. Someone with several roles
+gets the icon of the highest one that has one, whichever role their name's colour comes from.
 
 Every voice channel has a text chat too. During a call, the chat button at the top of the call view
 opens it beside the people and streams. The speech bubble on the channel's row opens it without

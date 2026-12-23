@@ -48,7 +48,7 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
         ServerTab::Roles => {
             use super::roles;
             let bar = roles::save_bar(server, form, p);
-            return layout_docked(nav, "Roles", roles::page(server, form, p), bar, roles::MAX_W, p);
+            return layout_docked(nav, "Roles", roles::page(s, server, form, p), bar, roles::MAX_W, p);
         }
         ServerTab::Members => {
             // The members table gets the room it needs.

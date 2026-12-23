@@ -533,7 +533,8 @@ pub fn for_older_client(mut msg: ServerMsg) -> Option<ServerMsg> {
         // Newer still (see `crate::bans`).
         | ServerMsg::Bans { .. }
         | ServerMsg::BanAdded(_)
-        | ServerMsg::BanLifted { .. } => return None,
+        | ServerMsg::BanLifted { .. }
+        | ServerMsg::RoleUpdateDone { .. } => return None,
         ServerMsg::Text(m) | ServerMsg::MessageEdited(m) | ServerMsg::PinChanged(m) => std::slice::from_mut(m),
         ServerMsg::History { messages, .. }
         | ServerMsg::HistoryBefore { messages, .. }

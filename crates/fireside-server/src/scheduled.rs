@@ -381,6 +381,7 @@ mod tests {
                 permissions: everyone.permissions.difference(Permissions::SEND_MESSAGES),
                 hoist: false,
                 mentionable: false,
+                icon: None,
             }))
             .await;
         admin.received();
