@@ -16,8 +16,10 @@
 //! budget that's being used can grow: an idle uplink says nothing about its speed.
 //!
 //! The queue is how far the round trip is above its recent best. That also rises when the route
-//! changes, or when something else fills the line. If sending less doesn't shorten it, it isn't
-//! ours: the budget goes back to what it was, and the longer round trip is the new normal.
+//! changes, or when something else fills the line. So if a queue lasts although less is sent, the
+//! streams pause for a moment. Either that empties the line, or the round trip stays long with
+//! nothing on it: then the queue isn't ours, the budget goes back to what it was, and the longer
+//! round trip is the new normal.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -30,6 +32,8 @@ const WINDOW: Duration = Duration::from_millis(500);
 const QUEUE_HIGH: Duration = Duration::from_millis(30);
 /// A queue below this is just frames passing through.
 const QUEUE_LOW: Duration = Duration::from_millis(15);
+/// One this long is no accident.
+const QUEUE_LONG: Duration = Duration::from_millis(100);
 /// With a queue, a frame is overdue this long after an empty line would have delivered it.
 const GATE: Duration = Duration::from_millis(60);
 /// Without one, frames only wait for the transport, which lets voice past: this long is fine.
@@ -49,10 +53,12 @@ const HOLD: (u32, u32) = (4, 32);
 const ENOUGH: u32 = 5;
 /// How far one window moves the measure of a stream's use: when it uses more of its part, and less.
 const USE: (f64, f64) = (0.4, 0.1);
-/// A queue that isn't at least this much shorter once only [`NOT_OURS`] of the traffic gets through
-/// isn't ours. (If it were, just as much would get through until the queue was gone.)
-const SHORTER: f64 = 0.7;
-const NOT_OURS: f64 = 0.75;
+/// Windows a queue lasts before the streams pause to see whether it's theirs, and how often at most.
+const PATIENCE: u32 = 3;
+const PAUSE_EVERY: Duration = Duration::from_secs(10);
+/// With the line empty, the round trip (an average) has settled once this passes without it falling
+/// clearly.
+const SETTLED: Duration = Duration::from_millis(500);
 
 /// The lowest useful bitrate for a stream that would use `wanted`: softer than this, a lower
 /// frame rate is better.
@@ -72,13 +78,13 @@ struct Stream {
     used: f64,
 }
 
-/// How things were when a queue formed, or when it was last clearly shorter.
+/// A queue that hasn't gone yet.
 #[derive(Debug, Clone, Copy)]
-struct Formed {
-    queue: Duration,
-    /// Bits per second that got through.
-    through: f64,
-    /// The budget before it was first cut.
+struct Queue {
+    /// How long it was in the last window.
+    last: Duration,
+    windows: u32,
+    /// The budget before it was cut for this queue.
     budget: Option<f64>,
 }
 
@@ -117,8 +123,11 @@ pub(crate) struct Uplink {
     /// The budget when it was last cut, and whether it has grown since.
     ceiling: f64,
     grew: bool,
-    /// The queue in the last window, and how things were when it formed, while there is one.
-    queue: Option<(Duration, Formed)>,
+    queue: Option<Queue>,
+    /// Nothing is sent while this is set. Once the line is empty: since when, or since the round
+    /// trip last fell clearly, and what it was then.
+    pause: Option<Option<(Instant, Duration)>>,
+    paused_at: Option<Instant>,
 }
 
 impl Uplink {
@@ -144,6 +153,8 @@ impl Uplink {
             ceiling: 0.0,
             grew: false,
             queue: None,
+            pause: None,
+            paused_at: None,
         }
     }
 
@@ -158,6 +169,10 @@ impl Uplink {
     /// Whether `stream` may send a frame, given the connection's round trip and how long ago its
     /// oldest frame still on its way was sent.
     pub fn ready(&mut self, stream: StreamId, rtt: Duration, oldest: Option<Duration>, now: Instant) -> bool {
+        // First: the best round trip mustn't run out while waiting for the line to get back to it.
+        if self.paused(rtt, now) {
+            return false;
+        }
         if now.duration_since(self.base_since) >= BASE_WINDOW {
             self.base = [Duration::MAX, self.base[0]];
             self.base_since = now;
@@ -206,6 +221,40 @@ impl Uplink {
         }
     }
 
+    /// Whether the streams are still pausing. Ends the pause when it has told whose the queue is.
+    fn paused(&mut self, rtt: Duration, now: Instant) -> bool {
+        let Some(empty) = self.pause else { return false };
+        let queue = rtt.saturating_sub(self.base());
+        if queue > QUEUE_LOW {
+            if self.in_flight > 0 {
+                return true;
+            }
+            let (since, was) = empty.unwrap_or((now, rtt));
+            let fell = was.saturating_sub(rtt);
+            // A long queue takes a while to empty (of voice, by now), but keeps getting shorter.
+            let falling = fell > queue / 4 || fell > Duration::from_millis(100);
+            self.pause = Some(Some(if falling { (now, rtt) } else { (since, was) }));
+            if falling || now.duration_since(since) < SETTLED {
+                return true;
+            }
+            // The very same round trip: nothing (voice) has measured it since.
+            if rtt != was {
+                self.base = [rtt; 2];
+                self.base_since = now;
+                self.budget = self.queue.and_then(|q| q.budget);
+            }
+        }
+        // Start over with a fresh window.
+        self.pause = None;
+        self.queue = None;
+        self.window_since = now;
+        (self.lowest, self.total) = (Duration::MAX, Duration::ZERO);
+        (self.asked, self.held, self.was_held) = (0, 0, false);
+        (self.acked, self.busy, self.before) = (0, Duration::ZERO, (0, Duration::ZERO));
+        self.streams.values_mut().for_each(|s| s.sent = 0);
+        false
+    }
+
     fn base(&self) -> Duration {
         self.base[0].min(self.base[1])
     }
@@ -243,8 +292,6 @@ impl Uplink {
         let targets: HashMap<StreamId, u32> =
             self.streams.iter().map(|(&id, s)| (id, self.share(id, s.wanted))).collect();
         let (mut sent, mut wanted, mut expected) = (0.0, 0.0, 0.0);
-        // The least to send: what the streams in use need, and never less than one does.
-        let (mut lowest, mut one) = (0.0, f64::INFINITY);
         // Whether a stream is really sending, and whether one could use more than its part.
         let (mut pushing, mut short) = (false, false);
         for (id, s) in self.streams.iter_mut().filter(|(_, s)| s.wanted > 0) {
@@ -263,36 +310,46 @@ impl Uplink {
             sent += rate;
             wanted += f64::from(s.wanted);
             expected += aim * s.used;
-            lowest += f64::from(floor(s.wanted)) * s.used;
-            one = one.min(f64::from(floor(s.wanted)));
         }
         if wanted == 0.0 {
             return;
+        }
+        // The budgets that would just give every stream what it wants, and its minimum. Outside
+        // them a change does nothing. (More than is sent, as streams lend what they don't use.)
+        let in_use: f64 = self.streams.values().map(|s| f64::from(s.wanted) * s.used).sum();
+        let (mut enough, mut lowest) = (0.0f64, f64::INFINITY);
+        for s in self.streams.values().filter(|s| s.wanted > 0) {
+            let one = f64::from(s.wanted);
+            let all = in_use + one * (1.0 - s.used);
+            enough = enough.max(all);
+            lowest = lowest.min(all * f64::from(floor(s.wanted)) / one);
         }
 
         // A queue while hardly sending isn't from these streams.
         if (queued && (held || pushing)) || long_held {
             self.good = 0;
             let new = self.queue.is_none();
-            let now_formed = Formed { queue, through, budget: self.budget };
-            let (last, mut formed) = self.queue.unwrap_or((Duration::ZERO, now_formed));
-            if queue < formed.queue.mul_f64(SHORTER) {
-                // Sending less helped. Whether sending even less does is a new question. (A queue
-                // that drains can acknowledge a lot at once: that's not a faster line.)
-                formed = Formed { queue, through: through.min(formed.through), ..formed };
-            } else if queued && through < formed.through * NOT_OURS {
-                self.base = [self.base() + queue; 2];
-                self.base_since = now;
-                self.budget = formed.budget;
-                self.queue = None;
+            let mut q = self.queue.unwrap_or(Queue { last: Duration::ZERO, windows: 0, budget: self.budget });
+            let shrinking = queue + Duration::from_millis(20) < q.last;
+            q.last = queue;
+            q.windows += 1;
+            self.queue = Some(q);
+            if queued && q.windows >= PATIENCE && self.paused_at.is_none_or(|t| now.duration_since(t) >= PAUSE_EVERY) {
+                self.pause = Some(None);
+                self.paused_at = Some(now);
                 return;
             }
-            self.queue = Some((queue, formed));
-            // Shrinking already: let it.
-            if queue + Duration::from_millis(20) < last {
+            // The first sign of one can be a stall (a busy computer), and holding frames back has
+            // capped it. Wait for a second, unless it's long or came from trying a higher budget.
+            let tried = self.budget.is_some() && self.grew;
+            if new && !held && !tried && queue < QUEUE_LONG {
                 return;
             }
-            let from = self.budget.unwrap_or(expected).min(expected);
+            // Going already: let it.
+            if shrinking {
+                return;
+            }
+            let from = self.budget.unwrap_or(enough).min(enough);
             if std::mem::take(&mut self.grew) {
                 // Growing found the limit again: wait longer before the next try, unless it had
                 // moved up.
@@ -301,7 +358,8 @@ impl Uplink {
             if new {
                 self.ceiling = from;
             }
-            self.budget = Some((through * BACK_OFF).clamp(from * MAX_CUT, from).max(lowest.max(one)));
+            let part = (through * BACK_OFF / expected.max(1.0)).clamp(MAX_CUT, 1.0);
+            self.budget = Some((from * part).max(lowest));
             return;
         }
         if queue > QUEUE_LOW || held {
@@ -310,7 +368,7 @@ impl Uplink {
         self.queue = None;
         let Some(budget) = self.budget else { return };
         // Not used, or enough for every stream that's in use: no telling what else would fit.
-        if sent < budget * 0.7 || !short {
+        if sent < expected * 0.7 || !short {
             return;
         }
         self.good += 1;
@@ -359,12 +417,16 @@ mod tests {
         every: u64,
         /// Up to this much is added to each round trip, at random.
         jitter: Duration,
+        /// Every this often, round trips are 80 ms longer for as long as the second: a busy computer.
+        stalls: Option<(Duration, Duration)>,
         /// When the link has sent everything given to it.
         free: Duration,
         /// Round trips to be measured, and frames to be acknowledged, by time.
         acks: BinaryHeap<Reverse<(Duration, Duration, usize)>>,
         streams: Vec<Sender>,
         seed: u32,
+        /// Whether voice is sent. Without it only video measures the round trip.
+        talking: bool,
         /// How long voice waited, every 20 ms.
         waits: Vec<Duration>,
         /// Every bitrate the first stream was given.
@@ -385,10 +447,12 @@ mod tests {
                 elsewhere: Duration::ZERO,
                 every: 1,
                 jitter: Duration::ZERO,
+                stalls: None,
                 free: Duration::ZERO,
                 acks: BinaryHeap::new(),
                 streams: Vec::new(),
                 seed: 1,
+                talking: true,
                 waits: Vec::new(),
                 rates: Vec::new(),
             };
@@ -433,7 +497,9 @@ mod tests {
             if ms.is_multiple_of(20) {
                 self.waits.push(self.free.saturating_sub(now));
                 // Voice measures the round trip too.
-                self.send(200, false);
+                if self.talking {
+                    self.send(200, false);
+                }
             }
             for i in 0..self.streams.len() {
                 // Not all on the same millisecond.
@@ -474,7 +540,11 @@ mod tests {
                 self.free = self.free.max(self.now) + Duration::from_secs_f64(packet as f64 * 8.0 / self.speed);
                 self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let jitter = self.jitter * (self.seed >> 24) / 256;
-                let acked = self.free + self.rtt + self.elsewhere + jitter;
+                let stalled = self
+                    .stalls
+                    .is_some_and(|(every, long)| self.now.as_millis() % every.as_millis() < long.as_millis());
+                let stall = Duration::from_millis(if stalled { 80 } else { 0 });
+                let acked = self.free + self.rtt + self.elsewhere + jitter + stall;
                 let last = if left == 0 && frame { bytes } else { 0 };
                 self.acks.push(Reverse((acked, acked - self.now, last)));
                 if left == 0 {
@@ -578,12 +648,14 @@ mod tests {
 
     #[test]
     fn a_little_use_of_the_uplink_doesnt_unsettle_the_others() {
-        let mut sim = Sim::new(2e6, 40, &[CAMERA, SCREEN]);
-        sim.run(30);
-        sim.streams[1].use_ = 0.05;
-        sim.run(120);
-        let jumps = sim.rates.windows(2).filter(|r| r[0].abs_diff(r[1]) > r[0] / 3).count();
-        assert!(jumps <= 2, "{jumps} big jumps between {:?} and {:?}", sim.rates.iter().min(), sim.rates.iter().max());
+        for (speed, use_) in [(2e6, 0.05), (1.5e6, 0.05), (1.5e6, 0.2), (1.5e6, 0.4), (3e6, 0.2)] {
+            let mut sim = Sim::new(speed, 40, &[CAMERA, SCREEN]);
+            sim.run(30);
+            sim.streams[1].use_ = use_;
+            sim.run(120);
+            let jumps = sim.rates.windows(2).filter(|r| r[0].abs_diff(r[1]) > r[0] / 3).count();
+            assert!(jumps <= 1, "{speed} bps, the screen uses {use_} of its part: {jumps} big jumps");
+        }
     }
 
     #[test]
@@ -595,6 +667,13 @@ mod tests {
             sim.streams[1].use_ = use_;
             sim.run(60);
             assert_eq!(sim.targets()[0], CAMERA, "the screen uses {use_} of its part");
+            // A small camera beside it.
+            let mut sim = Sim::new(1.5e6, 40, &[430_000, SCREEN]);
+            sim.run(30);
+            sim.speed = 50e6;
+            sim.streams[1].use_ = use_;
+            sim.run(60);
+            assert_eq!(sim.targets()[0], 430_000, "the screen uses {use_} of its part");
         }
     }
 
@@ -606,6 +685,16 @@ mod tests {
             sim.run(60);
             let low = sim.rates.iter().filter(|&&r| r < SCREEN * 4 / 5).count();
             assert!(low * 10 < sim.rates.len(), "{speed} bps, {jitter} ms: low for {low} of {}", sim.rates.len());
+        }
+    }
+
+    #[test]
+    fn a_stall_isnt_a_slow_uplink() {
+        for ms in [200, 500, 700, 1000] {
+            let mut sim = Sim::new(50e6, 40, &[SCREEN]);
+            sim.stalls = Some((Duration::from_millis(5300), Duration::from_millis(ms)));
+            sim.run(60);
+            assert_eq!(sim.rates.iter().min(), Some(&SCREEN), "stalls of {ms} ms");
         }
     }
 
@@ -655,6 +744,16 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_nothing_was_measured_in_proves_nothing() {
+        for speed in [6e5, 1e6, 2e6] {
+            let mut sim = Sim::new(speed, 40, &[SCREEN]);
+            sim.talking = false;
+            sim.run(10);
+            assert!(sim.rates.windows(2).all(|r| r[1] < r[0] / 5 * 6), "{speed} bps: it jumped back up");
+        }
+    }
+
+    #[test]
     fn a_stream_keeps_a_useful_minimum() {
         let mut sim = Sim::new(3e5, 40, &[SCREEN, CAMERA]);
         sim.run(30);
@@ -666,6 +765,16 @@ mod tests {
             sim.run(60);
             let highest = sim.rates.iter().max().copied();
             assert!(highest < Some(SCREEN / 3), "{speed} bps: went up to {highest:?}");
+        }
+        // Nor is their own queue ever taken for someone else's.
+        for (speed, rtt) in [(3e5, 150), (6e5, 10), (6e5, 40), (1e6, 10)] {
+            let mut sim = Sim::new(speed, rtt, &[SCREEN, CAMERA, CAMERA, CAMERA, CAMERA]);
+            sim.jitter = Duration::from_millis(15);
+            sim.run(20);
+            sim.run(100);
+            assert_eq!(sim.targets()[0], SCREEN / 6, "{speed} bps, {rtt} ms");
+            // One frame of each on its way is the least there can be: over a second of the slowest.
+            assert!(sim.wait_ms(95) < 2500, "{speed} bps, {rtt} ms: voice waited {} ms", sim.wait_ms(95));
         }
         assert_eq!((floor(430_000), floor(100_000)), (150_000, 100_000), "and never more than it wants");
     }
