@@ -20,6 +20,9 @@ cpal = { workspace = true }
 # pure Rust and BSD-3-Clause. Browsers have their own.
 nnnoiseless = { workspace = true }
 sonora = { workspace = true }
+# The strong level of noise suppression.
+deep-filter-rt = { workspace = true }
+ndarray = { workspace = true }
 
 # Browsers: Web Audio and an AudioWorklet in place of cpal.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

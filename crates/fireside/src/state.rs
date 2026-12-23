@@ -3334,6 +3334,7 @@ impl State {
             Event::LocalSpeaking(speaking) => self.local_speaking = speaking,
             Event::InputLevel { db, raw_db } => self.mic_level(db, raw_db),
             Event::MicError(why) => self.mic_failed(why),
+            Event::StrongSuppressionTooSlow => {}
             Event::AudioDevices { inputs, outputs } => self.audio_devices = Some((inputs, outputs)),
             Event::VoiceStats(stats) => {
                 if self.page == Page::CallStats {

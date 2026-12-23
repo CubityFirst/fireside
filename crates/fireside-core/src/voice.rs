@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use fireside_audio::{Audio, AudioEvent, AudioSettings, Cue, Source, TransmitMode};
+use fireside_audio::{Audio, AudioEvent, AudioSettings, Cue, NoiseSuppression, Source, TransmitMode};
 use fireside_proto::{
     Channel, ChannelId, ClientMsg, ImageHash, Permissions, Role, RoleId, ServerMsg, SessionId, Sound, SoundId,
     UserInfo, VoiceSettings, VoiceState,
@@ -101,7 +101,7 @@ pub struct AudioConfig {
     pub input_volume: f32,
     pub output_volume: f32,
     pub echo_cancellation: bool,
-    pub noise_suppression: bool,
+    pub noise_suppression: NoiseSuppression,
     /// Per-person mute and volume, by UID.
     pub local_users: BTreeMap<String, LocalUser>,
 }
@@ -117,7 +117,7 @@ impl Default for AudioConfig {
             input_volume: 1.0,
             output_volume: 1.0,
             echo_cancellation: settings.echo_cancellation,
-            noise_suppression: settings.noise_suppression,
+            noise_suppression: settings.noise_suppression_level(),
             local_users: BTreeMap::new(),
         }
     }
@@ -133,7 +133,7 @@ impl AudioConfig {
             input_volume: settings.input_volume,
             output_volume: settings.output_volume,
             echo_cancellation: settings.echo_cancellation,
-            noise_suppression: settings.noise_suppression,
+            noise_suppression: settings.noise_suppression_level(),
             local_users: settings.local_users.clone(),
         }
     }
@@ -295,6 +295,7 @@ impl Voice {
                     AudioEvent::Devices { inputs, outputs } => Event::AudioDevices { inputs, outputs },
                     AudioEvent::Error(e) => Event::AudioError(e),
                     AudioEvent::MicError(e) => Event::MicError(e),
+                    AudioEvent::StrongSuppressionTooSlow => Event::StrongSuppressionTooSlow,
                 })
             },
             {

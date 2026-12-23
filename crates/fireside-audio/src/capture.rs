@@ -29,7 +29,7 @@ use crate::mixer::Mixer;
 use crate::resample::Resampler;
 use crate::ring::Ring;
 use crate::vad::{Vad, level_db_interleaved};
-use crate::{FRAME_SAMPLES, SAMPLE_RATE, TransmitMode};
+use crate::{FRAME_SAMPLES, NoiseSuppression, SAMPLE_RATE, TransmitMode};
 
 /// Frames per input level report (~16 Hz).
 const LEVEL_EVERY: u32 = 3;
@@ -95,7 +95,7 @@ pub struct Controls {
     /// Echo cancellation and noise suppression. Not in browsers, which are asked for them when
     /// the microphone opens.
     pub echo_cancellation: bool,
-    pub noise_suppression: bool,
+    pub noise_suppression: NoiseSuppression,
     /// Codec settings of the channel being transmitted to. Applied from the next frame.
     pub codec: VoiceSettings,
     /// Microphone volume as a linear gain (0.0 to 2.0), applied before the meter and voice
@@ -125,7 +125,7 @@ impl Default for Controls {
             monitor: false,
             hear: false,
             echo_cancellation: false,
-            noise_suppression: false,
+            noise_suppression: NoiseSuppression::Off,
             codec: VoiceSettings::default(),
             input_gain: 1.0,
         }
@@ -313,7 +313,7 @@ impl Processor {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn enhance(&mut self, frame: &mut [f32], channels: usize, controls: &Controls) -> u64 {
-        let (echo, noise) = (controls.echo_cancellation, controls.noise_suppression);
+        let (echo, noise) = (controls.echo_cancellation, controls.noise_suppression.is_on());
         let enhancer = match &mut self.enhancer {
             Some(enhancer) if enhancer.channels() == channels => enhancer,
             slot if echo || noise => slot.insert(Enhancer::new(channels, self.played.clone())),

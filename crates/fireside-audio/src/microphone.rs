@@ -58,7 +58,7 @@ mod tests {
     use crate::device::captured_ago;
     use crate::enhance::Enhancer;
     use crate::mixer::Mixer;
-    use crate::{SAMPLE_RATE, TransmitMode};
+    use crate::{NoiseSuppression, SAMPLE_RATE, TransmitMode};
 
     const HELD: Controls = Controls {
         mode: TransmitMode::PushToTalk,
@@ -68,7 +68,7 @@ mod tests {
         monitor: false,
         hear: false,
         echo_cancellation: false,
-        noise_suppression: false,
+        noise_suppression: NoiseSuppression::Off,
         codec: VoiceSettings { codec: fireside_proto::VoiceCodec::OpusVoice, bitrate: 64_000 },
         input_gain: 1.0,
     };
@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn letting_go_stops_everything_at_once() {
         let start = Instant::now();
-        let cleaned = Controls { echo_cancellation: true, noise_suppression: true, ..HELD };
+        let cleaned = Controls { echo_cancellation: true, noise_suppression: NoiseSuppression::Standard, ..HELD };
         for held in [HELD, cleaned] {
             let released = Controls { push_to_talk: false, ..held };
             let mut m = microphone(1);
@@ -234,7 +234,12 @@ mod tests {
                     }
                 }
                 12 | 13 => controls.echo_cancellation ^= true,
-                _ => controls.noise_suppression ^= true,
+                _ => {
+                    controls.noise_suppression = match controls.noise_suppression {
+                        NoiseSuppression::Off => NoiseSuppression::Standard,
+                        _ => NoiseSuppression::Off,
+                    }
+                }
             }
             // Often close together, sometimes too far apart for anything to be left over.
             let gap = if random.one_in(3) { random.below(15_000) } else { random.below(200_000) };
@@ -256,7 +261,9 @@ mod tests {
         let mut acts = acts(&mut random, SECONDS * 1_000_000);
         for Act { controls, .. } in &mut acts {
             controls.echo_cancellation &= clean;
-            controls.noise_suppression &= clean;
+            if !clean {
+                controls.noise_suppression = NoiseSuppression::Off;
+            }
         }
         let silent = |act: &Act| act.controls.may_capture() && act.times.is_multiple_of(2);
 

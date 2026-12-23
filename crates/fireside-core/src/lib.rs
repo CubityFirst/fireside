@@ -48,7 +48,7 @@ use fireside_proto::{
 use tokio::sync::mpsc;
 
 /// Making soundboard clips from audio files ([`sound::from_file`]).
-pub use fireside_audio::sound;
+pub use fireside_audio::{NoiseSuppression, sound};
 pub use fireside_identity::{DEFAULT_SECURITY_LEVEL, Identity, Uid};
 pub use voice::{AudioConfig, Traffic, VoiceStats};
 
@@ -170,7 +170,7 @@ pub enum Command {
     /// in progress without interrupting it.
     SetMicCleanup {
         echo_cancellation: bool,
-        noise_suppression: bool,
+        noise_suppression: NoiseSuppression,
     },
     /// Push-to-talk key pressed (`true`) or released. Only matters in push-to-talk mode.
     PushToTalk(bool),
@@ -322,6 +322,9 @@ pub enum Event {
     AudioError(String),
     /// The same for the microphone.
     MicError(String),
+    /// This computer can't keep up with strong noise suppression, so it's on standard until the
+    /// next [`Command::SetMicCleanup`] that asks for strong. The setting stays as it was.
+    StrongSuppressionTooSlow,
     /// The voice connection's numbers, every second while [`Command::WatchVoiceStats`] is on.
     /// `None` while you're not in a voice channel.
     VoiceStats(Option<VoiceStats>),

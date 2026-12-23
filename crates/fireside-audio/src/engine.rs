@@ -17,7 +17,7 @@ use crate::device;
 use crate::enhance::Enhancer;
 use crate::microphone::Microphone;
 use crate::mixer::Mixer;
-use crate::{AudioEvent, AudioSettings, LocalUser, SAMPLE_RATE, Source, TransmitMode};
+use crate::{AudioEvent, AudioSettings, LocalUser, NoiseSuppression, SAMPLE_RATE, Source, TransmitMode};
 
 /// How long to wait before reopening a device that failed.
 const RETRY: Duration = Duration::from_secs(3);
@@ -37,7 +37,8 @@ struct AtomicControls {
     monitor: AtomicBool,
     hear: AtomicBool,
     echo_cancellation: AtomicBool,
-    noise_suppression: AtomicBool,
+    /// A [`NoiseSuppression`], in the order it lists them.
+    noise_suppression: AtomicU8,
     /// 0 voice activity, 1 push-to-talk.
     mode: AtomicU8,
     threshold_bits: AtomicU32,
@@ -61,9 +62,9 @@ impl AtomicControls {
         self.threshold_bits.store(threshold_db.to_bits(), Ordering::Relaxed);
     }
 
-    fn set_cleanup(&self, echo_cancellation: bool, noise_suppression: bool) {
+    fn set_cleanup(&self, echo_cancellation: bool, noise_suppression: NoiseSuppression) {
         self.echo_cancellation.store(echo_cancellation, Ordering::Relaxed);
-        self.noise_suppression.store(noise_suppression, Ordering::Relaxed);
+        self.noise_suppression.store(noise_suppression as u8, Ordering::Relaxed);
     }
 
     fn set_codec(&self, settings: VoiceSettings) {
@@ -94,7 +95,11 @@ impl AtomicControls {
             monitor: self.monitor.load(Ordering::Relaxed),
             hear: self.hear.load(Ordering::Relaxed),
             echo_cancellation: self.echo_cancellation.load(Ordering::Relaxed),
-            noise_suppression: self.noise_suppression.load(Ordering::Relaxed),
+            noise_suppression: match self.noise_suppression.load(Ordering::Relaxed) {
+                0 => NoiseSuppression::Off,
+                1 => NoiseSuppression::Standard,
+                _ => NoiseSuppression::Strong,
+            },
             codec: VoiceSettings {
                 codec: if codec >> 32 == 1 { VoiceCodec::OpusMusic } else { VoiceCodec::OpusVoice },
                 bitrate: codec as u32,
@@ -266,7 +271,7 @@ impl Audio {
 
     /// Takes what the speakers play, and background noise, out of the microphone. Fades in or
     /// out over the next few frames.
-    pub fn set_cleanup(&self, echo_cancellation: bool, noise_suppression: bool) {
+    pub fn set_cleanup(&self, echo_cancellation: bool, noise_suppression: NoiseSuppression) {
         self.state.controls.set_cleanup(echo_cancellation, noise_suppression);
     }
 
@@ -556,7 +561,7 @@ mod tests {
         let settings = AudioSettings {
             mode: TransmitMode::PushToTalk,
             vad_threshold_db: -37.5,
-            noise_suppression: false,
+            noise_suppression: NoiseSuppression::Off,
             ..Default::default()
         };
         let c = AtomicControls::new(&settings);
@@ -568,9 +573,11 @@ mod tests {
         assert_eq!(snap.threshold_db, -37.5);
         assert_eq!(snap.codec, music);
         assert!(snap.transmit && !snap.monitor && !snap.push_to_talk);
-        assert!(snap.echo_cancellation && !snap.noise_suppression);
-        c.set_cleanup(false, true);
-        assert!(!c.snapshot().echo_cancellation && c.snapshot().noise_suppression);
+        assert!(snap.echo_cancellation && snap.noise_suppression == NoiseSuppression::Off);
+        for level in [NoiseSuppression::Strong, NoiseSuppression::Standard, NoiseSuppression::Off] {
+            c.set_cleanup(false, level);
+            assert_eq!((c.snapshot().echo_cancellation, c.snapshot().noise_suppression), (false, level));
+        }
         assert!(c.wants_input());
         // Hearing yourself is part of monitoring.
         c.hear.store(true, Ordering::Relaxed);
@@ -587,7 +594,7 @@ mod tests {
             output_device: Some("no such speakers".into()),
             vad_threshold_db: -60.0,
             echo_cancellation: false,
-            noise_suppression: false,
+            noise_suppression: NoiseSuppression::Off,
             ..Default::default()
         };
         let audio = Audio::start(settings, |_| {}, {

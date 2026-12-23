@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use fireside_audio::NoiseSuppression;
 use fireside_identity::{Identity, Uid};
 use fireside_proto::{ImageHash, image};
 use serde::{Deserialize, Serialize};
@@ -204,6 +205,8 @@ pub struct Settings {
     pub echo_cancellation: bool,
     /// Take background noise out of the microphone. In browsers, by the browser.
     pub noise_suppression: bool,
+    /// Take out more of it, with more work: see [`Self::noise_suppression_level`]. Not in browsers.
+    pub strong_noise_suppression: bool,
     pub local_users: std::collections::BTreeMap<String, LocalUser>,
     /// Load images linked in chat automatically. Off by default: fetching a link shows its host
     /// your IP address. When off, each image is a placeholder that loads on click.
@@ -241,6 +244,16 @@ fn is_zero(id: &fireside_proto::EmojiId) -> bool {
     *id == 0
 }
 
+impl Settings {
+    pub fn noise_suppression_level(&self) -> NoiseSuppression {
+        match (self.noise_suppression, self.strong_noise_suppression) {
+            (false, _) => NoiseSuppression::Off,
+            (true, false) => NoiseSuppression::Standard,
+            (true, true) => NoiseSuppression::Strong,
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -261,6 +274,7 @@ impl Default for Settings {
             output_volume: 1.0,
             echo_cancellation: true,
             noise_suppression: true,
+            strong_noise_suppression: false,
             local_users: Default::default(),
             show_link_images: false,
             mention_sound: true,

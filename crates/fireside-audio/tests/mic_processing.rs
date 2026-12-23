@@ -12,7 +12,7 @@ use fireside_audio::codec::Decoder;
 use fireside_audio::enhance::Enhancer;
 use fireside_audio::mixer::{Mixer, TICK_LEN};
 use fireside_audio::resample::Resampler;
-use fireside_audio::{FRAME_SAMPLES, TransmitMode};
+use fireside_audio::{FRAME_SAMPLES, NoiseSuppression, TransmitMode};
 use fireside_proto::{VoiceSettings, voice};
 use support::*;
 
@@ -340,8 +340,17 @@ fn decode(sent: &[Output]) -> Vec<f32> {
     pcm
 }
 
+fn standard(on: bool) -> NoiseSuppression {
+    if on { NoiseSuppression::Standard } else { NoiseSuppression::Off }
+}
+
 fn sending() -> Controls {
-    Controls { transmit: true, echo_cancellation: true, noise_suppression: true, ..Controls::default() }
+    Controls {
+        transmit: true,
+        echo_cancellation: true,
+        noise_suppression: NoiseSuppression::Standard,
+        ..Controls::default()
+    }
 }
 
 /// The whole way: someone else on the speakers doesn't open voice activity, and you do.
@@ -356,7 +365,7 @@ fn echo_and_noise_dont_open_voice_activity() {
         sent.iter().filter(|o| matches!(o, Output::Datagram(_))).count()
     };
     let noise = fan(3, 0.006, 10.0);
-    let raw = Controls { echo_cancellation: false, noise_suppression: false, ..sending() };
+    let raw = Controls { echo_cancellation: false, noise_suppression: NoiseSuppression::Off, ..sending() };
     let (off, on) = (packets(raw, &noise), packets(sending(), &noise));
     let talking = packets(sending(), &add(&noise, &speech(1, 115.0, 10.0)));
     println!("packets in 10 s: {off} unprocessed, {on} processed, {talking} when you talk too");
@@ -401,7 +410,7 @@ fn across(
     // There from the start, on or off, as when a device opens.
     processor.set_enhancer(Enhancer::new(1, mixer.played()));
     let mut send = |audio: &[f32], controls: Controls| {
-        let cleaned = Controls { echo_cancellation: cleaned, noise_suppression: cleaned, ..controls };
+        let cleaned = Controls { echo_cancellation: cleaned, noise_suppression: standard(cleaned), ..controls };
         let controls = Controls { threshold_db: -80.0, ..cleaned };
         let mut sent = Vec::new();
         for piece in audio.chunks(rate as usize / 100) {
@@ -533,7 +542,7 @@ fn little_is_lost_at_a_press_and_a_release() {
                 for (audio, controls) in
                     [(&said[..press], before), (&said[press..release], held), (&said[release..], after)]
                 {
-                    let controls = Controls { echo_cancellation: echo, noise_suppression: noise, ..controls };
+                    let controls = Controls { echo_cancellation: echo, noise_suppression: standard(noise), ..controls };
                     for piece in audio.chunks(480) {
                         p.push(48_000, 1, piece, &controls, &mut |o| sent.push(o));
                     }

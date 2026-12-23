@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use crate::{MOST_LATE, SAMPLE_RATE, UNSAID};
+use crate::{MOST_LATE, NoiseSuppression, SAMPLE_RATE, UNSAID};
 
 /// Browsers queue the microphone's sound for Web Audio, up to about this long while all runs
 /// smoothly, and don't say so.
@@ -81,6 +81,12 @@ impl Generations {
 pub struct Cleanup {
     pub echo_cancellation: bool,
     pub noise_suppression: bool,
+}
+
+impl Cleanup {
+    pub fn new(echo_cancellation: bool, noise_suppression: NoiseSuppression) -> Self {
+        Self { echo_cancellation, noise_suppression: noise_suppression.is_on() }
+    }
 }
 
 /// What to do about an answer to a request for the microphone.

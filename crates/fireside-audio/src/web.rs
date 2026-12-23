@@ -28,7 +28,7 @@ use crate::capture::{Controls, Output, Processor};
 use crate::cues::{self, Cue};
 use crate::mixer::{Mixer, TICK_LEN};
 use crate::web_state::{self, Answer, Cleanup, Generations, Requests, Setup};
-use crate::{AudioEvent, AudioSettings, FRAME_SAMPLES, LocalUser, SAMPLE_RATE, Source, TransmitMode};
+use crate::{AudioEvent, AudioSettings, FRAME_SAMPLES, LocalUser, NoiseSuppression, SAMPLE_RATE, Source, TransmitMode};
 
 /// Mixed ticks the worklet should hold: enough to ride out a busy page without adding much delay.
 const TARGET_BUFFERED: u64 = 3;
@@ -171,8 +171,7 @@ impl Audio {
         };
         let mixer = Mixer::with_volume(settings.output_volume);
         let processor = Processor::new(VoiceSettings::default(), settings.vad_threshold_db, &mixer);
-        let cleanup =
-            Cleanup { echo_cancellation: settings.echo_cancellation, noise_suppression: settings.noise_suppression };
+        let cleanup = Cleanup::new(settings.echo_cancellation, settings.noise_suppression);
         let inner = Rc::new_cyclic(|me| {
             RefCell::new(Inner {
                 controls,
@@ -256,8 +255,8 @@ impl Audio {
 
     /// What the browser should take out of the microphone: what the speakers play, and
     /// background noise.
-    pub fn set_cleanup(&self, echo_cancellation: bool, noise_suppression: bool) {
-        self.update(|i| i.device.requests.set_cleanup(Cleanup { echo_cancellation, noise_suppression }));
+    pub fn set_cleanup(&self, echo_cancellation: bool, noise_suppression: NoiseSuppression) {
+        self.update(|i| i.device.requests.set_cleanup(Cleanup::new(echo_cancellation, noise_suppression)));
     }
 
     /// Whether received voice is played (in a voice channel and not deafened).

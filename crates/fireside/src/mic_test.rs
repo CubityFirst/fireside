@@ -108,7 +108,7 @@ impl State {
         self.save_settings();
         self.command(Command::SetMicCleanup {
             echo_cancellation: self.settings.echo_cancellation,
-            noise_suppression: self.settings.noise_suppression,
+            noise_suppression: self.settings.noise_suppression_level(),
         });
     }
 }
