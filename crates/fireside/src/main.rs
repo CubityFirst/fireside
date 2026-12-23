@@ -19,6 +19,7 @@ mod bans;
 #[cfg(not(target_arch = "wasm32"))]
 mod camera;
 mod channel_admin;
+mod channel_links;
 mod compose;
 mod demo_voice_messages;
 mod dms;
@@ -309,6 +310,11 @@ const SCENES: &[Scene] = &[
     ("voice-chat-empty", voice_chat::scenes::empty),
     ("voice-chat-muted", voice_chat::scenes::muted),
     ("voice-chat-notifications", voice_chat::scenes::notifications),
+    ("channel-links", channel_links::scenes::messages),
+    ("channel-links-list", channel_links::scenes::list),
+    ("channel-links-filtered", channel_links::scenes::filtered),
+    ("channel-links-edit", channel_links::scenes::editing),
+    ("channel-links-call", channel_links::scenes::beside_call),
     ("welcome", welcome),
     ("welcome-error", welcome_error),
 ];

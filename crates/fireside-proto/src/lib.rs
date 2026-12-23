@@ -64,6 +64,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub mod attachment;
 pub mod bans;
 pub mod bulk;
+pub mod channel_link;
 pub mod dm;
 pub mod emoji;
 pub mod gifs;
@@ -85,7 +86,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = bans::SINCE;
+pub const PROTOCOL_VERSION: u32 = channel_link::SINCE;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.

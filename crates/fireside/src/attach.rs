@@ -666,10 +666,14 @@ impl State {
             self.attach.outgoing.push(o);
             return;
         }
-        let field = if matches!(o.spot, Spot::Dm(_)) { &mut self.dms.draft } else { &mut self.draft };
+        // Links to channels stay links, in what's there now too.
+        let links = self.current().map(|s| s.links()).filter(|_| matches!(o.spot, Spot::Channel(..)));
+        let field = if matches!(o.spot, Spot::Dm(_)) { &self.dms.draft } else { &self.draft };
         if !o.body.is_empty() {
-            let text = if field.text.trim().is_empty() { o.body } else { format!("{}\n{}", o.body, field.text) };
-            *field = TextEdit::new(&text);
+            let typed = links.map_or_else(|| field.text.clone(), |l| l.typed(field));
+            let text = if typed.trim().is_empty() { o.body } else { format!("{}\n{typed}", o.body) };
+            let text = links.map_or_else(|| TextEdit::new(&text), |l| l.field(&text));
+            *(if matches!(o.spot, Spot::Dm(_)) { &mut self.dms.draft } else { &mut self.draft }) = text;
         }
         match (&o.spot, o.what) {
             (_, What::Post { reply, chosen, .. }) => {

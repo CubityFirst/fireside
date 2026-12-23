@@ -3,7 +3,7 @@
 
 use fireside_proto::{
     AdminAction, Category, CategoryId, Channel, ChannelId, ChannelKind, EVERYONE_ROLE, MessageId, Overwrite,
-    Permissions, RoleId, VoiceSettings,
+    Permissions, RoleId, VoiceSettings, channel_link,
 };
 use rune::{PayloadHover, PayloadHoverPhase, PointerEvent, PointerPress, PopupItem, PopupMenu, TextEdit, Tx};
 
@@ -274,6 +274,9 @@ impl State {
                 menu.item(PopupItem::new("voice", "Join voice").enabled(allowed))
             };
         }
+        if server.links().on() {
+            menu = menu.item(PopupItem::new("link", "Copy channel link"));
+        }
         if edit || create {
             menu = menu.separator();
             if edit {
@@ -292,7 +295,9 @@ impl State {
         }
         let category = c.category;
         let id = server.bookmark.id;
-        tx.popup_menu(menu, at, move |s: &mut State, pick, _| match pick {
+        tx.popup_menu(menu, at, move |s: &mut State, pick, tx| match pick {
+            // For a message: it's this channel whatever it's called later.
+            Some("link") => tx.copy(channel_link::token(channel)),
             Some("read") => {
                 if let Some(index) = s.servers.iter().position(|s| s.bookmark.id == id) {
                     s.mark_all_read(index, Some(channel));

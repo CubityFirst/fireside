@@ -404,7 +404,8 @@ impl State {
     /// text becomes the draft. Only into an empty composer, so nothing you're writing is lost.
     pub fn edit_scheduled(&mut self, id: ScheduledId, tx: &mut Tx) {
         let Some(server) = self.current() else { return };
-        let Some(body) = server.scheduled.iter().find(|m| m.id == id).map(|m| m.body.clone()) else { return };
+        let Some(m) = server.scheduled.iter().find(|m| m.id == id) else { return };
+        let mut draft = server.links().field(&m.body);
         if !self.draft.text.trim().is_empty() {
             if let Some(server) = self.current_mut() {
                 server.notice = Some("Send or clear the message you're writing first, then edit this one.".into());
@@ -412,7 +413,6 @@ impl State {
             return;
         }
         self.send(ClientMsg::CancelScheduled { id });
-        let mut draft = TextEdit::new(body);
         draft.set_caret(draft.text.len());
         self.draft = draft;
         tx.focus(COMPOSER, false);

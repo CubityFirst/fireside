@@ -15,9 +15,9 @@ use fireside_proto::{
     MAX_CHANNEL_NAME_CHARS, MAX_CHANNELS, MAX_MEMBERS_LISTED, MAX_MOTD_CHARS, MAX_PINGS, MAX_PINS, MAX_PRUNE_DAYS,
     MAX_ROLE_NAME_CHARS, MAX_ROLES, MAX_SERVER_NAME_CHARS, MAX_TEXT_LEN, MIN_PROTOCOL_VERSION, MIN_PRUNE_DAYS, Member,
     MessageId, Overwrite, PROTOCOL_VERSION, Permissions, Presence, READS_SINCE, RejectReason, Reply, Role, RoleId,
-    ServerMsg, SessionId, TextMessage, UserInfo, UserProfile, VOICE_CHAT_SINCE, VoiceState, attachment, clean_color,
-    clean_name, clean_nickname, clean_topic, emoji, image, integration, mention, profile, reaction, read_frame, sound,
-    voice, write_frame,
+    ServerMsg, SessionId, TextMessage, UserInfo, UserProfile, VOICE_CHAT_SINCE, VoiceState, attachment, channel_link,
+    clean_color, clean_name, clean_nickname, clean_topic, emoji, image, integration, mention, profile, reaction,
+    read_frame, sound, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -263,7 +263,7 @@ where
                     },
                     () = link.closed() => break,
                 };
-                let Some(msg) = for_version(msg, version, &ctx) else { continue };
+                let Some(msg) = for_reader(msg, version, session, &ctx) else { continue };
                 if write_frame(&mut send, &msg).await.is_err() {
                     break;
                 }
@@ -626,7 +626,10 @@ impl Client {
                 if !attachments.is_empty() && !self.need_in(&c, perms, Permissions::ATTACH_FILES) {
                     return Ok(());
                 }
-                let body = body.trim();
+                // Links to channels go in by id. What's stored is what has to fit, and what's looked
+                // through for pings: a channel's name pings nobody.
+                let body = self.link_channels(body.trim());
+                let body = body.as_str();
                 if (body.is_empty() && attachments.is_empty()) || body.len() > MAX_TEXT_LEN {
                     self.error("message is empty or too long");
                 } else if attachments.len() > attachment::MAX_PER_MESSAGE {
@@ -867,7 +870,8 @@ impl Client {
                 if !self.need_in(&c, perms, Permissions::SEND_MESSAGES) {
                     return Ok(());
                 }
-                let body = body.trim();
+                let body = self.link_channels(body.trim());
+                let body = body.as_str();
                 let send_at = check_time(send_at, crate::db::now());
                 let refusal = if body.is_empty() || body.len() > MAX_TEXT_LEN {
                     Some("message is empty or too long".to_owned())
@@ -908,22 +912,32 @@ impl Client {
                     self.error("no such message");
                     return Ok(());
                 };
-                // A client that can't show files edits a text that names them.
-                let names = crate::attachments::names(&current.attachments);
-                let body = attachment::strip_stand_in(body.trim(), names).trim();
-                if (body.is_empty() && current.attachments.is_empty()) || body.len() > MAX_TEXT_LEN {
-                    self.error("message is empty or too long");
-                    return Ok(());
-                }
                 if current.author_uid != self.uid {
                     self.error("you can only edit your own messages");
+                    return Ok(());
+                }
+                // A client that can't show files edits a text that names them.
+                let names = crate::attachments::names(&current.attachments);
+                let typed = attachment::strip_stand_in(body.trim(), names).trim();
+                // One that can't show links to channels edits a text with their names.
+                let typed = if self.version < channel_link::SINCE {
+                    crate::channel_links::retag(typed, &current.body, &self.visible_channels())
+                } else {
+                    typed.to_owned()
+                };
+                let body = self.link_channels(&typed);
+                let body = body.as_str();
+                if (body.is_empty() && current.attachments.is_empty()) || body.len() > MAX_TEXT_LEN {
+                    self.error("message is empty or too long");
                     return Ok(());
                 }
                 // The server's emoji go in by id, as when it was sent. The same text is no change,
                 // even with an emoji named as it's called now rather than as it was then.
                 let list = ctx.config().custom_emoji();
                 let tagged = emoji::tag(body, &list);
-                if emoji::untag(&current.body, &list) == emoji::untag(&tagged, &list) {
+                let same = |text: &str| emoji::untag(&current.body, &list) == emoji::untag(text, &list);
+                // Nor is it one if a name in it has become a channel's since.
+                if same(&tagged) || same(&emoji::tag(&typed, &list)) {
                     return Ok(());
                 }
                 // Not TextTooSoon: clients take that as the answer to a message they sent.
@@ -1780,6 +1794,15 @@ impl Client {
         perms.has(Permissions::VIEW_CHANNELS).then(|| (channel.clone(), perms))
     }
 
+    fn visible_channels(&self) -> Vec<Channel> {
+        self.me().map(|me| self.ctx.visible_channels(&me)).unwrap_or_default()
+    }
+
+    /// `body` with links to the channels I can see for their names.
+    fn link_channels(&self, body: &str) -> String {
+        crate::channel_links::tag(body, &self.visible_channels())
+    }
+
     /// True if `perms` (mine in `channel`) include `need`; otherwise tells the client.
     fn need_in(&self, channel: &Channel, perms: Permissions, need: Permissions) -> bool {
         if perms.has(need) {
@@ -2342,7 +2365,15 @@ pub(crate) fn close_soon(link: Option<Link>, why: &'static [u8]) {
     });
 }
 
-/// `msg` as a client on protocol `version` can read it, or `None` if it has no use for it.
+/// `msg` as `session`'s client, on protocol `version`, can read it, or `None` if it has no use for it.
+fn for_reader(mut msg: ServerMsg, version: u32, session: SessionId, ctx: &Ctx) -> Option<ServerMsg> {
+    if version < channel_link::SINCE {
+        crate::channel_links::for_older_client(&mut msg, ctx, session);
+    }
+    for_version(msg, version, ctx)
+}
+
+/// The part of [`for_reader`] that's the same for everyone on `version`.
 fn for_version(mut msg: ServerMsg, version: u32, ctx: &Ctx) -> Option<ServerMsg> {
     if version < emoji::TOKENS_SINCE {
         untag_emoji(&mut msg, ctx);
@@ -2561,9 +2592,9 @@ pub(crate) mod tests {
 
         /// Everything queued for this device so far, as it's written to its connection.
         pub(crate) fn received(&mut self) -> Vec<ServerMsg> {
-            let Client { version, ctx, .. } = &self.client;
+            let Client { version, session, ctx, .. } = &self.client;
             let queued = std::iter::from_fn(|| self.rx.try_recv().ok());
-            queued.filter_map(|msg| for_version(msg, *version, ctx)).collect()
+            queued.filter_map(|msg| for_reader(msg, *version, *session, ctx)).collect()
         }
     }
 

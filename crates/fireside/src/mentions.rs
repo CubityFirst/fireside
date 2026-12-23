@@ -56,8 +56,8 @@ impl MentionsUi {
     }
 }
 
-fn found(message: TextMessage) -> Found {
-    Found::new(message, &SearchQuery::default())
+fn found(message: TextMessage, server: &Server) -> Found {
+    Found::new(message, &SearchQuery::default(), server.links())
 }
 
 impl State {
@@ -139,8 +139,11 @@ impl State {
             ServerMsg::Mentions { id, messages, next } => {
                 let Some((_, before)) = ui.waiting.take_if(|(asked, _)| asked == id) else { return };
                 // Only from channels we can see, as anywhere else.
-                let page: Vec<Found> =
-                    messages.iter().filter(|m| server.channel(m.channel).is_some()).map(|m| found(m.clone())).collect();
+                let page: Vec<Found> = messages
+                    .iter()
+                    .filter(|m| server.channel(m.channel).is_some())
+                    .map(|m| found(m.clone(), server))
+                    .collect();
                 // The server knows which `@here`s reached you, so they're highlighted in the chat
                 // too, as if this device had been there.
                 let here = page.iter().filter(|f| f.message.mass == Some(MassMention::Here));
@@ -162,7 +165,7 @@ impl State {
                 let listed = ui.list.iter().flatten().any(|f| f.message.id == edited.id);
                 // One that's read stays on the unread list, but isn't added to it.
                 let fits = listed || !ui.unread_only || server.reads.is_new(edited.channel, edited.id);
-                ui.set(edited.id, (server.mentions_me(edited) && fits).then(|| found(edited.clone())));
+                ui.set(edited.id, (server.mentions_me(edited) && fits).then(|| found(edited.clone(), server)));
             }
             _ => {}
         }
@@ -170,8 +173,9 @@ impl State {
 
     /// A message that mentions you arrived on the server at `index`.
     pub(crate) fn mentioned(&mut self, index: usize, message: &TextMessage) {
-        if self.mentions.open == Some(self.servers[index].bookmark.id) {
-            self.mentions.set(message.id, Some(found(message.clone())));
+        let server = &self.servers[index];
+        if self.mentions.open == Some(server.bookmark.id) {
+            self.mentions.set(message.id, Some(found(message.clone(), server)));
         }
     }
 

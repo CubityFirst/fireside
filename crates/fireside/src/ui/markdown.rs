@@ -4,7 +4,7 @@
 //! Inline: `**bold**`, `*italic*` / `_italic_`, `__underline__`, `~~strikethrough~~`,
 //! `` `code` ``, `||spoilers||`, bare `https://` URLs and `<https://…>` links, `\` escapes. Links to
 //! messages (`fireside://…/message/…`, see [`fireside_core::message_link`]) are links too, and no
-//! other `fireside://` address is.
+//! other `fireside://` address is. So are links to channels (see [`fireside_proto::channel_link`]).
 //! Blocks: ```` ``` ```` fenced code (an optional language tag is dropped), `> ` quotes and
 //! `>>> ` (quotes the rest of the message). No HTML and no images: everything else is text.
 //!
@@ -17,10 +17,12 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use fireside_core::message_link;
-use fireside_proto::mention;
+use fireside_proto::{channel_link, mention};
 use rune::{Color, El, Link, Span, TextDecoration, Tx, col, el, rich, row, text};
 
+use super::channel_links::chip;
 use super::{custom_emoji, widgets};
+use crate::channel_links::{self, Links};
 use crate::state::State;
 use crate::theme::{self, Palette};
 
@@ -43,7 +45,7 @@ pub struct Style {
 pub struct Run {
     pub text: String,
     pub style: Style,
-    /// The address, for links.
+    /// The address, for links, or the [token](channel_link::token) of a link to a channel.
     pub link: Option<String>,
 }
 
@@ -257,6 +259,12 @@ fn inline(s: &str, style: Style, depth: u8, spoilers: &mut u16, out: &mut Vec<Ru
                     continue;
                 }
             }
+            b'#' if let Some((len, _)) = channel_link::token_at(&s[..i], rest) => {
+                flush(&mut buf, out);
+                out.push(Run { text: rest[..len].to_owned(), style, link: Some(rest[..len].to_owned()) });
+                i += len;
+                continue;
+            }
             // An emoji name like `:_wave_:` stays whole, so the server's emoji can be drawn over it;
             // its underscores aren't italics.
             b':' if let Some(len) = emoji_name_len(rest) => {
@@ -413,8 +421,8 @@ fn url_len(s: &str) -> usize {
 }
 
 /// A message's words on one line without its markup, for search results: spoilers stay hidden, and
-/// the server's emoji read `:name:`.
-pub fn plain(body: &str) -> String {
+/// the server's emoji read `:name:` and links to channels their names.
+pub fn plain(body: &str, links: Links) -> String {
     let mut out = String::new();
     for block in parse(body) {
         if !out.is_empty() {
@@ -435,6 +443,8 @@ pub fn plain(body: &str) -> String {
                 }
             } else if run.link.as_deref().is_some_and(is_message_link) {
                 out.push_str("[message link]");
+            } else if let Some(channel) = run.link.as_deref().and_then(channel_links::target) {
+                out.push_str(&links.label(channel));
             } else {
                 out.push_str(&custom_emoji::shown(&run.text, &[]).0);
             }
@@ -615,14 +625,25 @@ fn styled_text(
     let mut strikes = Vec::new();
     let mut links = Vec::new();
     let mut images = Vec::new();
+    let mut pills = Vec::new();
+    // Where copying puts back the `#` that a voice channel's icon stands for.
+    let mut hashes = Vec::new();
     let custom = custom_emoji::of(s, id.0);
+    let to = channel_links::of(s, id.0);
     for run in runs {
         let st = run.style;
+        let target = run.link.as_deref().and_then(channel_links::target);
+        let chip = target.filter(|_| to.on()).map(|channel| chip(to, channel, p));
+        // Nothing to press where the channel isn't one you can see, or on a server from before
+        // links, where it's only text.
+        let link = run.link.as_ref().filter(|_| target.is_none() || chip.as_ref().is_some_and(|c| c.opens.is_some()));
         // The server's emoji read as `:name:` (code and links stay as written).
         let (run_text, emoji) = if let Some(label) =
             run.link.as_deref().filter(|l| is_message_link(l)).and_then(|l| s.message_link_label(l, Some(id.0)))
         {
             (Cow::Owned(label), Vec::new())
+        } else if let Some(chip) = &chip {
+            (Cow::Borrowed(chip.text.as_str()), Vec::new())
         } else if st.code || run.link.is_some() {
             (Cow::Borrowed(run.text.as_str()), Vec::new())
         } else {
@@ -651,7 +672,7 @@ fn styled_text(
                 // A closed spoiler is the same colour as its box until pressed.
                 span = if hidden { span.color(p.raised).bg(p.raised, 2.0) } else { span.bg(p.surface, 2.0) };
             }
-            if run.link.is_some() && !hidden {
+            if link.is_some() && !hidden {
                 span = span.color(p.link);
             }
             span
@@ -662,10 +683,15 @@ fn styled_text(
         if let (Some(n), true) = (st.spoiler, hidden) {
             links.push(Link::new(start..end, format!("spoiler:{n}")).label("Spoiler"));
         }
-        if let Some(url) = &run.link
+        if let Some(url) = link
             && !hidden
         {
-            links.push(Link::new(start..end, url.clone()).help(url.clone()));
+            let help = chip.as_ref().and_then(|c| c.opens.clone()).unwrap_or_else(|| url.clone());
+            links.push(Link::new(start..end, url.clone()).help(help));
+        }
+        if let Some(chip) = chip.as_ref().filter(|_| !hidden) {
+            pills.push((start..end, chip.style));
+            hashes.extend(chip.voice.then_some(start));
         }
         // Mentions in plain text (not code, links or closed spoilers) show as chips.
         let found = if st.code || hidden || run.link.is_some() {
@@ -708,6 +734,16 @@ fn styled_text(
     for (range, image) in images {
         t = t.inline_image(range, image);
     }
+    if !pills.is_empty() {
+        // A name too long for the line goes on to the next one, like any other word.
+        t = t.pills(pills).wrap_anywhere();
+    }
+    if !hashes.is_empty() {
+        t = t.selection_copy(move |sel| {
+            let [only] = sel.texts() else { return None };
+            Some(with_hashes(only.text(), only.range(), &hashes))
+        });
+    }
     if !strikes.is_empty() {
         t = t.text_decorations(strikes);
     }
@@ -725,9 +761,22 @@ fn styled_text(
             None if is_message_link(link) => {
                 s.open_message_link(link, tx);
             }
+            None if let Some(channel) = channel_links::target(link) => s.open_channel_link(id.0, channel),
             None => widgets::open_url(tx, link),
         }
     })
+}
+
+/// `selected`, the text at `range`, with a `#` at each of `hashes` in that range.
+fn with_hashes(selected: &str, range: Range<usize>, hashes: &[usize]) -> String {
+    let (mut out, mut from) = (String::with_capacity(selected.len() + hashes.len()), 0);
+    for at in hashes.iter().filter(|at| range.contains(at)).map(|at| at - range.start) {
+        out.push_str(&selected[from..at]);
+        out.push('#');
+        from = at;
+    }
+    out.push_str(&selected[from..]);
+    out
 }
 
 /// A message of only 1–3 emoji, drawn large. `server` is its server's bookmark id, for its own

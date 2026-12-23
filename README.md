@@ -728,6 +728,24 @@ server and `@here` whoever is online, but only from someone with the Mention @ev
 permission; from anyone else they're plain text. The server checks every ping against the
 message text, so a client can't ping people it doesn't name.
 
+Write `#name` to link to a channel, text or voice: typing `#` lists the ones you can see. A link
+shows the channel's name as it is now, so it follows a rename, and pressing one opens the channel, or
+a voice channel's chat without joining the call. It pings nobody.
+
+- **By id:** messages carry a link as `#!<id>`, which you can type yourself, or copy with
+  **Copy channel link** in a channel's right-click menu. Ids aren't used again after a channel is
+  deleted. A name links only if you can see one channel called that, so `#1`, `#hashtag` and colours
+  like `#ff8800` stay as they are, as does anything in code.
+- **Hidden channels:** a link reads "unknown channel" to whoever can't see its channel, the same as
+  for one that was deleted or never existed.
+- **Elsewhere:** IRC shows `#name` as the channel is called there, a voice channel's name as plain
+  text, and links the names typed there. Apps from before version 50 of the protocol get `#name` as
+  text, and servers from before then don't have links.
+- **Webhooks and apps** link with `#!<id>`. A `#name` they post stays text, so that nobody can use
+  one to find out which hidden channels there are. An app gets a command's arguments as typed.
+- **Not covered:** direct messages belong to no server, so `#name` is only text in them, and
+  searching for a channel's name doesn't find links to it.
+
 The server remembers how far each identity has read every channel, so coming back shows what
 you missed, and reading on one device clears it on the others. A channel with unread messages opens
 with a line where they begin, and **Jump to first unread** goes there however far back it is. The
@@ -799,6 +817,7 @@ cargo run -p fireside-core --example dm_e2e -- "fireside://localhost:7710?fp=…
 cargo run -p fireside-core --example typing -- "fireside://localhost:7710?fp=…" ./typing-test
 cargo run -p fireside-core --example catch_up -- target/debug/fireside-server ./catch-up-test
 cargo run -p fireside-core --example voice_chat -- target/debug/fireside-server ./voice-chat-test
+cargo run -p fireside-core --example channel_links -- target/debug/fireside-server ./channel-links-test
 ```
 
 For video, `PROBE_SHARE=pattern` shares a generated test picture, `PROBE_CAMERAS=2` sends two
@@ -824,7 +843,7 @@ in messages and the picker), `server-emoji` (managing them), `reactions` and `re
 `gifs-search`, `gifs-empty`, `gifs-error`, `gifs-privacy`, `gifs-sent`) and screen sharing with
 generated pictures (`share-picker`, `watching`, `watching-full`), cameras and the call view
 (`call`, `call-focus`, `camera-picker`), voice channels' chats (`voice-chat`, `voice-chat-watching`,
-`voice-chat-unread`), the soundboard (`soundboard`, `server-soundboard`),
+`voice-chat-unread`), links to channels (`channel-links`, `channel-links-list`), the soundboard (`soundboard`, `server-soundboard`),
 direct messages (`dms`,
 `dms-queued`, `dms-empty`) and typing indicators (`typing`, `typing-three`); see `SCENES` in
 `crates/fireside/src/main.rs` for the rest.

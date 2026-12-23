@@ -12,7 +12,7 @@ use fireside_core::ServerEvent;
 use fireside_core::files::JobId;
 use fireside_proto::slow_mode::PRESETS;
 use fireside_proto::{ChannelId, Permissions, ServerMsg, TextLimit};
-use rune::{PopupItem, PopupMenu, TextEdit, Tx};
+use rune::{PopupItem, PopupMenu, Tx};
 
 use crate::state::{State, Status};
 
@@ -217,11 +217,12 @@ impl State {
         let Some(s) = self.current().filter(|s| s.status == Status::Online) else { return };
         let Some(key) = s.text_channel.map(|c| (s.bookmark.id, c)) else { return };
         let Some(queue) = self.slow_mode.refused_texts.get_mut(&key) else { return };
-        if let Some(body) = queue.pop_front() {
-            self.draft = TextEdit::new(&body);
-        }
+        let body = queue.pop_front();
         if queue.is_empty() {
             self.slow_mode.refused_texts.remove(&key);
+        }
+        if let (Some(body), Some(s)) = (body, self.current()) {
+            self.draft = s.links().field(&body);
         }
     }
 
@@ -253,6 +254,8 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use rune::TextEdit;
+
     use super::*;
 
     const K: Key = (1, 7);

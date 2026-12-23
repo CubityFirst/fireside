@@ -16,7 +16,7 @@ use rune::{
 use super::widgets::{
     self, Kind, button, icon_button, ping_badge, section, separator, user_picture, user_picture_presence, voice_badges,
 };
-use super::{attachments, emoji, emoji_picker, gif_picker, integrations, markdown, reply};
+use super::{attachments, channel_links, emoji, emoji_picker, gif_picker, integrations, markdown, reply};
 use crate::attach::Item;
 use crate::channel_admin::{CategoryDrag, ChannelDrag, DialogKind, Dragged, DropSlot};
 use crate::compose::{self, Target};
@@ -928,6 +928,7 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
         .disabled(!online || !may_send)
         .on_edit(|s: &mut State| &mut s.draft)
         .pill_inline_image(super::custom_emoji::pill_images(s))
+        .pill_style(channel_links::pill_styles(server.links(), p))
         .on_input_key(|s: &mut State, event, tx| {
             s.typed(event);
             s.composer_key(event, tx)
@@ -1179,14 +1180,21 @@ fn tell_apart(server: &Server, u: &UserInfo, always: bool) -> String {
     }
 }
 
-/// Who an `@` in the message box could mean, each person listed even when names repeat. Up and
-/// Down move, Tab or Enter picks, Escape closes, or click one.
+/// Who an `@` in the message box could mean, each person listed even when names repeat, or which
+/// channel a `#` could. Up and Down move, Tab or Enter picks, Escape closes, or click one.
 fn suggestion_list(s: &State, server: &Server, list: &crate::state::Suggestions, p: &Palette) -> El {
-    let heading = text(if list.query.is_empty() { "Mention".to_owned() } else { format!("Matching @{}", list.query) })
-        .font(theme::SECTION)
-        .color(p.faint)
-        .px(8.0)
-        .py(4.0);
+    let channels = matches!(list.items.first(), Some(Pick::Channel { .. }));
+    let (heading, sign, label) = if channels {
+        ("Channels", '#', "Channels to link to")
+    } else {
+        ("Mention", '@', "People and roles to mention")
+    };
+    let heading =
+        text(if list.query.is_empty() { heading.to_owned() } else { format!("Matching {sign}{}", list.query) })
+            .font(theme::SECTION)
+            .color(p.faint)
+            .px(8.0)
+            .py(4.0);
     let mut rows = Vec::new();
     for (i, item) in list.items.iter().enumerate() {
         let key = format!("chat/suggestion-{i}");
@@ -1205,6 +1213,10 @@ fn suggestion_list(s: &State, server: &Server, list: &crate::state::Suggestions,
                 };
                 group_row(key, format!("@{}", m.word()), what.to_owned(), picked, p)
             }
+            Pick::Channel { id, .. } => match server.channel(*id) {
+                Some(c) => channel_links::suggestion(server, key, c, picked, p),
+                None => continue,
+            },
         };
         let (at, pick) = (list.at, item.clone());
         rows.push(row_el.on_press(move |s: &mut State, tx: &mut Tx| {
@@ -1212,7 +1224,7 @@ fn suggestion_list(s: &State, server: &Server, list: &crate::state::Suggestions,
             tx.focus("chat/composer", false);
         }));
     }
-    popup_card("chat/suggestions", "People and roles to mention", heading, rows, p)
+    popup_card("chat/suggestions", label, heading, rows, p)
 }
 
 /// "Who did you mean by @name?": a name in the draft fits several people online, or a person and
@@ -1335,7 +1347,8 @@ fn message_actions(
 /// A message being edited, in place of its text: a field like the message box, and how to
 /// leave it. Enter saves and Shift+Enter adds a line, as in the message box.
 fn edit_box(s: &State, p: &Palette) -> El {
-    let field = text_input(&s.edit.field, theme::BODY)
+    let links = s.current().map(|s| s.links());
+    let mut field = text_input(&s.edit.field, theme::BODY)
         .key(crate::editing::FIELD)
         .label("Edit message")
         .color(p.text)
@@ -1344,6 +1357,9 @@ fn edit_box(s: &State, p: &Palette) -> El {
         .on_edit(|s: &mut State| &mut s.edit.field)
         .on_input_key(|s: &mut State, event, tx| s.edit_key(event, tx))
         .on_submit(|s: &mut State, tx: &mut Tx| s.save_edit(tx));
+    if let Some(links) = links {
+        field = field.pill_style(channel_links::pill_styles(links, p));
+    }
     let link = |key: &str, label: &str| {
         text(label.to_owned()).key(key.to_owned()).font(theme::LABEL).color(p.link).role("button")
     };
