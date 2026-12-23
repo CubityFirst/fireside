@@ -22,27 +22,50 @@ pub(super) fn layout(nav: El, title: &str, content: El, p: &Palette) -> El {
 
 /// [`layout`] with the page up to `max_w` wide, for tables.
 pub(super) fn layout_width(nav: El, title: &str, content: El, max_w: f32, p: &Palette) -> El {
+    let page = row().w_full().px(40.0).py(28.0).gap(24.0);
+    frame(nav, scroller(page, title, content, max_w, p), p)
+}
+
+/// [`layout_width`] with the page in the middle of windows wider than it, and `bar` below it: in
+/// view wherever the page is scrolled to, and never over it.
+pub(super) fn layout_docked(nav: El, title: &str, content: El, bar: Option<El>, max_w: f32, p: &Palette) -> El {
+    let page = row().w_full().px(40.0).py(28.0).justify_center();
+    // The same with and without a bar, so the page keeps its place and its focus. Its own key keeps
+    // how far it's scrolled apart from the other pages, whose scroller is in this place.
+    let mut body = col().key("settings/docked").grow(1.0).shrink().h_full().fill(p.bg);
+    // Typing keeps the line of text in view: this much more is the rest of its field.
+    body = body.child(scroller(page, title, content, max_w, p).min_h(0.0).scroll_margin(16.0));
+    if let Some(bar) = bar {
+        let bar = row().grow(1.0).shrink().max_w(max_w).child(bar);
+        body = body.child(row().key("settings/bar").w_full().px(40.0).pb(12.0).justify_center().child(bar));
+    }
+    frame(nav, body, p)
+}
+
+fn scroller(page: El, title: &str, content: El, max_w: f32, p: &Palette) -> El {
+    col().grow(1.0).shrink().h_full().fill(p.bg).scroll(ScrollSpec::default()).child(
+        page.child(
+            col()
+                // Its own key per page, so switching pages swaps content instead of
+                // morphing one page's elements into the next.
+                .key(format!("settings/page-{title}"))
+                .grow(1.0)
+                .shrink()
+                .max_w(max_w)
+                .gap(22.0)
+                .child(text(title.to_owned()).font(theme::HERO).color(p.text))
+                .child(content),
+        ),
+    )
+}
+
+fn frame(nav: El, body: El, p: &Palette) -> El {
     row()
         .key("settings")
         .w_full()
         .h_full()
         .child(col().w(232.0).h_full().fill(p.sidebar).px(10.0).py(16.0).gap(2.0).child(nav))
-        .child(
-            col().grow(1.0).shrink().h_full().fill(p.bg).scroll(ScrollSpec::default()).child(
-                row().w_full().px(40.0).py(28.0).gap(24.0).child(
-                    col()
-                        // Its own key per page, so switching pages swaps content instead of
-                        // morphing one page's elements into the next.
-                        .key(format!("settings/page-{title}"))
-                        .grow(1.0)
-                        .shrink()
-                        .max_w(max_w)
-                        .gap(22.0)
-                        .child(text(title.to_owned()).font(theme::HERO).color(p.text))
-                        .child(content),
-                ),
-            ),
-        )
+        .child(body)
         .child(
             col().w(72.0).pt(24.0).items_center().child(
                 el().key("settings/close")

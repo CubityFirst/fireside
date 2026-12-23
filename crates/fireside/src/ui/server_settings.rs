@@ -4,7 +4,7 @@
 use fireside_proto::{ChannelKind, Permissions, ServerUpdateState, VoiceSettings};
 use rune::{El, Tx, col, icon, row, text};
 
-use super::settings::{card, layout, layout_width, nav_heading, nav_item};
+use super::settings::{card, layout, layout_docked, layout_width, nav_heading, nav_item};
 use super::widgets::{Kind, button, field, icon_button, input, picture, segment, segments, step_button, stepper};
 use crate::icons;
 use crate::state::{Server, ServerForm, ServerTab, State};
@@ -44,7 +44,11 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
         ServerTab::Emoji => ("Emoji", super::custom_emoji::settings(s, p)),
         ServerTab::Soundboard => ("Soundboard", super::soundboard::settings(s, p)),
         ServerTab::Integrations => ("Webhooks and apps", super::integrations::settings(s, p)),
-        ServerTab::Roles => ("Roles", super::roles::page(server, form, p)),
+        ServerTab::Roles => {
+            use super::roles;
+            let bar = roles::save_bar(server, form, p);
+            return layout_docked(nav, "Roles", roles::page(server, form, p), bar, roles::MAX_W, p);
+        }
         ServerTab::Members => {
             // The members table gets the room it needs.
             return layout_width(nav, "Members", super::members::page(s, server, form, p), 1100.0, p);
