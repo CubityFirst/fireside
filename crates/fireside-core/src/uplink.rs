@@ -11,8 +11,9 @@
 //!   up again, waiting longer each time it turns out too much, so quality doesn't swing.
 //!
 //! The streams split the budget in proportion to what each would use alone, so none starves
-//! another. One that sends next to nothing (a still screen) lends its part to the others until it
-//! wakes up. Only a budget that's being used can grow: an idle uplink says nothing about its speed.
+//! another. What one leaves unused of its part (a still screen, most of it) is lent to the others,
+//! and taken back as it uses more. Both go gradually, so a burst doesn't upset the rest. Only a
+//! budget that's being used can grow: an idle uplink says nothing about its speed.
 //!
 //! The queue is how far the round trip is above its recent best. That also rises when the route
 //! changes, or when something else fills the line. If sending less doesn't shorten it, it isn't
@@ -46,10 +47,11 @@ const HOLD: (u32, u32) = (4, 32);
 /// Frames in a window before those held back say anything about the uplink. Fewer come from an
 /// encoder that can't keep up (a busy computer), not from a full line.
 const ENOUGH: u32 = 5;
-/// Windows a stream sends next to nothing before the others get its part.
-const IDLE_AFTER: u32 = 6;
-/// A queue that hasn't moved once only this part of the traffic gets through isn't ours. (If it
-/// were, just as much would get through until the queue was gone.)
+/// How far one window moves the measure of a stream's use: when it uses more of its part, and less.
+const USE: (f64, f64) = (0.4, 0.1);
+/// A queue that isn't at least this much shorter once only [`NOT_OURS`] of the traffic gets through
+/// isn't ours. (If it were, just as much would get through until the queue was gone.)
+const SHORTER: f64 = 0.7;
 const NOT_OURS: f64 = 0.75;
 
 /// The lowest useful bitrate for a stream that would use `wanted`: softer than this, a lower
@@ -58,7 +60,7 @@ fn floor(wanted: u32) -> u32 {
     (wanted / 6).max(150_000).min(wanted)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Stream {
     /// What it would use alone. 0 until it has encoded something.
     wanted: u32,
@@ -66,17 +68,17 @@ struct Stream {
     sent: u64,
     /// Whether it was held back in this window.
     blocked: bool,
-    /// Windows in a row in which it sent next to nothing.
-    quiet: u32,
+    /// How much of its part it uses, 0 to 1, over the last few seconds.
+    used: f64,
 }
 
-/// How things were in the first window with a queue.
+/// How things were when a queue formed, or when it was last clearly shorter.
 #[derive(Debug, Clone, Copy)]
 struct Formed {
     queue: Duration,
     /// Bits per second that got through.
     through: f64,
-    /// The budget before it was cut.
+    /// The budget before it was first cut.
     budget: Option<f64>,
 }
 
@@ -146,7 +148,7 @@ impl Uplink {
     }
 
     pub fn join(&mut self, stream: StreamId) {
-        self.streams.insert(stream, Stream::default());
+        self.streams.insert(stream, Stream { wanted: 0, sent: 0, blocked: false, used: 1.0 });
     }
 
     pub fn leave(&mut self, stream: StreamId) {
@@ -208,15 +210,11 @@ impl Uplink {
         self.base[0].min(self.base[1])
     }
 
-    /// `stream`'s part of the budget: what it wants, scaled down like every other active stream.
+    /// `stream`'s part of the budget: what it wants, scaled down by what the others want and use.
     fn share(&self, stream: StreamId, wanted: u32) -> u32 {
         let Some(budget) = self.budget else { return wanted };
-        let others: f64 = self
-            .streams
-            .iter()
-            .filter(|(id, s)| **id != stream && s.quiet < IDLE_AFTER)
-            .map(|(_, s)| f64::from(s.wanted))
-            .sum();
+        let others: f64 =
+            self.streams.iter().filter(|(id, _)| **id != stream).map(|(_, s)| f64::from(s.wanted) * s.used).sum();
         let part = (budget / (others + f64::from(wanted)).max(1.0)).min(1.0);
         ((f64::from(wanted) * part) as u32).max(floor(wanted))
     }
@@ -244,28 +242,45 @@ impl Uplink {
 
         let targets: HashMap<StreamId, u32> =
             self.streams.iter().map(|(&id, s)| (id, self.share(id, s.wanted))).collect();
-        let (mut sent, mut target, mut wanted, mut active, mut lowest) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for (id, s) in &mut self.streams {
+        let (mut sent, mut wanted, mut expected) = (0.0, 0.0, 0.0);
+        // The least to send: what the streams in use need, and never less than one does.
+        let (mut lowest, mut one) = (0.0, f64::INFINITY);
+        // Whether a stream is really sending, and whether one could use more than its part.
+        let (mut pushing, mut short) = (false, false);
+        for (id, s) in self.streams.iter_mut().filter(|(_, s)| s.wanted > 0) {
             let rate = std::mem::take(&mut s.sent) as f64 * 8.0 / secs;
             let aim = f64::from(targets[id]);
-            let quiet = !std::mem::take(&mut s.blocked) && rate < aim / 4.0;
-            s.quiet = if quiet { s.quiet + 1 } else { 0 };
+            // Encoders stay a little below their aim.
+            let used = (rate / aim * 1.25).min(1.0);
+            if used > s.used {
+                s.used += (used - s.used) * USE.0;
+            } else if !s.blocked {
+                s.used += (used - s.used) * USE.1;
+            }
+            s.blocked = false;
+            pushing |= rate > aim / 2.0;
+            short |= rate > aim * 0.7 && targets[id] < s.wanted;
             sent += rate;
             wanted += f64::from(s.wanted);
-            if s.quiet < IDLE_AFTER {
-                target += aim;
-                active += f64::from(s.wanted);
-                lowest += f64::from(floor(s.wanted));
-            }
+            expected += aim * s.used;
+            lowest += f64::from(floor(s.wanted)) * s.used;
+            one = one.min(f64::from(floor(s.wanted)));
+        }
+        if wanted == 0.0 {
+            return;
         }
 
-        // A queue while hardly sending isn't from these streams. (All quiet: `target` is 0.)
-        if target > 0.0 && ((queued && (held || sent > target / 2.0)) || long_held) {
+        // A queue while hardly sending isn't from these streams.
+        if (queued && (held || pushing)) || long_held {
             self.good = 0;
             let new = self.queue.is_none();
             let now_formed = Formed { queue, through, budget: self.budget };
-            let (last, formed) = self.queue.unwrap_or((Duration::ZERO, now_formed));
-            if !new && queued && queue >= formed.queue * 9 / 10 && through < formed.through * NOT_OURS {
+            let (last, mut formed) = self.queue.unwrap_or((Duration::ZERO, now_formed));
+            if queue < formed.queue.mul_f64(SHORTER) {
+                // Sending less helped. Whether sending even less does is a new question. (A queue
+                // that drains can acknowledge a lot at once: that's not a faster line.)
+                formed = Formed { queue, through: through.min(formed.through), ..formed };
+            } else if queued && through < formed.through * NOT_OURS {
                 self.base = [self.base() + queue; 2];
                 self.base_since = now;
                 self.budget = formed.budget;
@@ -277,7 +292,7 @@ impl Uplink {
             if queue + Duration::from_millis(20) < last {
                 return;
             }
-            let from = self.budget.unwrap_or(target).min(target);
+            let from = self.budget.unwrap_or(expected).min(expected);
             if std::mem::take(&mut self.grew) {
                 // Growing found the limit again: wait longer before the next try, unless it had
                 // moved up.
@@ -286,7 +301,7 @@ impl Uplink {
             if new {
                 self.ceiling = from;
             }
-            self.budget = Some((through * BACK_OFF).clamp(from * MAX_CUT, from).max(lowest));
+            self.budget = Some((through * BACK_OFF).clamp(from * MAX_CUT, from).max(lowest.max(one)));
             return;
         }
         if queue > QUEUE_LOW || held {
@@ -294,8 +309,8 @@ impl Uplink {
         }
         self.queue = None;
         let Some(budget) = self.budget else { return };
-        // Not used, or all the active streams want: no telling what else would fit.
-        if sent < budget * 0.7 || active <= budget {
+        // Not used, or enough for every stream that's in use: no telling what else would fit.
+        if sent < budget * 0.7 || !short {
             return;
         }
         self.good += 1;
@@ -562,6 +577,39 @@ mod tests {
     }
 
     #[test]
+    fn a_little_use_of_the_uplink_doesnt_unsettle_the_others() {
+        let mut sim = Sim::new(2e6, 40, &[CAMERA, SCREEN]);
+        sim.run(30);
+        sim.streams[1].use_ = 0.05;
+        sim.run(120);
+        let jumps = sim.rates.windows(2).filter(|r| r[0].abs_diff(r[1]) > r[0] / 3).count();
+        assert!(jumps <= 2, "{jumps} big jumps between {:?} and {:?}", sim.rates.iter().min(), sim.rates.iter().max());
+    }
+
+    #[test]
+    fn a_partly_used_part_doesnt_stop_growth() {
+        for use_ in [0.0, 0.05, 0.2, 0.4, 0.6, 0.8, 1.0] {
+            let mut sim = Sim::new(2e6, 40, &[CAMERA, SCREEN]);
+            sim.run(30);
+            sim.speed = 50e6;
+            sim.streams[1].use_ = use_;
+            sim.run(60);
+            assert_eq!(sim.targets()[0], CAMERA, "the screen uses {use_} of its part");
+        }
+    }
+
+    #[test]
+    fn an_unsteady_round_trip_isnt_a_queue() {
+        for (speed, jitter) in [(8e6, 60), (20e6, 60), (20e6, 100)] {
+            let mut sim = Sim::new(speed, 40, &[SCREEN]);
+            sim.jitter = Duration::from_millis(jitter);
+            sim.run(60);
+            let low = sim.rates.iter().filter(|&&r| r < SCREEN * 4 / 5).count();
+            assert!(low * 10 < sim.rates.len(), "{speed} bps, {jitter} ms: low for {low} of {}", sim.rates.len());
+        }
+    }
+
+    #[test]
     fn an_idle_uplink_proves_nothing() {
         let mut sim = Sim::new(2e6, 40, &[SCREEN]);
         sim.run(30);
@@ -612,6 +660,13 @@ mod tests {
         sim.run(30);
         assert_eq!(sim.targets(), [SCREEN / 6, CAMERA / 6]);
         assert!(sim.streams.iter().all(|s| s.sent > 0));
+        for speed in [3e5, 5e5, 8e5] {
+            let mut sim = Sim::new(speed, 40, &[SCREEN]);
+            sim.run(15);
+            sim.run(60);
+            let highest = sim.rates.iter().max().copied();
+            assert!(highest < Some(SCREEN / 3), "{speed} bps: went up to {highest:?}");
+        }
         assert_eq!((floor(430_000), floor(100_000)), (150_000, 100_000), "and never more than it wants");
     }
 }
