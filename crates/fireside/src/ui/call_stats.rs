@@ -145,7 +145,7 @@ fn connection(s: &State, st: &VoiceStats, p: &Palette) -> El {
         ("Certificate", fingerprint),
         ("Audio codec", codec),
         ("Channel bitrate", bitrate(st.codec.bitrate as f32)),
-        ("Microphone", if st.transmit { "Can transmit".into() } else { "Muted".into() }),
+        ("Microphone", crate::state::microphone(st).into()),
     ]);
     if TRANSPORT_STATS {
         rows.push(("Path MTU", format!("{} bytes", st.mtu)));

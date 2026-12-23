@@ -1132,6 +1132,16 @@ impl CallStats {
     }
 }
 
+/// Whether your voice is sent, for the call stats. Says why nothing is while you're alone, or the
+/// zeros there would look like a fault.
+pub fn microphone(st: &VoiceStats) -> &'static str {
+    match (st.transmit, st.heard) {
+        (false, _) => "Muted",
+        (true, false) => "Not sending: nobody here can hear you",
+        (true, true) => "Can transmit",
+    }
+}
+
 /// Seconds between stats snapshots.
 pub const STATS_SECS: f32 = 1.0;
 
@@ -2164,6 +2174,7 @@ impl State {
             out += "Protocol: WebTransport over HTTP/3\n";
         }
         out += &format!("Codec: {:?} at {} kbps\n", st.codec.codec, st.codec.bitrate / 1000);
+        out += &format!("Microphone: {}\n", microphone(st));
         if TRANSPORT_STATS {
             out += &format!(
                 "Out: {:.0} bps, {:.1} voice packets/s, {:.1}% lost\nIn: {:.0} bps, {:.1} voice packets/s, {:.1}% lost\n",
