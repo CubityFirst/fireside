@@ -80,6 +80,8 @@ url = "2"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
 self-replace = "1"
 semver = "1"
+# Unpacks the compressed programs. Pure Rust, like the rest: no C library to build per platform.
+lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"] }
 
 # Misc.
 anyhow = "1"

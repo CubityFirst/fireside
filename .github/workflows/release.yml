@@ -1,6 +1,6 @@
 # Cuts a release: builds the client and server for each platform and the browser client, then
-# publishes a GitHub Release with the bare binaries and the browser client's archive (which the
-# in-app updaters download) and SHA256SUMS.
+# publishes a GitHub Release with the binaries, bare and compressed, and the browser client's
+# archive (which the in-app updaters download) and SHA256SUMS.
 #
 # Two ways to start it:
 #   1. Actions > Release > Run workflow, enter a version (e.g. 0.2.0). The workflow bumps
@@ -197,6 +197,18 @@ jobs:
           path: dist
           pattern: dist-*
           merge-multiple: true
+
+      # The in-app updaters download these when a release has them (see crates/fireside-update).
+      # The bare programs stay: versions before the compressed ones only look for those, and each
+      # program unpacked from an archive is checked against the bare one's checksum.
+      - name: Compress the programs
+        run: |
+          cd dist
+          printf '%s\0' fireside-*-* | xargs -0 -P "$(nproc)" -n 1 xz -9 --keep
+          for packed in *.xz; do
+            xz -dc "$packed" | cmp - "${packed%.xz}"
+          done
+          ls -l
 
       - name: Checksums
         run: |

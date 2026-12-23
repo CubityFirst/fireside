@@ -17,3 +17,4 @@ rustls = { workspace = true }
 ureq = { workspace = true }
 self-replace = { workspace = true }
 semver = { workspace = true }
+lzma-rust2 = { workspace = true }
