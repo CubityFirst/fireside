@@ -114,6 +114,9 @@ struct Picture {
     shown: Shown,
     /// The file as it was downloaded, for opening or saving it. See [`State::original`].
     original: Option<Arc<[u8]>>,
+    /// Whether to keep the file when it arrives. Not if it was asked for before
+    /// [`Attach::drop_originals`].
+    keep: bool,
     /// It was in sight when last heard of. See [`Attach::on_screen`].
     seen: bool,
     /// The view pass that last drew it.
@@ -272,9 +275,11 @@ impl Attach {
 
     /// Lets go of the files of `server`'s pictures, so it's asked for them again. Those of direct
     /// messages go too: it may have been the only server that had them.
-    fn drop_originals(&mut self, server: u64) {
+    pub(crate) fn drop_originals(&mut self, server: u64) {
         let gone = |place: &Place| matches!(place, Place::Dm(_)) || *place == Place::Server(server);
-        self.pictures.iter_mut().filter(|(key, _)| gone(&key.place)).for_each(|(_, p)| p.original = None);
+        for (_, p) in self.pictures.iter_mut().filter(|(key, _)| gone(&key.place)) {
+            (p.original, p.keep) = (None, false);
+        }
     }
 
     /// Keeps the file a picture came from, letting go of others if they take too much together:
@@ -283,7 +288,7 @@ impl Attach {
         if bytes.len() > MAX_ORIGINAL_BYTES {
             return;
         }
-        let Some(p) = self.pictures.get_mut(key) else { return };
+        let Some(p) = self.pictures.get_mut(key).filter(|p| p.keep) else { return };
         self.clock += 1;
         (p.original, p.used) = (Some(bytes.clone()), self.clock);
         loop {
@@ -789,7 +794,7 @@ impl State {
             let place = matches!(&key.place, Place::Server(s) if *s == server) || matches!(key.place, Place::Dm(_));
             if place && matches!(p.shown, Shown::Failed(_)) {
                 if on_screen {
-                    p.shown = Shown::Loading;
+                    (p.shown, p.keep) = (Shown::Loading, true);
                     again.push(p.source.clone());
                 }
                 return on_screen;
@@ -910,6 +915,7 @@ impl State {
             source: source.clone(),
             shown: Shown::Loading,
             original: None,
+            keep: true,
             seen: true,
             drawn: self.attach.view.clone(),
             used: self.attach.clock,
@@ -941,6 +947,9 @@ impl State {
         let shown = held.as_ref().map_or(Shown::Loading, |bytes| self.decode(bytes, VIEWER_SIZE, VIEWER_SCALE));
         self.attach.viewer = Some(Viewer { source: item.source.clone(), name: item.name.clone(), shown });
         if held.is_none() {
+            if let Some(p) = self.attach.pictures.get_mut(&item.source.key()) {
+                p.keep = true;
+            }
             self.command(Command::File(FileCommand::Fetch(item.source.clone())));
         }
     }
@@ -2076,7 +2085,8 @@ mod tests {
     fn a_direct_messages_picture_isnt_held_once_a_server_that_may_have_had_it_is_gone() {
         const PEER: &str = "Juniper-uid-0000000000000000000";
         type Lose = fn(&mut State);
-        let lost: [(&str, Lose); 3] = [
+        let lost: [(&str, Lose); 4] = [
+            ("reconnecting", |s| s.connect(0)),
             ("disconnected", |s| {
                 let event = ServerEvent::Disconnected { reason: "lost".into() };
                 s.apply(Event::Server { server: 1, event });
@@ -2087,10 +2097,8 @@ mod tests {
                 apply(s, ServerMsg::ServerUpdated(fireside_proto::ServerInfo { direct_messages: false, ..info }));
             }),
         ];
-        for (why, lose) in lost {
-            let mut rt = app(crate::dms);
-            let s = &mut rt.state;
-            // Another server you share stays connected, and might not have been given the file.
+        // Another server you share stays connected, and might not have been given the file.
+        let shared = |s: &mut State| {
             let (info, protocol) = (s.servers[0].info.clone(), s.servers[0].protocol);
             let other = &mut s.servers[1];
             (other.status, other.info, other.protocol) = (Status::Online, info, protocol);
@@ -2101,10 +2109,36 @@ mod tests {
             let file = fireside_proto::dm::DmAttachment { id, key: [1; 32], name, media_type, size: 40 };
             let item = Item { source: Source::Dm { peer: PEER.into(), file }, ..picture_of(1, 1) };
             crate::load_demo_picture(s, item.source.clone(), Ok(original_png()));
-            let mut asked = commands(s);
+            let asked = commands(s);
+            (item, asked)
+        };
+        for (why, lose) in lost {
+            let mut rt = app(crate::dms);
+            let (item, mut asked) = shared(&mut rt.state);
+            let s = &mut rt.state;
             assert!(!open_downloads(s, &item, &mut asked), "{why}");
             lose(s);
             assert!(s.dm_servers(PEER).any(|s| s.supports(attachment::SINCE)), "{why}: the other one is still there");
+            assert!(open_downloads(s, &item, &mut asked), "{why}");
+            // Downloaded since, from the other one, it's held again.
+            let fetched = |s: &mut State| {
+                let (key, result) = (item.source.key(), Ok(original_png().into()));
+                s.apply(Event::File(FileEvent::Fetched { key, result }));
+            };
+            s.open_picture(&item);
+            fetched(s);
+            assert!(!open_downloads(s, &item, &mut asked), "{why}");
+        }
+        // One that was on its way when that happened is shown, but not held.
+        for (why, lose) in lost {
+            let mut rt = app(crate::dms);
+            let (item, mut asked) = shared(&mut rt.state);
+            let s = &mut rt.state;
+            s.load_picture(&item.source);
+            lose(s);
+            let (key, result) = (item.source.key(), Ok(original_png().into()));
+            s.apply(Event::File(FileEvent::Fetched { key: key.clone(), result }));
+            assert!(matches!(s.attach.picture(&key), Some(Shown::Ready(_))), "{why}");
             assert!(open_downloads(s, &item, &mut asked), "{why}");
         }
     }
