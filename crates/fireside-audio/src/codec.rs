@@ -3,6 +3,9 @@
 //! - **Encoding** takes 20 ms of audio at a time. Opus Voice codes it mono, Opus Music stereo.
 //!   Up to [`VoiceSettings::MAX_20MS_BITRATE`] that's one 20 ms packet; above it, two 10 ms
 //!   packets, so no packet outgrows [`MAX_OPUS_PAYLOAD`].
+//! - **Loss:** Opus Voice packets can carry in-band FEC, a rough copy of the one before, to rebuild
+//!   a lost one from. Only Opus's speech modes can do that, so Opus Music goes without: it's coded
+//!   in CELT, Opus's music mode, and a lost packet is concealed.
 //! - **Decoding** is always to stereo. Each packet's TOC byte says how long it is and how many
 //!   channels it has, so the decoder needs no settings: mono packets play on both channels, and
 //!   10 and 20 ms packets can follow each other freely.
@@ -13,7 +16,7 @@ use opus_rs::{Application, Bandwidth, OpusDecoder, OpusEncoder, Signal};
 
 use crate::{FRAME_SAMPLES, SAMPLE_RATE};
 
-/// Loss rate the encoder plans in-band FEC for, in percent.
+/// Loss rate the encoder plans for, in percent.
 const EXPECTED_LOSS_PERCENT: i32 = 10;
 /// Channels the decoder outputs (and the mixer and playback work in).
 pub const OUT_CHANNELS: usize = 2;
@@ -44,11 +47,15 @@ impl Encoder {
         let mut inner = OpusEncoder::new(SAMPLE_RATE as i32, channels, application).expect("48 kHz is valid");
         inner.complexity = 10;
         inner.use_cbr = false;
-        inner.use_inband_fec = true;
         inner.packet_loss_perc = EXPECTED_LOSS_PERCENT;
         match settings.codec {
-            VoiceCodec::OpusVoice => inner.set_signal(Signal::Voice),
+            VoiceCodec::OpusVoice => {
+                inner.set_signal(Signal::Voice);
+                inner.use_inband_fec = true;
+            }
             VoiceCodec::OpusMusic => {
+                // With FEC, the encoder would code music in a speech mode at any bitrate.
+                inner.use_inband_fec = false;
                 inner.set_signal(Signal::Music);
                 inner.set_bandwidth(Bandwidth::Fullband);
             }
@@ -309,6 +316,58 @@ pub(crate) mod tests {
         assert_eq!(encode(&mut enc, &stereo_sines(0), 2).len(), 1);
         enc.update(VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 510_000 });
         assert_eq!(encode(&mut enc, &stereo_sines(1), 2).len(), 2);
+    }
+
+    /// Whether a packet is coded in CELT, rather than SILK or a hybrid of the two (RFC 6716
+    /// section 3.1).
+    fn is_celt(packet: &[u8]) -> bool {
+        packet[0] >> 3 >= 16
+    }
+
+    #[test]
+    fn music_channels_are_coded_in_music_mode() {
+        for kbps in VoiceSettings::BITRATE_CHOICES {
+            let settings = VoiceSettings::new(kbps * 1000);
+            let mut enc = Encoder::new(settings);
+            let mut seed = 0x1234_5678;
+            for n in 0..60 {
+                let frame = match n / 20 {
+                    0 => stereo_sines(n),
+                    1 => noise(2, &mut seed),
+                    _ => vec![0.0; FRAME_SAMPLES * 2],
+                };
+                for packet in encode(&mut enc, &frame, 2) {
+                    assert_eq!(is_celt(&packet), settings.codec == VoiceCodec::OpusMusic, "{kbps} kbps, frame {n}");
+                }
+            }
+        }
+    }
+
+    /// Mid-call, listeners keep one decoder through every change, whatever mode it was in.
+    #[test]
+    fn changing_bitrate_mid_call_keeps_the_sound() {
+        let mut enc = Encoder::new(VoiceSettings::new(64_000));
+        let mut dec = Decoder::new();
+        let mut frames = 0..;
+        for kbps in [64, 96, 384, 510, 64, 510, 128, 95, 96] {
+            let settings = VoiceSettings::new(kbps * 1000);
+            enc.update(settings);
+            for n in 0..20 {
+                let frame = sine(440.0, 0.5, frames.next().unwrap() * FRAME_SAMPLES);
+                let mut heard = Vec::new();
+                for packet in encode(&mut enc, &frame, 1) {
+                    assert_eq!(is_celt(&packet), settings.codec == VoiceCodec::OpusMusic, "{kbps} kbps");
+                    heard.extend_from_slice(dec.decode(&packet));
+                }
+                let peak = heard.iter().fold(0.0f32, |most, s| most.max(s.abs()));
+                assert!(peak < 0.7, "{kbps} kbps, frame {n}: peak {peak}");
+                // A new encoder takes a moment to get going.
+                if n >= 2 {
+                    let level = level_db(&channel(&heard, 0));
+                    assert!((level + 9.0).abs() < 1.5, "{kbps} kbps, frame {n}: level {level}");
+                }
+            }
+        }
     }
 
     /// Worst case: full-scale white noise at every preset, long enough for VBR to settle and
