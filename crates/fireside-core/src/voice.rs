@@ -239,8 +239,8 @@ struct Upload {
     held: VecDeque<(Instant, Vec<u8>)>,
 }
 
-/// The longest a packet nobody heard is kept. Receivers' jitter buffers hold no more than this
-/// much sound, so more at once would be dropped.
+/// The longest a packet nobody heard is kept, and the most sound sent at once from those.
+/// Receivers' jitter buffers hold no more, and would cut the start off.
 const HELD_FOR: Duration = Duration::from_millis(100);
 
 impl Upload {
@@ -263,7 +263,16 @@ impl Upload {
     fn catch_up(&mut self, sent: &SentCounters) {
         let Some(link) = &self.link else { return };
         let since = round_trip(link).min(HELD_FOR);
-        for (_, datagram) in self.held.drain(..).filter(|(at, _)| at.elapsed() <= since) {
+        // A burst starts with more than one packet's worth at once, so time alone won't do.
+        let mut room = (HELD_FOR.as_millis() * 48) as usize;
+        let fits = |(at, datagram): &&(Instant, Vec<u8>)| {
+            let samples = datagram.get(2..).and_then(fireside_proto::voice::packet_samples).unwrap_or(0);
+            let fits = at.elapsed() <= since && samples <= room;
+            room = room.saturating_sub(samples);
+            fits
+        };
+        let skip = self.held.len() - self.held.iter().rev().take_while(fits).count();
+        for (_, datagram) in self.held.drain(..).skip(skip) {
             sent.send(link, datagram);
         }
     }
@@ -462,14 +471,15 @@ impl Voice {
 
     /// Watches control messages for anything that affects voice.
     pub fn message(&self, server: ServerId, msg: &ServerMsg) {
-        let (changed, chime) = {
+        let (mut changed, chime);
+        {
             let mut guard = self.conns.lock().unwrap();
             let conns = &mut *guard;
             let Some(c) = conns.by_server.get_mut(&server) else { return };
             // Other people's comings and goings only chime while you can hear the channel.
             let hearing = c.channel.is_some() && !conns.self_voice.1 && !c.state.server_deaf;
             let heard = c.heard();
-            let (changed, chime) = match msg {
+            (changed, chime) = match msg {
                 ServerMsg::UserJoined(user) | ServerMsg::UserUpdated(user) if user.session == c.session => {
                     if user.voice_channel.is_some() && user.voice_channel != c.channel {
                         conns.joins += 1;
@@ -538,8 +548,16 @@ impl Voice {
             if heard && !c.heard() {
                 c.unheard_since = Instant::now();
             }
-            (changed || c.heard() != heard, chime)
-        };
+            let newly_heard = !heard && c.heard();
+            changed |= heard != c.heard();
+            if newly_heard {
+                // Before anything slow, like decoding their entry sound: they're listening already.
+                self.route(&guard);
+                changed = false;
+            }
+        }
+        #[cfg(test)]
+        self.meanwhile("before a chime");
         // Before routing: a leave chime has to claim the speakers before playback stops.
         match chime {
             Some(Chime::Cue(cue)) => self.audio.play_cue(cue),
@@ -928,6 +946,65 @@ pub(crate) mod tests {
         talk(&voice, 3, b"there");
         assert_eq!(voice.stats().unwrap().voice_sent.packets, 2);
         assert_eq!([arrives(&server).await, arrives(&server).await], [2, 3]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_listener_is_sent_to_before_their_chime() {
+        let (voice, ..) = in_voice_with(&[user(8, None)]).await;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let upload = voice.upload.clone();
+        let look = Box::new(move || tx.send(upload.lock().unwrap().heard).unwrap());
+        voice.meanwhile.lock().unwrap().insert("before a chime", look);
+        voice.message(1, &ServerMsg::UserUpdated(user(8, Some(1))));
+        assert!(rx.recv().unwrap());
+    }
+
+    /// The start of a burst comes with silence and the frame before it, more sound than time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn catching_up_fits_a_listeners_jitter_buffer() {
+        use fireside_audio::capture::{Controls, Output, Processor};
+        use fireside_audio::jitter::JitterBuffer;
+
+        let (voice, _me, server, _endpoints) = in_voice_with(&[user(8, None)]).await;
+        let mut processor = Processor::new(VoiceSettings::default(), -40.0, &fireside_audio::mixer::Mixer::new());
+        let mut hear = |amplitude: f32, frames: usize, transmit: bool| {
+            let sound: Vec<f32> = (0..frames * 960).map(|i| amplitude * (i as f32 * 0.06).sin()).collect();
+            let controls = Controls { transmit, threshold_db: -40.0, ..Controls::default() };
+            let mut datagrams = Vec::new();
+            processor.push(48_000, 1, &sound, &controls, &mut |o| {
+                if let Output::Datagram(d) = o {
+                    datagrams.push(d);
+                }
+            });
+            datagrams
+        };
+        // Muting after talking makes the next burst start with silence. Voice activity has to
+        // close again first, and then opens on the second frame.
+        hear(0.5, 2, true);
+        hear(0.0, 50, false);
+        hear(0.0, 2, true);
+        let burst = hear(0.5, 6, true);
+        assert_eq!(burst.len(), 7);
+        let fresh = Instant::now() + Duration::from_secs(60);
+        voice.upload.lock().unwrap().held.extend(burst.into_iter().map(|d| (fresh, d)));
+        voice.message(1, &ServerMsg::UserUpdated(user(8, Some(1))));
+        for datagram in hear(0.5, 10, true) {
+            voice.upload.lock().unwrap().packet(datagram, &voice.sent);
+        }
+
+        let mut jitter = JitterBuffer::new();
+        let sent = voice.stats().unwrap().voice_sent.packets;
+        assert_eq!(sent, 5 + 10);
+        for n in 0..sent {
+            let packet = server.read_datagram().await.unwrap();
+            let (seq, opus) = fireside_proto::voice::decode_outgoing(&packet).unwrap();
+            // The first five came at once, the rest as they're played.
+            if n >= 5 {
+                jitter.pop();
+            }
+            jitter.push(seq, opus.to_vec());
+        }
+        assert_eq!(jitter.dropped, 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
