@@ -270,6 +270,13 @@ impl Attach {
         }
     }
 
+    /// Lets go of the files of `server`'s pictures, so it's asked for them again. Those of direct
+    /// messages go too: it may have been the only server that had them.
+    fn drop_originals(&mut self, server: u64) {
+        let gone = |place: &Place| matches!(place, Place::Dm(_)) || *place == Place::Server(server);
+        self.pictures.iter_mut().filter(|(key, _)| gone(&key.place)).for_each(|(_, p)| p.original = None);
+    }
+
     /// Keeps the file a picture came from, letting go of others if they take too much together:
     /// those off screen first, then the ones used longest ago.
     fn keep_original(&mut self, key: &FileKey, bytes: &Arc<[u8]>) {
@@ -748,7 +755,12 @@ impl State {
             ServerEvent::Message(ServerMsg::Error { message }) => {
                 return self.fail_posting(server, &sentence(message));
             }
+            // Direct messages were turned off there.
+            ServerEvent::Message(ServerMsg::ServerUpdated(info)) if !info.direct_messages => {
+                return self.attach.drop_originals(server);
+            }
             ServerEvent::Disconnected { .. } => {
+                self.attach.drop_originals(server);
                 return self.fail_posting(server, "The connection was lost before the server answered.");
             }
             _ => return,
@@ -768,13 +780,11 @@ impl State {
         if !connected {
             return self.forget_files(server);
         }
+        // What you may see there can have changed.
+        self.attach.drop_originals(server);
         let mut again = Vec::new();
         let view = self.attach.view.get();
         self.attach.pictures.retain(|key, p| {
-            // What you may see there can have changed, so the server is asked again.
-            if key.place == Place::Server(server) {
-                p.original = None;
-            }
             let on_screen = p.seen && p.drawn.get() == view;
             let place = matches!(&key.place, Place::Server(s) if *s == server) || matches!(key.place, Place::Dm(_));
             if place && matches!(p.shown, Shown::Failed(_)) {
@@ -856,6 +866,7 @@ impl State {
     pub(crate) fn forget_server_files(&mut self, server: u64) {
         self.forget_spots(server);
         self.forget_files(server);
+        self.attach.drop_originals(server);
     }
 
     /// Drops everything, for another identity: files and conversations were the old one's.
@@ -1960,8 +1971,11 @@ mod tests {
         asked();
         s.open_picture(item);
         let fetch = asked().iter().any(|c| matches!(c, Command::File(FileCommand::Fetch(f)) if *f == item.source));
-        let loading = matches!(s.attach.viewer.as_ref().unwrap().shown, Shown::Loading);
-        assert_eq!(fetch, loading, "it's shown at once or it's on its way");
+        match s.attach.viewer.as_ref().unwrap().shown {
+            Shown::Loading => assert!(fetch, "it's on its way"),
+            Shown::Ready(_) => assert!(!fetch, "it's shown at once"),
+            Shown::Failed(ref why) => panic!("{why}"),
+        }
         s.close_picture();
         fetch
     }
@@ -2033,6 +2047,8 @@ mod tests {
         // Another server's with the same id.
         let (mut rt, item, mut asked) = loaded_picture();
         let s = &mut rt.state;
+        s.servers[1].status = Status::Online;
+        assert_eq!(s.servers[1].bookmark.id, 2);
         assert!(open_downloads(s, &picture_of(2, 1), &mut asked));
         assert!(!open_downloads(s, &item, &mut asked));
 
@@ -2054,6 +2070,43 @@ mod tests {
         // No server you share is connected.
         s.servers.iter_mut().for_each(|s| s.status = Status::Offline);
         assert!(open_downloads(s, &dm(1), &mut asked));
+    }
+
+    #[test]
+    fn a_direct_messages_picture_isnt_held_once_a_server_that_may_have_had_it_is_gone() {
+        const PEER: &str = "Juniper-uid-0000000000000000000";
+        type Lose = fn(&mut State);
+        let lost: [(&str, Lose); 3] = [
+            ("disconnected", |s| {
+                let event = ServerEvent::Disconnected { reason: "lost".into() };
+                s.apply(Event::Server { server: 1, event });
+            }),
+            ("removed", |s| s.remove_server(1)),
+            ("direct messages off", |s| {
+                let info = s.servers[0].info.clone().unwrap();
+                apply(s, ServerMsg::ServerUpdated(fireside_proto::ServerInfo { direct_messages: false, ..info }));
+            }),
+        ];
+        for (why, lose) in lost {
+            let mut rt = app(crate::dms);
+            let s = &mut rt.state;
+            // Another server you share stays connected, and might not have been given the file.
+            let (info, protocol) = (s.servers[0].info.clone(), s.servers[0].protocol);
+            let other = &mut s.servers[1];
+            (other.status, other.info, other.protocol) = (Status::Online, info, protocol);
+            let id = other.bookmark.id;
+            s.dms.conversations.get_mut(PEER).unwrap().contact.seen_on.extend([1, id]);
+            let (id, name, media_type) =
+                (fireside_proto::AttachmentId([1; 16]), "a.png".to_owned(), "image/png".to_owned());
+            let file = fireside_proto::dm::DmAttachment { id, key: [1; 32], name, media_type, size: 40 };
+            let item = Item { source: Source::Dm { peer: PEER.into(), file }, ..picture_of(1, 1) };
+            crate::load_demo_picture(s, item.source.clone(), Ok(original_png()));
+            let mut asked = commands(s);
+            assert!(!open_downloads(s, &item, &mut asked), "{why}");
+            lose(s);
+            assert!(s.dm_servers(PEER).any(|s| s.supports(attachment::SINCE)), "{why}: the other one is still there");
+            assert!(open_downloads(s, &item, &mut asked), "{why}");
+        }
     }
 
     #[test]
