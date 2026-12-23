@@ -247,6 +247,7 @@ impl Db {
             .fetch_one(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.reads_flush.soon();
         Ok((stored, done.rows_affected() > 0))
     }
 }

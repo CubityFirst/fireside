@@ -12,11 +12,14 @@
 //! A message in a quiet channel has everyone looking at it mark it read at about the same moment.
 //! One write each would hold up whatever is said next, so what's marked while a write is under way
 //! waits, and goes into the next one together (see [`Marks`]). Those writes don't wait for the disk
-//! (see [`Db::reads`]).
+//! (see [`Flush`]).
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use anyhow::Context;
 use fireside_proto::reads::{MAX_COUNT, MENTIONS_PAGE};
@@ -96,6 +99,45 @@ impl Marks {
         });
         let count = fit.count().max(1).min(waiting.len());
         waiting.drain(..count).collect()
+    }
+}
+
+/// Puts what [`Db::reads`] writes on the disk soon after, by flushing SQLite's write-ahead log. That
+/// takes no lock in the database, so nothing waits for it. (SQLite keeps its own locks on other
+/// files, which opening and closing this one leaves alone.)
+pub struct Flush {
+    log: PathBuf,
+    /// One is on its way, and will do for whatever is written before it starts.
+    due: AtomicBool,
+}
+
+impl Flush {
+    pub fn new(db: &Path) -> Self {
+        let mut log = db.as_os_str().to_owned();
+        log.push("-wal");
+        Self { log: log.into(), due: AtomicBool::new(false) }
+    }
+
+    /// Flushes within about a second.
+    pub(crate) fn soon(self: &Arc<Self>) {
+        if self.due.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            this.due.store(false, Ordering::Release);
+            if let Err(e) = this.now().await {
+                tracing::warn!("couldn't flush what was read to the disk: {e}");
+            }
+        });
+    }
+
+    async fn now(&self) -> std::io::Result<()> {
+        let log = self.log.clone();
+        // Windows only flushes files that are open for writing.
+        let flush = move || std::fs::File::options().write(true).open(log)?.sync_data();
+        tokio::task::spawn_blocking(flush).await?
     }
 }
 
@@ -297,6 +339,7 @@ impl Db {
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
+        self.reads_flush.soon();
         let channel = |target: &str| target.strip_prefix("c:").and_then(|id| id.parse().ok());
         Ok(moved.into_iter().filter_map(|(uid, target, ms)| Some((uid, channel(&target)?, ms))).collect())
     }
@@ -549,8 +592,6 @@ pub fn here(ctx: &Ctx, channel: ChannelId, author: &str, mass: Option<MassMentio
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::time::Duration;
-
     use fireside_proto::{AdminAction, ChannelKind, ClientMsg, EVERYONE_ROLE, Permissions};
 
     use super::*;
@@ -951,6 +992,27 @@ pub(crate) mod tests {
             assert_eq!(agreed(&s.ctx.db, uid, staff).await, read, "{uid}");
         }
         assert!(s.ctx.marks.waiting().is_empty());
+    }
+
+    #[tokio::test]
+    async fn whats_read_is_flushed_soon_after() {
+        let s = server().await;
+        let here = general(&s.ctx);
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        let id = post(&s.ctx, here, "misty", Pings::default()).await;
+        let due = || s.ctx.db.reads_flush.due.load(Ordering::Acquire);
+        assert!(!due());
+        mark(&mut ash, here, id).await;
+        assert!(due());
+        // And the log is one it may open.
+        s.ctx.db.reads_flush.now().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while due() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("flushed");
     }
 
     #[test]

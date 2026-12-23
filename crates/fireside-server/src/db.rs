@@ -277,9 +277,11 @@ pub struct Db {
     /// For searches, which can run long (see [`crate::search`]).
     pub(crate) search: SqlitePool,
     /// For writing what people have read, and nothing else. It doesn't wait for the disk, so a
-    /// power cut (not a restart or a crash of the server) can lose the last of it: what `pool`
-    /// writes is always on the disk, with everything written before it.
+    /// power cut (not a restart or a crash of the server) can lose the last second or so of it (see
+    /// [`crate::reads::Flush`]). What `pool` writes is always on the disk, with everything written
+    /// before it.
     pub(crate) reads: SqlitePool,
+    pub(crate) reads_flush: std::sync::Arc<crate::reads::Flush>,
 }
 
 pub fn now() -> i64 {
@@ -302,7 +304,8 @@ impl Db {
         sqlx::migrate!("./migrations").run(&pool).await?;
         let options = options.synchronous(SqliteSynchronous::Normal);
         let reads = SqlitePoolOptions::new().max_connections(1).connect_lazy_with(options);
-        let db = Self { pool, search: crate::search::pool(path), reads };
+        let reads_flush = std::sync::Arc::new(crate::reads::Flush::new(path));
+        let db = Self { pool, search: crate::search::pool(path), reads, reads_flush };
         db.seed_channels().await?;
         Ok(db)
     }
