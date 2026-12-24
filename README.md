@@ -386,8 +386,15 @@ and separate from the volume of their voice. Deafening yourself silences it too.
 - **Nobody watching:** encoding and uploading stop within a few seconds, for cameras too, and a
   program's sound isn't captured at all. Whoever comes next starts with the picture that's there
   at that moment, and the sound from then on.
-- **Codec:** H.264 through OpenH264, compiled from source by the `openh264` crate. That needs
-  only a C compiler, so every platform the release workflow builds can both encode and decode.
+- **Codec:** H.264. On Windows the graphics card encodes it where it can (NVIDIA, AMD or Intel,
+  through Media Foundation), for screens and cameras alike. That takes a small part of the
+  processor time and looks better at the same bitrate. OpenH264 encodes on the processor for the
+  first second or so, while the graphics card gets ready, and whenever that fails or there's none.
+  Hold the pointer over your share in the voice panel to see which one is at work, and turn the
+  graphics card's off with **Hardware video encoding** in the Voice settings. So far it has only
+  been tried on NVIDIA cards.
+- **OpenH264** also does all the decoding. It's compiled from source by the `openh264` crate, which
+  needs only a C compiler, so every platform the release workflow builds can encode and decode.
   On x86_64, install [NASM](https://www.nasm.us) too: without it OpenH264 silently builds without
   its assembly, and encoding takes about twice as long. If you had already built Fireside, run
   `cargo clean -p openh264-sys2` (add `--release` for release builds) so it's built again.
@@ -874,7 +881,9 @@ For video, `PROBE_SHARE=pattern` shares a generated test picture, `PROBE_CAMERAS
 generated cameras alongside it, and `PROBE_WATCH=1` watches every stream in the channel; they
 print their numbers every second. See the top of
 [`probe.rs`](crates/fireside-core/examples/probe.rs) for the rest.
-`cargo run -p fireside-video --example cameras` lists the cameras Media Foundation sees.
+`cargo run -p fireside-video --example cameras` lists the cameras Media Foundation sees, and
+`cargo run --release -p fireside-video --example bench` times the processor's encoder and the
+graphics card's.
 
 ### Headless UI checks
 
@@ -950,7 +959,9 @@ notarised yet, so the first launch needs right-click → Open.
 - [x] Screen sharing on Windows (H.264 over QUIC streams)
 - [x] The sound of a shared window on Windows, with its own volume for each viewer
 - [x] Cameras on Windows, several per person, in a call view
-- [ ] Screen and camera capture on macOS and Linux, and hardware video encoding
+- [x] Hardware video encoding on Windows
+- [ ] Hardware video decoding, and AV1 where everyone watching can play it
+- [ ] Screen and camera capture on macOS and Linux
 - [x] Roles and permissions, `@mentions` of people, roles, `@everyone` and `@here`
 - [x] Editing your own messages (pencil on hover, right-click, or Up in an empty message box)
 - [x] Files on channel and direct messages: attach, paste or drop them, up to the server's size limit

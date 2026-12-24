@@ -1,28 +1,45 @@
-//! H.264 through OpenH264 (Cisco's BSD-licensed codec, compiled from source by the `openh264`
-//! crate with just a C/C++ compiler, so every platform builds it without cmake or system
-//! libraries). Low-latency settings: real-time mode, no B-frames (OpenH264 never makes them),
-//! bitrate rate control, threaded slices, and keyframes on demand.
+//! H.264, encoded by the graphics card where that works and by the processor everywhere else.
+//!
+//! - **Processor** ([`software`]): OpenH264 (Cisco's BSD-licensed codec, compiled from source by the
+//!   `openh264` crate with just a C/C++ compiler, so every platform builds it without cmake or
+//!   system libraries). It also does all the decoding.
+//! - **Graphics card** ([`hardware`], Windows only): the encoder in NVIDIA, AMD and Intel hardware,
+//!   through Media Foundation. It takes a small part of the processor time, for a better picture
+//!   at the same bitrate.
+//!
+//! An [`Encoder`] starts with OpenH264, which is ready at once, and moves to the graphics card when
+//! that is (it takes about half a second). If it fails later, OpenH264 takes over again. Either
+//! way the stream carries on from a keyframe, and viewers can't tell.
 
-use openh264::encoder::{
-    BitRate, Complexity, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, QpRange, RateControlMode, UsageType,
-};
-use openh264::formats::{YUVSlices, YUVSource};
-use openh264::{OpenH264API, Timestamp};
-use openh264_sys2::{ENCODER_OPTION_BITRATE, ENCODER_OPTION_MAX_BITRATE, SBitrateInfo, SPATIAL_LAYER_0};
+#[cfg(windows)]
+mod hardware;
+#[cfg(windows)]
+mod media_foundation;
+#[cfg(windows)]
+mod nal;
+mod software;
 
-/// Largest slice the encoder makes. Several slices per frame is what lets it use threads.
-const SLICE_BYTES: u32 = 16_000;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// How finely a camera may be encoded (lower is finer). Below the minimum, the bits mostly go on
-/// sensor noise. The maximum is what OpenH264 uses when no range is set, as for screens; it has to
-/// be given because setting only a minimum would raise it.
-const CAMERA_QP: QpRange = QpRange::new(24, 42);
+use openh264::formats::YUVSource;
+use software::Software;
 
-/// Encoder threads: a quarter of the cores, 1 to 4, leaving room for capture and the app.
-fn encoder_threads() -> u16 {
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    (cores / 4).clamp(1, 4) as u16
+/// The finest a camera may be encoded, as an H.264 quantiser (lower is finer). Below it, the bits
+/// mostly go on sensor noise.
+const CAMERA_MIN_QP: u32 = 24;
+
+/// Whether new encoders may use the graphics card. Off in this crate's own tests, which are about
+/// how the rest behaves, except those that ask for it.
+static HARDWARE: AtomicBool = AtomicBool::new(!cfg!(test));
+
+/// Lets encoders use the graphics card, or not. Streams already running follow with their next
+/// frame.
+pub fn set_hardware_encoding(on: bool) {
+    HARDWARE.store(on, Ordering::Relaxed);
 }
+
+/// Whether this build can encode on the graphics card at all.
+pub const HARDWARE_ENCODING: bool = cfg!(windows);
 
 /// One encoded access unit (Annex B NAL units).
 #[derive(Debug, Clone)]
@@ -31,51 +48,63 @@ pub struct Encoded {
     pub keyframe: bool,
 }
 
-/// An H.264 encoder for one size and frame rate. Make a new one to change either.
-pub struct Encoder {
-    inner: openh264::encoder::Encoder,
+/// What's in the picture, which decides where the bits go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Content {
+    /// A screen or window, which may spend the whole bitrate on sharp text.
+    Screen,
+    /// A camera, which stays under the bitrate once the picture is good enough.
+    Camera,
+}
+
+/// What an encoder is made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Format {
     width: u32,
     height: u32,
+    fps: u32,
+    content: Content,
+}
+
+/// An H.264 encoder for one size and frame rate. Make a new one to change either.
+pub struct Encoder {
+    format: Format,
     bitrate: u32,
+    /// Gone while the graphics card does the work.
+    software: Option<Software>,
+    /// Gone if there's none, it failed, or it's turned off.
+    #[cfg(windows)]
+    hardware: Option<hardware::Hardware>,
+    /// What [`HARDWARE`] was when this was made.
+    may_use_hardware: bool,
 }
 
 impl Encoder {
-    /// An encoder for a screen or window, which may spend the whole bitrate on sharp text.
+    /// An encoder for a screen or window.
     pub fn new(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self, String> {
-        Self::with_qp(width, height, fps, bitrate, QpRange::default())
+        let on = HARDWARE.load(Ordering::Relaxed);
+        Self::with(Format { width, height, fps, content: Content::Screen }, bitrate, on)
     }
 
-    /// An encoder for a camera, which stays under the bitrate once the picture is good enough.
+    /// An encoder for a camera.
     pub fn camera(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self, String> {
-        Self::with_qp(width, height, fps, bitrate, CAMERA_QP)
+        let on = HARDWARE.load(Ordering::Relaxed);
+        Self::with(Format { width, height, fps, content: Content::Camera }, bitrate, on)
     }
 
-    fn with_qp(width: u32, height: u32, fps: u32, bitrate: u32, qp: QpRange) -> Result<Self, String> {
-        let config = EncoderConfig::new()
-            // Screen-content mode compresses text better but encodes 3-6x slower without
-            // OpenH264's assembly, too slow for 1080p at 30+ fps. Camera mode keeps up.
-            .usage_type(UsageType::CameraVideoRealTime)
-            .rate_control_mode(RateControlMode::Bitrate)
-            .bitrate(BitRate::from_bps(bitrate))
-            .qp(qp)
-            .max_frame_rate(FrameRate::from_hz(fps as f32))
-            .complexity(Complexity::Low)
-            // A safety-net keyframe every 10 seconds; viewers that lose data ask for one sooner.
-            .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1) * 10))
-            // Skipping frames to stay within the bitrate is fine for screens.
-            .skip_frames(true)
-            .scene_change_detect(true)
-            // Size-limited slices let OpenH264 encode on several threads: about 3x faster.
-            .num_threads(encoder_threads())
-            .max_slice_len(SLICE_BYTES);
-
-        let inner = openh264::encoder::Encoder::with_api_config(OpenH264API::from_source(), config)
-            .map_err(|e| format!("couldn't start the H.264 encoder: {e}"))?;
-        Ok(Self { inner, width, height, bitrate })
+    fn with(format: Format, bitrate: u32, may_use_hardware: bool) -> Result<Self, String> {
+        Ok(Self {
+            format,
+            bitrate,
+            software: Some(Software::new(format, bitrate)?),
+            #[cfg(windows)]
+            hardware: may_use_hardware.then(|| hardware::Hardware::start(format, bitrate)),
+            may_use_hardware,
+        })
     }
 
     pub fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
+        (self.format.width, self.format.height)
     }
 
     /// Bits per second it aims for.
@@ -83,58 +112,56 @@ impl Encoder {
         self.bitrate
     }
 
+    /// Whether the graphics card encoded the last frame.
+    pub fn on_hardware(&self) -> bool {
+        self.software.is_none()
+    }
+
+    /// Whether [`set_hardware_encoding`] has changed since this was made, so a new one is due.
+    pub fn outdated(&self) -> bool {
+        self.may_use_hardware != HARDWARE.load(Ordering::Relaxed)
+    }
+
     /// Changes the bitrate from the next frame on, without a keyframe. An encoder that hasn't
     /// encoded anything yet refuses.
     pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), String> {
-        let bps = i32::try_from(bitrate.max(1)).map_err(|_| format!("{bitrate} bits per second is too many"))?;
-        // The most it may send, kept equal to its aim as `new` has it. It must never be the lower
-        // of the two, so which goes first depends on the direction.
-        let mut order = [ENCODER_OPTION_MAX_BITRATE, ENCODER_OPTION_BITRATE];
-        if bitrate < self.bitrate {
-            order.reverse();
+        if let Some(software) = &mut self.software {
+            software.set_bitrate(bitrate)?;
         }
-        for option in order {
-            let mut info = SBitrateInfo { iLayer: SPATIAL_LAYER_0, iBitrate: bps };
-            // SAFETY: both options read one `SBitrateInfo` through the pointer and keep no copy of
-            // it, and `&mut self` means no other call into the encoder is running. OpenH264 checks
-            // that it's initialised and that the values are valid, and returns an error if not.
-            // `inner` remembers its first bitrate only to set up again for another picture size,
-            // which `encode` never gives it.
-            let failed = unsafe { self.inner.raw_api().set_option(option, (&raw mut info).cast()) };
-            if failed != 0 {
-                return Err(format!("the H.264 encoder refused {bitrate} bits per second (error {failed})"));
-            }
-        }
+        // The graphics card is told with the next frame.
         self.bitrate = bitrate;
         Ok(())
     }
 
     /// Encodes one I420 frame (`width * height * 3 / 2` bytes). `None` when the encoder skipped
     /// it to stay within the bitrate.
-    pub fn encode(&mut self, i420: &[u8], keyframe: bool, at_ms: u64) -> Result<Option<Encoded>, String> {
-        let (w, h) = (self.width as usize, self.height as usize);
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    pub fn encode(&mut self, i420: &[u8], mut keyframe: bool, at_ms: u64) -> Result<Option<Encoded>, String> {
+        let (w, h) = (self.format.width as usize, self.format.height as usize);
         if i420.len() != w * h * 3 / 2 {
             return Err(format!("frame is {} bytes, expected {}", i420.len(), w * h * 3 / 2));
         }
-        let (y, uv) = i420.split_at(w * h);
-        let (u, v) = uv.split_at(w * h / 4);
-        let source = YUVSlices::new((y, u, v), (w, h), (w, w / 2, w / 2));
-        if keyframe {
-            self.inner.force_intra_frame();
+        #[cfg(windows)]
+        if let Some(hardware) = &mut self.hardware {
+            match hardware.encode(i420, keyframe, at_ms, self.bitrate) {
+                Ok(hardware::Outcome::NotReady) => {}
+                Ok(hardware::Outcome::Done(encoded)) => {
+                    self.software = None;
+                    return Ok(encoded);
+                }
+                Err(e) => {
+                    tracing::info!("encoding on the processor: {e}");
+                    self.hardware = None;
+                    // Nothing OpenH264 makes can build on the graphics card's frames.
+                    keyframe |= self.software.is_none();
+                }
+            }
         }
-        let stream = self
-            .inner
-            .encode_at(&source, Timestamp::from_millis(at_ms))
-            .map_err(|e| format!("H.264 encode failed: {e}"))?;
-        let frame_type = stream.frame_type();
-        if matches!(frame_type, FrameType::Skip | FrameType::Invalid) {
-            return Ok(None);
-        }
-        let data = stream.to_vec();
-        if data.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(Encoded { data, keyframe: matches!(frame_type, FrameType::IDR | FrameType::I) }))
+        let software = match &mut self.software {
+            Some(software) => software,
+            none => none.insert(Software::new(self.format, self.bitrate)?),
+        };
+        software.encode(i420, keyframe, at_ms)
     }
 }
 
@@ -160,6 +187,22 @@ impl Decoder {
         if let Some(rgba) = rgba {
             rgba.resize(w * h * 4, 0);
             picture.write_rgba8(rgba);
+        }
+        Ok(Some((w as u32, h as u32)))
+    }
+}
+
+#[cfg(windows)]
+impl Decoder {
+    /// Decodes one access unit to just the brightness of its picture.
+    fn decode_luma(&mut self, data: &[u8], luma: &mut Vec<u8>) -> Result<Option<(u32, u32)>, String> {
+        let Some(picture) = self.inner.decode(data).map_err(|e| format!("H.264 decode failed: {e}"))? else {
+            return Ok(None);
+        };
+        let (w, h) = picture.dimensions();
+        luma.clear();
+        for row in picture.y().chunks(picture.strides().0).take(h) {
+            luma.extend_from_slice(&row[..w]);
         }
         Ok(Some((w as u32, h as u32)))
     }

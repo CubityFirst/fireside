@@ -43,6 +43,11 @@ const NO_DECODER: &str = "This browser can't decode video. Try a current Chrome,
 const OLD_SERVER: &str = "This server is too old to send video to a browser. Watch in the app instead.";
 const NO_H264: &str = "This browser can't play H.264 video. Try Chrome, Edge or Safari, or the app.";
 
+/// Browsers send no video.
+pub const HARDWARE_ENCODING: bool = false;
+
+pub fn set_hardware_encoding(_: bool) {}
+
 #[wasm_bindgen]
 extern "C" {
     /// <https://developer.mozilla.org/docs/Web/API/VideoDecoder>. Bound here, like WebTransport,

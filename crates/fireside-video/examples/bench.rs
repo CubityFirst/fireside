@@ -1,12 +1,13 @@
-//! Times each pipeline stage on the generated test picture.
+//! Times each pipeline stage on the generated test picture, encoding on the processor and then on
+//! the graphics card if it can.
 //!
 //! ```text
 //! cargo run --release -p fireside-video --example bench -- 1920 1080
 //! ```
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use fireside_video::codec::{Decoder, Encoder, bitrate_for};
+use fireside_video::codec::{Decoder, Encoder, bitrate_for, set_hardware_encoding};
 use fireside_video::convert;
 use fireside_video::synthetic::TestPattern;
 
@@ -16,7 +17,30 @@ fn main() {
     let (sw, sh) = (2560u32, 1440u32);
     let mut pattern = TestPattern::new(sw, sh);
     let frames: Vec<Vec<u8>> = (0..60).map(|i| pattern.render(i * 33)).collect();
-    let mut enc = Encoder::new(w, h, 30, bitrate_for(w, h, 30, 8_000_000)).unwrap();
+    for hardware in [false, true] {
+        set_hardware_encoding(hardware);
+        let mut enc = Encoder::new(w, h, 30, bitrate_for(w, h, 30, 8_000_000)).unwrap();
+        if hardware && !warm_up(&mut enc) {
+            println!("graphics card: can't encode this");
+            return;
+        }
+        run(&mut enc, &frames, (sw, sh), (w, h));
+    }
+}
+
+/// Encodes until the graphics card has taken over. `false` if it doesn't.
+fn warm_up(enc: &mut Encoder) -> bool {
+    let (w, h) = enc.size();
+    let black = vec![16; (w * h * 3 / 2) as usize];
+    let start = Instant::now();
+    while !enc.on_hardware() && start.elapsed() < Duration::from_secs(5) {
+        enc.encode(&black, false, 0).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    enc.on_hardware()
+}
+
+fn run(enc: &mut Encoder, frames: &[Vec<u8>], (sw, sh): (u32, u32), (w, h): (u32, u32)) {
     let mut dec = Decoder::new().unwrap();
     let (mut scaled, mut i420, mut rgba) = (Vec::new(), Vec::new(), Vec::new());
     let (mut planes, mut small, mut t_preview) = (Vec::new(), Vec::new(), 0.0);
@@ -30,7 +54,7 @@ fn main() {
         convert::bgra_to_i420(&scaled, w, h, w as usize * 4, &mut i420);
         t_conv += t.elapsed().as_secs_f64();
         let t = Instant::now();
-        let out = enc.encode(&i420, false, i as u64 * 33).unwrap();
+        let out = enc.encode(&i420, i == 0, 1000 + i as u64 * 33).unwrap();
         t_enc += t.elapsed().as_secs_f64();
         let t = Instant::now();
         convert::i420_to_small_rgba(&i420, (w, h), (pw, ph), &mut planes, &mut small);
@@ -44,7 +68,8 @@ fn main() {
     }
     let n = frames.len() as f64;
     println!(
-        "{sw}x{sh} -> {w}x{h}: scale {:.1} ms, convert {:.1} ms, encode {:.1} ms, preview {:.2} ms, decode+rgba {:.1} ms, {:.0} kbps at 30 fps",
+        "{}: {sw}x{sh} -> {w}x{h}: scale {:.1} ms, convert {:.1} ms, encode {:.1} ms, preview {:.2} ms, decode+rgba {:.1} ms, {:.0} kbps at 30 fps",
+        if enc.on_hardware() { "graphics card" } else { "processor" },
         t_scale / n * 1e3,
         t_conv / n * 1e3,
         t_enc / n * 1e3,

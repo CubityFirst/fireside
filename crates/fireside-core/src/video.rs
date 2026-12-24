@@ -41,7 +41,8 @@ use fireside_video::{
 use tokio::sync::mpsc;
 
 pub use fireside_video::{
-    CAMERA_FRAME_RATES, CameraDevice, CameraId, CaptureSource, FRAME_RATES, Resolution, ShareStats, SourceId, Thumbnail,
+    CAMERA_FRAME_RATES, CameraDevice, CameraId, CaptureSource, FRAME_RATES, HARDWARE_ENCODING, Resolution, ShareStats,
+    SourceId, Thumbnail, set_hardware_encoding,
 };
 
 pub use fireside_audio::stream_sound::SoundStats;

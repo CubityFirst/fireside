@@ -181,6 +181,9 @@ pub enum Command {
         echo_cancellation: bool,
         noise_suppression: NoiseSuppression,
     },
+    /// Whether the graphics card may encode the video you send (it may until told otherwise).
+    /// Streams already running follow without stopping.
+    SetHardwareEncoding(bool),
     /// Push-to-talk key pressed (`true`) or released. Only matters in push-to-talk mode.
     PushToTalk(bool),
     /// Local mute and playback volume (0.0 to 2.0) for one person on every server, by UID.
@@ -935,6 +938,7 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
             Command::SetMicCleanup { echo_cancellation, noise_suppression } => {
                 shared.audio.audio.set_cleanup(echo_cancellation, noise_suppression);
             }
+            Command::SetHardwareEncoding(on) => video::set_hardware_encoding(on),
             Command::PushToTalk(pressed) => shared.audio.audio.set_push_to_talk(pressed),
             Command::SetLocalUser { uid, muted, volume } => {
                 shared.audio.audio.set_local_user(uid, voice::local_user(store::LocalUser { muted, volume }));

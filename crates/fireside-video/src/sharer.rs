@@ -98,6 +98,8 @@ pub struct ShareStats {
     pub skipped: u64,
     /// Average time to scale, convert and encode one frame, over the last second.
     pub encode_ms: f32,
+    /// The graphics card encoded the last frame, not the processor.
+    pub hardware: bool,
     /// Nobody is watching, so nothing is encoded or sent.
     pub paused: bool,
 }
@@ -485,10 +487,14 @@ fn run(
             captured_us = if skipping.is_some() { at } else { capture::now_us() };
         }
 
-        // A new size, frame rate or server cap needs a new encoder (which starts with a keyframe).
+        // A new size, frame rate or server cap needs a new encoder (which starts with a keyframe), and
+        // so does turning the graphics card's on or off.
         let fresh = match &encoder {
             Some((enc, made_with)) => {
-                enc.size() != (ow, oh) || made_with.fps != config.fps || made_with.limits != config.limits
+                enc.size() != (ow, oh)
+                    || made_with.fps != config.fps
+                    || made_with.limits != config.limits
+                    || enc.outdated()
             }
             None => true,
         };
@@ -519,6 +525,7 @@ fn run(
         let at_ms = started.elapsed().as_millis() as u64;
         let encoded = enc.encode(&i420, force, at_ms);
         let went = matches!(encoded, Ok(Some(_)));
+        stats.hardware = enc.on_hardware();
         match encoded {
             Ok(Some(out)) => {
                 sent = Some((ow, oh, captured_us));
