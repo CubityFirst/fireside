@@ -22,6 +22,7 @@ mod hub;
 mod integrations;
 mod irc;
 mod link;
+mod migrations;
 mod outbox;
 mod owner;
 mod reactions;

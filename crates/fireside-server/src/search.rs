@@ -449,7 +449,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw)));
         let options = SqliteConnectOptions::new().filename(&path).create_if_missing(true);
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::migrations::all();
         before.migrations = before.migrations.iter().filter(|m| m.version < 22).cloned().collect::<Vec<_>>().into();
         before.run(&pool).await.unwrap();
         sqlx::query("INSERT INTO channels (id, name, kind) VALUES (1, 'a', 'text')").execute(&pool).await.unwrap();
