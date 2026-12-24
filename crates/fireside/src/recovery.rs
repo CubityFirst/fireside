@@ -33,6 +33,9 @@ pub enum Dialog {
         /// The sign-in, which goes to whoever you choose to be.
         code: String,
         found: Vec<Found>,
+        /// Whether the code may be typed. In the browser, only once you've said that you trust
+        /// whoever runs the site: the page is theirs to change.
+        trusted: bool,
         typed: Box<TextEdit>,
         error: Option<String>,
     },
@@ -196,7 +199,15 @@ impl State {
             f.profile = clean_profile(&f.profile).unwrap_or_default();
         }
         let typed = Box::new(TextEdit::new(""));
-        self.recovery.dialog = Some(Dialog::Found { server, code, found, typed, error: None });
+        let trusted = cfg!(not(target_arch = "wasm32"));
+        self.recovery.dialog = Some(Dialog::Found { server, code, found, trusted, typed, error: None });
+    }
+
+    /// You trust whoever runs the site with your identity.
+    pub fn trust_site(&mut self) {
+        if let Some(Dialog::Found { trusted, .. }) = &mut self.recovery.dialog {
+            *trusted = true;
+        }
     }
 
     /// Signs the identity in use in after all.
@@ -209,7 +220,9 @@ impl State {
 
     /// Opens what was found with the recovery code that was typed.
     pub fn restore_identity(&mut self) {
-        let Some(Dialog::Found { server, code, found, typed, error }) = &mut self.recovery.dialog else { return };
+        let Some(Dialog::Found { server, code, found, trusted: true, typed, error }) = &mut self.recovery.dialog else {
+            return;
+        };
         let (identity, from) = match open(found, &typed.text) {
             Ok(opened) => opened,
             Err(why) => {
@@ -311,6 +324,14 @@ pub fn demo_found(s: &mut State, typed: &str) {
     s.ask_who_to_be(1, "code".into(), vec![demo_theirs()]);
     if let Some(Dialog::Found { typed: edit, .. }) = &mut s.recovery.dialog {
         **edit = TextEdit::new(typed);
+    }
+}
+
+/// As in the browser, before the code can be typed.
+pub fn demo_trust(s: &mut State) {
+    demo_found(s, "");
+    if let Some(Dialog::Found { trusted, .. }) = &mut s.recovery.dialog {
+        *trusted = false;
     }
 }
 

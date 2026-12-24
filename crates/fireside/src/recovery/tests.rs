@@ -335,6 +335,38 @@ fn a_server_cant_write_in_the_dialog() {
 }
 
 #[test]
+fn in_the_browser_you_trust_the_site_first() {
+    let asked = || {
+        let mut w = World::new();
+        let (_, code, theirs) = other("");
+        w.finds(vec![theirs]);
+        assert!(w.rt.find("recovery/input").is_some() && w.rt.find("recovery/trust").is_none(), "not in the app");
+        w.rt.update(|s, _| {
+            let Some(Dialog::Found { trusted, typed, .. }) = &mut s.recovery.dialog else { panic!("not asked") };
+            *trusted = false;
+            **typed = TextEdit::new(code.text().as_str());
+        });
+        w.rt.frame(1.0);
+        w
+    };
+    let mut w = asked();
+    assert!(w.rt.find("recovery/warning").is_some());
+    assert!(w.rt.find("recovery/input").is_none() && w.rt.find("recovery/restore").is_none());
+    w.rt.update(|s, _| s.restore_identity());
+    assert!(w.sent().is_empty(), "nothing is opened before that");
+    w.click("recovery/trust");
+    assert!(w.rt.find("recovery/warning").is_none() && w.rt.find("recovery/input").is_some());
+    w.click("recovery/restore");
+    assert!(matches!(w.sent().first(), Some(Command::RestoreIdentity { .. })));
+
+    let mut w = asked();
+    w.click("recovery/as-new");
+    let sent = w.sent();
+    let [Command::UseSignInCode { code, .. }, Command::Connect { .. }] = sent.as_slice() else { panic!("{sent:?}") };
+    assert!(code.as_new);
+}
+
+#[test]
 fn nobody_has_to_come_back() {
     let mut w = World::new();
     w.finds(vec![other("").2]);

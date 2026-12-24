@@ -356,8 +356,9 @@ signed in; it's also in *Server settings → This device*.
   connects to it. Your other devices tell you when that happens. It can't take back copies: someone
   with the old code and an old copy still has your identity. Removing the code works the same way.
 - **In the browser app,** the page comes from the server, which also has the sealed copy. Whoever
-  runs that server could change the page to read the code as you type it, so only bring an identity
-  back there if you'd trust them with it.
+  runs that server could change the page to read the code as you type it. So Fireside first asks
+  whether you trust them, by the site's address, and only then for the code. A changed page wouldn't
+  ask, so if you're not sure of a site, use the desktop app.
 - **What comes back** is your key, name and security level, and your picture and profile if you
   accept what the server has. Your list of servers and your direct messages stay on the devices
   they're on.

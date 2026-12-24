@@ -308,6 +308,7 @@ const SCENES: &[Scene] = &[
     ("sign-in-account-in", sign_in_account_in),
     ("recovery-made", recovery_made),
     ("recovery-save", recovery_save),
+    ("recovery-trust", recovery_trust),
     ("recovery-found", recovery_found),
     ("recovery-found-wrong", recovery_found_wrong),
     ("recovery-profile", recovery_profile),
@@ -1544,6 +1545,12 @@ fn recovery_made(s: &mut State) {
 fn recovery_save(s: &mut State) {
     sign_in_account_in(s);
     recovery::demo_save(s);
+}
+
+/// Coming back in the browser: first, whether you trust the site.
+fn recovery_trust(s: &mut State) {
+    sign_in_needed(s);
+    recovery::demo_trust(s);
 }
 
 /// On a new device: the account has been here before.

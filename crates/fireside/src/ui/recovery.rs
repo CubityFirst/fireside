@@ -1,9 +1,10 @@
 //! The recovery code: shown when it's made, and asked for on a new device. See [`crate::recovery`]
 //! for what the buttons do.
 
-use rune::{Color, El, Tx, col, edit_access_opt, el, row, spacer, text};
+use rune::{Color, El, Tx, col, edit_access_opt, el, icon, row, spacer, text};
 
 use super::widgets::{Kind, button, date, field, input, picture};
+use crate::icons;
 use crate::recovery::Dialog;
 use crate::state::{Server, State};
 use crate::theme::{self, Palette};
@@ -109,6 +110,11 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                 );
             Some(dialog("Is this you?", vec![paragraph(&what, p), who], buttons, p))
         }
+        Dialog::Found { server, trusted: false, .. } => {
+            // The address, as the browser shows it: the name is the server's to choose.
+            let server = s.servers.iter().find(|sv| sv.bookmark.id == *server);
+            Some(trust(server.map_or("this site", |sv| sv.bookmark.address.as_str()), &s.me.nickname, p))
+        }
         Dialog::Found { server, found, typed, error, .. } => {
             let place = place(*server);
             let names: Vec<&str> = found.iter().map(|f| f.nickname.as_str()).filter(|n| !n.is_empty()).collect();
@@ -127,17 +133,7 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                     _ => None,
                 }))
                 .on_submit(|s: &mut State, _| s.restore_identity());
-            let mut body = vec![paragraph(&what, p)];
-            // The page is the server's to change, and it already has what the code opens.
-            if cfg!(target_arch = "wasm32") {
-                let risk = format!(
-                    "This page comes from {place}. Whoever runs it could read your code as you type it, and then be \
-                     you on every server and read your direct messages. Only go on if you'd trust them with that. In \
-                     the desktop app they can't."
-                );
-                body.push(alert(&risk, p));
-            }
-            body.push(code);
+            let mut body = vec![paragraph(&what, p), code];
             body.extend(error.as_ref().map(|why| alert(why, p).key("recovery/error")));
             body.push(
                 text(
@@ -149,16 +145,8 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                 .w_full()
                 .wrap(),
             );
-            let buttons = row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    button("recovery/as-new", &format!("Carry on as {}", s.me.nickname), Kind::Ghost, p)
-                        .on_press(|s: &mut State| s.stay_as_new()),
-                )
-                .child(spacer())
-                .child(
+            let buttons =
+                row().w_full().gap(8.0).center_y().child(as_new(&s.me.nickname, Kind::Ghost, p)).child(spacer()).child(
                     button("recovery/restore", "Bring it back", Kind::Primary, p)
                         .disabled(typed.text.trim().is_empty())
                         .on_press(|s: &mut State| s.restore_identity()),
@@ -166,6 +154,52 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
             Some(dialog(&title, body, buttons, p))
         }
     }
+}
+
+/// Asked before a recovery code can be typed in the browser: the page is the server's to change,
+/// and the server already has what the code opens.
+fn trust(site: &str, nickname: &str, p: &Palette) -> El {
+    let risk = |what: &str| text(what.to_owned()).font(theme::BODY).color(p.text).w_full().wrap();
+    let warning = row()
+        .key("recovery/warning")
+        .role("alert")
+        .w_full()
+        .gap(14.0)
+        .padding(16.0)
+        .radius(8.0)
+        .fill(p.danger.alpha(0.12))
+        .border(1.0, p.danger)
+        .child(icon(&icons::WARNING, 32.0).color(p.danger))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(8.0)
+                .child(
+                    text("Whoever runs this site could steal your identity")
+                        .font(theme::TITLE)
+                        .color(p.danger)
+                        .w_full()
+                        .wrap(),
+                )
+                .child(risk(
+                    "This page comes from them, so they could change it to read your recovery code as you type it. \
+                     Then they could be you on every server, and read your direct messages.",
+                ))
+                .child(risk("You couldn't undo it. You'd have to start again as somebody new.")),
+        );
+    let safer = "The safe way is the desktop app, where the server can't see your code. Here, only go on if you'd \
+                 trust them with all of that.";
+    let buttons =
+        row().w_full().gap(8.0).center_y().child(as_new(nickname, Kind::Secondary, p)).child(spacer()).child(
+            button("recovery/trust", "Yes, I trust them", Kind::Danger, p).on_press(|s: &mut State| s.trust_site()),
+        );
+    dialog(&format!("Do you trust {site}?"), vec![warning, paragraph(safer, p)], buttons, p)
+}
+
+/// Signs in as whoever this device already is.
+fn as_new(nickname: &str, kind: Kind, p: &Palette) -> El {
+    button("recovery/as-new", &format!("Carry on as {nickname}"), kind, p).on_press(|s: &mut State| s.stay_as_new())
 }
 
 fn paragraph(what: &str, p: &Palette) -> El {
@@ -192,7 +226,7 @@ fn dialog(title: &str, body: Vec<El>, buttons: El, p: &Palette) -> El {
         .fill(p.surface)
         .border(1.0, p.separator)
         .shadow(8.0, 28.0, Color::BLACK.alpha(0.35))
-        .child(text(title.to_owned()).font(theme::HEADING).color(p.text).w_full().wrap())
+        .child(text(title.to_owned()).font(theme::HEADING).color(p.text).w_full().wrap_anywhere())
         .children(body)
         .child(buttons.pt(4.0));
     el().key("recovery/scrim")
