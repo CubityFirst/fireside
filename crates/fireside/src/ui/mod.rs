@@ -28,6 +28,7 @@ mod pins;
 mod profile_card;
 mod profile_edit;
 mod reactions;
+mod recovery;
 mod reply;
 mod role_icon;
 mod roles;
@@ -42,6 +43,7 @@ mod server;
 mod server_settings;
 mod settings;
 mod settings_privacy;
+mod sign_in;
 mod slow_mode;
 pub mod soundboard;
 mod timestamp;
@@ -137,6 +139,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(dialog);
     }
     if let Some(dialog) = leave_dialog::overlay(s, &p) {
+        root = root.child(dialog);
+    }
+    if let Some(dialog) = recovery::overlay(s, &p) {
         root = root.child(dialog);
     }
     if let Some(dialog) = cropper::overlay(s, &p) {

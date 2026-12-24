@@ -246,7 +246,7 @@ fn identity(s: &State, p: &Palette) -> El {
     let uid = card(p)
         .child(field(
             "Unique ID",
-            Some("Servers recognise you by this. It comes from a key that never leaves this device."),
+            Some("Servers recognise you by this. It comes from a secret key that no server can read."),
             row()
                 .w_full()
                 .gap(12.0)

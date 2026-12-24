@@ -647,6 +647,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             self.refuse_banned(&reason);
             return Ok(None);
         }
+        if let Some(sign_in) = ctx.sign_in_needed(&uid).await? {
+            self.fatal(&format!("Sign in with {} in the Fireside app first", sign_in.name()));
+            return Ok(None);
+        }
         let roles = ctx.db.member_roles(&uid).await?;
         let first_seen = ctx.db.member(&uid).await?.map_or_else(crate::db::now, |m| m.first_seen);
         let presence = ctx.db.presence(&uid).await?;
@@ -1159,7 +1163,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::IntegrationDone { .. }
             | ServerMsg::CommandDone { .. }
             // Only the app's Server settings asks for this.
-            | ServerMsg::ServerUpdate(_) => {}
+            | ServerMsg::ServerUpdate(_)
+            // Signing in takes the app.
+            | ServerMsg::SignIn(_)
+            | ServerMsg::SignInStarted { .. }
+            | ServerMsg::SignInFailed { .. }
+            | ServerMsg::IdentityFound { .. }
+            | ServerMsg::BackupRefused { .. }
+            | ServerMsg::SignedOut { .. } => {}
         }
         Ok(Flow::Continue)
     }

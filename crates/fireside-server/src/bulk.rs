@@ -70,7 +70,7 @@ pub async fn receive(conn: &quinn::Connection, out: mpsc::Sender<Result<ClientMs
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -90,7 +90,7 @@ mod tests {
     type Incoming = bulk::Receiver<quinn::RecvStream, quinn::SendStream>;
 
     /// The two ends of a QUIC connection on this machine.
-    async fn connection() -> (quinn::Connection, quinn::Connection, [quinn::Endpoint; 2]) {
+    pub(crate) async fn connection() -> (quinn::Connection, quinn::Connection, [quinn::Endpoint; 2]) {
         let mut tag = [0u8; 8];
         getrandom::fill(&mut tag).unwrap();
         let dir = std::env::temp_dir().join(format!("fireside-bulk-test-{}", hex::encode(tag)));
@@ -138,6 +138,7 @@ mod tests {
                 signature: identity.sign_session(keying).to_vec(),
                 privilege_key: None,
                 profile: Default::default(),
+                sign_in: None,
             };
             let (mut send, recv) = conn.open_bi().await.unwrap();
             // The stream is there once something is on it.

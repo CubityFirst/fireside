@@ -11,7 +11,7 @@ use rune::{FileDialogOptions, PopupItem, PopupMenu, TextEdit, Tx};
 use crate::state::{Page, Server, State};
 
 /// How long a copied export key stays on the clipboard.
-const CLEAR_COPIED_KEY: Duration = Duration::from_secs(120);
+pub const CLEAR_COPIED_KEY: Duration = Duration::from_secs(120);
 /// Identity files are a few hundred bytes; anything much bigger is the wrong file.
 const MAX_IMPORT_BYTES: u64 = 64 * 1024;
 
@@ -258,7 +258,7 @@ impl State {
         });
     }
 
-    fn read_identity(&self, uid: &str) -> Result<Identity, String> {
+    pub fn read_identity(&self, uid: &str) -> Result<Identity, String> {
         let Some(paths) = &self.identities.paths else {
             return Err("Exporting isn't available here.".into());
         };

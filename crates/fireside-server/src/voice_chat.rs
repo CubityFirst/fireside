@@ -95,7 +95,13 @@ pub fn for_older_client(mut msg: ServerMsg, channels: &[Channel]) -> Option<Serv
         | ServerMsg::Available(_)
         | ServerMsg::Integrations(_)
         | ServerMsg::IntegrationDone { .. }
-        | ServerMsg::CommandDone { .. } => {}
+        | ServerMsg::CommandDone { .. }
+        | ServerMsg::SignIn(_)
+        | ServerMsg::SignInStarted { .. }
+        | ServerMsg::SignInFailed { .. }
+        | ServerMsg::IdentityFound { .. }
+        | ServerMsg::BackupRefused { .. }
+        | ServerMsg::SignedOut { .. } => {}
     }
     Some(msg)
 }

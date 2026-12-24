@@ -59,6 +59,11 @@ impl Retry {
         self.at = Some(now + wait);
     }
 
+    /// Another try waits for you.
+    pub fn given_up(&self) -> bool {
+        self.hopeless
+    }
+
     /// Has it failed since it was last online? Then an attempt is a reconnect.
     pub fn retrying(&self) -> bool {
         self.failures > 0

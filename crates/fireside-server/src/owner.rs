@@ -566,6 +566,7 @@ pub(crate) mod tests {
             signature: identity.sign_session(&keying).to_vec(),
             privilege_key,
             profile: Default::default(),
+            sign_in: None,
         };
         fireside_proto::write_frame(&mut send, &hello).await.unwrap();
         (conn, send, recv)

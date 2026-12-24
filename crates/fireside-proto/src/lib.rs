@@ -81,6 +81,7 @@ pub mod role_color;
 pub mod role_icon;
 pub mod scheduled;
 pub mod search;
+pub mod sign_in;
 pub mod slow_mode;
 pub mod sound;
 pub mod stream_sound;
@@ -89,7 +90,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = role_color::SINCE;
+pub const PROTOCOL_VERSION: u32 = sign_in::SINCE;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -624,6 +625,9 @@ pub enum ClientMsg {
         /// Bio, links and banner colour. A server that refuses it (see
         /// [`profile::clean_profile`]) connects you with an empty one and says why.
         profile: UserProfile,
+        /// The code a sign-in in the browser ended with (see [`sign_in`]).
+        #[serde(default)]
+        sign_in: Option<sign_in::Code>,
     },
     /// Join a voice channel. Any other session of your identity that's in voice is taken out of
     /// it first (and told with [`ServerMsg::VoiceMovedElsewhere`]).
@@ -923,6 +927,23 @@ pub enum ClientMsg {
         #[serde(default)]
         after: Option<String>,
     },
+    /// Ask to sign in with the server's provider (see [`sign_in`]). Answered with
+    /// [`ServerMsg::SignInStarted`]. Since [`sign_in::SINCE`], like the next three.
+    StartSignIn,
+    /// The code the browser came back with. Answered with [`ServerMsg::SignIn`],
+    /// [`ServerMsg::SignInFailed`] or [`ServerMsg::IdentityFound`].
+    FinishSignIn(sign_in::Code),
+    /// Take your account off this identity, with the roles it gave. Answered with
+    /// [`ServerMsg::SignedOut`].
+    SignOut,
+    /// Keep this sealed copy of your identity (a `fireside_identity::backup::Backup`) for the
+    /// account you're signed in with, in place of any older one. Answered with
+    /// [`ServerMsg::SignIn`] to all your devices, with whichever is the newest, or with
+    /// [`ServerMsg::BackupRefused`].
+    StoreBackup {
+        #[serde(with = "serde_bytes")]
+        backup: Vec<u8>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -1201,12 +1222,31 @@ pub enum ServerUpdateState {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum RejectReason {
-    VersionMismatch { server: u32 },
+    VersionMismatch {
+        server: u32,
+    },
     BadSignature,
-    SecurityLevelTooLow { required: u8, have: u8 },
+    SecurityLevelTooLow {
+        required: u8,
+        have: u8,
+    },
     InvalidNickname,
-    Banned { reason: String },
+    Banned {
+        reason: String,
+    },
     ServerFull,
+    /// You have to sign in first (see [`sign_in`]), at `url`. Only for clients from
+    /// [`sign_in::SINCE`]; older ones get [`Self::VersionMismatch`].
+    SignInRequired {
+        provider: String,
+        url: String,
+    },
+    /// Signing in worked, and the account has other identities here: pick who to be, and hand the
+    /// code in again (see [`sign_in`]). Only for clients that handed one in.
+    IdentityFound {
+        provider: String,
+        found: Vec<sign_in::Found>,
+    },
 }
 
 impl std::fmt::Display for RejectReason {
@@ -1225,6 +1265,9 @@ impl std::fmt::Display for RejectReason {
             Self::Banned { reason } if reason.is_empty() => f.write_str("banned"),
             Self::Banned { reason } => write!(f, "banned: {reason}"),
             Self::ServerFull => f.write_str("server is full"),
+            // Not the link, which is good for a sign-in: this goes in logs.
+            Self::SignInRequired { provider, .. } => write!(f, "you need to sign in with {provider}"),
+            Self::IdentityFound { provider, .. } => write!(f, "your {provider} account has another identity here"),
         }
     }
 }
@@ -1543,6 +1586,30 @@ pub enum ServerMsg {
     BanLifted {
         uid: String,
     },
+    /// How signing in stands for you: after the welcome if the server offers it, and to all your
+    /// devices when it changes. Since [`sign_in::SINCE`], like the next five.
+    SignIn(sign_in::SignIn),
+    /// Open `url` in the browser to sign in. Answer to [`ClientMsg::StartSignIn`].
+    SignInStarted {
+        url: String,
+    },
+    /// Signing in didn't work, and why.
+    SignInFailed {
+        message: String,
+    },
+    /// Signing in worked, but nothing has come of it yet: the account has these other identities
+    /// here. Pick who to be, and hand the code in again (see [`sign_in`]).
+    IdentityFound {
+        found: Vec<sign_in::Found>,
+    },
+    /// [`ClientMsg::StoreBackup`] wasn't taken, and why.
+    BackupRefused {
+        message: String,
+    },
+    /// You're signed out here. Open `url` in the browser to sign out at the provider too.
+    SignedOut {
+        url: String,
+    },
 }
 
 /// What a browser's `Hello` signs instead of TLS keying material: the server's nonce, bound to
@@ -1846,6 +1913,44 @@ mod tests {
         let buf = frames(&[old]).await;
         let msg: ClientMsg = read_frame(&mut buf.as_slice()).await.unwrap();
         assert!(matches!(msg, ClientMsg::SendText { attachments, .. } if attachments.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn older_clients_say_hello_without_a_sign_in() {
+        #[derive(Serialize)]
+        enum Old {
+            Hello {
+                version: u32,
+                #[serde(with = "serde_bytes")]
+                public_key: [u8; 32],
+                counter: u64,
+                nickname: String,
+                avatar: Option<ImageHash>,
+                #[serde(with = "serde_bytes")]
+                signature: Vec<u8>,
+                privilege_key: Option<String>,
+                profile: UserProfile,
+            },
+        }
+        let old = Old::Hello {
+            version: 52,
+            public_key: [1; 32],
+            counter: 7,
+            nickname: "ash".into(),
+            avatar: None,
+            signature: vec![2; 64],
+            privilege_key: None,
+            profile: UserProfile::default(),
+        };
+        let buf = frames(&[old]).await;
+        let msg: ClientMsg = read_frame(&mut buf.as_slice()).await.unwrap();
+        assert!(matches!(msg, ClientMsg::Hello { version: 52, sign_in: None, .. }));
+    }
+
+    #[test]
+    fn sign_in_links_stay_out_of_what_is_logged() {
+        let reason = RejectReason::SignInRequired { provider: "example.com".into(), url: "https://x/?ticket=t".into() };
+        assert_eq!(reason.to_string(), "you need to sign in with example.com");
     }
 
     #[tokio::test]

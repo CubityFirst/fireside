@@ -35,6 +35,10 @@ pub fn page(s: &State, window: (f32, f32), p: &Palette) -> El {
     if let Some(removed) = &server.removed {
         return row().w_full().h_full().child(sidebar(s, server, p)).child(super::bans::removed(server, removed, p));
     }
+    if let Some(provider) = &server.sign_in.needed {
+        let page = super::sign_in::page(server, provider, p);
+        return row().w_full().h_full().child(sidebar(s, server, p)).child(page);
+    }
     // The call view takes the chat's place, and the member list's room. It shares with its own chat,
     // or with what was opened from there.
     let beside = s.call_chat_open().then(|| {
@@ -132,10 +136,13 @@ fn sidebar(s: &State, server: &Server, p: &Palette) -> El {
     if server.status == Status::Online {
         list = channel_list(s, list, server, p);
     } else {
+        // Turned away for want of it, and not out of reach since.
+        let signs_in = server.sign_in.needed.is_some() && server.retry.given_up();
         let msg = match &server.status {
             Status::Connecting if server.retry.retrying() => "Reconnecting…".to_owned(),
             Status::Connecting => "Connecting…".to_owned(),
             Status::Failed(reason) if server.removed.is_some() => reason.clone(),
+            Status::Failed(_) if signs_in => "Sign in to see what's here.".to_owned(),
             Status::Failed(reason) => format!("Couldn't connect: {reason}"),
             _ => "Offline".to_owned(),
         };
@@ -146,8 +153,8 @@ fn sidebar(s: &State, server: &Server, p: &Palette) -> El {
             let when = if secs == 0 { "Trying again now…".to_owned() } else { format!("Trying again in {secs}s.") };
             list = list.child(text(when).font(theme::LABEL).color(p.faint).w_full().wrap().px(8.0).pb(8.0));
         }
-        // Once you're removed, the page beside this has the button.
-        if !matches!(server.status, Status::Connecting) && server.removed.is_none() {
+        // Then the page beside this has the button.
+        if !matches!(server.status, Status::Connecting) && server.removed.is_none() && !signs_in {
             list = list.child(
                 button("sidebar/reconnect", "Reconnect", Kind::Secondary, p)
                     .mx(8.0)

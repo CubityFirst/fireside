@@ -22,6 +22,7 @@ pub mod link_images;
 pub mod message_link;
 pub mod notifications;
 mod rt;
+pub mod sign_in;
 mod sounds;
 pub mod store;
 #[cfg(not(web))]
@@ -58,7 +59,7 @@ use tokio::sync::mpsc;
 pub use fireside_audio::voice_message;
 /// Making soundboard clips from audio files ([`sound::from_file`]).
 pub use fireside_audio::{NoiseSuppression, sound};
-pub use fireside_identity::{DEFAULT_SECURITY_LEVEL, Identity, Uid};
+pub use fireside_identity::{DEFAULT_SECURITY_LEVEL, Identity, Uid, backup};
 pub use voice::{AudioConfig, Traffic, VoiceStats};
 
 use crate::images::Images;
@@ -114,6 +115,21 @@ pub enum Command {
     Disconnect {
         server: ServerId,
     },
+    /// Gets a server's sign-in link ready to open and waits for the browser to come back from it:
+    /// [`ServerEvent::SignInReady`], then [`ServerEvent::SignInBack`]. One at a time per server.
+    BeginSignIn {
+        server: ServerId,
+        url: String,
+    },
+    /// Stops waiting for the browser.
+    CancelSignIn {
+        server: ServerId,
+    },
+    /// Hands `code` in with the next [`Command::Connect`] to that server.
+    UseSignInCode {
+        server: ServerId,
+        code: fireside_proto::sign_in::Code,
+    },
     /// Sends a control message on an established connection.
     Send {
         server: ServerId,
@@ -136,6 +152,13 @@ pub enum Command {
     ImportIdentity {
         text: String,
         nickname: String,
+    },
+    /// Saves an identity brought back from a server, given as an identity file, with the picture
+    /// and profile it had there. One that's already here is left as it is.
+    RestoreIdentity {
+        text: String,
+        avatar: Option<ImageHash>,
+        profile: UserProfile,
     },
     /// Generates a new identity at the default security level and saves it, without switching.
     CreateIdentity {
@@ -486,6 +509,12 @@ pub enum ServerEvent {
         speaking: bool,
     },
     Rejected(RejectReason),
+    /// Open this in the person's browser, for them to sign in.
+    SignInReady {
+        url: String,
+    },
+    /// The browser is back from there, or won't be.
+    SignInBack(sign_in::Answer),
     Disconnected {
         reason: String,
     },
@@ -658,6 +687,23 @@ impl Shared {
         Ok(Some(IdentitySummary::of(&saved.identity, saved.profile.avatar_hash())))
     }
 
+    fn restore_identity(&self, text: &str, avatar: Option<ImageHash>, card: &UserProfile) -> anyhow::Result<()> {
+        let mut identity = Identity::parse(text, "")?;
+        let uid = identity.uid();
+        if self.identity.read().unwrap().uid() == uid || store::load_saved_identity(&self.paths, uid).is_ok() {
+            return Ok(());
+        }
+        identity.nickname =
+            fireside_proto::clean_nickname(&identity.nickname).unwrap_or_else(|| store::DEFAULT_NICKNAME.to_owned());
+        let profile = Profile {
+            avatar: avatar.as_ref().map(fireside_proto::image::to_hex),
+            search_from: 0,
+            // It's a server's word for it.
+            card: fireside_proto::profile::clean_profile(card).unwrap_or_default(),
+        };
+        store::save_saved_identity(&self.paths, &identity, &profile)
+    }
+
     fn save_identity(&self, identity: &Identity) {
         if let Err(e) = store::save_identity(identity, &self.paths.identity()) {
             tracing::error!("saving identity: {e:#}");
@@ -756,6 +802,9 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
     shared.send_saved();
 
     let mut connections: HashMap<ServerId, conn::Handle> = HashMap::new();
+    // Browsers that are off signing in, and what they came back with.
+    let mut signing_in: HashMap<ServerId, rt::Task> = HashMap::new();
+    let mut sign_in_codes: HashMap<ServerId, fireside_proto::sign_in::Code> = HashMap::new();
     #[cfg(not(web))]
     let available: Arc<Mutex<Option<update::Release>>> = Arc::default();
     let installed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -801,7 +850,8 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 if let Some(old) = connections.remove(&server) {
                     old.close();
                 }
-                let params = conn::Params { server, address, fingerprint, privilege_key };
+                let sign_in = sign_in_codes.remove(&server);
+                let params = conn::Params { server, address, fingerprint, privilege_key, sign_in };
                 connections.insert(server, conn::spawn(params, shared.clone()));
             }
             Command::Disconnect { server } => {
@@ -811,6 +861,19 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                     let reason = "disconnected".to_owned();
                     (shared.sink)(Event::Server { server, event: ServerEvent::Disconnected { reason } });
                 }
+            }
+            Command::BeginSignIn { server, url } => {
+                if let Some(old) = signing_in.insert(server, sign_in::begin(server, url, sink.clone())) {
+                    old.abort();
+                }
+            }
+            Command::CancelSignIn { server } => {
+                if let Some(old) = signing_in.remove(&server) {
+                    old.abort();
+                }
+            }
+            Command::UseSignInCode { server, code } => {
+                sign_in_codes.insert(server, code);
             }
             Command::Send { server, msg } => {
                 if let Some(c) = connections.get(&server) {
@@ -829,6 +892,8 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                     for (_, c) in connections.drain() {
                         c.close();
                     }
+                    signing_in.drain().for_each(|(_, waiting)| waiting.abort());
+                    sign_in_codes.clear();
                     let avatar = shared.profile.lock().unwrap().avatar_hash();
                     if let Some(avatar) = avatar {
                         shared.images.announce_local(avatar);
@@ -848,6 +913,12 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 Ok(None) => {}
                 Err(e) => sink(Event::Error(format!("Couldn't import the identity: {e:#}"))),
             },
+            Command::RestoreIdentity { text, avatar, profile } => {
+                match shared.restore_identity(&text, avatar, &profile) {
+                    Ok(()) => shared.send_saved(),
+                    Err(e) => sink(Event::Error(format!("Couldn't save the identity: {e:#}"))),
+                }
+            }
             Command::CreateIdentity { nickname } => {
                 let nickname =
                     fireside_proto::clean_nickname(&nickname).unwrap_or_else(|| store::DEFAULT_NICKNAME.to_owned());

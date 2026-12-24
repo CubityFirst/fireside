@@ -252,7 +252,7 @@ async fn session(
         bail!("unexpected answer to the challenge request: {challenge:?}");
     };
     let material = web_auth_material(&nonce, domain);
-    write_frame(&mut send, &super::hello(shared, uid, &material, params.privilege_key)?).await?;
+    write_frame(&mut send, &super::hello(shared, uid, &material, &params)?).await?;
     let reply = rt::timeout(HANDSHAKE_TIMEOUT, super::read_reply(&mut recv, shared, server, uid, stage))
         .await
         .map_err(|_| anyhow!("the server didn't answer"))??;

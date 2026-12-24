@@ -1067,7 +1067,10 @@ impl Db {
         } else {
             "DELETE FROM member_roles WHERE uid = ? AND role_id = ?"
         };
-        let done = sqlx::query(query).bind(uid).bind(role).execute(&self.pool).await?;
+        let mut tx = self.pool.begin().await?;
+        let done = sqlx::query(query).bind(uid).bind(role).execute(&mut *tx).await?;
+        crate::sign_in::store::forget_role(&mut tx, uid, role).await?;
+        tx.commit().await?;
         Ok(done.rows_affected() > 0)
     }
 
@@ -1154,6 +1157,7 @@ impl Db {
                 .bind(role.id)
                 .execute(&mut *tx)
                 .await?;
+            crate::sign_in::store::forget_role(&mut tx, uid, role.id).await?;
         }
         tx.commit().await?;
         Ok(Some(Redeemed { group, role }))

@@ -31,6 +31,7 @@ mod role_gradients;
 mod role_icons;
 mod scheduled;
 mod search;
+mod sign_in;
 mod slow_mode;
 mod throttle;
 mod tls;
@@ -148,6 +149,8 @@ pub struct Ctx {
     pub updater: update::Updater,
     /// Webhooks and apps.
     pub integrations: integrations::Integrations,
+    /// Signing in with an OpenID Connect provider, if this server offers it.
+    pub sign_in: Option<sign_in::SignIn>,
 }
 
 impl Ctx {
@@ -159,7 +162,9 @@ impl Ctx {
         let slow_mode = slow_mode::SlowMode::default();
         slow_mode.set_channels(&channels);
         let data = config_path.parent().unwrap_or(std::path::Path::new(""));
+        let sign_in = sign_in::SignIn::from_config(&config)?;
         let ctx = Self {
+            sign_in,
             attachments: attachments::Store::new(&config.attachments, data),
             config: RwLock::new(config),
             config_path,
@@ -181,6 +186,7 @@ impl Ctx {
             updater: Default::default(),
             integrations: Default::default(),
         };
+        ctx.settle_sign_ins().await?;
         ctx.sync_access();
         ctx.integrations.reload(&ctx.db).await?;
         // Server mutes and deafens outlast a restart: the hub puts them on whoever connects.
@@ -414,6 +420,10 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
     }
     tokio::spawn(scheduled::run(ctx.clone()));
     tokio::spawn(owner::watch(ctx.clone()));
+    if let Some(sign_in) = &ctx.sign_in {
+        tracing::info!("{}", sign_in.describe());
+    }
+    tokio::spawn(sign_in::watch(ctx.clone()));
     let mut restart = false;
     loop {
         tokio::select! {

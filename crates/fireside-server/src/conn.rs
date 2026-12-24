@@ -9,6 +9,7 @@ use bytes::Bytes;
 use fireside_identity::PublicIdentity;
 use fireside_proto::bans::{BANS_PAGE, SINCE as BANS_SINCE};
 use fireside_proto::perms::{MANAGE_SOUNDBOARD_SINCE, OWNER_SINCE, permission_info};
+use fireside_proto::sign_in::SINCE as SIGN_IN_SINCE;
 use fireside_proto::{
     AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, AttachmentId, CategoryId, Channel, ChannelId, ChannelKind,
     ClientMsg, EVERYONE_NAME, FrameError, Hierarchy, ImageHash, JoinMethod, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS,
@@ -29,6 +30,7 @@ use crate::db::{Pings, Reacting, Redeemed, Without};
 use crate::integrations::Refusal;
 use crate::link::Link;
 use crate::outbox::{self, Sender};
+use crate::sign_in::{self, backups::HandedIn, store::Outcome};
 use crate::throttle::{Costly, Throttle};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -76,7 +78,17 @@ where
     R: AsyncRead + Unpin + Send,
 {
     let remote = link.remote_address();
-    let ClientMsg::Hello { version, public_key, counter, nickname, avatar, signature, privilege_key, profile } = hello
+    let ClientMsg::Hello {
+        version,
+        public_key,
+        counter,
+        nickname,
+        avatar,
+        signature,
+        privilege_key,
+        profile,
+        sign_in: code,
+    } = hello
     else {
         bail!("first message wasn't Hello");
     };
@@ -108,10 +120,36 @@ where
     }
 
     let uid = identity.uid().to_string();
+    // Before anything is stored about them.
+    let mut account = None;
+    // What to tell them about signing in once they're in.
+    let mut sign_in_news = None;
+    if let (Some(_), Some(code)) = (&ctx.sign_in, code) {
+        match ctx.redeem(&uid, &code).await? {
+            Some(HandedIn::Account(signed_in)) => account = Some(signed_in),
+            Some(HandedIn::Found(found)) => sign_in_news = Some(ServerMsg::IdentityFound { found }),
+            None => sign_in_news = Some(ServerMsg::SignInFailed { message: sign_in::LINK_EXPIRED.to_owned() }),
+        }
+    }
+    // Someone banned hears that, not that they should sign in.
+    if account.is_none()
+        && let Some(sign_in) = ctx.sign_in_needed(&uid).await?
+        && ctx.db.ban_reason(&uid).await?.is_none()
+    {
+        if version < SIGN_IN_SINCE {
+            reject!(RejectReason::VersionMismatch { server: PROTOCOL_VERSION });
+        }
+        let provider = sign_in.name().to_owned();
+        if let Some(ServerMsg::IdentityFound { found }) = sign_in_news {
+            reject!(RejectReason::IdentityFound { provider, found });
+        }
+        reject!(RejectReason::SignInRequired { provider, url: sign_in.start(&uid) });
+    }
     let connected = ctx.db.upsert_user(&uid, &public_key, &nickname, level).await?;
     if let Some(reason) = connected.ban {
         reject!(RejectReason::Banned { reason: bans::reason_for(reason, true, version) });
     }
+    ctx.db.note_counter(&uid, counter).await?;
     let first_seen = connected.first_seen;
     // Held until the session is registered, so a role change can't land between a key granting a
     // role, reading their roles, and the hub knowing about them.
@@ -121,6 +159,15 @@ where
     if let Some(reason) = ctx.db.ban_reason(&uid).await? {
         drop(role_guard);
         reject!(RejectReason::Banned { reason: bans::reason_for(reason, true, version) });
+    }
+    if let Some(account) = &account
+        && let Outcome::Banned(reason) = ctx.attach_account(&uid, account).await?
+    {
+        if ctx.sign_in_needed(&uid).await?.is_some() {
+            drop(role_guard);
+            reject!(RejectReason::Banned { reason });
+        }
+        sign_in_news = Some(ServerMsg::SignInFailed { message: sign_in::banned(&reason) });
     }
     if let Some(token) = privilege_key.filter(|t| !t.trim().is_empty()) {
         let redeemed = ctx.db.redeem_privilege_key(&token, &uid).await?;
@@ -146,7 +193,7 @@ where
     // Stored before registering, so a failed write can't leave a member nobody removes.
     ctx.db.set_profile(&uid, &profile).await?;
     let roles = ctx.db.member_roles(&uid).await?;
-    // A privilege key may just have granted a role: the identity's other sessions get it too,
+    // A privilege key or signing in may just have granted a role: the identity's other sessions get it too,
     // whether or not this one gets in, with the channels it shows them.
     if !ctx.hub.update_identity(&uid, |u| u.roles.clone_from(&roles)).is_empty() {
         ctx.resend_channels(Some(&uid)).await;
@@ -230,6 +277,17 @@ where
     }
     if let Some(message) = profile_error {
         let _ = tx.send(ServerMsg::Error { message });
+    }
+    if let Some(state) = ctx.sign_in_state(&uid).await? {
+        if account.is_some() {
+            // It's news to their other devices as well.
+            ctx.hub.send_each(Some(&uid), |_| ServerMsg::SignIn(state.clone()));
+        } else {
+            let _ = tx.send(ServerMsg::SignIn(state));
+        }
+    }
+    if let Some(news) = sign_in_news {
+        let _ = tx.send(news);
     }
     let _ = tx.send(ServerMsg::VideoLimits(ctx.video_limits()));
     // Under the video lock, so a newer list (say, after a role change) can't be overtaken by this.
@@ -819,6 +877,28 @@ impl Client {
                 let session = self.session;
                 let run = crate::integrations::Run { id, session, channel, app, command, arguments };
                 crate::integrations::start(&ctx, self.tx.clone(), run).await;
+            }
+            ClientMsg::StartSignIn => match &ctx.sign_in {
+                Some(sign_in) => self.send(ServerMsg::SignInStarted { url: sign_in.start(&self.uid) }),
+                None => self.send(ServerMsg::SignInFailed { message: sign_in::NOT_OFFERED.into() }),
+            },
+            ClientMsg::FinishSignIn(ref code) => {
+                if let Some(answer) = ctx.finish_sign_in(self.session, &self.uid, code).await? {
+                    self.send(answer);
+                }
+            }
+            ClientMsg::StoreBackup { ref backup } => {
+                if let Some(message) = ctx.store_backup(&self.uid, backup).await? {
+                    self.send(ServerMsg::BackupRefused { message });
+                }
+            }
+            ClientMsg::SignOut => {
+                if let Some(url) = ctx.sign_out(&self.uid).await? {
+                    self.send(ServerMsg::SignedOut { url });
+                    if ctx.sign_in_needed(&self.uid).await?.is_some() {
+                        ctx.send_to_sign_in(&self.uid);
+                    }
+                }
             }
             ClientMsg::FetchBans { after } => {
                 // Bans change under this lock, so none can be told of before a page read earlier.
@@ -2476,7 +2556,8 @@ fn for_version(mut msg: ServerMsg, version: u32, ctx: &Ctx) -> Option<ServerMsg>
         || version < READS_SINCE && matches!(msg, ServerMsg::ReadState(_))
         || version < OWNER_SINCE && matches!(msg, ServerMsg::ServerOwner { .. })
         || version < BANS_SINCE && matches!(msg, ServerMsg::BanAdded(_) | ServerMsg::BanLifted { .. })
-        || version < role_icon::SINCE && matches!(msg, ServerMsg::RoleUpdateDone { .. });
+        || version < role_icon::SINCE && matches!(msg, ServerMsg::RoleUpdateDone { .. })
+        || version < SIGN_IN_SINCE && matches!(msg, ServerMsg::SignIn(_));
     if unknown {
         return None;
     }

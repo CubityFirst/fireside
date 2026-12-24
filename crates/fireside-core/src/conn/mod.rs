@@ -35,6 +35,8 @@ pub struct Params {
     pub address: String,
     pub fingerprint: Option<String>,
     pub privilege_key: Option<String>,
+    /// What the browser came back with from signing in (see [`crate::sign_in`]).
+    pub sign_in: Option<fireside_proto::sign_in::Code>,
 }
 
 pub struct Handle {
@@ -150,12 +152,7 @@ fn report_after(
 
 /// The `Hello` that signs in as `uid`, with `material` signed: TLS keying material natively, the
 /// server's challenge in the browser. Fails if the identity was switched meanwhile.
-fn hello(
-    shared: &Shared,
-    uid: fireside_identity::Uid,
-    material: &[u8],
-    privilege_key: Option<String>,
-) -> anyhow::Result<ClientMsg> {
+fn hello(shared: &Shared, uid: fireside_identity::Uid, material: &[u8], params: &Params) -> anyhow::Result<ClientMsg> {
     let (avatar, profile) = {
         let p = shared.profile.lock().unwrap();
         (p.avatar_hash(), p.card.clone())
@@ -169,8 +166,9 @@ fn hello(
         nickname: id.nickname.clone(),
         avatar,
         signature: id.sign_session(material).to_vec(),
-        privilege_key,
+        privilege_key: params.privilege_key.clone(),
         profile,
+        sign_in: params.sign_in.clone(),
     })
 }
 
@@ -628,6 +626,41 @@ mod tests {
         ServerMsg::Welcome { version: PROTOCOL_VERSION, session: 1, server, roles, channels, users, categories }
     }
 
+    /// It's saved with what the server had of it, so that connecting as it doesn't clear that.
+    #[tokio::test]
+    async fn an_identity_brought_back_keeps_its_profile() {
+        let (shared, _events) = core("restore");
+        let old = Identity::generate("Misty").unwrap();
+        let profile = fireside_proto::UserProfile { bio: "Water, mostly.".into(), ..Default::default() };
+        shared.restore_identity(&old.to_file_string(), Some([7; 32]), &profile).unwrap();
+        let uid = old.uid().to_string();
+        assert!(shared.switch_identity(&uid).unwrap());
+        let Ok(ClientMsg::Hello { nickname, avatar, profile: said, .. }) = hello(
+            &shared,
+            old.uid(),
+            b"",
+            &Params { server: 1, address: String::new(), fingerprint: None, privilege_key: None, sign_in: None },
+        ) else {
+            panic!("no hello")
+        };
+        assert_eq!((nickname.as_str(), avatar, said), ("Misty", Some([7; 32]), profile));
+        // One that's here already stays as it is, in use or not.
+        let bad = fireside_proto::UserProfile { bio: "Buy my coins".into(), ..Default::default() };
+        shared.restore_identity(&old.to_file_string(), None, &bad).unwrap();
+        assert_eq!(shared.profile.lock().unwrap().card.bio, "Water, mostly.");
+
+        // Its sealed copy goes with it when it's deleted here.
+        let code = fireside_identity::backup::RecoveryCode::generate().unwrap();
+        let backup = fireside_identity::backup::Backup::seal(&old, &code, 1).unwrap();
+        crate::store::save_backup(&shared.paths, &backup).unwrap();
+        assert_eq!(crate::store::load_backup(&shared.paths, old.uid()).unwrap(), Some(backup));
+        let first = crate::store::list_saved_identities(&shared.paths, old.uid())[0].identity.uid();
+        shared.switch_identity(&first.to_string()).unwrap();
+        crate::store::forget_identity(&shared.paths, old.uid()).unwrap();
+        assert_eq!(crate::store::load_backup(&shared.paths, old.uid()).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&shared.paths.dir);
+    }
+
     #[tokio::test]
     async fn a_sign_in_that_finishes_too_late_isnt_reported() {
         let (shared, events) = core("late-sign-in");
@@ -743,6 +776,7 @@ mod tests {
                 address: nobody.local_addr().unwrap().to_string(),
                 fingerprint: None,
                 privilege_key: None,
+                sign_in: None,
             };
             spawn(params, shared.clone())
         };
