@@ -31,7 +31,8 @@ pub fn voice_user(s: &State, server: &Server, session: SessionId, r: El, p: &Pal
         format!("Join and watch {nick}'s {what}")
     };
     let stream = share.stream;
-    let watching = s.video.is_focused((server.bookmark.id, session, stream));
+    let key = (server.bookmark.id, session, stream);
+    let watching = s.video.is_focused(key) || s.video.is_popped_out(key);
     let badge = live_badge(p)
         .key(format!("watch-{session}"))
         .role("button")

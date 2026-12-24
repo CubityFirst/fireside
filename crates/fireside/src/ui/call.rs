@@ -1,6 +1,6 @@
 //! The call view: everyone in your voice channel as tiles (cameras, screen shares, and a picture
 //! for people with neither), or one stream large with the rest in a strip below it. The large
-//! stream can also go full screen or into its own window. Plus the camera dialog, and the camera
+//! stream can also go full screen, and any stream into a window of its own. Plus the camera dialog, and the camera
 //! controls in the voice panel and channel list.
 
 use fireside_core::store::LocalUser;
@@ -22,7 +22,7 @@ use super::widgets::{segment, segments, wide_button};
 use crate::icons;
 use crate::state::{Server, State};
 use crate::theme::{self, Palette, palette};
-use crate::video::{FeedKey, POPOUT_KEY, noun};
+use crate::video::{FeedKey, noun};
 
 /// Title bar and the call view's header, above the tiles.
 const ABOVE: f32 = super::TITLEBAR_HEIGHT + 48.0;
@@ -171,6 +171,7 @@ fn tile_el(s: &State, server: &Server, tile: Tile, size: (f32, f32), p: &Palette
             let nick = user.map_or("Someone", |u| u.nickname.as_str());
             let Some(st) = s.video.stream(id, session, stream) else { return base(format!("tile-{session}-{stream}")) };
             let focused = s.video.is_focused(key);
+            let popped_out = s.video.is_popped_out(key);
             let tile = if st.source.is_camera() {
                 let talking = user.is_some_and(|u| speaking(s, server, u));
                 match s.video.feeds.get(&key) {
@@ -189,22 +190,47 @@ fn tile_el(s: &State, server: &Server, tile: Tile, size: (f32, f32), p: &Palette
                         .child(live_badge(p))
                         .child(text(format!("{nick}'s {what}")).font(theme::LABEL).color(p.text).single_line())
                         .child(
-                            text(if focused { "Showing" } else { "Press to watch" })
-                                .font(theme::LABEL)
-                                .color(p.faint)
-                                .single_line(),
+                            text(match (focused, popped_out) {
+                                (true, _) => "Showing",
+                                (_, true) => "In its own window",
+                                _ => "Press to watch",
+                            })
+                            .font(theme::LABEL)
+                            .color(p.faint)
+                            .single_line(),
                         ),
                 )
             };
             let what = noun(st.source);
-            tile.role("button")
-                .label(format!("Show {nick}'s {what} large"))
-                .help(format!("Show {nick}'s {what} large"))
+            let help = if popped_out {
+                format!("Go to the window with {nick}'s {what}")
+            } else {
+                format!("Show {nick}'s {what} large")
+            };
+            let tile = tile
+                .role("button")
+                .label(help.clone())
+                .help(help)
                 .outline(if focused { 2.0 } else { 0.0 }, 0.0, p.accent)
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     tx.instant();
                     s.focus_stream(session, stream)
-                })
+                });
+            // A browser page has only the one window.
+            if popped_out || cfg!(target_arch = "wasm32") {
+                return tile;
+            }
+            let help = format!("Open {nick}'s {what} in a new window");
+            tile.hover_group().child(
+                row().absolute(0.0, 0.0).w_full().padding(6.0).child(spacer()).child(
+                    icon_button(&format!("pop-out-{session}-{stream}"), &icons::POP_OUT, &help, p.text, p)
+                        .size(28.0, 28.0)
+                        .fill(Color::BLACK.alpha(0.55))
+                        .hover_fill(Color::BLACK.alpha(0.8))
+                        .group_opacity(0.0, 1.0)
+                        .on_press(move |s: &mut State, tx: &mut Tx| pop_out(s, key, tx)),
+                ),
+            )
         }
     }
 }
@@ -369,12 +395,12 @@ pub fn theater(s: &State, window: f32, trailing: f32, p: &Palette) -> Option<El>
     Some(stage(s, focus.key, true, false, (window, trailing), p))
 }
 
-/// View function of the pop-out window.
+/// View function of every pop-out window: the window's key says which stream it shows.
 pub fn popout_view(s: &State, cx: &mut Cx<State>) -> El {
     let p = palette();
-    // Only while popped out: brought back or switched, the main window shows it instead.
-    match s.video.focus.as_ref().filter(|f| f.popped_out) {
-        Some(focus) => stage(s, focus.key, cx.is_full_screen(), true, (cx.window_size().0, 0.0), &p),
+    match s.video.popout_in(cx.window_key()) {
+        Some(key) => stage(s, key, cx.is_full_screen(), true, (cx.window_size().0, 0.0), &p),
+        // The stream ended, and the window is about to close.
         None => col()
             .w_full()
             .h_full()
@@ -389,28 +415,42 @@ pub fn popout_view(s: &State, cx: &mut Cx<State>) -> El {
     }
 }
 
-fn open_popout(s: &mut State, tx: &mut Tx) {
-    let Some(focus) = &mut s.video.focus else { return };
-    if focus.popped_out {
-        tx.focus_window(POPOUT_KEY);
-        return;
+/// Rune's key for the app's first window.
+const MAIN_WINDOW: &str = "main";
+
+/// Opens a stream in a window of its own, taking it out of the main one.
+fn pop_out(s: &mut State, key: FeedKey, tx: &mut Tx) {
+    let full = s.video.theater;
+    let Some(spec) = popout_window(s, key) else { return };
+    // It filled the main window, which has nothing to be full screen for now.
+    if full && !s.video.theater {
+        tx.set_full_screen(false);
     }
-    focus.popped_out = true;
-    s.video.theater = false;
-    tx.set_full_screen(false);
-    let spec = SharedWindowSpec::new(POPOUT_KEY, "Fireside stream", (1280.0, 760.0), popout_view).on_close(
-        |s: &mut State, _: &mut Tx| {
-            if let Some(focus) = &mut s.video.focus {
-                focus.popped_out = false;
-            }
-        },
-    );
-    tx.open_shared_window(spec);
+    let window = tx.open_shared_window(spec);
+    if let Some(popout) = s.video.popouts.last_mut() {
+        popout.window = Some(window);
+    }
+}
+
+/// The window for a stream, to open right away. `None` if it has one already, or it ended.
+pub fn popout_window(s: &mut State, key: FeedKey) -> Option<SharedWindowSpec<State>> {
+    let (server, session, stream) = key;
+    let source = s.video.stream(server, session, stream)?.source;
+    let server = s.servers.iter().find(|sv| sv.bookmark.id == server);
+    let nick = server.and_then(|sv| sv.user(session)).map_or("Someone", |u| u.nickname.as_str());
+    let title = format!("{nick}'s {} · Fireside", noun(source));
+    // 16:9 under the header, about.
+    let size = if source.is_camera() { (720.0, 453.0) } else { (1280.0, 760.0) };
+    let window_key = s.add_popout(key)?;
+    let spec = SharedWindowSpec::new(window_key, title, size, popout_view)
+        .min_size((320.0, 228.0))
+        .on_close(|s: &mut State, tx: &mut Tx| s.popout_closed(tx.window_key()));
+    Some(spec)
 }
 
 /// Full screen on or off for whichever window the stream is in.
 fn toggle_full(s: &mut State, tx: &mut Tx) {
-    if tx.window_key() == Some(POPOUT_KEY) {
+    if s.video.popout_in(tx.window_key()).is_some() {
         tx.toggle_full_screen();
     } else {
         s.video.theater = !s.video.theater;
@@ -419,7 +459,7 @@ fn toggle_full(s: &mut State, tx: &mut Tx) {
 }
 
 fn leave_full(s: &mut State, tx: &mut Tx) {
-    if tx.window_key() != Some(POPOUT_KEY) {
+    if s.video.popout_in(tx.window_key()).is_none() {
         s.video.theater = false;
     }
     tx.set_full_screen(false);
@@ -465,21 +505,37 @@ fn stage(s: &State, key: FeedKey, full: bool, popout: bool, (room, trailing): (f
     // A browser page has only the one window.
     if !popout && cfg!(not(target_arch = "wasm32")) {
         header = header.child(
-            icon_button("stage/pop-out", &icons::POP_OUT, "Open in a new window", p.muted, p).on_press(open_popout),
+            icon_button("stage/pop-out", &icons::POP_OUT, "Open in a new window", p.muted, p)
+                .on_press(move |s: &mut State, tx: &mut Tx| pop_out(s, key, tx)),
         );
+    }
+    if popout {
+        header =
+            header.child(icon_button("stage/pop-in", &icons::POP_IN, "Back to the main window", p.muted, p).on_press(
+                move |s: &mut State, tx: &mut Tx| {
+                    s.pop_in(key);
+                    tx.close_window();
+                    tx.focus_window(MAIN_WINDOW);
+                },
+            ));
     }
     let (full_icon, full_help) =
         if full { (&icons::FULLSCREEN_EXIT, "Exit full screen") } else { (&icons::FULLSCREEN, "Full screen") };
-    let close_help = if source.is_camera() { "Back to everyone" } else { "Stop watching" };
+    let close_help = match (popout, source.is_camera()) {
+        (true, _) => "Close this window",
+        (_, true) => "Back to everyone",
+        _ => "Stop watching",
+    };
     header =
         header.child(icon_button("stage/full-screen", full_icon, full_help, p.muted, p).on_press(toggle_full)).child(
             icon_button("stage/stop", &icons::CLOSE, close_help, p.muted, p).on_press(|s: &mut State, tx: &mut Tx| {
-                let popout = tx.window_key() == Some(POPOUT_KEY);
+                // Closing a pop-out leaves what's in the main window alone.
+                if s.video.popout_in(tx.window_key()).is_some() {
+                    tx.close_window();
+                    return;
+                }
                 leave_full(s, tx);
                 s.unfocus();
-                if popout {
-                    tx.close_window();
-                }
             }),
         );
 
@@ -914,6 +970,132 @@ mod tests {
         assert_eq!(tiles(&s, &s.servers[0]), [Tile::MyCamera(0)]);
         s.video.cameras.clear();
         assert_eq!(tiles(&s, &s.servers[0]), [Tile::Person(1)]);
+    }
+
+    /// The call with cameras and a screen share, in an app that can open windows.
+    fn call_app() -> rune::Runtime<State> {
+        let state = || {
+            let mut s = crate::offline_state();
+            crate::call_grid(&mut s);
+            s
+        };
+        let app = rune::App::new(rune::AppSpec::new("Fireside", (1240.0, 780.0), state, crate::ui::view));
+        let app = app.on_close(|s: &mut State, _| s.close_popouts());
+        let mut rt = app.headless_runtime((1240.0, 780.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    /// Lets every window catch up, a moment later.
+    fn settle(rt: &mut rune::Runtime<State>, at: f64) {
+        rt.update(|s, _| s.sync_feeds());
+        rt.frame(at);
+        for key in rt.shared_window_keys().iter().map(|k| k.to_string()).collect::<Vec<_>>() {
+            rt.with_window(&key, |w| w.frame(at));
+        }
+    }
+
+    fn in_window(rt: &mut rune::Runtime<State>, window: &str, f: impl FnOnce(&mut rune::Runtime<State>)) {
+        rt.with_window(window, f).unwrap_or_else(|| panic!("no window {window}"));
+    }
+
+    const SCREEN: FeedKey = (1, 2, 0);
+    const CAMERA: FeedKey = (1, 3, 2);
+
+    #[test]
+    fn streams_pop_out_side_by_side_and_close_apart() {
+        let mut rt = call_app();
+        assert!(!rt.state.video.feeds.contains_key(&SCREEN), "nobody asked for the screen yet");
+        rt.click("pop-out-2-0");
+        settle(&mut rt, 0.1);
+        rt.click("pop-out-3-2");
+        settle(&mut rt, 0.2);
+        assert_eq!(rt.shared_window_keys(), ["stream-1", "stream-2"]);
+        assert!(rt.state.video.focus.is_none() && rt.state.call_visible(), "the call stays as it was");
+        assert!([SCREEN, CAMERA].iter().all(|key| rt.state.video.feeds.contains_key(key)));
+        assert!(rt.find("pop-out-2-0").is_none(), "it has its window");
+        in_window(&mut rt, "stream-1", |w| assert!(!w.find_all_by_role("text", "Juniper's screen").is_empty()));
+        in_window(&mut rt, "stream-2", |w| assert!(!w.find_all_by_role("text", "kestrel's camera").is_empty()));
+
+        // Another stream large in the main window doesn't touch them, and its tile only goes to its window.
+        rt.click("tile-3-1");
+        settle(&mut rt, 0.3);
+        assert!(rt.state.video.is_focused((1, 3, 1)));
+        rt.click("tile-2-0");
+        settle(&mut rt, 0.4);
+        assert!(rt.state.video.is_focused((1, 3, 1)));
+        assert_eq!(rt.focused_window_key(), Some("stream-1"));
+
+        in_window(&mut rt, "stream-1", |w| w.click("stage/stop"));
+        settle(&mut rt, 0.5);
+        assert_eq!(rt.shared_window_keys(), ["stream-2"]);
+        assert!(!rt.state.video.feeds.contains_key(&SCREEN), "it isn't received for nothing");
+        assert!(rt.state.video.is_popped_out(CAMERA) && rt.state.video.is_focused((1, 3, 1)));
+    }
+
+    #[test]
+    fn a_large_stream_pops_out_and_back_in() {
+        let mut rt = call_app();
+        rt.click("tile-2-0");
+        settle(&mut rt, 0.1);
+        rt.click("stage/pop-out");
+        settle(&mut rt, 0.2);
+        assert!(rt.state.video.focus.is_none() && rt.find("call/grid").is_some());
+        assert!(rt.state.video.feeds.contains_key(&SCREEN));
+        in_window(&mut rt, "stream-1", |w| w.click("stage/pop-in"));
+        settle(&mut rt, 0.3);
+        assert!(rt.shared_window_keys().is_empty());
+        assert!(rt.state.video.is_focused(SCREEN) && rt.state.video.feeds.contains_key(&SCREEN));
+        assert!(rt.find("stage").is_some());
+        // Again, in a new window.
+        rt.click("stage/pop-out");
+        settle(&mut rt, 0.4);
+        assert_eq!(rt.shared_window_keys(), ["stream-2"]);
+    }
+
+    #[test]
+    fn a_window_closes_with_its_stream_the_call_and_the_app() {
+        let both = || {
+            let mut rt = call_app();
+            rt.click("pop-out-2-0");
+            settle(&mut rt, 0.1);
+            rt.click("pop-out-3-2");
+            settle(&mut rt, 0.2);
+            assert_eq!(rt.shared_window_keys().len(), 2);
+            rt
+        };
+        let mut rt = both();
+        rt.update(|s, _| s.video.streams.get_mut(&1).unwrap().retain(|st| st.source.is_camera()));
+        settle(&mut rt, 0.3);
+        assert_eq!(rt.shared_window_keys(), ["stream-2"]);
+
+        let mut rt = both();
+        rt.update(|s, _| s.servers[0].users.iter_mut().find(|u| u.session == 1).unwrap().voice_channel = None);
+        settle(&mut rt, 0.3);
+        assert!(rt.shared_window_keys().is_empty() && rt.state.video.popouts.is_empty());
+
+        let mut rt = both();
+        rt.request_close();
+        assert!(rt.state.video.popouts.is_empty());
+    }
+
+    #[test]
+    fn a_pop_outs_controls_fit_its_smallest_window() {
+        let mut s = crate::offline_state();
+        crate::watching_sound(&mut s);
+        let mut rt = rune::Runtime::new(s, popout_view, (320.0, 228.0), rune::Env::new(true, 1.0));
+        let window = rt.state.add_popout(SCREEN).expect("it's live");
+        rt.set_window_key(Some(&window));
+        rt.frame(0.0);
+        let mut before = 0.0;
+        for key in ["stage/pop-in", "stage/full-screen", "stage/stop"] {
+            let ([x, _, w, _], _) = rt.presented(key).unwrap_or_else(|| panic!("no {key}"));
+            assert!(w >= 32.0 && x >= before && x + w <= 320.0, "{key}: {x} {w}");
+            before = x + w;
+        }
+        let ([_, y, _, h], _) = rt.presented("stage/volume").expect("the volume");
+        assert!(y + h < 120.0);
+        assert!(rt.find("stage/pop-out").is_none());
     }
 
     #[test]
