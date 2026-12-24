@@ -41,8 +41,8 @@ use fireside_video::{
 use tokio::sync::mpsc;
 
 pub use fireside_video::{
-    CAMERA_FRAME_RATES, CameraDevice, CameraId, CaptureSource, FRAME_RATES, HARDWARE_ENCODING, Resolution, ShareStats,
-    SourceId, Thumbnail, set_hardware_encoding,
+    CAMERA_FRAME_RATES, CameraDevice, CameraId, CaptureSource, FRAME_RATES, HARDWARE_VIDEO, Resolution, ShareStats,
+    SourceId, Thumbnail, set_hardware_decoding, set_hardware_encoding,
 };
 
 pub use fireside_audio::stream_sound::SoundStats;
@@ -866,6 +866,7 @@ impl Video {
                         latency_ms: (latency > 0).then(|| (latency - 1) as f32 / 1000.0),
                         frames: c.frames.load(Ordering::Relaxed),
                         keyframe_requests: c.keyframe_requests.load(Ordering::Relaxed),
+                        hardware: w.player.on_hardware(),
                         sound: w.sound.as_ref().map(|s| s.stats()),
                     };
                     seen.push((server, key));

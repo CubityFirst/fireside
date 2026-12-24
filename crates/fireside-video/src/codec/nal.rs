@@ -39,6 +39,11 @@ fn start_code(data: &[u8]) -> Option<usize> {
     None
 }
 
+/// Whether decoding can begin at this frame.
+pub fn is_keyframe(data: &[u8]) -> bool {
+    units(data).any(|(kind, _)| kind == IDR)
+}
+
 /// Makes a hardware encoder's frames as viewers expect them. Some leave out the parameter sets
 /// that whoever joins at a later keyframe needs, and some pad with filler to use up the bitrate.
 #[derive(Debug, Default)]
@@ -50,7 +55,7 @@ impl Tidy {
     /// The frame to send, and whether it's a keyframe.
     pub fn frame(&mut self, data: &[u8]) -> (Vec<u8>, bool) {
         let kinds = || units(data).map(|(kind, _)| kind);
-        let keyframe = kinds().any(|kind| kind == IDR);
+        let keyframe = is_keyframe(data);
         let mut out = Vec::with_capacity(data.len() + self.parameters.len());
         if keyframe {
             if kinds().any(|kind| kind == SPS) {

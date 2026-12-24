@@ -63,6 +63,18 @@ pub fn bgra_to_i420(src: &[u8], w: u32, h: u32, stride: usize, out: &mut Vec<u8>
     .expect("planes sized above");
 }
 
+/// Converts NV12 (the Y plane, then U and V interleaved, BT.601 limited range, no gaps between
+/// rows) to opaque RGBA in `out` (resized to `w * h * 4`).
+#[cfg(windows)]
+pub fn nv12_to_rgba(src: &[u8], w: u32, h: u32, out: &mut Vec<u8>) {
+    out.resize(w as usize * h as usize * 4, 0);
+    let (y_plane, uv_plane) = src.split_at(w as usize * h as usize);
+    let image = yuvutils_rs::YuvBiPlanarImage { y_plane, y_stride: w, uv_plane, uv_stride: w, width: w, height: h };
+    let (range, matrix) = (YuvRange::Limited, YuvStandardMatrix::Bt601);
+    yuvutils_rs::yuv_nv12_to_rgba(&image, out, w * 4, range, matrix, YuvConversionMode::Balanced)
+        .expect("planes sized above");
+}
+
 /// Scales I420 (as [`bgra_to_i420`] makes it) down to `dw` x `dh` and converts it to opaque RGBA
 /// in `out`, using `planes` as scratch space. All sizes must be even. Scaling before converting
 /// touches 1.5 bytes a pixel instead of 4.

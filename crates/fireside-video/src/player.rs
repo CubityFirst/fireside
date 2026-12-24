@@ -6,7 +6,8 @@
 //! drifting further behind.
 
 use std::collections::VecDeque;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -45,16 +46,24 @@ struct Input {
 pub struct Player {
     tx: Option<mpsc::Sender<Input>>,
     thread: Option<JoinHandle<()>>,
+    on_hardware: Arc<AtomicBool>,
 }
 
 impl Player {
     pub fn new(sink: impl PictureSink) -> Self {
         let (tx, rx) = mpsc::channel();
+        let on_hardware = Arc::new(AtomicBool::new(false));
+        let report = on_hardware.clone();
         let thread = std::thread::Builder::new()
             .name("fireside-player".into())
-            .spawn(move || run(rx, sink))
+            .spawn(move || run(rx, sink, &report))
             .expect("spawn player thread");
-        Self { tx: Some(tx), thread: Some(thread) }
+        Self { tx: Some(tx), thread: Some(thread), on_hardware }
+    }
+
+    /// Whether the graphics card decoded the last frame.
+    pub fn on_hardware(&self) -> bool {
+        self.on_hardware.load(Ordering::Relaxed)
     }
 
     /// Queues the next frame, in order.
@@ -80,7 +89,7 @@ impl Drop for Player {
     }
 }
 
-fn run(rx: mpsc::Receiver<Input>, mut sink: impl PictureSink) {
+fn run(rx: mpsc::Receiver<Input>, mut sink: impl PictureSink, on_hardware: &AtomicBool) {
     let mut decoder = match Decoder::new() {
         Ok(decoder) => decoder,
         Err(e) => {
@@ -147,6 +156,7 @@ fn run(rx: mpsc::Receiver<Input>, mut sink: impl PictureSink) {
                 }
             }
         }
+        on_hardware.store(decoder.on_hardware(), Ordering::Relaxed);
     }
 }
 

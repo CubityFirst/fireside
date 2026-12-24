@@ -1,28 +1,33 @@
-//! H.264, encoded by the graphics card where that works and by the processor everywhere else.
+//! H.264, encoded and decoded by the graphics card where that works and by the processor everywhere
+//! else.
 //!
 //! - **Processor** ([`software`]): OpenH264 (Cisco's BSD-licensed codec, compiled from source by the
 //!   `openh264` crate with just a C/C++ compiler, so every platform builds it without cmake or
-//!   system libraries). It also does all the decoding.
-//! - **Graphics card** ([`hardware`], Windows only): the encoder in NVIDIA, AMD and Intel hardware,
-//!   through Media Foundation. It takes a small part of the processor time, for a better picture
-//!   at the same bitrate.
+//!   system libraries).
+//! - **Graphics card** ([`hardware`] and [`hardware_decode`], Windows only): the encoder and decoder
+//!   in NVIDIA, AMD and Intel hardware, through Media Foundation. They take a small part of the
+//!   processor time, and encoding looks better at the same bitrate.
 //!
 //! An [`Encoder`] starts with OpenH264, which is ready at once, and moves to the graphics card when
 //! that is (it takes about half a second). If it fails later, OpenH264 takes over again. Either
-//! way the stream carries on from a keyframe, and viewers can't tell.
+//! way the stream carries on from a keyframe, and viewers can't tell. A [`Decoder`] does the same,
+//! for pictures big enough to be worth it.
 
 #[cfg(windows)]
 mod hardware;
 #[cfg(windows)]
+mod hardware_decode;
+#[cfg(windows)]
 mod media_foundation;
+#[cfg(windows)]
+mod media_foundation_decode;
 #[cfg(windows)]
 mod nal;
 mod software;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use openh264::formats::YUVSource;
-use software::Software;
+use software::{Software, SoftwareDecoder};
 
 /// The finest a camera may be encoded, as an H.264 quantiser (lower is finer). Below it, the bits
 /// mostly go on sensor noise.
@@ -38,8 +43,17 @@ pub fn set_hardware_encoding(on: bool) {
     HARDWARE.store(on, Ordering::Relaxed);
 }
 
-/// Whether this build can encode on the graphics card at all.
-pub const HARDWARE_ENCODING: bool = cfg!(windows);
+/// The same for decoders.
+static HARDWARE_DECODE: AtomicBool = AtomicBool::new(!cfg!(test));
+
+/// Lets decoders use the graphics card, or not. Streams already playing follow with their next
+/// frame.
+pub fn set_hardware_decoding(on: bool) {
+    HARDWARE_DECODE.store(on, Ordering::Relaxed);
+}
+
+/// Whether this build can encode and decode on the graphics card at all.
+pub const HARDWARE_VIDEO: bool = cfg!(windows);
 
 /// One encoded access unit (Annex B NAL units).
 #[derive(Debug, Clone)]
@@ -165,46 +179,119 @@ impl Encoder {
     }
 }
 
+/// Pictures from this size on (in pixels) are worth starting the graphics card for. OpenH264 gets
+/// through smaller ones easily, and needs a third of the memory.
+#[cfg(windows)]
+const HARDWARE_DECODING_FROM: u32 = 1280 * 720;
+
 /// An H.264 decoder producing RGBA.
 pub struct Decoder {
-    inner: openh264::decoder::Decoder,
+    /// Gone while the graphics card does the work.
+    software: Option<SoftwareDecoder>,
+    #[cfg(windows)]
+    hardware: Option<hardware_decode::Hardware>,
+    /// The graphics card has failed at this stream.
+    #[cfg(windows)]
+    given_up: bool,
 }
 
 impl Decoder {
     pub fn new() -> Result<Self, String> {
-        let inner = openh264::decoder::Decoder::new().map_err(|e| format!("couldn't start the H.264 decoder: {e}"))?;
-        Ok(Self { inner })
+        Ok(Self {
+            software: Some(SoftwareDecoder::new()?),
+            #[cfg(windows)]
+            hardware: None,
+            #[cfg(windows)]
+            given_up: false,
+        })
+    }
+
+    /// Whether the graphics card decoded the last frame.
+    pub fn on_hardware(&self) -> bool {
+        self.software.is_none()
     }
 
     /// Decodes one access unit. With `rgba`, also converts the picture into it (resized to
     /// `w * h * 4`); skip that for frames nobody will see. Returns the picture size, or `None`
-    /// if the decoder has no picture yet.
+    /// if the decoder has no picture yet. After an error it has to go on from a keyframe.
     pub fn decode(&mut self, data: &[u8], rgba: Option<&mut Vec<u8>>) -> Result<Option<(u32, u32)>, String> {
-        let Some(picture) = self.inner.decode(data).map_err(|e| format!("H.264 decode failed: {e}"))? else {
-            return Ok(None);
-        };
-        let (w, h) = picture.dimensions();
-        if let Some(rgba) = rgba {
-            rgba.resize(w * h * 4, 0);
-            picture.write_rgba8(rgba);
-        }
-        Ok(Some((w as u32, h as u32)))
+        self.decode_with(data, rgba, HARDWARE_DECODE.load(Ordering::Relaxed))
     }
-}
 
-#[cfg(windows)]
-impl Decoder {
-    /// Decodes one access unit to just the brightness of its picture.
-    fn decode_luma(&mut self, data: &[u8], luma: &mut Vec<u8>) -> Result<Option<(u32, u32)>, String> {
-        let Some(picture) = self.inner.decode(data).map_err(|e| format!("H.264 decode failed: {e}"))? else {
-            return Ok(None);
-        };
-        let (w, h) = picture.dimensions();
-        luma.clear();
-        for row in picture.y().chunks(picture.strides().0).take(h) {
-            luma.extend_from_slice(&row[..w]);
+    #[cfg(not(windows))]
+    fn decode_with(&mut self, data: &[u8], rgba: Option<&mut Vec<u8>>, _: bool) -> Result<Option<(u32, u32)>, String> {
+        self.software()?.decode(data, rgba, None)
+    }
+
+    #[cfg(windows)]
+    fn decode_with(
+        &mut self,
+        data: &[u8],
+        mut rgba: Option<&mut Vec<u8>>,
+        may_use_hardware: bool,
+    ) -> Result<Option<(u32, u32)>, String> {
+        if !may_use_hardware {
+            self.given_up = false;
+            self.hardware = None;
+            if self.software.is_none() {
+                self.software()?;
+                // OpenH264 can only start there.
+                if !nal::is_keyframe(data) {
+                    return Err("moving to the processor".into());
+                }
+            }
         }
-        Ok(Some((w as u32, h as u32)))
+        if let Some(hardware) = &mut self.hardware {
+            let leads = self.software.is_none();
+            match if leads { Ok(true) } else { hardware.caught_up() } {
+                Ok(true) => {
+                    self.software = None;
+                    let keyframe = nal::is_keyframe(data);
+                    match hardware.decode(data, rgba.as_deref_mut()) {
+                        Ok(Some(size)) => return Ok(Some(size)),
+                        // Nothing to make of it, and that isn't the graphics card's fault.
+                        Ok(None) if !keyframe => return Err("a frame gave no picture".into()),
+                        Ok(None) => self.give_up("a keyframe gave no picture"),
+                        Err(e) if !keyframe => {
+                            self.give_up(&e);
+                            return Err(e);
+                        }
+                        // OpenH264 can go on right here.
+                        Err(e) => self.give_up(&e),
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => self.give_up(&e),
+            }
+        }
+        let begins = self.hardware.as_ref().is_some_and(|h| h.begins_at(data));
+        let mut plane = Vec::new();
+        let size = self.software()?.decode(data, rgba, begins.then_some(&mut plane))?;
+        match (&mut self.hardware, size) {
+            (Some(hardware), size) => {
+                let picture = size.filter(|_| begins).map(|size| hardware_decode::Luma { size, plane });
+                hardware.follow(data, picture);
+            }
+            (none, Some((w, h))) if may_use_hardware && !self.given_up && w * h >= HARDWARE_DECODING_FROM => {
+                *none = Some(hardware_decode::Hardware::start());
+            }
+            _ => {}
+        }
+        Ok(size)
+    }
+
+    #[cfg(windows)]
+    fn give_up(&mut self, why: &str) {
+        tracing::info!("decoding on the processor: {why}");
+        self.hardware = None;
+        self.given_up = true;
+    }
+
+    fn software(&mut self) -> Result<&mut SoftwareDecoder, String> {
+        Ok(match &mut self.software {
+            Some(software) => software,
+            none => none.insert(SoftwareDecoder::new()?),
+        })
     }
 }
 

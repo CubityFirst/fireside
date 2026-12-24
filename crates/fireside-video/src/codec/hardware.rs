@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use super::media_foundation::Transform;
 use super::nal::Tidy;
-use super::{Decoder, Encoded, Format};
+use super::software::SoftwareDecoder;
+use super::{Encoded, Format};
 use crate::media_foundation::Mf;
 
 /// Nothing is started before this: while a window is being resized, encoders only last a frame.
@@ -150,22 +151,28 @@ fn run(format: Format, bitrate: u32, inbox: &Receiver<Request>, outbox: &Sender<
 
 /// Whether the first frame decodes, straight away, to roughly the picture it was made from.
 fn check(data: &[u8], keyframe: bool, nv12: &[u8], format: Format) -> Result<(), String> {
+    if !keyframe {
+        return Err("didn't start with a keyframe".into());
+    }
+    let (w, h) = (format.width, format.height);
+    let mut luma = Vec::new();
+    match SoftwareDecoder::new()?.decode(data, None, Some(&mut luma))? {
+        Some(size) if size == (w, h) => {}
+        Some((dw, dh)) => return Err(format!("made a {dw}x{dh} picture of a {w}x{h} one")),
+        None => return Err("holds pictures back".into()),
+    }
+    if looks_like(nv12, &luma, (w, h)) { Ok(()) } else { Err("makes the wrong picture".into()) }
+}
+
+/// Whether two pictures are roughly the same, going by the first `w * h` bytes: their brightness.
+pub(super) fn looks_like(one: &[u8], other: &[u8], (w, h): (u32, u32)) -> bool {
     /// Side of the squares compared, by their average brightness. However coarse the encoding, that
     /// hardly changes.
     const BLOCK: usize = 16;
     /// How far those may be off on average, of 255.
     const TOLERANCE: u64 = 12;
 
-    if !keyframe {
-        return Err("didn't start with a keyframe".into());
-    }
-    let (w, h) = (format.width as usize, format.height as usize);
-    let mut luma = Vec::new();
-    match Decoder::new()?.decode_luma(data, &mut luma)? {
-        Some(size) if size == (format.width, format.height) => {}
-        Some((dw, dh)) => return Err(format!("made a {dw}x{dh} picture of a {w}x{h} one")),
-        None => return Err("holds pictures back".into()),
-    }
+    let (w, h) = (w as usize, h as usize);
     let average = |plane: &[u8], x: usize, y: usize| {
         let (bw, bh) = (BLOCK.min(w - x), BLOCK.min(h - y));
         let sum: u64 = (y..y + bh).flat_map(|y| &plane[y * w + x..][..bw]).map(|&v| u64::from(v)).sum();
@@ -174,10 +181,10 @@ fn check(data: &[u8], keyframe: bool, nv12: &[u8], format: Format) -> Result<(),
     let blocks = (0..h).step_by(BLOCK).flat_map(|y| (0..w).step_by(BLOCK).map(move |x| (x, y)));
     let (mut off, mut count) = (0, 0);
     for (x, y) in blocks {
-        off += average(nv12, x, y).abs_diff(average(&luma, x, y));
+        off += average(one, x, y).abs_diff(average(other, x, y));
         count += 1;
     }
-    if off > TOLERANCE * count { Err("makes the wrong picture".into()) } else { Ok(()) }
+    off <= TOLERANCE * count
 }
 
 /// Hardware encoders want the two colour planes interleaved.
@@ -222,7 +229,7 @@ impl Spending {
 mod tests {
     use std::time::Instant;
 
-    use super::super::{Content, Encoder};
+    use super::super::{Content, Decoder, Encoder};
     use super::*;
     use crate::convert;
     use crate::synthetic::TestPattern;

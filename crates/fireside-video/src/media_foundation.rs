@@ -1,6 +1,9 @@
-//! Media Foundation, which cameras and hardware encoders go through on Windows.
+//! Media Foundation, which cameras and hardware video go through on Windows.
 
-use windows::Win32::Media::MediaFoundation::{IMFAttributes, MF_VERSION, MFSTARTUP_LITE, MFShutdown, MFStartup};
+use windows::Win32::Media::MediaFoundation::{
+    IMFActivate, IMFAttributes, MF_VERSION, MFSTARTUP_LITE, MFShutdown, MFStartup, MFT_ENUM_FLAG,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::core::{GUID, PWSTR};
 
@@ -44,5 +47,27 @@ pub(crate) fn string(attrs: &IMFAttributes, key: &GUID) -> Option<String> {
         let s = value.to_string().ok();
         CoTaskMemFree(Some(value.0 as *const _));
         s
+    }
+}
+
+/// The transforms (encoders, decoders) that take `input` and make `output`.
+pub(crate) fn transforms(
+    category: GUID,
+    flags: MFT_ENUM_FLAG,
+    input: Option<&MFT_REGISTER_TYPE_INFO>,
+    output: Option<&MFT_REGISTER_TYPE_INFO>,
+) -> windows::core::Result<Vec<IMFActivate>> {
+    let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0;
+    let pointer = |kind: Option<&MFT_REGISTER_TYPE_INFO>| kind.map(std::ptr::from_ref);
+    unsafe {
+        MFTEnumEx(category, flags, pointer(input), pointer(output), &mut list, &mut count)?;
+        if list.is_null() {
+            return Ok(Vec::new());
+        }
+        // Taken, so each is released once it isn't needed.
+        let found = std::slice::from_raw_parts_mut(list, count as usize).iter_mut().filter_map(Option::take).collect();
+        CoTaskMemFree(Some(list.cast()));
+        Ok(found)
     }
 }

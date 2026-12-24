@@ -1,5 +1,5 @@
-//! Times each pipeline stage on the generated test picture, encoding on the processor and then on
-//! the graphics card if it can.
+//! Times each pipeline stage on the generated test picture, encoding and decoding on the processor
+//! and then on the graphics card if it can.
 //!
 //! ```text
 //! cargo run --release -p fireside-video --example bench -- 1920 1080
@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use fireside_video::codec::{Decoder, Encoder, bitrate_for, set_hardware_encoding};
+use fireside_video::codec::{Decoder, Encoder, bitrate_for, set_hardware_decoding, set_hardware_encoding};
 use fireside_video::convert;
 use fireside_video::synthetic::TestPattern;
 
@@ -19,6 +19,7 @@ fn main() {
     let frames: Vec<Vec<u8>> = (0..60).map(|i| pattern.render(i * 33)).collect();
     for hardware in [false, true] {
         set_hardware_encoding(hardware);
+        set_hardware_decoding(hardware);
         let mut enc = Encoder::new(w, h, 30, bitrate_for(w, h, 30, 8_000_000)).unwrap();
         if hardware && !warm_up(&mut enc) {
             println!("graphics card: can't encode this");
@@ -33,15 +34,30 @@ fn warm_up(enc: &mut Encoder) -> bool {
     let (w, h) = enc.size();
     let black = vec![16; (w * h * 3 / 2) as usize];
     let start = Instant::now();
-    while !enc.on_hardware() && start.elapsed() < Duration::from_secs(5) {
+    while !enc.on_hardware() && start.elapsed() < Duration::from_secs(20) {
         enc.encode(&black, false, 0).unwrap();
         std::thread::sleep(Duration::from_millis(10));
     }
     enc.on_hardware()
 }
 
+/// The same for decoding, with one keyframe over and over.
+fn warm_up_decoder(dec: &mut Decoder, enc: &mut Encoder) -> bool {
+    let (w, h) = enc.size();
+    let key = enc.encode(&vec![128; (w * h * 3 / 2) as usize], true, 500).unwrap().unwrap();
+    let start = Instant::now();
+    while !dec.on_hardware() && start.elapsed() < Duration::from_secs(20) {
+        dec.decode(&key.data, None).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    dec.on_hardware()
+}
+
 fn run(enc: &mut Encoder, frames: &[Vec<u8>], (sw, sh): (u32, u32), (w, h): (u32, u32)) {
     let mut dec = Decoder::new().unwrap();
+    if enc.on_hardware() && !warm_up_decoder(&mut dec, enc) {
+        println!("graphics card: can't decode this, so the processor does");
+    }
     let (mut scaled, mut i420, mut rgba) = (Vec::new(), Vec::new(), Vec::new());
     let (mut planes, mut small, mut t_preview) = (Vec::new(), Vec::new(), 0.0);
     let (pw, ph) = fireside_proto::video::fit_within(w, h, 640, 360);

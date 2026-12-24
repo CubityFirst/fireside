@@ -23,7 +23,7 @@ pub mod synthetic;
 
 pub use camera::{CameraDevice, CameraId};
 pub use capture::{CaptureSource, SourceId, Thumbnail};
-pub use codec::{HARDWARE_ENCODING, set_hardware_encoding};
+pub use codec::{HARDWARE_VIDEO, set_hardware_decoding, set_hardware_encoding};
 use fireside_proto::video::{VideoLimits, fit_within};
 pub use player::{Picture, PictureSink, Player};
 pub use preview::{CameraPreview, Preview};

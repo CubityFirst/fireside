@@ -21,12 +21,17 @@ yuvutils-rs = "0.8"
 tracing = { workspace = true }
 
 # Windows.Graphics.Capture for frames; GDI and DWM for picker thumbnails and window filtering;
-# Media Foundation for cameras and hardware encoders (whose settings are OLE variants).
+# Media Foundation for cameras and hardware encoders (whose settings are OLE variants)
+# and decoders, which work through Direct3D.
 [target.'cfg(windows)'.dependencies]
 windows-capture = "2"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
     "Win32_Storage_Xps",

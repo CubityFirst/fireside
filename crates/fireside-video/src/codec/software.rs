@@ -1,10 +1,10 @@
-//! Encoding on the processor, with OpenH264. Low-latency settings: real-time mode, no B-frames
+//! Encoding and decoding on the processor, with OpenH264. Low-latency settings: real-time mode, no B-frames
 //! (OpenH264 never makes them), bitrate rate control, threaded slices, and keyframes on demand.
 
 use openh264::encoder::{
     BitRate, Complexity, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, QpRange, RateControlMode, UsageType,
 };
-use openh264::formats::YUVSlices;
+use openh264::formats::{YUVSlices, YUVSource};
 use openh264::{OpenH264API, Timestamp};
 use openh264_sys2::{ENCODER_OPTION_BITRATE, ENCODER_OPTION_MAX_BITRATE, SBitrateInfo, SPATIAL_LAYER_0};
 
@@ -109,5 +109,43 @@ impl Software {
             return Ok(None);
         }
         Ok(Some(Encoded { data, keyframe: matches!(frame_type, FrameType::IDR | FrameType::I) }))
+    }
+}
+
+/// An H.264 decoder.
+pub struct SoftwareDecoder {
+    inner: openh264::decoder::Decoder,
+}
+
+impl SoftwareDecoder {
+    pub fn new() -> Result<Self, String> {
+        let inner = openh264::decoder::Decoder::new().map_err(|e| format!("couldn't start the H.264 decoder: {e}"))?;
+        Ok(Self { inner })
+    }
+
+    /// Decodes one access unit. With `rgba`, also converts the picture into it (resized to
+    /// `w * h * 4`), and with `luma`, copies just its brightness there. Returns the picture size,
+    /// or `None` if there's no picture yet.
+    pub fn decode(
+        &mut self,
+        data: &[u8],
+        rgba: Option<&mut Vec<u8>>,
+        luma: Option<&mut Vec<u8>>,
+    ) -> Result<Option<(u32, u32)>, String> {
+        let Some(picture) = self.inner.decode(data).map_err(|e| format!("H.264 decode failed: {e}"))? else {
+            return Ok(None);
+        };
+        let (w, h) = picture.dimensions();
+        if let Some(rgba) = rgba {
+            rgba.resize(w * h * 4, 0);
+            picture.write_rgba8(rgba);
+        }
+        if let Some(luma) = luma {
+            luma.clear();
+            for row in picture.y().chunks(picture.strides().0).take(h) {
+                luma.extend_from_slice(&row[..w]);
+            }
+        }
+        Ok(Some((w as u32, h as u32)))
     }
 }
