@@ -39,19 +39,26 @@ fn main() {
     groups.push(("Slow links, 5 speakers at 64 kbps (needs about 450 kbps)", rows));
 
     let mut rows = Vec::new();
-    for link in [300_000, 1_000_000, 5_000_000] {
-        for (load, what) in [
-            (Load::Transfer, "file transfer"),
-            (Load::Video(2_500_000), "2.5 Mbps video"),
-            (Load::Rival, "other connection's transfer"),
-        ] {
+    for (speakers, bitrate, link, rtt) in [
+        (2, 64_000, 300_000, 40),
+        (5, 64_000, 1_000_000, 40),
+        (5, 64_000, 1_000_000, 100),
+        (5, 64_000, 5_000_000, 100),
+        (5, 510_000, 5_000_000, 20),
+        (5, 510_000, 50_000_000, 40),
+    ] {
+        for (load, what) in
+            [(Load::Transfer, "file"), (Load::Video(2_500_000), "2.5 Mbps video"), (Load::Rival, "other's file")]
+        {
             for loss in [0.0, 0.01] {
-                let name = format!("{} kbps, {what}, {:.0}% loss", link / 1000, loss * 100.0);
-                rows.push((name, Scenario { link, load, loss, speakers: 2, rtt: ms(40), ..base }));
+                let [voice, link_kbps] = [bitrate, link].map(|b| b / 1000);
+                let name =
+                    format!("{speakers}x{voice}k, {link_kbps} kbps, {rtt} ms, {what}, {:.0}% loss", loss * 100.0);
+                rows.push((name, Scenario { speakers, bitrate, link, load, loss, rtt: ms(rtt), ..base }));
             }
         }
     }
-    groups.push(("Sharing the link, 40 ms, 2 speakers at 64 kbps, 200 ms queue", rows));
+    groups.push(("Sharing the link, 200 ms queue", rows));
 
     let mut rows = Vec::new();
     for (speakers, bitrate) in [(1, 64_000), (1, 510_000), (5, 510_000), (10, 64_000)] {
@@ -68,9 +75,9 @@ fn main() {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
     for (title, rows) in groups {
         println!("\n{title}");
-        println!("{:48}{:^45} {:^45}", "", "before", "after");
+        println!("{:56}{:^45} {:^45}", "", "before", "after");
         let columns = "in time  arrived    p50    p99    max  load  drop";
-        println!("{:48}{columns} | {columns}", "");
+        println!("{:56}{columns} | {columns}", "");
         let mut jobs = rows.iter().map(|(_, s)| (*s, None)).collect::<Vec<_>>();
         let per_thread = jobs.len().div_ceil(threads);
         std::thread::scope(|scope| {
@@ -85,7 +92,7 @@ fn main() {
         });
         for ((name, _), (_, done)) in rows.iter().zip(jobs) {
             let [before, after] = done.unwrap().map(|o| describe(&o));
-            println!("{name:48}{before} | {after}");
+            println!("{name:56}{before} | {after}");
         }
     }
     println!("\nTimes are ms later than on an empty link. In time: at most 40. Load: Mbps. Drop: packets");

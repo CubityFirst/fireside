@@ -36,16 +36,20 @@ const OVERHEAD: u64 = 40;
 
 /// Bytes over the last little while.
 #[derive(Debug, Default, Clone)]
-struct Recent {
+pub(crate) struct Recent {
     events: VecDeque<(Instant, u64)>,
     total: u64,
 }
 
 impl Recent {
-    fn add(&mut self, now: Instant, bytes: u64, horizon: Duration) {
+    pub fn add(&mut self, now: Instant, bytes: u64, horizon: Duration) {
         self.events.push_back((now, bytes));
         self.total += bytes;
         self.expire(now, horizon);
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total
     }
 
     fn expire(&mut self, now: Instant, horizon: Duration) {

@@ -9,15 +9,18 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::congestion::Shared;
+use crate::congestion::{Recent, Shared};
 
-/// How long a voice packet may wait to be handed to QUIC. Receivers hold back 40 to 100 ms of audio, so
-/// one that waits longer than this, with the network still ahead of it, has missed its turn.
-pub const MAX_AGE: Duration = Duration::from_millis(60);
+/// QUIC gets at most as much voice as there was in this long. It sends voice ahead of files and video,
+/// but only voice it has: with less than this, they take the room when the congestion window opens.
+const HANDED_OVER: Duration = Duration::from_millis(60);
+/// How long a voice packet may wait on top of that. Receivers hold back 40 to 100 ms of audio, so after
+/// both, with the network still ahead of it, it has missed its turn.
+const MAX_WAIT: Duration = Duration::from_millis(40);
 
 /// A connection's voice. QUIC's own datagram buffer can't drop packets by age, so it only gets
-/// what fits in the next packet it sends, and the rest waits here. Send all the connection's
-/// datagrams through one of these and its clones.
+/// the last little while's worth ([`HANDED_OVER`]), and the rest waits here. Send all the
+/// connection's datagrams through one of these and its clones.
 #[derive(Clone, Debug)]
 pub struct VoiceLink {
     conn: quinn::Connection,
@@ -37,11 +40,18 @@ impl Drop for AbortOnDrop {
 
 #[derive(Debug)]
 struct Waiting {
-    queue: Mutex<VecDeque<(Instant, Bytes)>>,
+    queue: Mutex<Queue>,
     /// Told when the queue stops being empty.
     filled: Notify,
     /// [`quinn::Connection::datagram_send_buffer_space`] with nothing in it.
     empty_space: usize,
+}
+
+#[derive(Debug, Default)]
+struct Queue {
+    packets: VecDeque<(Instant, Bytes)>,
+    /// All voice of the last [`HANDED_OVER`], sized as in QUIC's buffer.
+    recent: Recent,
 }
 
 impl VoiceLink {
@@ -68,23 +78,24 @@ impl VoiceLink {
             shared.offer(now.into_std(), packet.len());
         }
         let mut queue = self.waiting.queue.lock().unwrap();
-        if queue.is_empty() {
-            if self.waiting.fits(&self.conn, &packet) {
+        queue.recent.add(now.into_std(), (packet.len() + size_of::<Bytes>()) as u64, HANDED_OVER);
+        if queue.packets.is_empty() {
+            if self.waiting.fits(&self.conn, &queue.recent, &packet) {
                 return self.conn.send_datagram(packet).is_ok();
             }
             self.waiting.filled.notify_one();
         }
-        queue.push_back((now, packet));
+        queue.packets.push_back((now, packet));
         self.conn.close_reason().is_none()
     }
 }
 
 impl Waiting {
-    /// Whether `packet` can go in the next QUIC packet, with what's already in QUIC's buffer.
-    fn fits(&self, conn: &quinn::Connection, packet: &Bytes) -> bool {
-        // Counts a little more for each than it takes up in the packet.
+    /// Whether QUIC may have `packet` too: enough to fill the next packet it sends, or `recent`.
+    fn fits(&self, conn: &quinn::Connection, recent: &Recent, packet: &Bytes) -> bool {
         let buffered = self.empty_space.saturating_sub(conn.datagram_send_buffer_space());
-        buffered == 0 || conn.max_datagram_size().is_some_and(|room| buffered + packet.len() <= room)
+        let most = |room: usize| room.max(recent.total() as usize);
+        buffered == 0 || conn.max_datagram_size().is_some_and(|room| buffered + packet.len() <= most(room))
     }
 
     /// Drops what has waited too long and hands over what fits. Returns when the oldest packet
@@ -92,14 +103,14 @@ impl Waiting {
     fn advance(&self, conn: &quinn::Connection) -> Option<Instant> {
         let now = Instant::now();
         let mut queue = self.queue.lock().unwrap();
-        while let Some((since, packet)) = queue.front() {
-            if now - *since <= MAX_AGE {
-                if !self.fits(conn, packet) {
-                    return Some(*since + MAX_AGE);
+        while let Some((since, packet)) = queue.packets.front() {
+            if now - *since <= MAX_WAIT {
+                if !self.fits(conn, &queue.recent, packet) {
+                    return Some(*since + MAX_WAIT);
                 }
                 let _ = conn.send_datagram(packet.clone());
             }
-            queue.pop_front();
+            queue.packets.pop_front();
         }
         None
     }

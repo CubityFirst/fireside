@@ -18,7 +18,7 @@ mod voice;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use voice::{MAX_AGE, VoiceLink};
+pub use voice::VoiceLink;
 
 /// The QUIC transport settings both the app and the server use.
 pub fn transport() -> quinn::TransportConfig {

@@ -60,6 +60,20 @@ fn transfers_and_video_leave_voice_as_it_was() {
     }
 }
 
+/// With this much voice, one packet's worth handed to QUIC at a time lets the file overtake the rest.
+#[test]
+fn a_transfer_does_not_overtake_several_speakers() {
+    for (bitrate, link, rtt, loss) in
+        [(510_000, 5_000_000, 20, 0.0), (510_000, 5_000_000, 20, 0.01), (64_000, 1_000_000, 40, 0.03)]
+    {
+        let rtt = Duration::from_millis(rtt);
+        let [before, after] = both(Scenario { bitrate, link, rtt, loss, load: Load::Transfer, ..Scenario::default() });
+        let name = format!("{bitrate} on {link}, {loss}");
+        assert!(after.in_time() > before.in_time() - 0.02, "{name}: {} then {}", before.in_time(), after.in_time());
+        assert!(after.delivered() > before.delivered() - 0.01, "{name}: {}", after.delivered());
+    }
+}
+
 #[test]
 fn another_connection_keeps_its_share_of_the_link() {
     let rtt = Duration::from_millis(40);
