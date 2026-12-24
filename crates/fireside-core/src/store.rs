@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use fireside_audio::NoiseSuppression;
+use fireside_identity::backup::Backup;
 use fireside_identity::{Identity, Uid};
 use fireside_proto::{ImageHash, image};
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,12 @@ impl Paths {
     /// Direct message history of the identity with this UID, one file per conversation.
     pub fn dms(&self, uid: Uid) -> PathBuf {
         self.dir.join("dms").join(uid_hex(uid))
+    }
+
+    /// The sealed copy of the identity with this UID that its servers have too, if it has a
+    /// recovery code (see `fireside_identity::backup`).
+    pub fn backup(&self, uid: Uid) -> PathBuf {
+        self.dir.join("backups").join(format!("{}.txt", uid_hex(uid)))
     }
 
     /// Notification settings, one file per identity (see [`crate::notifications`]).
@@ -574,6 +581,22 @@ pub fn load_or_create_identity(path: &Path) -> anyhow::Result<Identity> {
     Ok(identity)
 }
 
+/// The sealed copy of the identity with this UID, if there's one here.
+pub fn load_backup(paths: &Paths, uid: Uid) -> anyhow::Result<Option<Backup>> {
+    let path = paths.backup(uid);
+    if !fs::exists(&path) {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let backup = Backup::from_text(&text).with_context(|| format!("reading {}", path.display()))?;
+    anyhow::ensure!(backup.uid() == uid, "{} is of another identity", path.display());
+    Ok(Some(backup))
+}
+
+pub fn save_backup(paths: &Paths, backup: &Backup) -> anyhow::Result<()> {
+    write_atomic(&paths.backup(backup.uid()), &backup.to_text())
+}
+
 /// An identity kept on this device but not in use, with its own profile (picture and search
 /// position).
 #[derive(Debug, Clone)]
@@ -626,9 +649,16 @@ pub fn delete_saved_identity(paths: &Paths, uid: Uid) -> anyhow::Result<()> {
     fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))
 }
 
-/// Deletes a saved identity, its direct messages and its notification settings.
+/// Deletes a saved identity, its direct messages, its notification settings and the sealed copy of
+/// it here (not those on servers).
 pub fn forget_identity(paths: &Paths, uid: Uid) -> anyhow::Result<()> {
     delete_saved_identity(paths, uid)?;
+    let backup = paths.backup(uid);
+    if fs::exists(&backup)
+        && let Err(e) = fs::remove_file(&backup)
+    {
+        tracing::warn!("deleting {}: {e}", backup.display());
+    }
     // With any damaged ones set aside.
     let notifications = paths.notifications(uid);
     for file in fs::entries(&paths.notifications_dir()) {

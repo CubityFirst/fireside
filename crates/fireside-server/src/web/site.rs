@@ -5,6 +5,7 @@
 //!   connect: the WebTransport URL and the hashes of the certificates it presents.
 //! - `/icon`: the server icon.
 //! - `/api/webhooks/…`: where programs post messages (see [`crate::integrations::webhook`]).
+//! - `/auth/…`: signing in with the server's provider, if it has one (see [`crate::sign_in`]).
 //! - anything else: a file from `web.site_dir` (paths without one fall back to `index.html`), or
 //!   a built-in status page when there's no client build. See [`static_file`] for how browsers
 //!   keep them.
@@ -36,6 +37,7 @@ use tokio::net::{TcpListener, TcpStream};
 use super::certs::WebCerts;
 use crate::Ctx;
 use crate::integrations::webhook;
+use crate::sign_in::pages as sign_in;
 
 /// How long a request's headers may take. HTTP/1 counts the wait for the next request on an open
 /// connection as part of that, so it's also how long those stay open when idle: longer than the
@@ -141,6 +143,9 @@ type Reply = Response<Full<Bytes>>;
 async fn respond(req: Request<Incoming>, site: Arc<Site>) -> Result<Reply, Infallible> {
     if req.uri().path().starts_with(webhook::PATH) {
         return Ok(with_common_headers(webhook::receive(&site.ctx, req).await));
+    }
+    if let Some(offered) = site.ctx.sign_in.as_ref().filter(|_| req.uri().path().starts_with(sign_in::PATH)) {
+        return Ok(with_common_headers(sign_in::respond(offered, req).await));
     }
     if req.method() != Method::GET && req.method() != Method::HEAD {
         return Ok(plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"));
@@ -441,7 +446,7 @@ fn page(site: &Site) -> Reply {
     reply
 }
 
-fn escape(text: &str) -> String {
+pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {

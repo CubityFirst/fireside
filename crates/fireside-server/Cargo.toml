@@ -47,7 +47,14 @@ serde_json = "1"
 # Requests to apps (see integrations/request.rs).
 url = { workspace = true }
 webpki-roots = "1"
+# Signing in with a provider (see sign_in/oidc.rs, which gives it the HTTP client).
+openidconnect = { version = "4.1", default-features = false }
 hmac = "0.13"
 # Unpacking a release's build of the browser client (see web/install.rs).
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
+
+[dev-dependencies]
+# Keys for the sign-in tests' provider.
+rsa = "0.9"
+rand = "0.8"

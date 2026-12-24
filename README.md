@@ -56,9 +56,10 @@ crates/
   signature is tied to that one connection, so it can't be replayed elsewhere.
 - **Privilege keys:** one-time tokens that grant a server group, like TeamSpeak's. On first start
   the server prints an admin key; paste an invite with `&key=<token>` to claim the server.
-- **Backups:** your identity *is* your account, so back up `identity.toml` and keep it secret.
-- **Several devices:** copy `identity.toml` to your phone, laptop and so on, and you can be
-  connected from all of them at once (and from IRC, see below). Others see you once in the member
+- **Backups:** your identity *is* your account, so back up `identity.toml` and keep it secret. On
+  servers you sign in to with an account, a [recovery code](#getting-your-identity-back) does it too.
+- **Several devices:** copy `identity.toml` to your phone, laptop and so on, or bring your identity
+  back there with a [recovery code](#getting-your-identity-back), and you can be connected from all of them at once (and from IRC, see below). Others see you once in the member
   list, and messages you send from any device are yours on all of them. Nickname, picture,
   profile, groups and server mute follow the identity, so changing them on one device changes them
   everywhere. Voice is one device at a time: joining a voice channel on one takes the other out of
@@ -276,6 +277,93 @@ partner's server. So the server doesn't proxy anything: it hands the key to sign
 each client searches KLIPY itself. **Anyone who can join your server can read the key**, and their
 searches count against it. Keep `config.toml` private, because it holds the key. A test key allows
 100 requests an hour; ask KLIPY for production access before opening the server up.
+
+### Signing in with an OpenID Connect provider (optional)
+
+An identity is still a key, with no account behind it. A server can also let people sign in with
+an account at an OpenID Connect provider, which ties that account to their identity on this
+server. It can give them roles, and it can be made a condition of getting in. It's off by default,
+and needs the server's site (see [Browsers](#browsers-optional)), where people sign in:
+
+```toml
+[oidc]
+enabled = true
+issuer = "https://auth.example.com"    # /.well-known/openid-configuration there says the rest
+name = "example.com"                   # "Sign in with …"; the issuer's host unless set
+required = false                       # true turns away anyone who isn't signed in, IRC included
+session_days = 30                      # until they have to sign in again
+admins = true                          # `admin` among their `roles` gives the Administrator role
+
+[oidc.groups]                          # their group at the provider = your role
+"some-group" = "Some role"
+```
+
+Register the server with the provider as a confidential client, with these addresses on the site's
+domain, and give the server its credentials as environment variables. The secret is only read from
+there, never from `config.toml`:
+
+| | |
+|---|---|
+| Redirect URI | `https://chat.example.com/auth/callback` |
+| Post-logout redirect URI | `https://chat.example.com/auth/signed-out` |
+| `FIRESIDE_OIDC_CLIENT_ID` | the client id (`client_id` in `[oidc]` works too) |
+| `FIRESIDE_OIDC_CLIENT_SECRET` | the client secret |
+
+With systemd, put the two in a file only root can read, and add
+`EnvironmentFile=/etc/fireside/oidc.env` to the service. To try it on your own machine, set
+`site_url = "http://localhost:7780"` in `[oidc]` and register that address instead.
+
+- **Signing in:** the button is in *Server settings → This device*, or in the chat's place on a
+  server that needs it. It opens your browser, which comes back to the app when you're done.
+- **Flow:** authorization code with PKCE (S256), `state` and `nonce`. The server checks the ID
+  token's signature (RS256, against the provider's published keys), issuer, audience, expiry and
+  nonce, and goes by its `sub`, never the email address. Tokens never reach the client. The code
+  that ends it only works for the identity that asked, so nobody can have you sign theirs in.
+- **Roles:** `admin` gives the highest role with the Administrator permission. A group gives the
+  role `[oidc.groups]` names, and groups that aren't there give nothing. Both are read again at each
+  sign-in, and go when it ends. A role someone also has by hand, or from a key, stays.
+  So taking someone's access away at the provider takes effect here when their sign-in runs out,
+  after `session_days`, and a role from a group that you take off by hand is back at their next.
+  Don't let accounts be your only administrators: if their sign-ins run out, there are none.
+- **The provider** has to put `roles` and `groups` in the ID token itself, as lists, and sign it with
+  RS256. Someone with either as anything but a list can't sign in. Leaving them out is fine.
+- **Bans** are still on identities, but a banned identity's account can't be used to bring a new
+  one in. One that had signed in with it before the ban stays.
+- **Signing out** ends it on this server, then at the provider, which may sign you out of other
+  things you use it for. Until then the server's database has your ID token, only to do that with.
+- **`issuer`** is part of every account. Changing it ends all sign-ins, and a sealed copy (below) is
+  only found again once its owner signs in from a device that still has the identity.
+- **Versions:** a server with `required = true` turns away apps from before protocol version 56.
+  In the browser app, you can only sign in to the server whose site it's opened from.
+
+#### Getting your identity back
+
+The servers you're signed in to can keep a sealed copy of your identity, so that your account and a
+**recovery code** bring it back on another device. Fireside offers to make the code once you've
+signed in; it's also in *Server settings → This device*.
+
+- **On a new device,** join the server and sign in. If your account has an identity there, Fireside
+  asks for its recovery code, and carries on as it with the same sign-in. You can also carry on as
+  somebody new.
+- **The code** is 28 letters and numbers, picked by Fireside. It's shown once and isn't saved
+  anywhere. Servers never see it and can't open what they keep, however long they try: the key is
+  sealed on your device with XChaCha20-Poly1305 under a key derived from the code's 128 random bits
+  (`crates/fireside-identity/src/backup.rs` has the format). Lose both the code and every device,
+  and the identity is gone.
+- **Every server you're signed in to** gets the same copy, so any one of them can bring you back.
+  Your identity signs it, so a server can't pass off one of its own.
+- **A new code** takes the old one's place on each server the next time one of your devices
+  connects to it. Your other devices tell you when that happens. It can't take back copies: someone
+  with the old code and an old copy still has your identity. Removing the code works the same way.
+- **In the browser app,** the page comes from the server, which also has the sealed copy. Whoever
+  runs that server could change the page to read the code as you type it. So Fireside first asks
+  whether you trust them, by the site's address, and only then for the code. A changed page wouldn't
+  ask, so if you're not sure of a site, use the desktop app.
+- **What comes back** is your key, name and security level, and your picture and profile if you
+  accept what the server has. Your list of servers and your direct messages stay on the devices
+  they're on.
+- **One account** can have copies of 16 identities on a server. They stay when you sign out, and
+  when you're pruned. A banned identity can be brought back, and is still banned.
 
 ### IRC gateway (optional)
 

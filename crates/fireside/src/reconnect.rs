@@ -47,16 +47,26 @@ impl Retry {
         self.at = None;
     }
 
+    /// Whether it's tried again by itself after ending for `reason`.
+    pub fn tries_again(&self, reason: &str) -> bool {
+        !self.hopeless && reason != "disconnected" && !reason.contains(FINGERPRINT_MISMATCH)
+    }
+
     /// The connection ended, for the core's `reason`. `"disconnected"` means this client
     /// closed it.
     pub fn ended(&mut self, reason: &str, now: i64) {
-        if self.hopeless || reason == "disconnected" || reason.contains(FINGERPRINT_MISMATCH) {
+        if !self.tries_again(reason) {
             self.at = None;
             return;
         }
         let wait = BACKOFF_MS[(self.failures as usize).min(BACKOFF_MS.len() - 1)];
         self.failures += 1;
         self.at = Some(now + wait);
+    }
+
+    /// Another try waits for you.
+    pub fn given_up(&self) -> bool {
+        self.hopeless
     }
 
     /// Has it failed since it was last online? Then an attempt is a reconnect.

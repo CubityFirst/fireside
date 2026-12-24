@@ -56,7 +56,10 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
         }
         ServerTab::Bans => ("Bans", super::bans::page(s, server, form, p)),
         ServerTab::Notifications => ("Notifications", super::notifications::page(s, server, p)),
-        ServerTab::Local => ("This device", local(server, p)),
+        ServerTab::Local => (
+            "This device",
+            col().w_full().gap(16.0).children(super::sign_in::account(s, server, p)).child(local(server, p)),
+        ),
     };
     layout(nav, title, content, p)
 }

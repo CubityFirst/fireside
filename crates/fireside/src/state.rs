@@ -158,6 +158,8 @@ pub struct Server {
     pub bans: crate::bans::BanList,
     /// You were kicked or banned, and haven't tried to connect since.
     pub removed: Option<crate::bans::Removed>,
+    /// Your account at the server's provider, if it has one.
+    pub sign_in: crate::sign_in::SignIn,
 }
 
 /// What a prune would cover: members unseen for `days`, and whether those holding roles count.
@@ -253,6 +255,7 @@ impl Server {
             server_update: None,
             bans: Default::default(),
             removed: None,
+            sign_in: Default::default(),
         }
     }
 
@@ -995,6 +998,10 @@ pub struct State {
     pub channel_dialog: ChannelDialog,
     /// Bookmark id of the server whose "Leave server?" confirmation is showing.
     pub confirm_leave: Option<u64>,
+    /// Links to open in the browser, and the servers they're for (see [`crate::sign_in`]).
+    pub sign_in_links: Vec<(u64, String)>,
+    /// Your recovery code, and bringing an identity back with one.
+    pub recovery: crate::recovery::Recovery,
     /// The "Kick, ban or unban them?" dialog, and the reason typed into it.
     pub moderation: Option<crate::bans::Moderation>,
     pub moderation_reason: TextEdit,
@@ -1268,6 +1275,8 @@ impl State {
             call_stats: CallStats::default(),
             channel_dialog: ChannelDialog::default(),
             confirm_leave: None,
+            sign_in_links: Vec::new(),
+            recovery: Default::default(),
             moderation: None,
             moderation_reason: TextEdit::new(""),
             dragging: None,
@@ -1622,6 +1631,7 @@ impl State {
         self.forget_server_files(id);
         self.integrations.forget(id);
         self.forget_notifications(id);
+        self.command(Command::CancelSignIn { server: id });
         self.command(Command::Disconnect { server: id });
         self.save_bookmarks();
         let Some(selected) = self.selected else { return };
@@ -3422,6 +3432,7 @@ impl State {
                 self.me = me;
                 if switched {
                     self.load_notifications();
+                    self.load_recovery();
                     // The old identity's connections are closing. Anything still arriving on them
                     // isn't for the new one.
                     for server in &mut self.servers {
@@ -3448,6 +3459,7 @@ impl State {
                 self.slow_mode_event(index, &event);
                 self.integrations_event(index, &event);
                 self.attach_event(index, &event);
+                self.sign_in_event(index, &event);
                 let talking_to = self.talking_to();
                 self.apply_server(index, event);
                 self.chat_taken(talking_to);
@@ -3824,6 +3836,8 @@ impl State {
                 ServerEvent::Rejected(RejectReason::Banned { reason }) => {
                     removal = Some((crate::bans::Removed::new(true, &reason), false));
                 }
+                // `sign_in_event` has seen to these.
+                ServerEvent::SignInReady { .. } | ServerEvent::SignInBack(_) => {}
                 ServerEvent::Rejected(reason) => {
                     // A full server may have room later; the other refusals won't change.
                     if reason != RejectReason::ServerFull {

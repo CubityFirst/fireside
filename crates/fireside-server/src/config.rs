@@ -73,6 +73,8 @@ pub struct Config {
     pub webhooks: crate::integrations::WebhooksConfig,
     /// Apps with slash commands (the `[apps]` table).
     pub apps: crate::integrations::AppsConfig,
+    /// Signing in with an OpenID Connect provider. Off unless `enabled = true`.
+    pub oidc: OidcConfig,
 }
 
 /// One custom emoji in `config.toml`: `[emoji.<name>]` with its `id` and `image`, the SHA-256
@@ -188,6 +190,53 @@ impl Default for WebConfig {
     }
 }
 
+/// `[oidc]` in config.toml: lets people sign in with an account at an OpenID Connect provider, on
+/// top of their identity (see [`crate::sign_in`]). Needs `[web]`, whose site they sign in on.
+///
+/// The client secret isn't here: it's read from the environment variable
+/// `FIRESIDE_OIDC_CLIENT_SECRET`.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
+pub struct OidcConfig {
+    pub enabled: bool,
+    /// The provider's address, exactly as it gives it: `<issuer>/.well-known/openid-configuration`
+    /// says the rest.
+    pub issuer: String,
+    /// What to call it: "Sign in with …". Its host name unless set.
+    pub name: String,
+    /// This server's client id there. `FIRESIDE_OIDC_CLIENT_ID` goes before it.
+    pub client_id: String,
+    /// Turn away anyone who isn't signed in, IRC included.
+    pub required: bool,
+    /// Days until someone has to sign in again. Their groups there are read each time they do.
+    pub session_days: u32,
+    /// Give the highest role with the Administrator permission to whoever has `admin` among their
+    /// `roles` at the provider, for as long as they're signed in.
+    pub admins: bool,
+    /// The address of this server's site, if it isn't `https://<web.domain>`: to try it on
+    /// `http://localhost:7780`.
+    pub site_url: String,
+    /// Which role each group at the provider gives (the `[oidc.groups]` table), for as long as
+    /// someone's signed in. Groups that aren't here give nothing.
+    pub groups: BTreeMap<String, String>,
+}
+
+impl Default for OidcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            issuer: String::new(),
+            name: String::new(),
+            client_id: String::new(),
+            required: false,
+            session_days: 30,
+            admins: true,
+            site_url: String::new(),
+            groups: BTreeMap::new(),
+        }
+    }
+}
+
 /// `host`, `host:port`, `[v6]`, `[v6]:port` or a bare IPv6 address, as host and port.
 fn split_host_port(address: &str) -> (&str, Option<u16>) {
     if let Some(rest) = address.strip_prefix('[') {
@@ -233,6 +282,7 @@ impl Default for Config {
             web: WebConfig::default(),
             webhooks: Default::default(),
             apps: Default::default(),
+            oidc: Default::default(),
         }
     }
 }

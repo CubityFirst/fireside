@@ -100,7 +100,7 @@ pub(super) async fn serve(
     let addrs = resolve(&params.address).await?;
 
     let pinned = params.fingerprint.is_some();
-    let (config, seen) = crate::tls::client_config(params.fingerprint)?;
+    let (config, seen) = crate::tls::client_config(params.fingerprint.clone())?;
     // Try each address in turn: names like `localhost` often resolve to IPv6 first while the
     // server only listens on IPv4, and QUIC would otherwise wait out the whole idle timeout.
     let mut last_error = anyhow!("couldn't reach {}", params.address);
@@ -147,7 +147,7 @@ pub(super) async fn serve(
     let mut keying = [0u8; AUTH_EXPORTER_LEN];
     conn.export_keying_material(&mut keying, AUTH_EXPORTER_LABEL, b"")
         .map_err(|_| anyhow!("TLS keying material export failed"))?;
-    write_frame(&mut send, &super::hello(shared, uid, &keying, params.privilege_key)?).await?;
+    write_frame(&mut send, &super::hello(shared, uid, &keying, &params)?).await?;
     let welcome = match super::read_reply(&mut recv, shared, server, uid, stage).await? {
         Reply::Welcomed(welcome) => *welcome,
         Reply::Ended(reason) => return Ok(reason),

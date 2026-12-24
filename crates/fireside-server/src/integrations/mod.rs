@@ -14,7 +14,7 @@
 //! it is posted after it: not theirs, and not the answer to a command they ran.
 
 mod command;
-mod request;
+pub mod request;
 mod store;
 #[cfg(test)]
 mod tests;

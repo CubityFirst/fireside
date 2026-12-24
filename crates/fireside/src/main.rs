@@ -41,11 +41,13 @@ mod profile;
 mod reactions;
 mod reads;
 mod reconnect;
+mod recovery;
 mod replies;
 mod schedule;
 #[cfg(not(target_arch = "wasm32"))]
 mod screen_share;
 mod search;
+mod sign_in;
 mod slow_mode;
 mod state;
 mod theme;
@@ -84,6 +86,21 @@ pub fn restart() {
     if let Some(window) = web_sys::window() {
         let _ = window.location().reload();
     }
+}
+
+/// What the browser came back from signing in with, if this page was loaded with that, and the
+/// site's host. It's taken out of the address: it works once, and isn't for a bookmark.
+#[cfg(target_arch = "wasm32")]
+fn signed_in_page() -> Option<(String, fireside_core::sign_in::Answer)> {
+    let window = web_sys::window()?;
+    let location = window.location();
+    let answer = fireside_core::sign_in::returned(&location.href().ok()?)?;
+    let path = location.pathname().ok()?;
+    let bare = window.history().and_then(|h| h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&path)));
+    if bare.is_err() {
+        tracing::warn!("couldn't take the sign-in out of the page's address");
+    }
+    Some((location.host().ok()?, answer))
 }
 
 /// Headless scenes (`--scene <name>`): fixed data, no network, no disk.
@@ -284,6 +301,17 @@ const SCENES: &[Scene] = &[
     ("banned", banned),
     ("banned-long", banned_long),
     ("banned-elsewhere", banned_elsewhere),
+    ("sign-in", sign_in_needed),
+    ("sign-in-waiting", sign_in_waiting),
+    ("sign-in-failed", sign_in_failed),
+    ("sign-in-account", sign_in_account),
+    ("sign-in-account-in", sign_in_account_in),
+    ("recovery-made", recovery_made),
+    ("recovery-save", recovery_save),
+    ("recovery-trust", recovery_trust),
+    ("recovery-found", recovery_found),
+    ("recovery-found-wrong", recovery_found_wrong),
+    ("recovery-profile", recovery_profile),
     ("server-update", server_update),
     ("message-delete", message_delete),
     ("message-hover", message_hover),
@@ -425,6 +453,7 @@ fn main() {
                 s.reads_due(tx);
                 // A jump to an older message may have just loaded it.
                 s.reveal_pending(tx);
+                s.open_sign_in_links(tx);
             }
         });
     });
@@ -434,12 +463,17 @@ fn main() {
         let mut state = State::new(me, bookmarks, settings, Some(core), Some(paths.servers()), Some(paths.settings()));
         state.identities.paths = Some(paths);
         state.load_notifications();
+        state.load_recovery();
         // Global shortcuts register once the app is running.
         shortcuts.update(|s: &mut State, _| s.sync_keybinds());
         state.app = Some(shortcuts);
         state.label = label;
         if let Some(link) = startup_invite {
             state.add_startup_invite(&link);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some((host, answer)) = signed_in_page() {
+            state.returned_from_sign_in(&host, answer);
         }
         // A browser's first visit asks for a name first, and connects once it has one.
         if state.wants_welcome() {
@@ -1456,6 +1490,87 @@ fn banned_long(s: &mut State) {
         event: ServerEvent::Rejected(fireside_proto::RejectReason::Banned { reason }),
     });
     demo_disconnects(s);
+}
+
+/// A server that lets nobody in who hasn't signed in with its provider.
+fn sign_in_needed(s: &mut State) {
+    moderating(s);
+    let (provider, url) = ("cubityfir.st".into(), "https://chat.example/auth/start?ticket=a".into());
+    s.apply(fireside_core::Event::Server {
+        server: 1,
+        event: ServerEvent::Rejected(fireside_proto::RejectReason::SignInRequired { provider, url }),
+    });
+    demo_disconnects(s);
+}
+
+/// The browser is open.
+fn sign_in_waiting(s: &mut State) {
+    sign_in_needed(s);
+    s.servers[0].sign_in.step = sign_in::Step::InBrowser;
+}
+
+/// The provider said no.
+fn sign_in_failed(s: &mut State) {
+    sign_in_waiting(s);
+    let answer = fireside_core::sign_in::Answer::Denied;
+    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::SignInBack(answer) });
+}
+
+fn demo_offers_sign_in(s: &mut State, account: Option<&str>) {
+    moderating(s);
+    let offer = fireside_proto::sign_in::SignIn {
+        provider: "cubityfir.st".into(),
+        required: false,
+        account: account.map(str::to_owned),
+        backup: None,
+    };
+    demo_says(s, ServerMsg::SignIn(offer));
+    s.open_server_settings(ServerTab::Local);
+}
+
+/// A server where signing in is up to you.
+fn sign_in_account(s: &mut State) {
+    demo_offers_sign_in(s, None);
+}
+
+fn sign_in_account_in(s: &mut State) {
+    demo_offers_sign_in(s, Some("Ember Hollis"));
+}
+
+/// The demo server has a sealed copy of your identity.
+fn recovery_made(s: &mut State) {
+    sign_in_account_in(s);
+    recovery::demo_made(s);
+}
+
+/// A new recovery code, shown once.
+fn recovery_save(s: &mut State) {
+    sign_in_account_in(s);
+    recovery::demo_save(s);
+}
+
+/// Coming back in the browser: first, whether you trust the site.
+fn recovery_trust(s: &mut State) {
+    sign_in_needed(s);
+    recovery::demo_trust(s);
+}
+
+/// On a new device: the account has been here before.
+fn recovery_found(s: &mut State) {
+    sign_in_needed(s);
+    recovery::demo_found(s, "");
+}
+
+fn recovery_found_wrong(s: &mut State) {
+    sign_in_needed(s);
+    recovery::demo_found(s, "60RK-4CSM-6MV3-EE1S-C5H6-6S35-CR75");
+    s.restore_identity();
+}
+
+/// What the server says they looked like.
+fn recovery_profile(s: &mut State) {
+    sign_in_needed(s);
+    recovery::demo_profile(s);
 }
 
 /// Banned from one server while looking at another.
