@@ -54,6 +54,7 @@ pub fn start(camera: &CameraId, width: u32, height: u32, fps: u32) -> Result<Cap
 }
 
 /// One format a camera offers.
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Format {
     pub width: u32,
@@ -71,6 +72,7 @@ pub(crate) struct Format {
 /// The shape matters because a camera's other shapes are often its picture squeezed to fit: a
 /// capture card like the Elgato Cam Link offers 640x480 alongside 640x360, and 640x480 is the
 /// whole 16:9 picture squashed into 4:3.
+#[cfg(any(windows, test))]
 pub(crate) fn choose(formats: &[Format], want: (u32, u32), fps: u32) -> Option<usize> {
     let area = |f: &Format| u64::from(f.width) * u64::from(f.height);
     let covers = |f: &Format| f.width >= want.0 && f.height >= want.1;
