@@ -3,7 +3,7 @@
 mod add;
 mod attachments;
 mod bans;
-mod call;
+pub mod call;
 mod call_stats;
 mod channel_dialog;
 mod channel_links;

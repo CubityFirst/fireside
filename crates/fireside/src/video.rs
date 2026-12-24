@@ -6,9 +6,11 @@
 //! ([`State::sync_feeds`]) rather than tracked by hand:
 //!
 //! - **Cameras** in your voice channel, while the call view is showing.
-//! - **The stream in focus**, a screen share or a camera you clicked, wherever it's shown (the
-//!   call view, full screen or its own window). Focusing a stream in another channel joins that
-//!   channel first; the server only sends video to people in the channel.
+//! - **The stream in focus**, a screen share or a camera you clicked, in the call view or full
+//!   screen. Focusing a stream in another channel joins that channel first; the server only sends
+//!   video to people in the channel.
+//! - **Popped-out streams**, each in a window of its own, as many as you like. A window closes
+//!   when its stream ends or you leave its channel.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -20,16 +22,13 @@ use fireside_core::video::{Picture, VideoOutput, WatchStats};
 use fireside_core::video::{Resolution, SharingStatus};
 use fireside_proto::video::{Limits, ShareSource, StreamId, VideoStream};
 use fireside_proto::{ServerMsg, SessionId};
-use rune::Pixels;
+use rune::{Pixels, WindowHandle};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::camera::{CameraPicker, MyCamera};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::screen_share::{MyShare, Picker};
 use crate::state::{Page, State};
-
-/// Window key of the pop-out stream window.
-pub const POPOUT_KEY: &str = "screen-share";
 
 /// A stream on a server: (server bookmark id, sender, stream id).
 pub type FeedKey = (u64, SessionId, StreamId);
@@ -43,6 +42,10 @@ pub struct VideoState {
     pub feeds: HashMap<FeedKey, Feed>,
     /// The stream shown large.
     pub focus: Option<Focus>,
+    /// Streams in windows of their own.
+    pub popouts: Vec<Popout>,
+    /// How many there have been, to name the next one's window.
+    popout_count: u64,
     /// The server whose call view replaces its chat (the one you're in voice on).
     pub call_open: Option<u64>,
     /// The focused stream fills the main window, which is full screen.
@@ -84,6 +87,8 @@ impl Default for VideoState {
             limits: HashMap::new(),
             feeds: HashMap::new(),
             focus: None,
+            popouts: Vec::new(),
+            popout_count: 0,
             call_open: None,
             theater: false,
             chat_shown: false,
@@ -119,13 +124,23 @@ pub struct Feed {
 /// The stream shown large.
 pub struct Focus {
     pub key: FeedKey,
-    /// Showing in its own window instead of the main area.
-    pub popped_out: bool,
     /// Focusing it opened the call view, so unfocusing closes it again (back to the chat).
     pub opened_call: bool,
     /// You've been in the stream's channel since focusing it. Leaving afterwards unfocuses it;
     /// before that you're still on your way in.
     pub arrived: bool,
+}
+
+/// A stream in a window of its own, rather than the main area.
+pub struct Popout {
+    pub key: FeedKey,
+    /// The window's key. Never used twice, so a window that's still closing isn't taken for the
+    /// one opened after it.
+    pub window_key: String,
+    /// `None` until it opens, and in headless scenes.
+    pub window: Option<WindowHandle>,
+    /// As for [`Focus::arrived`].
+    arrived: bool,
 }
 
 impl VideoState {
@@ -152,9 +167,18 @@ impl VideoState {
         self.focus.as_ref().is_some_and(|f| f.key == key)
     }
 
-    /// The focused stream, if it belongs in `server`'s main area.
+    /// The focused stream, if it's on `server`.
     pub fn focus_on(&self, server: u64) -> Option<&Focus> {
-        self.focus.as_ref().filter(|f| f.key.0 == server && !f.popped_out)
+        self.focus.as_ref().filter(|f| f.key.0 == server)
+    }
+
+    pub fn is_popped_out(&self, key: FeedKey) -> bool {
+        self.popouts.iter().any(|w| w.key == key)
+    }
+
+    /// The stream in the window keyed `window`, if that's a pop-out.
+    pub fn popout_in(&self, window: Option<&str>) -> Option<FeedKey> {
+        self.popouts.iter().find(|w| Some(w.window_key.as_str()) == window).map(|w| w.key)
     }
 }
 
@@ -192,18 +216,24 @@ impl State {
     /// Back to the chat.
     pub fn close_call(&mut self) {
         self.video.call_open = None;
-        if self.video.focus.as_ref().is_some_and(|f| !f.popped_out) {
-            self.unfocus();
-        }
+        self.unfocus();
         self.mark_read();
     }
 
     /// Shows `session`'s `stream` on the selected server large, joining its voice channel first
-    /// if you're not there: only people in the channel can watch.
+    /// if you're not there: only people in the channel can watch. One in a window of its own stays
+    /// there, and its window comes to the front.
     pub fn focus_stream(&mut self, session: SessionId, stream: StreamId) {
         let Some(server) = self.current() else { return };
         let id = server.bookmark.id;
         let Some(channel) = self.video.stream(id, session, stream).map(|st| st.channel) else { return };
+        let key = (id, session, stream);
+        if let Some(popout) = self.video.popouts.iter().find(|w| w.key == key) {
+            if let Some(window) = &popout.window {
+                window.focus();
+            }
+            return;
+        }
         let mine = server.user(session).is_some_and(|u| server.is_me(u));
         // Another device's streams: joining to watch would end its call (and its streams).
         if mine && server.session != Some(session) {
@@ -217,18 +247,15 @@ impl State {
                 return;
             }
         }
-        let key = (id, session, stream);
         self.page = Page::Server;
-        if let Some(focus) = self.video.focus.as_mut().filter(|f| f.key == key) {
-            // Already focused: bring it back into the main area.
-            focus.popped_out = false;
+        if self.video.is_focused(key) {
             self.video.call_open = Some(id);
             return;
         }
         self.unfocus();
         let opened_call = self.video.call_open != Some(id);
         self.video.call_open = Some(id);
-        self.video.focus = Some(Focus { key, popped_out: false, opened_call, arrived: false });
+        self.video.focus = Some(Focus { key, opened_call, arrived: false });
     }
 
     /// Stops showing the focused stream large.
@@ -243,10 +270,58 @@ impl State {
         self.video.theater = false;
     }
 
+    /// Moves a stream out of the main area, if it's there, for a window of its own: returns the
+    /// key for that window. `None` if it has one or the stream ended.
+    pub fn add_popout(&mut self, key: FeedKey) -> Option<String> {
+        if self.video.is_popped_out(key) {
+            return None;
+        }
+        self.video.stream(key.0, key.1, key.2)?;
+        let mut arrived = false;
+        // The call view stays open, now with everyone in it.
+        if let Some(focus) = self.video.focus.take_if(|f| f.key == key) {
+            arrived = focus.arrived;
+            self.video.theater = false;
+        }
+        self.video.popout_count += 1;
+        let window_key = format!("stream-{}", self.video.popout_count);
+        self.video.popouts.push(Popout { key, window_key: window_key.clone(), window: None, arrived });
+        Some(window_key)
+    }
+
+    /// The window keyed `window` closed: stop receiving its stream, unless it's shown elsewhere.
+    pub fn popout_closed(&mut self, window: Option<&str>) {
+        self.video.popouts.retain(|w| Some(w.window_key.as_str()) != window);
+        self.sync_feeds();
+    }
+
+    /// Moves a popped-out stream back into the main window. Its own window is the caller's to close.
+    pub fn pop_in(&mut self, key: FeedKey) {
+        self.video.popouts.retain(|w| w.key != key);
+        // Another server may be on screen by now.
+        if let Some(index) = self.servers.iter().position(|s| s.bookmark.id == key.0) {
+            if self.selected != Some(index) {
+                self.select(index);
+            }
+            self.focus_stream(key.1, key.2);
+        }
+    }
+
+    /// Closes every pop-out, as when the main window closes: on their own they'd keep the app (and
+    /// the call) going with no way back to it.
+    pub fn close_popouts(&mut self) {
+        for popout in self.video.popouts.drain(..) {
+            if let Some(window) = popout.window {
+                window.close();
+            }
+        }
+    }
+
     /// Starts and stops receiving streams to match what's on screen. Cheap, and does nothing when
     /// nothing changed, so it runs after every update.
     pub fn sync_feeds(&mut self) {
         self.check_focus();
+        self.check_popouts();
         // Back in sight, as when full screen ends.
         let shown = self.chat_visible();
         if shown && !std::mem::replace(&mut self.video.chat_shown, shown) {
@@ -258,7 +333,7 @@ impl State {
             && let Some(channel) = server.my_voice_channel()
         {
             let id = server.bookmark.id;
-            // Full screen shows only the focused stream.
+            // Full screen shows only the focused stream (pop-outs have their own windows).
             let visible =
                 self.call_visible() && !self.video.theater && self.current().is_some_and(|c| c.bookmark.id == id);
             for st in self.video.streams.get(&id).into_iter().flatten() {
@@ -268,7 +343,7 @@ impl State {
                     continue;
                 }
                 let key = (id, st.session, st.stream);
-                if (visible && st.source.is_camera()) || self.video.is_focused(key) {
+                if (visible && st.source.is_camera()) || self.video.is_focused(key) || self.video.is_popped_out(key) {
                     want.insert(key);
                 }
             }
@@ -327,21 +402,41 @@ impl State {
         }
     }
 
+    /// Whether you're in the channel of a stream: `None` if it ended, or you left after having
+    /// `arrived` there.
+    fn at_stream(&self, (server, session, stream): FeedKey, arrived: bool) -> Option<bool> {
+        let channel = self.video.stream(server, session, stream)?.channel;
+        let here = self.servers.iter().find(|s| s.bookmark.id == server).and_then(|s| s.my_voice_channel());
+        let there = here == Some(channel);
+        (there || !arrived).then_some(there)
+    }
+
     /// Unfocuses a stream that ended, or whose channel you left after arriving in it.
     fn check_focus(&mut self) {
         let Some(focus) = &self.video.focus else { return };
-        let (server, session, stream) = focus.key;
-        let Some(channel) = self.video.stream(server, session, stream).map(|st| st.channel) else {
-            self.unfocus();
+        match self.at_stream(focus.key, focus.arrived) {
+            Some(arrived) => self.video.focus.as_mut().expect("just looked").arrived = arrived,
+            None => self.unfocus(),
+        }
+    }
+
+    /// Closes the windows of streams that ended, or whose channel you left after arriving in it.
+    fn check_popouts(&mut self) {
+        if self.video.popouts.is_empty() {
             return;
-        };
-        let here = self.servers.iter().find(|s| s.bookmark.id == server).and_then(|s| s.my_voice_channel());
-        if here == Some(channel) {
-            if let Some(focus) = &mut self.video.focus {
-                focus.arrived = true;
+        }
+        for mut popout in std::mem::take(&mut self.video.popouts) {
+            match self.at_stream(popout.key, popout.arrived) {
+                Some(arrived) => {
+                    popout.arrived = arrived;
+                    self.video.popouts.push(popout);
+                }
+                None => {
+                    if let Some(window) = &popout.window {
+                        window.close();
+                    }
+                }
             }
-        } else if focus.arrived {
-            self.unfocus();
         }
     }
 

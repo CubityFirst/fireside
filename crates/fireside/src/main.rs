@@ -215,6 +215,8 @@ const SCENES: &[Scene] = &[
     ("watching-full", watching_full),
     ("call", call_grid),
     ("call-focus", call_focus),
+    // `--window stream-1` (the screen) or `stream-2` (the camera) for the windows themselves.
+    ("call-popouts", call_popouts),
     ("share-chat", share_chat),
     ("share-call", share_call),
     ("share-call-camera", share_call_camera),
@@ -457,6 +459,8 @@ fn main() {
         let window = window.clone();
         window_state.update(move |s: &mut State, _| s.window = Some(window));
     });
+    // Pop-outs on their own would keep the app, and the call, going.
+    let app = app.on_close(|s: &mut State, _| s.close_popouts());
     // The window is gone by then, and the process stays until the servers have heard what was read.
     #[cfg(not(target_arch = "wasm32"))]
     let app = app.on_quit_cleanup(std::time::Duration::from_secs(2), |s: &mut State, cleanup, _| {
@@ -3478,7 +3482,7 @@ fn auto_check_enabled() -> bool {
 #[cfg(target_arch = "wasm32")]
 use {
     demo as share_picker, demo as watching, demo as watching_full, demo as call_grid, demo as call_focus,
-    demo as camera_picker, demo as share_chat, demo as share_call, demo as share_call_camera,
+    demo as call_popouts, demo as camera_picker, demo as share_chat, demo as share_call, demo as share_call_camera,
     demo as watching_in_a_full_call, demo as share_picker_sound, demo as share_picker_screen, demo as share_sound,
     demo as share_sound_waiting, demo as share_sound_failed, demo as share_sound_blocked, demo as watching_sound,
     demo as watching_sound_muted,
@@ -3777,6 +3781,18 @@ fn call_grid(s: &mut State) {
 fn call_focus(s: &mut State) {
     call_grid(s);
     s.focus_stream(3, 2);
+    s.sync_feeds();
+    fill_feeds(s);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The call with Juniper's screen and one of kestrel's cameras in windows of their own.
+fn call_popouts(s: &mut State) {
+    call_grid(s);
+    for key in [(1, 2, 0), (1, 3, 2)] {
+        let window = ui::call::popout_window(s, key).expect("it's live, and not popped out yet");
+        rune::scene_window(window);
+    }
     s.sync_feeds();
     fill_feeds(s);
 }

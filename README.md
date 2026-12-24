@@ -354,9 +354,9 @@ In a voice channel, press the screen button in the voice panel, pick a screen or
 rate (15, 30 or 60 fps) and a resolution (720p, 1080p, 1440p or the source size, always keeping
 the aspect ratio), then **Go live**. Others in the channel see a **LIVE** badge next to your name
 and click it to watch. The stream replaces the chat, or sits beside the call's own; it can go full
-screen or into its own window. The voice panel shows what you're sending: a small live picture,
-resolution, frame rate, bitrate and viewers. In the call view your share's tile shows the picture
-instead.
+screen or [into its own window](#streams-in-their-own-windows). The voice panel shows what you're
+sending: a small live picture, resolution, frame rate, bitrate and viewers. In the call view your
+share's tile shows the picture instead.
 
 When you share a window you can also **share the program's sound**. It's off every time you open
 the dialog. While it's on, the voice panel says so, with a button that turns the sound off and
@@ -569,14 +569,15 @@ Everyone in the channel then sees the **call view**: a tile for each camera, eac
 and each person with no camera on. Click your voice channel (or the camera icon next to someone
 in it) to open it, and the `#` button to go back; the chat button opens the voice channel's own chat
 beside it. Click a tile to show it large, with the others
-in a strip underneath; it can go full screen or into its own window, like a screen share. Your
-own cameras show mirrored, straight from the camera.
+in a strip underneath; it can go full screen, like a screen share. Your own cameras show mirrored,
+straight from the camera.
 
 - **Capture:** Media Foundation on Windows. It picks the camera format closest to the quality
   asked for, and decodes MJPEG for cameras that only send that at higher resolutions. macOS and
   Linux can watch cameras but not send them yet.
 - **Bandwidth:** cameras in the call view are received only while it's on screen. Screen shares
-  are received only once someone clicks them.
+  are received only once someone clicks them. A stream in its own window is received until the
+  window closes.
 - **Streams:** each person can send one screen share and a few cameras at once, each with its own
   stream id, frame numbering and keyframe requests, so a loss on one doesn't stall the others.
 
@@ -591,6 +592,14 @@ max_fps = 30
 max_bitrate_kbps = 2500
 max_per_person = 4
 ```
+
+### Streams in their own windows
+
+Point at someone's camera or screen share in the call view and press the button in its corner to
+open it in a window of its own, or use the same button above a stream shown large. Open as many as
+you like, and put them where you want while the main window shows something else. Clicking the
+stream's tile again goes to its window; the window's own button moves the stream back into the main
+one. A window closes when its stream ends, when you leave the call and when you close Fireside.
 
 ## Soundboard
 
