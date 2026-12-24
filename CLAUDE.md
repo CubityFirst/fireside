@@ -18,6 +18,23 @@ Instead:
   Add a scene in `crates/fireside/src/main.rs` for new UI.
 - **Any other client run** must set `FIRESIDE_HOME` to a scratch directory of your own.
 
+## Building on a shared computer
+
+Several agents usually build in their own worktrees at once, on one PC. Builds slow each other down, and have
+run it out of memory and disk.
+
+- **Run cargo as `python tools/cargo-lane.py <what you'd give cargo>`.** It takes turns with the other
+  worktrees, waits for free memory, limits jobs and reuses dependencies they have built (with sccache). A
+  build that waits hasn't hung: it says what it waits for. Start long ones in the background.
+- **While you work, build the crate you're changing:** `test -p fireside-server <part of a test's name>`.
+  `test --workspace` also links the 20-odd examples, so for a quick look at everything add
+  `--lib --bins --tests`.
+- **Run the whole workspace's tests and both Clippys once, when you're done,** and again only if a rebase
+  brought in something that touches your change.
+- **Keep one target folder per worktree,** the default one. Sharing one between worktrees can test the wrong
+  code, and a new one for each task builds everything again and fills the disk.
+- **When your pull request is merged,** delete your own worktree's `target`. Never delete another's.
+
 ## The browser build
 
 `fireside-core` and the app also compile for browsers. After changing either, check both:
