@@ -386,10 +386,11 @@ and separate from the volume of their voice. Deafening yourself silences it too.
 - **Nobody watching:** encoding and uploading stop within a few seconds, for cameras too, and a
   program's sound isn't captured at all. Whoever comes next starts with the picture that's there
   at that moment, and the sound from then on.
-- **Codec:** H.264. On Windows the graphics card encodes it where it can (NVIDIA, AMD or Intel,
-  through Media Foundation), for screens and cameras alike. That takes a small part of the
-  processor time and looks better at the same bitrate. OpenH264 encodes on the processor for the
-  first second or so, while the graphics card gets ready, and whenever that fails or there's none.
+- **Codec:** H.264, and AV1 for those who can play it (see below). On Windows the graphics card
+  encodes H.264 where it can (NVIDIA, AMD or Intel, through Media Foundation), for screens and
+  cameras alike. That takes a small part of the processor time and looks better at the same bitrate.
+  OpenH264 encodes on the processor for the first second or so, while the graphics card gets ready,
+  and whenever that fails or there's none.
   Hold the pointer over your share in the voice panel to see which one is at work, and turn the
   graphics card's off with **Hardware video encoding** in the Voice settings. So far it has only
   been tried on NVIDIA cards.
@@ -397,6 +398,15 @@ and separate from the volume of their voice. Deafening yourself silences it too.
   from its first frame, and the graphics card takes over within a few frames of the next keyframe
   (one comes at least every 10 seconds of motion). Smaller video stays with OpenH264, which is
   quick at it and needs less memory. **Hardware video decoding** in the Voice settings turns it off.
+- **AV1** looks better at the same bitrate, games above all. Screens and windows from 1280x720 up
+  come in it when the sharer's graphics card can encode it (NVIDIA RTX 40, AMD RX 7000, Intel Arc,
+  or newer) and the viewer's can decode it. In the app that takes Windows with Microsoft's *AV1 Video
+  Extension*, which most computers have. Browsers get it if they say the graphics card can decode it.
+  A stream starts in H.264 and goes over to AV1 after a second or two. If some viewers can play it
+  and others can't, the sharer encodes and uploads both, each at the full bitrate if the upload
+  allows and otherwise at half of what it does. Once everyone gets AV1, H.264 stops. There's no AV1
+  on the processor. The two switches for hardware video in the Voice settings turn it off too.
+  Cameras stay with H.264: at their size AV1 made no difference worth a second encoder.
 - **OpenH264** does everything where there's no graphics card to do it, macOS and Linux included.
   It's compiled from source by the `openh264` crate, which needs only a C compiler, so every
   platform the release workflow builds can encode and decode.
@@ -408,11 +418,12 @@ and separate from the volume of their voice. Deafening yourself silences it too.
   A viewer who falls behind skips to the next keyframe. Viewers ask for a keyframe when they join
   or lose data.
 - **Server:** relays only to viewers in the sharer's channel, never decodes, keeps a short queue
-  per viewer, and drops frames from a sharer that goes over the bitrate cap. Sound has a cap of
-  its own. It goes only to viewers who aren't deafened, and only while the sharer may speak in the
-  channel and no moderator has muted them there.
-- **Older versions:** an older app shows the picture without sound. An app on an older server
-  doesn't offer sound.
+  per viewer, and drops frames from a sharer that goes over the bitrate cap. A share in both codecs
+  gets the cap for each, so the server may receive twice as much from its sharer, but it sends each
+  viewer only one of them. Sound has a cap of its own. It goes only to viewers who aren't deafened,
+  and only while the sharer may speak in the channel and no moderator has muted them there.
+- **Older versions:** an older app shows the picture without sound, and in H.264. An app on an
+  older server doesn't offer sound or AV1.
 
 Limits go in the server's `config.toml`:
 
@@ -526,10 +537,10 @@ and echo cancellation switches ask it to, and its gain control is always on. Hea
 the browser's echo cancellation may not catch the call's own audio or a stream's. Call stats show
 voice's counters only, as browsers don't give the connection's (ping, packets lost, MTU).
 
-Watching screen shares and cameras works too, with a share's sound and volume. The browser's own
-H.264 decoder ([WebCodecs](https://developer.mozilla.org/docs/Web/API/WebCodecs_API)) does the
-decoding. In a browser without one, or on a server too old to send browsers video, the stream says
-so instead of showing a picture.
+Watching screen shares and cameras works too, with a share's sound and volume. The browser decodes
+them itself ([WebCodecs](https://developer.mozilla.org/docs/Web/API/WebCodecs_API)). In one that
+can't, or on a server too old to send browsers video, the stream says so instead of showing a
+picture.
 
 Not in the browser yet:
 
@@ -888,7 +899,7 @@ print their numbers every second. See the top of
 [`probe.rs`](crates/fireside-core/examples/probe.rs) for the rest.
 `cargo run -p fireside-video --example cameras` lists the cameras Media Foundation sees, and
 `cargo run --release -p fireside-video --example bench` times encoding and decoding on the
-processor and on the graphics card.
+processor and on the graphics card, there in AV1 too.
 
 ### Headless UI checks
 
@@ -966,7 +977,7 @@ notarised yet, so the first launch needs right-click → Open.
 - [x] Cameras on Windows, several per person, in a call view
 - [x] Hardware video encoding on Windows
 - [x] Hardware video decoding on Windows
-- [ ] AV1 where everyone watching can play it
+- [x] AV1 for screen shares on Windows, for viewers who can play it (the rest get H.264)
 - [ ] Screen and camera capture on macOS and Linux
 - [x] Roles and permissions, `@mentions` of people, roles, `@everyone` and `@here`
 - [x] Editing your own messages (pencil on hover, right-click, or Up in an empty message box)

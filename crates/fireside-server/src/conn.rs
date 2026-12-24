@@ -800,8 +800,8 @@ impl Client {
                 }
             }
             ClientMsg::StopVideo { stream } => ctx.video.stop(&ctx, (self.session, stream), None),
-            ClientMsg::WatchVideo { session, stream, sound } => {
-                if let Err(e) = ctx.video.watch(&ctx, self.session, (session, stream), sound) {
+            ClientMsg::WatchVideo { session, stream, sound, av1 } => {
+                if let Err(e) = ctx.video.watch(&ctx, self.session, (session, stream), sound, av1) {
                     self.error(e.to_string());
                 }
             }
@@ -4397,7 +4397,8 @@ pub(crate) mod tests {
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         admin.send(ClientMsg::JoinVoice { channel: lounge }).await;
-        let request = ShareRequest { source: ShareSource::Screen, width: 1280, height: 720, fps: 30, sound: false };
+        let request =
+            ShareRequest { source: ShareSource::Screen, width: 1280, height: 720, fps: 30, sound: false, av1: false };
         s.ctx.video.start_unlinked(&s.ctx, (admin.session(), SCREEN_STREAM), request);
         assert_eq!(last_shares(&ash.received()), Some(vec![admin.session()]));
 

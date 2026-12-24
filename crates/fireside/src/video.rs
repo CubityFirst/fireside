@@ -613,6 +613,8 @@ mod tests {
             fps: 30,
             sound: true,
             viewers: Vec::new(),
+            av1: false,
+            av1_viewers: Vec::new(),
         };
         s.video.streams.insert(1, vec![stream]);
 

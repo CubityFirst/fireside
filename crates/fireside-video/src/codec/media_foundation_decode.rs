@@ -1,8 +1,9 @@
 //! One hardware decoder, through Media Foundation.
 //!
-//! Unlike encoders, these don't come with the graphics driver. Windows has a decoder of its own
-//! that, given a Direct3D device, leaves the work to the graphics card behind it. The picture ends
-//! up in the card's memory and is copied back from there.
+//! Unlike encoders, these don't come with the graphics driver. Windows has decoders of its own (the
+//! one for AV1 is an extension from the Store that most computers come with) that, given a Direct3D
+//! device, leave the work to the graphics card behind it. The picture ends up in the card's memory
+//! and is copied back from there.
 
 use std::mem::ManuallyDrop;
 
@@ -19,13 +20,16 @@ use windows::Win32::Media::MediaFoundation::{
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
     MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MFCreateDXGIDeviceManager,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
     MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoArea,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive,
 };
 use windows::core::Interface;
 
+use fireside_proto::video::Codec;
+
+use super::media_foundation::{name, subtype};
 use crate::media_foundation::{self, Mf};
 
 /// What the decoder is told to expect. Streams of other sizes only make it adjust once more.
@@ -52,13 +56,13 @@ struct Device {
 impl Transform {
     /// A decoder on the graphics card. Media Foundation has to stay started for as long as it
     /// lives.
-    pub fn open(_: &Mf) -> Result<Self, String> {
+    pub fn open(_: &Mf, codec: Codec) -> Result<Self, String> {
         let device = Device::open().map_err(|e| format!("this computer's graphics can't decode video: {e}"))?;
-        let mut why = "Windows has no H.264 decoder".to_owned();
-        for activate in decoders().map_err(|e| format!("couldn't list decoders: {e}"))? {
+        let mut why = format!("Windows has no {} decoder", name(codec));
+        for activate in decoders(codec).map_err(|e| format!("couldn't list decoders: {e}"))? {
             let name =
                 media_foundation::string(&activate, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_else(|| "decoder".into());
-            match Self::activate(&activate, &device) {
+            match Self::activate(&activate, codec, &device) {
                 Ok(transform) => return Ok(Self { transform, device, name, size: (0, 0), copy: None, count: 0 }),
                 Err(e) => {
                     let _ = unsafe { activate.ShutdownObject() };
@@ -70,7 +74,7 @@ impl Transform {
         Err(why)
     }
 
-    fn activate(activate: &IMFActivate, device: &Device) -> windows::core::Result<IMFTransform> {
+    fn activate(activate: &IMFActivate, codec: Codec, device: &Device) -> windows::core::Result<IMFTransform> {
         unsafe {
             let transform: IMFTransform = activate.ActivateObject()?;
             let attributes = transform.GetAttributes()?;
@@ -81,7 +85,7 @@ impl Transform {
             transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, device.manager.as_raw() as usize)?;
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            input.SetGUID(&MF_MT_SUBTYPE, &subtype(codec))?;
             input.SetUINT64(&MF_MT_FRAME_SIZE, USUAL_SIZE)?;
             input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             transform.SetInputType(0, &input, 0)?;
@@ -100,7 +104,7 @@ impl Transform {
         let time = self.count;
         self.count += 1;
         self.give(data, time).map_err(|e| e.to_string())?;
-        let mut seen = None;
+        let (mut seen, mut drained) = (None, false);
         loop {
             let mut output = [MFT_OUTPUT_DATA_BUFFER::default()];
             let result = unsafe { self.transform.ProcessOutput(0, &mut output, &mut 0) };
@@ -119,7 +123,17 @@ impl Transform {
                     }
                 }
                 (Ok(()), None) => return Err("no picture came with the answer".into()),
-                (Err(e), _) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(seen),
+                (Err(e), _) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                    if seen.is_some() || drained {
+                        return Ok(seen);
+                    }
+                    // After a second or more without frames, the one for AV1 keeps the next picture
+                    // until the frame after it, unless it's asked for what it has. On a still screen
+                    // that could be a long time.
+                    drained = true;
+                    unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
+                        .map_err(|e| e.to_string())?;
+                }
                 // Its first frame, or the stream changed size.
                 (Err(e), _) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     self.size = choose_output(&self.transform).map_err(|e| e.to_string())?;
@@ -235,9 +249,9 @@ impl Device {
     }
 }
 
-/// Windows' H.264 decoders, best first.
-fn decoders() -> windows::core::Result<Vec<IMFActivate>> {
-    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+/// Windows' decoders, best first.
+fn decoders(codec: Codec) -> windows::core::Result<Vec<IMFActivate>> {
+    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype(codec) };
     let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
     media_foundation::transforms(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&input), None)
 }

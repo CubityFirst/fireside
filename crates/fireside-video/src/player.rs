@@ -11,7 +11,9 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::codec::Decoder;
+use fireside_proto::video::Codec;
+
+use crate::codec::{self, Av1Decoder, Decoder};
 
 /// Frames waiting to decode before the player gives up on them and waits for a keyframe.
 const MAX_BACKLOG: usize = 30;
@@ -36,6 +38,7 @@ pub trait PictureSink: Send + 'static {
 
 struct Input {
     data: Vec<u8>,
+    codec: Codec,
     keyframe: bool,
     captured_us: u64,
     /// Not to be decoded before.
@@ -46,36 +49,57 @@ struct Input {
 pub struct Player {
     tx: Option<mpsc::Sender<Input>>,
     thread: Option<JoinHandle<()>>,
-    on_hardware: Arc<AtomicBool>,
+    status: Arc<Status>,
+}
+
+/// What the player's thread is told, and tells.
+#[derive(Default)]
+struct Status {
+    on_hardware: AtomicBool,
+    /// The stream can come in AV1.
+    av1_offered: AtomicBool,
+    /// The decoder for that is ready.
+    plays_av1: AtomicBool,
 }
 
 impl Player {
     pub fn new(sink: impl PictureSink) -> Self {
         let (tx, rx) = mpsc::channel();
-        let on_hardware = Arc::new(AtomicBool::new(false));
-        let report = on_hardware.clone();
+        let status = Arc::<Status>::default();
+        let shared = status.clone();
         let thread = std::thread::Builder::new()
             .name("fireside-player".into())
-            .spawn(move || run(rx, sink, &report))
+            .spawn(move || run(rx, sink, &shared))
             .expect("spawn player thread");
-        Self { tx: Some(tx), thread: Some(thread), on_hardware }
+        Self { tx: Some(tx), thread: Some(thread), status }
     }
 
     /// Whether the graphics card decoded the last frame.
     pub fn on_hardware(&self) -> bool {
-        self.on_hardware.load(Ordering::Relaxed)
+        self.status.on_hardware.load(Ordering::Relaxed)
     }
 
-    /// Queues the next frame, in order.
+    /// Whether the stream can come in AV1. The player then gets a decoder ready for that, as frames
+    /// go on coming, if this computer has one.
+    pub fn offer_av1(&self, offered: bool) {
+        self.status.av1_offered.store(offered, Ordering::Relaxed);
+    }
+
+    /// Whether it can be given AV1. That may end at any time.
+    pub fn plays_av1(&self) -> bool {
+        self.status.plays_av1.load(Ordering::Relaxed)
+    }
+
+    /// Queues the next H.264 frame, in order.
     pub fn push(&self, data: Vec<u8>, keyframe: bool, captured_us: u64) {
-        self.push_later(data, keyframe, captured_us, Duration::ZERO);
+        self.push_later(data, Codec::H264, keyframe, captured_us, Duration::ZERO);
     }
 
     /// Queues the next frame, in order, to be decoded once `hold` has passed (the stream's sound
     /// takes that much longer).
-    pub fn push_later(&self, data: Vec<u8>, keyframe: bool, captured_us: u64, hold: Duration) {
+    pub fn push_later(&self, data: Vec<u8>, codec: Codec, keyframe: bool, captured_us: u64, hold: Duration) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Input { data, keyframe, captured_us, due: Instant::now() + hold });
+            let _ = tx.send(Input { data, codec, keyframe, captured_us, due: Instant::now() + hold });
         }
     }
 }
@@ -89,14 +113,8 @@ impl Drop for Player {
     }
 }
 
-fn run(rx: mpsc::Receiver<Input>, mut sink: impl PictureSink, on_hardware: &AtomicBool) {
-    let mut decoder = match Decoder::new() {
-        Ok(decoder) => decoder,
-        Err(e) => {
-            tracing::error!("{e}");
-            return;
-        }
-    };
+fn run(rx: mpsc::Receiver<Input>, mut sink: impl PictureSink, status: &Status) {
+    let mut decoders = Decoders { codec: Codec::H264, h264: None, av1: None, av1_failed: false };
     // Nothing decodes until a keyframe arrives.
     let mut broken = true;
     let mut rgba = Vec::new();
@@ -137,12 +155,12 @@ fn run(rx: mpsc::Receiver<Input>, mut sink: impl PictureSink, on_hardware: &Atom
         }
         let last = batch.len().saturating_sub(1);
         for (i, frame) in batch.drain(..).enumerate() {
-            if broken && !frame.keyframe {
+            if (broken || frame.codec != decoders.codec) && !frame.keyframe {
                 continue;
             }
             broken = false;
             let show = i == last;
-            match decoder.decode(&frame.data, show.then_some(&mut rgba)) {
+            match decoders.decode(frame.codec, &frame.data, show.then_some(&mut rgba)) {
                 Ok(Some((width, height))) if show => {
                     let picture =
                         Picture { width, height, rgba: std::mem::take(&mut rgba), captured_us: frame.captured_us };
@@ -156,7 +174,75 @@ fn run(rx: mpsc::Receiver<Input>, mut sink: impl PictureSink, on_hardware: &Atom
                 }
             }
         }
-        on_hardware.store(decoder.on_hardware(), Ordering::Relaxed);
+        let plays_av1 = decoders.get_av1_ready(status.av1_offered.load(Ordering::Relaxed));
+        status.plays_av1.store(plays_av1, Ordering::Relaxed);
+        status.on_hardware.store(decoders.on_hardware(), Ordering::Relaxed);
+    }
+}
+
+/// A decoder for each codec the stream may come in.
+struct Decoders {
+    /// Of the last frame.
+    codec: Codec,
+    h264: Option<Decoder>,
+    av1: Option<Av1Decoder>,
+    /// This stream's AV1 didn't work out.
+    av1_failed: bool,
+}
+
+impl Decoders {
+    fn decode(&mut self, codec: Codec, data: &[u8], rgba: Option<&mut Vec<u8>>) -> Result<Option<(u32, u32)>, String> {
+        if self.codec != codec {
+            tracing::debug!("the stream goes on in {codec:?}");
+            self.codec = codec;
+        }
+        match codec {
+            Codec::H264 => match &mut self.h264 {
+                Some(decoder) => decoder,
+                none => none.insert(Decoder::new()?),
+            }
+            .decode(data, rgba),
+            Codec::Av1 => {
+                // Starts again from a keyframe if it's needed again.
+                self.h264 = None;
+                let decoder = self.av1.as_mut().ok_or("there's no AV1 decoder")?;
+                match decoder.decode(data, rgba) {
+                    Ok(Some(size)) => Ok(Some(size)),
+                    Ok(None) => Err("a frame gave no picture".into()),
+                    Err(e) => {
+                        self.av1_gave_up(&e);
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sees to it that there's an AV1 decoder if one is wanted. Returns whether it's ready.
+    fn get_av1_ready(&mut self, offered: bool) -> bool {
+        if !offered || !codec::hardware_decoding() {
+            (self.av1, self.av1_failed) = (None, false);
+            return false;
+        }
+        if self.av1_failed {
+            return false;
+        }
+        match self.av1.get_or_insert_with(Av1Decoder::start).is_ready() {
+            Ok(ready) => ready,
+            Err(e) => {
+                self.av1_gave_up(&e);
+                false
+            }
+        }
+    }
+
+    fn av1_gave_up(&mut self, why: &str) {
+        tracing::info!("staying with H.264: {why}");
+        (self.av1, self.av1_failed) = (None, true);
+    }
+
+    fn on_hardware(&self) -> bool {
+        self.codec == Codec::Av1 || self.h264.as_ref().is_some_and(Decoder::on_hardware)
     }
 }
 
@@ -201,7 +287,7 @@ mod tests {
         for i in 0..8u64 {
             convert::bgra_to_i420(&pattern.render(i * 40), w, h, w as usize * 4, &mut i420);
             let frame = enc.encode(&i420, i == 0, i * 40).unwrap().unwrap();
-            player.push_later(frame.data, frame.keyframe, i + 1, hold);
+            player.push_later(frame.data, Codec::H264, frame.keyframe, i + 1, hold);
             std::thread::sleep(Duration::from_millis(30));
         }
         // Each comes that much later, and none is skipped for the ones already waiting behind it.
@@ -221,7 +307,7 @@ mod tests {
         let player = Player::new(Tap(tx));
         for i in 0..8 {
             let frame = enc.encode(&i420, true, i * 40).unwrap().unwrap();
-            player.push_later(frame.data, true, i, Duration::from_secs(3));
+            player.push_later(frame.data, Codec::H264, true, i, Duration::from_secs(3));
         }
         // Let it start waiting for the first.
         std::thread::sleep(Duration::from_millis(100));
@@ -253,14 +339,17 @@ mod tests {
             player.push(f.data.clone(), f.keyframe, *i);
             std::thread::sleep(Duration::from_millis(5));
         }
+        let mut seen = Vec::new();
+        while !matches!(seen.last(), Some(Seen::Picture(7))) {
+            seen.push(rx.recv_timeout(Duration::from_secs(10)).expect("never showed the last frame"));
+        }
         // Garbage makes it ask for a keyframe.
         player.push(vec![0, 0, 0, 1, 0x41, 0xff, 0x00, 0x13, 0x37], false, 1000);
         drop(player);
-        let seen: Vec<Seen> = rx.try_iter().collect();
+        seen.extend(rx.try_iter());
         let shown: Vec<u64> =
             seen.iter().filter_map(|s| if let Seen::Picture(t) = s { Some(*t) } else { None }).collect();
         assert!(!shown.contains(&999), "showed a frame from before the first keyframe");
-        assert!(shown.contains(&7), "never showed the last frame: {shown:?}");
         assert!(seen.iter().any(|s| matches!(s, Seen::NeedKey)), "didn't ask for a keyframe after corrupt data");
     }
 }

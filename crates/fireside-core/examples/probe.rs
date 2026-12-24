@@ -181,7 +181,7 @@ fn main() -> anyhow::Result<()> {
             Event::Sharing(status) => {
                 let st = &status.stats;
                 println!(
-                    "SEND #{} {}x{} (from {}x{}) {:.1} fps {} kbps (target {}) keyframes {} skipped {} encode {:.1} ms on the {} viewers {}",
+                    "SEND #{} {}x{} (from {}x{}) {:.1} fps {} kbps (target {}) keyframes {} skipped {} encode {:.1} ms on the {} in{}{} viewers {}",
                     status.stream,
                     st.width,
                     st.height,
@@ -194,6 +194,8 @@ fn main() -> anyhow::Result<()> {
                     st.skipped,
                     st.encode_ms,
                     if st.hardware { "graphics card" } else { "processor" },
+                    if st.av1 { " AV1" } else { "" },
+                    if st.h264 { " H.264" } else { "" },
                     status.viewers
                 );
                 println!("SOUND #{} {:?}", status.stream, status.sound);
@@ -208,7 +210,7 @@ fn main() -> anyhow::Result<()> {
             }
             Event::WatchStats { session, stream, stats, .. } => {
                 println!(
-                    "WATCH {session}#{stream} {}x{} {:.1} fps {} kbps latency {} frames {} keyframe requests {} on the {}",
+                    "WATCH {session}#{stream} {}x{} {:.1} fps {} kbps latency {} frames {} keyframe requests {} on the {} in {}",
                     stats.width,
                     stats.height,
                     stats.fps,
@@ -216,7 +218,8 @@ fn main() -> anyhow::Result<()> {
                     stats.latency_ms.map_or("?".into(), |ms| format!("{ms:.1} ms")),
                     stats.frames,
                     stats.keyframe_requests,
-                    if stats.hardware { "graphics card" } else { "processor" }
+                    if stats.hardware { "graphics card" } else { "processor" },
+                    if stats.av1 { "AV1" } else { "H.264" }
                 );
                 if let Some(sound) = stats.sound {
                     println!("SOUND {session}#{stream} {sound:?}");

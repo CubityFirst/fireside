@@ -10,9 +10,11 @@
 //!   (its queue is full, or its oldest unacknowledged frame is too old), the forwarder drops frames
 //!   and skips ahead to the next keyframe, asking the sharer for one. Stale streams are reset so
 //!   QUIC stops retransmitting them.
+//! - **Codecs:** a sharer may send AV1 besides H.264 ([`fireside_proto::video`]). Each viewer gets one
+//!   of them, and changes over at a keyframe.
 //! - **Limits:** requests are clamped to the screen or camera [`VideoLimits`] from `config.toml`,
-//!   and a token bucket per stream drops frames from a sender that goes well over the bitrate or
-//!   frame rate cap.
+//!   and a token bucket per stream and codec drops frames from a sender that goes well over the
+//!   bitrate or frame rate cap.
 //! - **Sound:** a screen share's sound comes in datagrams ([`fireside_proto::stream_sound`]). It
 //!   goes to the viewers that asked for it and aren't deafened, while the sharer may speak in the
 //!   channel and no moderator has muted them. Muting themselves doesn't silence it. It has a
@@ -25,7 +27,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use fireside_proto::stream_sound;
-use fireside_proto::video::{self, Frame, Limits, ShareRequest, StreamId, VideoLimits, VideoStream};
+use fireside_proto::video::{
+    self, Codec, Frame, FrameHeader, Limits, ShareRequest, StreamId, VideoLimits, VideoStream,
+};
 use fireside_proto::{Channel, ChannelId, Permissions, Role, ServerMsg, SessionId, UserInfo, voice};
 use tokio::sync::{Semaphore, mpsc};
 
@@ -171,13 +175,21 @@ struct ShareState {
     viewers: BTreeSet<SessionId>,
     /// The viewers that asked for its sound.
     listeners: BTreeSet<SessionId>,
+    /// The viewers that can play AV1.
+    av1_viewers: BTreeSet<SessionId>,
 }
 
 impl ShareState {
     /// Whether they were watching.
     fn remove(&mut self, viewer: SessionId) -> bool {
         self.listeners.remove(&viewer);
+        self.av1_viewers.remove(&viewer);
         self.viewers.remove(&viewer)
+    }
+
+    /// Which of the stream's codecs a viewer should get.
+    fn codec_for(&self, viewer: SessionId) -> Codec {
+        if self.request.av1 && self.av1_viewers.contains(&viewer) { Codec::Av1 } else { Codec::H264 }
     }
 }
 
@@ -237,8 +249,9 @@ impl Registry {
         match self.shares.get_mut(&(sharer, stream)) {
             Some(share) if share.channel == channel => share.request = request,
             _ => {
-                let (viewers, listeners) = Default::default();
-                self.shares.insert((sharer, stream), ShareState { channel, request, viewers, listeners });
+                let (viewers, listeners, av1_viewers) = Default::default();
+                let share = ShareState { channel, request, viewers, listeners, av1_viewers };
+                self.shares.insert((sharer, stream), share);
             }
         }
         Ok(request)
@@ -274,6 +287,17 @@ impl Registry {
         } else {
             share.listeners.remove(&viewer);
         }
+    }
+
+    /// Whether a viewer can play AV1. Returns whether that's news.
+    pub fn plays_av1(&mut self, viewer: SessionId, key: Key, can: bool) -> bool {
+        let Some(share) = self.shares.get_mut(&key).filter(|s| s.viewers.contains(&viewer)) else { return false };
+        if can { share.av1_viewers.insert(viewer) } else { share.av1_viewers.remove(&viewer) }
+    }
+
+    /// Which of a stream's codecs a viewer should get.
+    fn codec_for(&self, viewer: SessionId, key: Key) -> Codec {
+        self.shares.get(&key).map_or(Codec::H264, |s| s.codec_for(viewer))
     }
 
     pub fn unwatch(&mut self, viewer: SessionId, key: Key) -> bool {
@@ -339,6 +363,8 @@ impl Registry {
                 fps: s.request.fps,
                 sound: s.request.sound,
                 viewers: s.viewers.iter().copied().collect(),
+                av1: s.request.av1,
+                av1_viewers: s.av1_viewers.iter().copied().filter(|_| s.request.av1).collect(),
             })
             .collect()
     }
@@ -406,15 +432,40 @@ struct RelayFrame {
 /// One viewer's forwarder for one stream.
 struct Link {
     tx: mpsc::Sender<Arc<RelayFrame>>,
+    /// What it gets now. Changes with a keyframe of what it should get.
+    codec: Codec,
     /// Set when this viewer missed a frame: forward nothing until the next keyframe.
     need_key: Arc<AtomicBool>,
 }
 
 struct Live {
-    budget: Budget,
+    /// For each [`Codec`].
+    budgets: [Budget; 2],
     sound_budget: Budget,
     links: HashMap<SessionId, Link>,
-    last_key_request: Option<Instant>,
+    /// For each [`Codec`].
+    last_key_request: [Option<Instant>; 2],
+}
+
+impl Live {
+    /// Everyone getting `codec` missed something: they need a keyframe.
+    fn need_key(&self, codec: Codec) {
+        for link in self.links.values().filter(|link| link.codec == codec) {
+            link.need_key.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Who gets a frame, changing over whoever should if it's a keyframe.
+    fn takers(&mut self, share: &ShareState, header: &FrameHeader) -> impl Iterator<Item = (SessionId, &mut Link)> {
+        let (codec, keyframe) = (header.codec, header.keyframe);
+        let for_everyone = header.only && codec == Codec::H264;
+        self.links.iter_mut().filter_map(move |(&viewer, link)| {
+            if link.codec != codec && keyframe && (for_everyone || share.codec_for(viewer) == codec) {
+                link.codec = codec;
+            }
+            (link.codec == codec).then_some((viewer, link))
+        })
+    }
 }
 
 #[derive(Default)]
@@ -448,19 +499,23 @@ impl Video {
             let stream_limits = limits.for_source(accepted.source);
             let now = Instant::now();
             let live = state.live.entry(key).or_insert_with(|| Live {
-                budget: Budget::new(&stream_limits, accepted.fps, now),
+                budgets: Codec::ALL.map(|_| Budget::new(&stream_limits, accepted.fps, now)),
                 sound_budget: Budget::new(&sound_limits(limits), stream_sound::PACKETS_PER_SECOND, now),
                 links: HashMap::new(),
-                last_key_request: None,
+                last_key_request: [None; 2],
             });
-            live.budget.update(&stream_limits, accepted.fps);
+            for budget in &mut live.budgets {
+                budget.update(&stream_limits, accepted.fps);
+            }
             live.sound_budget.update(&sound_limits(limits), stream_sound::PACKETS_PER_SECOND);
-            // A restarted encoder begins with a keyframe; until then nobody can decode. Turning
-            // the sound off doesn't restart it.
-            let only_sound =
-                before.is_some_and(|b| b.sound != accepted.sound && ShareRequest { sound: b.sound, ..accepted } == b);
-            for link in live.links.values().filter(|_| !only_sound) {
-                link.need_key.store(true, Ordering::Relaxed);
+            // A restarted encoder begins with a keyframe; until then nobody can decode. Neither
+            // turning the sound off nor starting or stopping AV1 restarts one that's running.
+            let same_picture =
+                before.is_some_and(|b| b != accepted && ShareRequest { sound: b.sound, av1: b.av1, ..accepted } == b);
+            if !same_picture {
+                for codec in Codec::ALL {
+                    live.need_key(codec);
+                }
             }
             (accepted, stream_limits)
         };
@@ -486,30 +541,31 @@ impl Video {
         }
     }
 
-    pub fn watch(&self, ctx: &Arc<Ctx>, viewer: SessionId, key: Key, sound: bool) -> Result<(), ShareError> {
+    pub fn watch(&self, ctx: &Arc<Ctx>, viewer: SessionId, key: Key, sound: bool, av1: bool) -> Result<(), ShareError> {
         let hub = &ctx.hub;
         // IRC sessions have no connection to send video on.
         let Some(conn) = hub.handle(viewer).and_then(|(_, link, _)| link) else { return Ok(()) };
-        let added = {
+        let changed = {
             let mut state = self.state.lock().unwrap();
             // Read under the lock, so a voice change can't slip in between and miss this viewer.
             let channel = hub.user(viewer).and_then(|u| u.voice_channel);
             let added = state.registry.watch(viewer, channel, key)?;
             state.registry.listen(viewer, key, sound);
+            let changed = state.registry.plays_av1(viewer, key, av1);
             if added {
                 let (tx, rx) = mpsc::channel(VIEWER_QUEUE);
                 let need_key = Arc::new(AtomicBool::new(true));
-                let link = Link { tx, need_key: need_key.clone() };
+                let link = Link { tx, codec: state.registry.codec_for(viewer, key), need_key: need_key.clone() };
                 if let Some(live) = state.live.get_mut(&key) {
                     live.links.insert(viewer, link);
                 }
                 let ctx = ctx.clone();
-                tokio::spawn(forward(conn, rx, need_key, move || ctx.video.want_keyframe(&ctx.hub, key)));
+                tokio::spawn(forward(conn, rx, need_key, move || ctx.video.want_keyframe(&ctx.hub, viewer, key)));
             }
-            added
+            added || changed
         };
-        if added {
-            self.want_keyframe(hub, key);
+        if changed {
+            self.want_keyframe(hub, viewer, key);
             self.announce(ctx);
         }
         Ok(())
@@ -557,24 +613,27 @@ impl Video {
     pub fn viewer_wants_keyframe(&self, hub: &Hub, viewer: SessionId, key: Key) {
         let watching = self.state.lock().unwrap().registry.is_watching(viewer, key);
         if watching {
-            self.want_keyframe(hub, key);
+            self.want_keyframe(hub, viewer, key);
         }
     }
 
-    /// Passes a keyframe request on to the sender, at most every [`KEYFRAME_REQUEST_INTERVAL`].
-    fn want_keyframe(&self, hub: &Hub, key: Key) {
-        let send = {
+    /// Asks the sender for a keyframe in the codec `viewer` should get, each at most every
+    /// [`KEYFRAME_REQUEST_INTERVAL`].
+    fn want_keyframe(&self, hub: &Hub, viewer: SessionId, key: Key) {
+        let codec = {
             let mut state = self.state.lock().unwrap();
+            let codec = state.registry.codec_for(viewer, key);
             let Some(live) = state.live.get_mut(&key) else { return };
             let now = Instant::now();
-            let due = live.last_key_request.is_none_or(|t| now.duration_since(t) >= KEYFRAME_REQUEST_INTERVAL);
-            if due {
-                live.last_key_request = Some(now);
+            let last = &mut live.last_key_request[codec as usize];
+            if last.is_some_and(|t| now.duration_since(t) < KEYFRAME_REQUEST_INTERVAL) {
+                return;
             }
-            due
+            *last = Some(now);
+            codec
         };
-        if send && let Some((tx, _, _)) = hub.handle(key.0) {
-            let _ = tx.send(ServerMsg::KeyframeRequested { stream: key.1 });
+        if let Some((tx, _, _)) = hub.handle(key.0) {
+            let _ = tx.send(ServerMsg::KeyframeRequested { stream: key.1, av1: codec == Codec::Av1 });
         }
     }
 
@@ -670,20 +729,25 @@ impl Video {
     /// Forwards one frame from `sharer` to the viewers of the stream it belongs to.
     fn relay(&self, hub: &Hub, sharer: SessionId, frame: Frame, limits: &Limits) {
         let key = (sharer, frame.header.stream);
-        let mut want_key = false;
+        let frame_header = frame.header;
+        let codec = frame_header.codec;
+        let mut behind = None;
         {
             let mut state = self.state.lock().unwrap();
             let State { registry, live } = &mut *state;
-            let (Some(request), Some(live)) = (registry.request(key), live.get_mut(&key)) else { return };
+            let (Some(share), Some(live)) = (registry.shares.get(&key), live.get_mut(&key)) else { return };
+            let request = share.request;
+            // Not agreed (any more).
+            if codec == Codec::Av1 && !request.av1 {
+                return;
+            }
             let limits = limits.for_source(request.source);
             let (w, h) = (u32::from(frame.header.width), u32::from(frame.header.height));
             let fits = w <= limits.max_width.max(request.width) && h <= limits.max_height.max(request.height);
-            if !fits || !live.budget.take(frame.payload.len(), Instant::now()) {
+            if !fits || !live.budgets[codec as usize].take(frame.payload.len(), Instant::now()) {
                 // Everyone just lost a frame: they need a keyframe once the sender is back
                 // within limits.
-                for link in live.links.values() {
-                    link.need_key.store(true, Ordering::Relaxed);
-                }
+                live.need_key(codec);
                 tracing::debug!(
                     sharer,
                     stream = key.1,
@@ -700,18 +764,18 @@ impl Video {
             let relayed = Arc::new(RelayFrame {
                 prefix: Bytes::copy_from_slice(&video::relayed_prefix(sharer, &frame.header)),
                 payload: Bytes::from(frame.payload),
-                keyframe: frame.header.keyframe,
+                keyframe: frame_header.keyframe,
             });
-            for link in live.links.values() {
+            for (viewer, link) in live.takers(share, &frame_header) {
                 if link.tx.try_send(relayed.clone()).is_err() {
                     // Its forwarder is behind: drop to the next keyframe.
                     link.need_key.store(true, Ordering::Relaxed);
-                    want_key = true;
+                    behind = Some(viewer);
                 }
             }
         }
-        if want_key {
-            self.want_keyframe(hub, key);
+        if let Some(viewer) = behind {
+            self.want_keyframe(hub, viewer, key);
         }
     }
 }
@@ -847,11 +911,11 @@ mod tests {
         Limits { screen: LIMITS, camera: CAMERA, max_cameras: 2, max_sound_bitrate: 128_000, browsers: true };
 
     fn request(width: u32, height: u32, fps: u32) -> ShareRequest {
-        ShareRequest { source: ShareSource::Screen, width, height, fps, sound: false }
+        ShareRequest { source: ShareSource::Screen, width, height, fps, sound: false, av1: false }
     }
 
     fn camera(width: u32, height: u32, fps: u32) -> ShareRequest {
-        ShareRequest { source: ShareSource::Camera, width, height, fps, sound: false }
+        ShareRequest { source: ShareSource::Camera, width, height, fps, sound: false, av1: false }
     }
 
     #[test]
@@ -892,6 +956,78 @@ mod tests {
         assert_eq!(r.list().len(), 4);
         let off = Limits { max_cameras: 0, ..ALL };
         assert_eq!(r.start((3, 1), Some(10), camera(640, 480, 30), &off), Err(ShareError::CamerasOff));
+    }
+
+    #[test]
+    fn viewers_get_av1_only_if_they_can_play_it_and_change_over_at_a_keyframe() {
+        let mut state = State::default();
+        let key = (1, 0);
+        let start = |state: &mut State, av1| {
+            state.registry.start(key, Some(10), ShareRequest { av1, ..request(1280, 720, 30) }, &ALL).unwrap();
+        };
+        start(&mut state, false);
+        let now = Instant::now();
+        let mut live = Live {
+            budgets: Codec::ALL.map(|_| Budget::new(&LIMITS, 30, now)),
+            sound_budget: Budget::new(&LIMITS, 30, now),
+            links: HashMap::new(),
+            last_key_request: [None; 2],
+        };
+        for (viewer, av1) in [(2, true), (3, false)] {
+            state.registry.watch(viewer, Some(10), key).unwrap();
+            assert_eq!(state.registry.plays_av1(viewer, key, av1), av1);
+            let link = Link { tx: mpsc::channel(1).0, codec: Codec::H264, need_key: Arc::default() };
+            live.links.insert(viewer, link);
+        }
+        let header = |codec, keyframe| FrameHeader {
+            codec,
+            only: false,
+            keyframe,
+            stream: 0,
+            seq: 0,
+            captured_us: 0,
+            width: 1280,
+            height: 720,
+        };
+        let mut take = |state: &State, header| {
+            let mut got: Vec<_> =
+                live.takers(&state.registry.shares[&key], &header).map(|(viewer, _)| viewer).collect();
+            got.sort();
+            got
+        };
+        let mut get = |state: &State, codec, keyframe| take(state, header(codec, keyframe));
+        let (h264, av1) = (Codec::H264, Codec::Av1);
+        assert_eq!(get(&state, h264, true), [2, 3]);
+        assert!(state.registry.list()[0].av1_viewers.is_empty(), "there's no AV1 to have");
+        // Offered: whoever can play it stays with H.264 until there's a keyframe.
+        start(&mut state, true);
+        assert!(get(&state, av1, false).is_empty());
+        assert_eq!(get(&state, h264, false), [2, 3]);
+        assert_eq!(get(&state, av1, true), [2]);
+        assert_eq!((get(&state, h264, true), get(&state, av1, false)), (vec![3], vec![2]));
+        // It turns out not to play for them, and then it does.
+        assert!(state.registry.plays_av1(2, key, false) && !state.registry.plays_av1(2, key, false));
+        assert_eq!(get(&state, av1, false), [2]);
+        assert_eq!(get(&state, h264, true), [2, 3]);
+        assert!(get(&state, av1, true).is_empty());
+        assert!(state.registry.plays_av1(2, key, true));
+        assert_eq!(get(&state, av1, true), [2]);
+        assert_eq!(state.registry.list()[0].av1_viewers, [2]);
+        // The sharer's AV1 is gone for now, and later back.
+        let only = FrameHeader { only: true, ..header(h264, true) };
+        assert_eq!(take(&state, FrameHeader { keyframe: false, ..only }), [3]);
+        assert_eq!(take(&state, only), [2, 3]);
+        assert_eq!(take(&state, header(h264, false)), [2, 3]);
+        assert_eq!(take(&state, header(av1, true)), [2]);
+        let mut get = |state: &State, codec, keyframe| take(state, header(codec, keyframe));
+        // Taken back, by the sharer.
+        start(&mut state, false);
+        assert_eq!(get(&state, h264, false), [3]);
+        assert_eq!(get(&state, h264, true), [2, 3]);
+        // Nobody who isn't watching can play anything.
+        state.registry.unwatch(2, key);
+        assert!(!state.registry.plays_av1(2, key, true));
+        assert!(state.registry.list()[0].av1_viewers.is_empty());
     }
 
     #[test]

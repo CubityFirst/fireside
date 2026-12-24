@@ -6,7 +6,7 @@
 //!
 //! The first frame is decoded and compared with its picture before anything is sent. A driver that
 //! makes something OpenH264 can't decode (older apps have nothing else), or a wrong picture, is
-//! caught there.
+//! caught there. For AV1 it happens before the first frame, with the graphics card's own decoder.
 //!
 //! Hardware encoders don't skip frames when they can't stay within the bitrate, as OpenH264 does.
 //! With a lot of motion at a low bitrate they send several times too much. So [`Spending`] keeps
@@ -15,8 +15,12 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::Duration;
 
+use fireside_proto::av1;
+use fireside_proto::video::Codec;
+
 use super::media_foundation::Transform;
-use super::nal::Tidy;
+use super::media_foundation_decode::Transform as DecodeTransform;
+use super::nal;
 use super::software::SoftwareDecoder;
 use super::{Encoded, Format};
 use crate::media_foundation::Mf;
@@ -65,12 +69,12 @@ pub struct Hardware {
 }
 
 impl Hardware {
-    pub fn start(format: Format, bitrate: u32) -> Self {
+    pub fn start(codec: Codec, format: Format, bitrate: u32) -> Self {
         let (requests, inbox) = channel();
         let (outbox, replies) = channel();
         let thread = std::thread::Builder::new().name("fireside-encoder".into());
         // If it can't start, `replies` is closed and the first `encode` says so.
-        let _ = thread.spawn(move || run(format, bitrate, &inbox, &outbox));
+        let _ = thread.spawn(move || run(codec, format, bitrate, &inbox, &outbox));
         Self::new(requests, replies)
     }
 
@@ -110,7 +114,7 @@ impl Hardware {
     }
 }
 
-fn run(format: Format, bitrate: u32, inbox: &Receiver<Request>, outbox: &Sender<Reply>) {
+fn run(codec: Codec, format: Format, bitrate: u32, inbox: &Receiver<Request>, outbox: &Sender<Reply>) {
     // Nothing comes before `Reply::Ready`, so this only ends early once nobody wants it.
     if !matches!(inbox.recv_timeout(SETTLE), Err(RecvTimeoutError::Timeout)) {
         return;
@@ -120,15 +124,26 @@ fn run(format: Format, bitrate: u32, inbox: &Receiver<Request>, outbox: &Sender<
         Ok(mf) => mf,
         Err(e) => return failed(e),
     };
-    let mut transform = match Transform::open(&mf, format, bitrate) {
+    let mut transform = match Transform::open(&mf, codec, format, bitrate) {
         Ok(transform) => transform,
         Err(e) => return failed(e),
     };
+    let mut tidy = match codec {
+        Codec::H264 => Tidy::H264(nal::Tidy::default()),
+        Codec::Av1 => Tidy::Av1(av1::Tidy::default()),
+    };
+    // OpenH264 checks the first frame below. For AV1 only the graphics card can, and getting that
+    // ready would hold the frame up, so a picture nobody sees comes before.
+    if codec == Codec::Av1
+        && let Err(e) = test(&mf, &mut transform, &mut tidy, format, bitrate)
+    {
+        return failed(format!("{} {e}", transform.name));
+    }
+    tracing::info!("encoding {}x{} with {}", format.width, format.height, transform.name);
     if outbox.send(Reply::Ready).is_err() {
         return;
     }
-    let mut tidy = Tidy::default();
-    let mut checked = false;
+    let mut checked = codec == Codec::Av1;
     for Request { nv12, keyframe, at_ms, bitrate } in inbox {
         let raw = match transform.encode(&nv12, keyframe, at_ms, bitrate) {
             Ok(raw) => raw,
@@ -140,11 +155,42 @@ fn run(format: Format, bitrate: u32, inbox: &Receiver<Request>, outbox: &Sender<
                 return failed(format!("{} {e}", transform.name));
             }
             checked = true;
-            tracing::info!("encoding {}x{} with {}", format.width, format.height, transform.name);
         }
         let encoded = Encoded { data, keyframe: is_keyframe };
         if outbox.send(Reply::Frame { encoded, made: raw.len(), nv12 }).is_err() {
             return;
+        }
+    }
+}
+
+/// Encodes a picture nobody sees and checks what the graphics card's own decoder makes of it.
+fn test(mf: &Mf, encoder: &mut Transform, tidy: &mut Tidy, format: Format, bitrate: u32) -> Result<(), String> {
+    let (w, h) = (format.width as usize, format.height as usize);
+    // Diagonal stripes, so shifted rows show.
+    let mut nv12: Vec<u8> = (0..w * h).map(|at| 40 + ((at % w + at / w) / 64 % 4) as u8 * 50).collect();
+    nv12.resize(w * h * 3 / 2, 128);
+    let raw = encoder.encode(&nv12, true, 0, bitrate).map_err(|e| format!("failed: {e}"))?;
+    let (data, keyframe) = tidy.frame(&raw);
+    let mut seen = Vec::new();
+    let size = DecodeTransform::open(mf, Codec::Av1)?.decode(&data, Some(&mut seen))?;
+    if !keyframe || size != Some((format.width, format.height)) {
+        return Err(format!("made a picture of {size:?} from one of {w}x{h}"));
+    }
+    if looks_like(&nv12, &seen, (format.width, format.height)) { Ok(()) } else { Err("makes the wrong picture".into()) }
+}
+
+/// Evens out what different graphics cards make.
+enum Tidy {
+    H264(nal::Tidy),
+    Av1(av1::Tidy),
+}
+
+impl Tidy {
+    /// The frame to send, and whether it's a keyframe.
+    fn frame(&mut self, data: &[u8]) -> (Vec<u8>, bool) {
+        match self {
+            Self::H264(tidy) => tidy.frame(data),
+            Self::Av1(tidy) => tidy.frame(data),
         }
     }
 }
@@ -343,17 +389,15 @@ mod tests {
     /// A [`Hardware`] whose driver is `answer`.
     fn fake(answer: impl Fn(Request) -> Option<Reply> + Send + 'static) -> Hardware {
         let ((requests, inbox), (outbox, replies)) = (channel(), channel());
+        outbox.send(Reply::Ready).unwrap();
         std::thread::spawn(move || {
-            outbox.send(Reply::Ready).unwrap();
             for request in inbox {
                 if let Some(reply) = answer(request) {
                     let _ = outbox.send(reply);
                 }
             }
         });
-        let hardware = Hardware::new(requests, replies);
-        std::thread::sleep(Duration::from_millis(100));
-        hardware
+        Hardware::new(requests, replies)
     }
 
     #[test]

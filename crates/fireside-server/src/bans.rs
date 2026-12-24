@@ -350,7 +350,8 @@ mod tests {
         let mut pc = Device::connect(&s.ctx, "ash", false).await;
         let mut phone = Device::connect(&s.ctx, "ash", false).await;
         pc.send(ClientMsg::JoinVoice { channel: lounge }).await;
-        let request = ShareRequest { source: ShareSource::Screen, width: 1280, height: 720, fps: 30, sound: false };
+        let request =
+            ShareRequest { source: ShareSource::Screen, width: 1280, height: 720, fps: 30, sound: false, av1: false };
         s.ctx.video.start_unlinked(&s.ctx, (pc.session(), 0), request);
         let live = |msgs: Vec<ServerMsg>| {
             msgs.into_iter()
@@ -392,7 +393,7 @@ mod tests {
     }
 
     const SHARE: ShareRequest =
-        ShareRequest { source: ShareSource::Screen, width: 1280, height: 720, fps: 30, sound: true };
+        ShareRequest { source: ShareSource::Screen, width: 1280, height: 720, fps: 30, sound: true, av1: false };
 
     /// Their streams end, sound included, and they stop watching and hearing other people's. All they
     /// hear is that they're out.

@@ -9,6 +9,8 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::Duration;
 
+use fireside_proto::video::Codec;
+
 use super::hardware::looks_like;
 use super::media_foundation_decode::Transform;
 use super::nal;
@@ -60,12 +62,12 @@ pub struct Hardware {
 const GONE: &str = "the decoder's thread ended";
 
 impl Hardware {
-    pub fn start() -> Self {
+    pub fn start(codec: Codec) -> Self {
         let (jobs, inbox) = channel();
         let (outbox, answers) = channel();
         let thread = std::thread::Builder::new().name("fireside-decoder".into());
         // If it can't start, `answers` is closed, and `caught_up` says so.
-        let _ = thread.spawn(move || run(&inbox, &outbox));
+        let _ = thread.spawn(move || run(codec, &inbox, &outbox));
         Self::new(jobs, answers)
     }
 
@@ -90,6 +92,13 @@ impl Hardware {
             Some(MOST_BEHIND..) => Err("the graphics card can't keep up".into()),
             behind => Ok(behind == Some(0)),
         }
+    }
+
+    /// Whether it's ready, for one that doesn't have to catch up with anything. After an error this is
+    /// no use any more.
+    pub fn is_ready(&mut self) -> Result<bool, String> {
+        self.caught_up()?;
+        Ok(self.ready)
     }
 
     /// Whether it would begin at this frame, and [`Self::follow`] needs the picture it makes.
@@ -132,16 +141,33 @@ impl Hardware {
     }
 }
 
-fn run(inbox: &Receiver<Job>, outbox: &Sender<Answer>) {
+/// There's nothing to compare an AV1 stream with, so a small picture that's always the same comes
+/// first.
+fn test_av1(transform: &mut Transform) -> Result<(), String> {
+    /// A keyframe of 320x192: four bars, 80 pixels each, from dark to light.
+    const BARS: &[u8] = include_bytes!("bars.obu");
+    let mut nv12 = Vec::new();
+    let size = transform.decode(BARS, Some(&mut nv12))?;
+    let right: Vec<u8> = (0..320 * 192).map(|at| 40 + (at % 320 / 80) as u8 * 50).collect();
+    let same = size == Some((320, 192)) && looks_like(&nv12, &right, (320, 192));
+    if same { Ok(()) } else { Err("makes the wrong picture".into()) }
+}
+
+fn run(codec: Codec, inbox: &Receiver<Job>, outbox: &Sender<Answer>) {
     let failed = |why| drop(outbox.send(Answer::Failed(why)));
     let mf = match Mf::start() {
         Ok(mf) => mf,
         Err(e) => return failed(e),
     };
-    let mut transform = match Transform::open(&mf) {
+    let mut transform = match Transform::open(&mf, codec) {
         Ok(transform) => transform,
         Err(e) => return failed(e),
     };
+    if codec == Codec::Av1
+        && let Err(e) = test_av1(&mut transform)
+    {
+        return failed(format!("{} {e}", transform.name));
+    }
     if outbox.send(Answer::Ready).is_err() {
         return;
     }
@@ -240,6 +266,18 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_holds_no_av1_picture_back() {
+        let mf = Mf::start().unwrap();
+        let Ok(mut transform) = Transform::open(&mf, Codec::Av1) else {
+            return eprintln!("no hardware decoder for AV1 here: nothing tested");
+        };
+        for pause in [0, 0, 2500, 0] {
+            std::thread::sleep(Duration::from_millis(pause));
+            assert_eq!(test_av1(&mut transform), Ok(()), "after {pause} ms");
+        }
+    }
+
+    #[test]
     fn garbage_only_costs_the_picture() {
         let frames = stream(1280, 720, 6);
         let Some(mut decoder) = on_hardware(&frames) else { return };
@@ -288,19 +326,29 @@ mod tests {
         Some(Answer::Decoded(Some((64, 64)), if let Want::Rgba(rgba) = job.want { rgba } else { Vec::new() }))
     }
 
+    /// Waits until the graphics card has decoded all it was given.
+    fn catch_up(decoder: &mut Decoder) {
+        let start = Instant::now();
+        while !decoder.hardware.as_mut().unwrap().caught_up().unwrap() {
+            assert!(start.elapsed() < Duration::from_secs(20), "it never catches up");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn it_takes_over_only_from_a_keyframe_and_once_caught_up() {
         let frames = stream(64, 64, 8);
         let mut decoder = Decoder::new().unwrap();
         // Slow over its first picture, as real ones are.
-        decoder.hardware = Some(fake(|i, job| {
+        let (finish, finished) = channel();
+        decoder.hardware = Some(fake(move |i, job| {
             if i == 0 {
                 assert!(matches!(&job.want, Want::Check(luma) if luma.plane.len() == 64 * 64));
-                std::thread::sleep(Duration::from_millis(200));
+                finished.recv().unwrap();
             }
             decoded(job)
         }));
-        let mut play = |frame: &[u8]| {
+        let play = |decoder: &mut Decoder, frame: &[u8]| {
             assert_eq!(decoder.decode_with(frame, None, true).unwrap(), Some((64, 64)));
             (decoder.on_hardware(), decoder.hardware.as_ref().unwrap().behind)
         };
@@ -312,11 +360,12 @@ mod tests {
         assert_eq!(early.hardware.as_ref().unwrap().behind, None);
 
         // The first `caught_up` hears that it's ready, and that frame is a keyframe.
-        assert_eq!(play(&frames[0]), (false, Some(1)));
-        assert_eq!(play(&frames[1]), (false, Some(2)));
-        assert_eq!(play(&frames[2]), (false, Some(3)));
-        std::thread::sleep(Duration::from_millis(400));
-        assert!(play(&frames[3]).0);
+        assert_eq!(play(&mut decoder, &frames[0]), (false, Some(1)));
+        assert_eq!(play(&mut decoder, &frames[1]), (false, Some(2)));
+        assert_eq!(play(&mut decoder, &frames[2]), (false, Some(3)));
+        finish.send(()).unwrap();
+        catch_up(&mut decoder);
+        assert!(play(&mut decoder, &frames[3]).0);
     }
 
     #[test]
@@ -330,7 +379,7 @@ mod tests {
                 _ => decoded(job),
             }));
             decoder.decode_with(&frames[0], None, true).unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+            catch_up(&mut decoder);
             decoder.decode_with(&frames[1], None, true).unwrap();
             assert!(decoder.on_hardware());
             if !at_keyframe {
@@ -349,12 +398,15 @@ mod tests {
         for holds_back in [false, true] {
             let mut decoder = Decoder::new().unwrap();
             decoder.hardware = Some(fake(move |_, _| holds_back.then(|| Answer::Decoded(None, Vec::new()))));
-            for frame in frames.iter().cycle().take(MOST_BEHIND + 5) {
+            let start = Instant::now();
+            for frame in frames.iter().cycle() {
                 assert_eq!(decoder.decode_with(frame, None, true).unwrap(), Some((64, 64)));
                 assert!(!decoder.on_hardware());
-                std::thread::sleep(Duration::from_millis(1));
+                if decoder.given_up {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "it never gives up");
             }
-            assert!(decoder.given_up);
         }
     }
 }
