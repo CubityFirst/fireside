@@ -644,9 +644,13 @@ mod tests {
         let held = links.permits.clone().acquire_many_owned(CONCURRENT as u32).await.unwrap();
         links.fetch("http://127.0.0.1/kept.png".into());
         links.fetch("http://127.0.0.1/dropped.png".into());
+        // Let both get in line for a slot.
+        tokio::task::yield_now().await;
         links.cancel(&["http://127.0.0.1/dropped.png".into()]);
         drop(held);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Slots go out in order, and each request holds its own until it's done: once every slot is free
+        // again, both are finished, however busy the computer is.
+        let _all = links.permits.clone().acquire_many_owned(CONCURRENT as u32).await.unwrap();
         let urls: Vec<String> = events
             .lock()
             .unwrap()

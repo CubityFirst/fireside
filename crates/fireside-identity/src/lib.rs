@@ -442,7 +442,9 @@ mod tests {
 
     #[test]
     fn parallel_search_reaches_target_and_resumes() {
-        let id = Identity::generate("ash").unwrap();
+        // About one new identity in 64 is lucky enough to be at the target already, with nothing to search for.
+        let id =
+            std::iter::repeat_with(|| Identity::generate("ash").unwrap()).find(|id| id.security_level() < 14).unwrap();
         let progress = SearchProgress::default();
         let found = std::sync::Mutex::new(Vec::new());
         let start = (id.security_level(), id.counter());
