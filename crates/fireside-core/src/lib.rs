@@ -10,6 +10,10 @@
 //! out). The core knows nothing about the UI toolkit, so it can be driven by tests, a CLI or a
 //! headless bot as easily as by the Rune app.
 
+// For its features alone (see tools/shared-deps.py).
+#[cfg(windows)]
+use fireside_deps as _;
+
 mod conn;
 pub mod dm;
 pub mod files;

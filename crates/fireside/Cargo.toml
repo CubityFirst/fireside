@@ -33,3 +33,7 @@ jiff = { workspace = true, features = ["js"] }
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["Window", "Location", "History"] }
+
+# One build of each dependency for every `-p` (see tools/shared-deps.py).
+[target.'cfg(windows)'.dependencies]
+fireside-deps = { workspace = true }

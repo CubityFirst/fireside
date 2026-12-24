@@ -9,6 +9,10 @@
 //! fireside-server irc password alice   # make an IRC password for someone (see [irc] in config.toml)
 //! ```
 
+// For its features alone (see tools/shared-deps.py).
+#[cfg(windows)]
+use fireside_deps as _;
+
 mod attachments;
 mod bans;
 mod bulk;

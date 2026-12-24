@@ -10,6 +10,7 @@ members = [
     "crates/fireside-update",
     "crates/fireside-server",
     "crates/fireside",
+    "crates/fireside-deps",
 ]
 default-members = ["crates/fireside", "crates/fireside-server"]
 
@@ -29,6 +30,7 @@ fireside-core = { path = "crates/fireside-core" }
 fireside-audio = { path = "crates/fireside-audio" }
 fireside-video = { path = "crates/fireside-video" }
 fireside-update = { path = "crates/fireside-update" }
+fireside-deps = { path = "crates/fireside-deps" }
 
 # UI. Rune is pre-release: pin a `dev` revision and bump it deliberately
 # (see "Bumping Rune" in the Rune README).

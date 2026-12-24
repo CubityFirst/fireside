@@ -56,6 +56,8 @@ web-sys = { version = "0.3", features = [
 
 # Idle detection: time since the last keyboard or mouse input anywhere on the system.
 [target.'cfg(windows)'.dependencies]
+# One build of each dependency for every `-p` (see tools/shared-deps.py).
+fireside-deps = { workspace = true }
 windows = { version = "0.62", features = ["Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [dev-dependencies]

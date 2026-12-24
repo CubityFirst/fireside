@@ -25,6 +25,7 @@ crates/
                       also builds for browsers
   fireside-server     the self-hosted server binary (tokio + quinn + SQLite)
   fireside            the client app (Rune UI), for desktops and browsers
+  fireside-deps       no code: has every `-p` share one build of each dependency (tools/shared-deps.py)
 ```
 
 - **Transport:** one QUIC connection per server. Control messages (join, channels, text) go over
