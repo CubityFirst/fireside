@@ -17,11 +17,11 @@ use openidconnect::core::{
     CoreRevocationErrorResponse, CoreSubjectIdentifierType, CoreTokenIntrospectionResponse, CoreTokenType,
 };
 use openidconnect::{
-    AccessTokenHash, AdditionalClaims, AdditionalProviderMetadata, AuthorizationCode, Client, ClientId, ClientSecret,
-    CsrfToken, EmptyExtraTokenFields, EndSessionUrl, EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest,
-    HttpResponse, IdToken, IdTokenFields, IssuerUrl, LogoutRequest, Nonce, OAuth2TokenResponse, PkceCodeChallenge,
-    PkceCodeVerifier, PostLogoutRedirectUrl, ProviderMetadata, RedirectUrl, Scope, StandardErrorResponse,
-    StandardTokenResponse, TokenResponse,
+    AccessTokenHash, AdditionalClaims, AdditionalProviderMetadata, AuthorizationCode, ClaimsVerificationError, Client,
+    ClientId, ClientSecret, CsrfToken, EmptyExtraTokenFields, EndSessionUrl, EndpointMaybeSet, EndpointNotSet,
+    EndpointSet, HttpRequest, HttpResponse, IdToken, IdTokenFields, IdTokenVerifier, IssuerUrl, LogoutRequest, Nonce,
+    OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, PostLogoutRedirectUrl, ProviderMetadata, RedirectUrl,
+    Scope, SignatureVerificationError, StandardErrorResponse, StandardTokenResponse, TokenResponse,
 };
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
@@ -39,9 +39,11 @@ const ADMIN: &str = "admin";
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest answer read from the provider.
 const MAX_ANSWER: usize = 1 << 20;
-/// How long discovery and the provider's keys are kept. Someone who starts just before new keys
-/// come in is checked against a fresh copy.
+/// How long discovery and the provider's keys are kept, unless a token turns up that they don't fit.
 const KEEP: Duration = Duration::from_secs(5 * 60);
+/// How long until a provider that couldn't be reached is asked again. Whoever comes in between
+/// hears it at once, not after everyone before them has waited it out.
+const RETRY: Duration = Duration::from_secs(5);
 
 /// Claims beyond the standard ones.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -115,7 +117,7 @@ type OidcClient = Client<
 >;
 
 /// Who signed in, as the provider's signed ID token says.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Account {
     /// Stays the same whatever else changes. Never go by the email address.
     pub sub: String,
@@ -125,6 +127,15 @@ pub struct Account {
     pub groups: Vec<String>,
     /// To sign out with.
     pub id_token: String,
+}
+
+/// Without the ID token, which is good for signing them out.
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { sub, name, admin, groups, id_token: _ } = self;
+        let mut out = f.debug_struct("Account");
+        out.field("sub", sub).field("name", name).field("admin", admin).field("groups", groups).finish_non_exhaustive()
+    }
 }
 
 /// What has to be remembered between sending the browser off and its return.
@@ -142,7 +153,14 @@ pub struct Provider {
     redirect: RedirectUrl,
     signed_out: PostLogoutRedirectUrl,
     tls: Arc<ClientConfig>,
-    metadata: tokio::sync::Mutex<Option<(Instant, Metadata)>>,
+    published: tokio::sync::Mutex<Published>,
+}
+
+/// What came of asking the provider about itself, and when it was asked.
+#[derive(Default)]
+struct Published {
+    metadata: Option<(Instant, Metadata)>,
+    failed: Option<(Instant, String)>,
 }
 
 impl Provider {
@@ -157,7 +175,7 @@ impl Provider {
             redirect: RedirectUrl::new(format!("{site}{}", super::pages::CALLBACK))?,
             signed_out: PostLogoutRedirectUrl::new(format!("{site}{}", super::pages::SIGNED_OUT))?,
             tls: crate::integrations::request::tls(crate::integrations::request::public_roots()),
-            metadata: Default::default(),
+            published: Default::default(),
         })
     }
 
@@ -171,16 +189,33 @@ impl Provider {
 
     /// What the provider publishes about itself, with its keys.
     async fn metadata(&self) -> anyhow::Result<Metadata> {
+        self.metadata_since(None).await
+    }
+
+    /// The same, asked for after `since`.
+    async fn metadata_since(&self, since: Option<Instant>) -> anyhow::Result<Metadata> {
         // Held while fetching, so a crowd arriving at once asks once.
-        let mut kept = self.metadata.lock().await;
-        if let Some((_, metadata)) = kept.as_ref().filter(|(at, _)| at.elapsed() < KEEP) {
+        let mut kept = self.published.lock().await;
+        let good = |at: &Instant| at.elapsed() < KEEP && since.is_none_or(|since| *at > since);
+        if let Some((_, metadata)) = kept.metadata.as_ref().filter(|(at, _)| good(at)) {
             return Ok(metadata.clone());
         }
+        if let Some((_, why)) = kept.failed.as_ref().filter(|(at, _)| at.elapsed() < RETRY) {
+            bail!("{why} (a moment ago)");
+        }
         let http = |request| fetch(self.tls.clone(), request);
+        let asked = Instant::now();
         // This checks that it's about the issuer it was asked for.
-        let metadata = Metadata::discover_async(self.issuer.clone(), &http).await.map_err(explain)?;
-        *kept = Some((Instant::now(), metadata.clone()));
-        Ok(metadata)
+        match Metadata::discover_async(self.issuer.clone(), &http).await.map_err(explain) {
+            Ok(metadata) => {
+                *kept = Published { metadata: Some((asked, metadata.clone())), failed: None };
+                Ok(metadata)
+            }
+            Err(e) => {
+                kept.failed = Some((Instant::now(), format!("{e:#}")));
+                Err(e)
+            }
+        }
     }
 
     fn client(&self, metadata: Metadata) -> OidcClient {
@@ -215,7 +250,7 @@ impl Provider {
     /// Exchanges the code the browser came back with, and checks the ID token: its signature
     /// against the provider's published keys, issuer, audience, expiry and nonce.
     pub async fn finish(&self, code: String, attempt: Attempt) -> anyhow::Result<Account> {
-        let client = self.client(self.metadata().await?);
+        let mut client = self.client(self.metadata().await?);
         let http = |request| fetch(self.tls.clone(), request);
         let tokens = client
             .exchange_code(AuthorizationCode::new(code))?
@@ -224,9 +259,17 @@ impl Provider {
             .await
             .map_err(explain)?;
         let token = tokens.id_token().context("the provider sent no ID token")?;
-        // Only the provider's own keys: the library would take the client secret as one too.
-        let verifier = client.id_token_verifier().set_allowed_algs([CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256]);
-        let claims = token.claims(&verifier, &attempt.nonce).map_err(|e| explain(e).context("bad ID token"))?;
+        let received = Instant::now();
+        let mut claims = token.claims(&verifier(&client), &attempt.nonce);
+        // It may be signed with a key that's newer than the ones we have.
+        if let Err(ClaimsVerificationError::SignatureVerification(
+            SignatureVerificationError::NoMatchingKey | SignatureVerificationError::CryptoError(_),
+        )) = claims
+        {
+            client = self.client(self.metadata_since(Some(received)).await?);
+            claims = token.claims(&verifier(&client), &attempt.nonce);
+        }
+        let claims = claims.map_err(|e| explain(e).context("bad ID token"))?;
         // The library leaves these two to us.
         if let Some(party) = claims.authorized_party() {
             ensure!(*party == self.client_id, "the ID token was made for another app");
@@ -235,7 +278,7 @@ impl Provider {
             let hash = AccessTokenHash::from_token(
                 tokens.access_token(),
                 token.signing_alg()?,
-                token.signing_key(&verifier)?,
+                token.signing_key(&verifier(&client))?,
             )?;
             ensure!(hash == *expected, "the access token isn't the ID token's");
         }
@@ -262,6 +305,11 @@ impl Provider {
             .set_post_logout_redirect_uri(self.signed_out.clone());
         Ok(Some(request.http_get_url()))
     }
+}
+
+/// Takes only the provider's own keys: the library would take the client secret as one too.
+fn verifier(client: &OidcClient) -> IdTokenVerifier<'_, CoreJsonWebKey> {
+    client.id_token_verifier().set_allowed_algs([CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256])
 }
 
 /// An error with what caused it. The library's own messages stop at the first.

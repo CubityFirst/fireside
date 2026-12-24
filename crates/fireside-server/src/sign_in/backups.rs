@@ -11,7 +11,7 @@ use crate::Ctx;
 use crate::db::Db;
 
 /// Identities one account can have backups of.
-const MAX_BACKUPS: usize = 16;
+pub(super) const MAX_BACKUPS: i64 = 16;
 
 /// What a code that was handed in is good for.
 #[derive(Debug)]
@@ -117,7 +117,7 @@ impl Db {
         .bind(uid)
         .fetch_one(&mut *tx)
         .await?;
-        if here == 0 && others >= MAX_BACKUPS as i64 {
+        if here == 0 && others >= MAX_BACKUPS {
             return Ok(false);
         }
         // In the order of `Backup::is_newer_than`. The account needs no change: signing in moves it.

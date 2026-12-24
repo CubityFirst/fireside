@@ -128,6 +128,8 @@ where
         match ctx.redeem(&uid, &code).await? {
             Some(HandedIn::Account(signed_in)) => account = Some(signed_in),
             Some(HandedIn::Found(found)) => sign_in_news = Some(ServerMsg::IdentityFound { found }),
+            // It may have worked just before the connection was lost, and the app is trying again.
+            None if ctx.sign_in_state(&uid).await?.is_some_and(|s| s.account.is_some()) => {}
             None => sign_in_news = Some(ServerMsg::SignInFailed { message: sign_in::LINK_EXPIRED.to_owned() }),
         }
     }
@@ -893,11 +895,11 @@ impl Client {
                 }
             }
             ClientMsg::SignOut => {
-                if let Some(url) = ctx.sign_out(&self.uid).await? {
-                    self.send(ServerMsg::SignedOut { url });
-                    if ctx.sign_in_needed(&self.uid).await?.is_some() {
-                        ctx.send_to_sign_in(&self.uid);
-                    }
+                // Also if it ended by itself a moment ago: the app is waiting to hear.
+                let url = ctx.sign_out(&self.uid).await?.unwrap_or_default();
+                self.send(ServerMsg::SignedOut { url });
+                if ctx.sign_in_needed(&self.uid).await?.is_some() {
+                    ctx.send_to_sign_in(&self.uid);
                 }
             }
             ClientMsg::FetchBans { after } => {

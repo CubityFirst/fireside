@@ -3,6 +3,7 @@
 use fireside_proto::RoleId;
 use sqlx::SqliteConnection;
 
+use super::backups::MAX_BACKUPS;
 use super::oidc::Account;
 use crate::db::{Db, now};
 
@@ -77,7 +78,18 @@ impl Db {
         .bind(expires_at)
         .execute(&mut *tx)
         .await?;
-        // Its sealed copy goes with it, or it'd be left to an account they no longer use.
+        // Its sealed copy goes with it, or it'd be left to an account they no longer use. If there's
+        // no room it's dropped, and the app, which has it too, hears why when it sends it again.
+        sqlx::query(
+            "DELETE FROM identity_backups WHERE uid = ?3 AND NOT (issuer = ?1 AND sub = ?2)
+               AND (SELECT COUNT(*) FROM identity_backups WHERE issuer = ?1 AND sub = ?2) >= ?4",
+        )
+        .bind(issuer)
+        .bind(&account.sub)
+        .bind(uid)
+        .bind(MAX_BACKUPS)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("UPDATE identity_backups SET issuer = ?, sub = ? WHERE uid = ?")
             .bind(issuer)
             .bind(&account.sub)

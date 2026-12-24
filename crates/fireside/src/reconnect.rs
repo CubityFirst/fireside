@@ -47,10 +47,15 @@ impl Retry {
         self.at = None;
     }
 
+    /// Whether it's tried again by itself after ending for `reason`.
+    pub fn tries_again(&self, reason: &str) -> bool {
+        !self.hopeless && reason != "disconnected" && !reason.contains(FINGERPRINT_MISMATCH)
+    }
+
     /// The connection ended, for the core's `reason`. `"disconnected"` means this client
     /// closed it.
     pub fn ended(&mut self, reason: &str, now: i64) {
-        if self.hopeless || reason == "disconnected" || reason.contains(FINGERPRINT_MISMATCH) {
+        if !self.tries_again(reason) {
             self.at = None;
             return;
         }

@@ -89,7 +89,8 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                 about = about.child(text(link).font(theme::LABEL).color(p.muted).w_full().wrap());
             }
             if from.avatar.is_some_and(|a| s.image(Some(a)).is_none()) {
-                about = about.child(text("Has a picture").font(theme::LABEL).color(p.faint));
+                let what = "There's a picture too. It can only be shown once you're connected; you can change it then.";
+                about = about.child(text(what).font(theme::LABEL).color(p.muted).w_full().wrap());
             }
             let picture = picture(s, from.avatar, name, &identity.uid().to_string(), 48.0, false, p);
             let who = row().w_full().gap(14.0).padding(14.0).radius(8.0).fill(p.chrome).child(picture).child(about);

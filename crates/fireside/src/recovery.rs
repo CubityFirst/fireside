@@ -5,6 +5,7 @@
 
 use fireside_core::backup::{Backup, BackupError, CodeError, RecoveryCode};
 use fireside_core::{Command, Identity, Uid, store};
+use fireside_proto::profile::clean_profile;
 use fireside_proto::sign_in::{Code, Found};
 use fireside_proto::{ClientMsg, clean_nickname};
 use rune::{TextEdit, Tx};
@@ -188,7 +189,12 @@ impl State {
     // Coming back
 
     /// Your account has been on `server` as somebody else. `code` is good for either of you.
-    pub fn ask_who_to_be(&mut self, server: u64, code: String, found: Vec<Found>) {
+    pub fn ask_who_to_be(&mut self, server: u64, code: String, mut found: Vec<Found>) {
+        // It's shown where the recovery code is typed: only what could be somebody's.
+        for f in &mut found {
+            f.nickname = clean_nickname(&f.nickname).unwrap_or_default();
+            f.profile = clean_profile(&f.profile).unwrap_or_default();
+        }
         let typed = Box::new(TextEdit::new(""));
         self.recovery.dialog = Some(Dialog::Found { server, code, found, typed, error: None });
     }

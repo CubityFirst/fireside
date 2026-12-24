@@ -41,7 +41,7 @@ const CLIENT_SECRET_VAR: &str = "FIRESIDE_OIDC_CLIENT_SECRET";
 
 /// How long someone has from asking for a link to handing in the code.
 const LINK_LASTS: Duration = Duration::from_secs(10 * 60);
-/// Links kept at once, in all and for one identity. The oldest go first.
+/// Links kept at once, in all and for one identity. Those that got the least far go first.
 const MAX_LINKS: usize = 4096;
 const MAX_LINKS_EACH: usize = 4;
 /// How often sign-ins that ran out are ended.
@@ -86,6 +86,26 @@ enum Stage {
     Back { code: String, account: Account },
     /// To sign out with this ID token.
     Leaving { id_token: String },
+}
+
+impl Stage {
+    /// How much would be lost with it. Anyone can ask for links, but each step past that takes a
+    /// browser, and the last one an account.
+    fn worth(&self) -> u8 {
+        match self {
+            Self::Fresh | Self::Leaving { .. } => 0,
+            Self::AtProvider { .. } => 1,
+            Self::Back { .. } => 2,
+        }
+    }
+}
+
+/// Makes room by dropping the link that's worth the least of those that `count`, the oldest of them.
+fn drop_one(links: &mut Vec<Link>, count: impl Fn(&Link) -> bool) {
+    let candidates = links.iter().enumerate().filter(|(_, l)| count(l));
+    if let Some((at, _)) = candidates.min_by_key(|(_, l)| l.stage.worth()) {
+        links.remove(at);
+    }
 }
 
 impl Link {
@@ -167,13 +187,11 @@ impl SignIn {
         let ticket = random();
         let mut links = self.links.lock().unwrap();
         links.retain(|l| l.made.elapsed() < LINK_LASTS);
-        while links.len() >= MAX_LINKS {
-            links.remove(0);
+        if links.iter().filter(|l| l.uid == uid).count() >= MAX_LINKS_EACH {
+            drop_one(&mut links, |l| l.uid == uid);
         }
-        if links.iter().filter(|l| l.uid == uid).count() >= MAX_LINKS_EACH
-            && let Some(oldest) = links.iter().position(|l| l.uid == uid)
-        {
-            links.remove(oldest);
+        if links.len() >= MAX_LINKS {
+            drop_one(&mut links, |_| true);
         }
         links.push(Link { uid: uid.to_owned(), ticket: ticket.clone(), made: Instant::now(), stage });
         format!("{}{path}?ticket={ticket}", self.site)

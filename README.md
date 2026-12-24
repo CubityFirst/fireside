@@ -322,9 +322,17 @@ With systemd, put the two in a file only root can read, and add
 - **Roles:** `admin` gives the highest role with the Administrator permission. A group gives the
   role `[oidc.groups]` names, and groups that aren't there give nothing. Both are read again at each
   sign-in, and go when it ends. A role someone also has by hand, or from a key, stays.
+  So taking someone's access away at the provider takes effect here when their sign-in runs out,
+  after `session_days`, and a role from a group that you take off by hand is back at their next.
+  Don't let accounts be your only administrators: if their sign-ins run out, there are none.
+- **The provider** has to put `roles` and `groups` in the ID token itself, as lists, and sign it with
+  RS256. Someone with either as anything but a list can't sign in. Leaving them out is fine.
 - **Bans** are still on identities, but a banned identity's account can't be used to bring a new
-  one in.
-- **Signing out** ends it on this server, then at the provider.
+  one in. One that had signed in with it before the ban stays.
+- **Signing out** ends it on this server, then at the provider, which may sign you out of other
+  things you use it for. Until then the server's database has your ID token, only to do that with.
+- **`issuer`** is part of every account. Changing it ends all sign-ins, and a sealed copy (below) is
+  only found again once its owner signs in from a device that still has the identity.
 - **Versions:** a server with `required = true` turns away apps from before protocol version 54.
   In the browser app, you can only sign in to the server whose site it's opened from.
 

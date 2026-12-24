@@ -68,6 +68,8 @@ impl Default for Making {
 struct Provider {
     issuer: String,
     making: Making,
+    /// The key it says it signs with, if it isn't [`KEY`].
+    published: Option<&'static LazyLock<String>>,
     /// The parameters the browser last came with.
     asked: HashMap<String, String>,
     /// The code it was sent back with.
@@ -123,7 +125,10 @@ impl Provider {
                     "authorization_response_iss_parameter_supported": true,
                 }),
             ),
-            "/jwks" => (StatusCode::OK, json!({ "keys": [signing_key(&KEY).as_verification_key()] })),
+            "/jwks" => {
+                let key = signing_key(self.published.unwrap_or(&KEY));
+                (StatusCode::OK, json!({ "keys": [key.as_verification_key()] }))
+            }
             "/token" => self.token(parts, body),
             _ => (StatusCode::NOT_FOUND, json!({})),
         }
@@ -519,6 +524,8 @@ async fn an_answer_only_counts_once_in_the_browser_that_asked() {
 
     gone(w.get(back.as_str(), None).await);
     gone(w.get(back.as_str(), Some("__Host-fireside-sign-in=another")).await);
+    // Under the name that a neighbouring site could set.
+    gone(w.get(back.as_str(), Some(cookie.trim_start_matches("__Host-"))).await);
     let changed = |name: &str, to: &str| {
         let pairs: Vec<(String, String)> = back.query_pairs().into_owned().collect();
         let mut url = back.clone();
@@ -576,6 +583,72 @@ async fn links_dont_pile_up() {
     assert_eq!(w.get(&mine[0], None).await.status, StatusCode::GONE);
     assert_eq!(w.get(&mine[9], None).await.status, StatusCode::FOUND);
     assert_eq!(w.get(&theirs, None).await.status, StatusCode::FOUND);
+}
+
+/// However many ask for links and leave them, whoever is at the provider or back from it can finish.
+#[tokio::test]
+async fn a_flood_of_links_doesnt_get_in_the_way() {
+    let w = World::new(Settings::default()).await;
+    let code = w.code("misty", json!({})).await;
+    let (back, cookie) = w.at_provider(&w.sign_in().start("ash")).await;
+    // Their own app asking again and again, and strangers.
+    for n in 0..super::MAX_LINKS + 10 {
+        w.sign_in().start("ash");
+        w.sign_in().start(&format!("stranger {n}"));
+    }
+    let links = w.sign_in().links.lock().unwrap().len();
+    assert!(links <= super::MAX_LINKS, "{links}");
+    assert!(w.get(back.as_str(), Some(&cookie)).await.param(CODE_PARAM).is_some());
+    assert!(w.redeem("misty", &code).await.is_some());
+}
+
+#[tokio::test]
+async fn a_link_asks_the_provider_about_one_answer() {
+    let w = World::new(Settings::default()).await;
+    let link = w.sign_in().start("ash");
+    let (mut back, cookie) = w.at_provider(&link).await;
+    let pairs: Vec<(String, String)> = back.query_pairs().into_owned().collect();
+    let junk = pairs.iter().map(|(k, v)| (k.as_str(), if k == "code" { "junk" } else { v.as_str() }));
+    back.query_pairs_mut().clear().extend_pairs(junk);
+    assert_eq!(w.get(back.as_str(), Some(&cookie)).await.param(ERROR_PARAM).as_deref(), Some("failed"));
+    assert_eq!(w.get(&link, None).await.status, StatusCode::GONE);
+    assert_eq!(w.provider.lock().unwrap().hits["/token"], 1);
+}
+
+#[tokio::test]
+async fn a_key_the_provider_only_just_changed_to_is_fetched() {
+    let w = World::new(Settings::default()).await;
+    assert!(w.outcome().await);
+    {
+        let mut provider = w.provider.lock().unwrap();
+        provider.published = Some(&OTHER_KEY);
+        provider.making = Making { key: &OTHER_KEY, ..Default::default() };
+    }
+    assert!(w.outcome().await);
+    assert_eq!(w.provider.lock().unwrap().hits["/jwks"], 2);
+    // And the old one is no good any more.
+    w.making(json!({}));
+    assert!(!w.outcome().await);
+}
+
+#[tokio::test]
+async fn a_provider_in_trouble_isnt_asked_by_everyone() {
+    let mut w = World::new(Settings::default()).await;
+    let issuer = format!("{}/nothing", w.provider.lock().unwrap().issuer);
+    Arc::get_mut(&mut w.s.ctx).unwrap().sign_in = Some(sign_in(&issuer, &Settings::default()));
+    for _ in 0..3 {
+        assert_eq!(w.get(&w.sign_in().start("ash"), None).await.status, StatusCode::BAD_GATEWAY);
+    }
+    assert_eq!(w.provider.lock().unwrap().hits["/nothing/.well-known/openid-configuration"], 1);
+}
+
+#[tokio::test]
+async fn an_account_isnt_logged_with_its_token() {
+    let w = World::new(Settings::default()).await;
+    let code = w.code("ash", json!({})).await;
+    let account = w.redeem("ash", &code).await.unwrap();
+    let shown = format!("{account:?}");
+    assert!(shown.contains("sub-1") && !shown.contains(&account.id_token), "{shown}");
 }
 
 #[tokio::test]
@@ -715,7 +788,7 @@ async fn signing_out_ends_it_here_and_at_the_provider() {
     assert!(done.text.contains("signed out"));
 
     ash.send(ClientMsg::SignOut).await;
-    assert!(ash.received().is_empty(), "they already are");
+    assert_eq!(ash.received(), [ServerMsg::SignedOut { url: String::new() }], "they already are, but it's waiting");
 }
 
 #[tokio::test]
@@ -890,7 +963,7 @@ async fn without_a_provider_nothing_is_offered() {
     ash.send(ClientMsg::FinishSignIn(Code { code: "x".into(), as_new: false })).await;
     assert_eq!(failure(&ash.received()), Some(super::NOT_OFFERED));
     ash.send(ClientMsg::SignOut).await;
-    assert!(ash.received().is_empty());
+    assert_eq!(ash.received(), [ServerMsg::SignedOut { url: String::new() }]);
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1071,7 +1144,31 @@ async fn one_account_cant_fill_the_disk() {
     let mut device = Device::connect(&w.s.ctx, &people[0].uid, false).await;
     let newer = people[0].at(2);
     device.send(ClientMsg::StoreBackup { backup: newer.clone() }).await;
-    assert_eq!(state(&device.received()).unwrap().backup, Some(newer));
+    assert_eq!(state(&device.received()).unwrap().backup, Some(newer.clone()));
+
+    // Nor by way of another account. Its owner hears that it isn't kept.
+    let mut device = w.leaves_backup(last, json!({ "sub": "sub-2" })).await;
+    let code = w.code(&last.uid, json!({})).await;
+    assert_eq!(state(&w.hand_in(&mut device, &code, true).await).unwrap().backup, None);
+    device.send(ClientMsg::StoreBackup { backup: last.at(1) }).await;
+    assert!(complaint(&device.received()).unwrap().contains("16"));
+    // Signing in again with the full account costs nobody theirs.
+    let mut device = Device::connect(&w.s.ctx, &people[0].uid, false).await;
+    let code = w.code(&people[0].uid, json!({})).await;
+    assert_eq!(state(&w.hand_in(&mut device, &code, false).await).unwrap().backup, Some(newer));
+}
+
+/// The app hands a code in again if the connection went before it had an answer.
+#[tokio::test]
+async fn a_code_handed_in_twice_isnt_a_failure_if_it_worked() {
+    let w = World::new(Settings { required: true, ..Default::default() }).await;
+    let ash = Person::new("ash");
+    let code = w.code(&ash.uid, json!({})).await;
+    for _ in 0..2 {
+        let heard = w.knock(&ash.identity, PROTOCOL_VERSION, Some(code.clone())).await;
+        assert_eq!(failure(&heard), None);
+        assert!(state(&heard).unwrap().account.is_some());
+    }
 }
 
 #[tokio::test]

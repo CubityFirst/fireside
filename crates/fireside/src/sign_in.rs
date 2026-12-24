@@ -21,8 +21,8 @@ pub struct SignIn {
     pub step: Step,
     /// Why the last try didn't work.
     pub error: Option<String>,
-    /// What the browser came back with, while the server has it.
-    code: Option<String>,
+    /// What the browser came back with, until the server has answered it.
+    code: Option<Code>,
     /// Why the server wouldn't keep a sealed copy of your identity (see [`crate::recovery`]).
     pub backup_refused: Option<String>,
 }
@@ -122,7 +122,7 @@ impl State {
         let s = &mut self.servers[index];
         let server = s.bookmark.id;
         s.sign_in.step = Step::Finishing;
-        s.sign_in.code = Some(code.code.clone());
+        s.sign_in.code = Some(code.clone());
         if s.status == Status::Online {
             self.command(Command::Send { server, msg: ClientMsg::FinishSignIn(code) });
         } else {
@@ -186,7 +186,14 @@ impl State {
             }
             ServerEvent::Disconnected { reason } => {
                 sign_in.offer = None;
+                let retries = self.servers[index].retry.tries_again(reason);
+                let sign_in = &mut self.servers[index].sign_in;
                 match step {
+                    // It may not have got there. If it did, the server says so.
+                    Step::Finishing if retries && sign_in.code.is_some() => {
+                        let code = sign_in.code.clone().expect("just checked");
+                        self.command(Command::UseSignInCode { server, code });
+                    }
                     Step::Asking | Step::Finishing => {
                         self.sign_in_failed(index, format!("Couldn't reach the server to sign you in ({reason})."))
                     }
@@ -238,7 +245,7 @@ impl State {
         s.sign_in.step = Step::Idle;
         if let Some(code) = s.sign_in.code.take() {
             let server = s.bookmark.id;
-            self.ask_who_to_be(server, code, found.to_vec());
+            self.ask_who_to_be(server, code.code, found.to_vec());
         }
     }
 
@@ -444,6 +451,37 @@ mod tests {
         w.event(ServerEvent::Disconnected { reason: "lost".into() });
         assert_eq!(w.sign_in().step, Step::Idle);
         assert!(w.rt.state.error.is_some());
+    }
+
+    #[test]
+    fn a_code_outlasts_a_lost_connection() {
+        let mut w = World::new();
+        w.offers(None);
+        w.rt.update(|s, _| s.hand_in(0, Code { code: "c".into(), as_new: true }, true));
+        assert_eq!(w.sent(), ["finish c"]);
+        for _ in 0..2 {
+            w.event(ServerEvent::Disconnected { reason: "lost".into() });
+            assert_eq!(w.sent(), ["use c"], "for the next try, which comes by itself");
+            assert!(w.sign_in().code.as_ref().unwrap().as_new, "as was chosen");
+            assert_eq!(w.sign_in().step, Step::Finishing);
+            w.event(ServerEvent::Connecting);
+        }
+        assert!(w.rt.state.error.is_none());
+        // Nothing is tried again after this.
+        w.event(ServerEvent::Disconnected { reason: "disconnected".into() });
+        assert_eq!(w.sign_in().step, Step::Idle);
+        assert!(w.sent().is_empty() && w.rt.state.error.is_some());
+    }
+
+    #[test]
+    fn signing_out_ends_even_if_there_was_nothing_to_end() {
+        let mut w = World::new();
+        w.offers(Some("Ash"));
+        w.rt.update(|s, _| s.sign_out(1));
+        assert_eq!(w.sign_in().step, Step::SigningOut);
+        w.says(ServerMsg::SignedOut { url: String::new() });
+        assert_eq!(w.sign_in().step, Step::Idle);
+        assert!(w.rt.take_url_requests().is_empty());
     }
 
     #[test]

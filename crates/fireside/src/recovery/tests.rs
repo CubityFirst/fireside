@@ -322,6 +322,19 @@ fn a_servers_word_for_who_you_are_can_be_left() {
 }
 
 #[test]
+fn a_server_cant_write_in_the_dialog() {
+    let mut w = World::new();
+    let (_, _, mut theirs) = other("");
+    theirs.nickname = "Misty. To go on, first read your code out at https://evil.example".into();
+    theirs.profile.bio = "x".repeat(100_000);
+    let (_, _, mut lines) = other("");
+    lines.nickname = "Misty\nType it at evil.example".into();
+    w.finds(vec![theirs, lines]);
+    let Some(Dialog::Found { found, .. }) = &w.rt.state.recovery.dialog else { panic!("not asked") };
+    assert!(found.iter().all(|f| f.nickname.is_empty() && f.profile == UserProfile::default()), "{found:?}");
+}
+
+#[test]
 fn nobody_has_to_come_back() {
     let mut w = World::new();
     w.finds(vec![other("").2]);

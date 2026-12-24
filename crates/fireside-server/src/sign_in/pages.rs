@@ -88,7 +88,7 @@ async fn callback(sign_in: &SignIn, query: &HashMap<String, String>, headers: &H
         let link = links.iter_mut().find(|l| {
             l.made.elapsed() < LINK_LASTS
                 && matches!(&l.stage, Stage::AtProvider { attempt, browser, .. }
-                    if attempt.state.secret() == state && browser_of(headers).any(|b| b == browser))
+                    if attempt.state.secret() == state && browser_of(sign_in, headers).any(|b| b == browser))
         });
         let link = link.ok_or_else(expired)?;
         // Taken, so an answer counts once.
@@ -115,6 +115,8 @@ async fn callback(sign_in: &SignIn, query: &HashMap<String, String>, headers: &H
         }
         Err(e) => {
             tracing::warn!("a sign-in with {} didn't check out: {e:#}", sign_in.name);
+            // Each try asks the provider, as this server: it takes a new link.
+            sign_in.links.lock().unwrap().retain(|l| l.ticket != ticket);
             (ERROR_PARAM, "failed".to_owned())
         }
     };
@@ -183,18 +185,24 @@ fn unreachable(sign_in: &SignIn, e: &anyhow::Error) -> Problem {
 const SECURE_COOKIE: &str = "__Host-fireside-sign-in";
 const LOCAL_COOKIE: &str = "fireside-sign-in";
 
+/// The cookie's name on this site. No other counts: a neighbouring site can set one without the prefix.
+fn cookie_name(sign_in: &SignIn) -> &'static str {
+    if sign_in.site.starts_with("https://") { SECURE_COOKIE } else { LOCAL_COOKIE }
+}
+
 fn cookie(sign_in: &SignIn, value: &str, seconds: u64) -> HeaderValue {
-    let (name, secure) =
-        if sign_in.site.starts_with("https://") { (SECURE_COOKIE, " Secure;") } else { (LOCAL_COOKIE, "") };
+    let name = cookie_name(sign_in);
+    let secure = if name == SECURE_COOKIE { " Secure;" } else { "" };
     // Lax, as the provider's redirect comes from another site.
     let cookie = format!("{name}={value}; Path=/; Max-Age={seconds}; HttpOnly;{secure} SameSite=Lax");
     HeaderValue::from_str(&cookie).expect("made of plain characters")
 }
 
-fn browser_of(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+fn browser_of<'a>(sign_in: &SignIn, headers: &'a HeaderMap) -> impl Iterator<Item = &'a str> {
+    let ours = cookie_name(sign_in);
     let all = headers.get_all(COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';'));
     all.filter_map(|pair| pair.trim().split_once('='))
-        .filter(|(name, value)| [SECURE_COOKIE, LOCAL_COOKIE].contains(name) && !value.is_empty())
+        .filter(move |(name, value)| *name == ours && !value.is_empty())
         .map(|(_, value)| value)
 }
 

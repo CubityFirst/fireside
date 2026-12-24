@@ -32,9 +32,11 @@ pub enum Costly {
     File,
     /// What you've read, marking more as read, or a page of your mentions.
     Reads,
+    /// Signing in or out, or a sealed copy of your identity.
+    SignIn,
 }
 
-const KINDS: usize = 8;
+const KINDS: usize = 9;
 
 impl Costly {
     /// The kind of `msg`, if it's paced.
@@ -51,6 +53,10 @@ impl Costly {
             ClientMsg::SearchMessages { .. } => Self::Search,
             ClientMsg::StartUpload { .. } | ClientMsg::FetchAttachment { .. } => Self::File,
             ClientMsg::FetchReadState | ClientMsg::MarkRead { .. } | ClientMsg::FetchMentions { .. } => Self::Reads,
+            ClientMsg::StartSignIn
+            | ClientMsg::FinishSignIn(_)
+            | ClientMsg::SignOut
+            | ClientMsg::StoreBackup { .. } => Self::SignIn,
             _ => return None,
         })
     }
@@ -84,6 +90,8 @@ impl Costly {
             // what's read as channels are opened and every couple of seconds while messages come
             // in, and pages through mentions one press at a time.
             Self::Reads => (60.0, 5.0),
+            // A press at a time, each but the last with a trip through the browser in between.
+            Self::SignIn => (10.0, 0.5),
         }
     }
 }
@@ -106,6 +114,7 @@ impl Throttle {
             Costly::Search,
             Costly::File,
             Costly::Reads,
+            Costly::SignIn,
         ];
         let mut tokens = [0.0; KINDS];
         for kind in kinds {
@@ -141,6 +150,7 @@ mod tests {
         Costly::Search,
         Costly::File,
         Costly::Reads,
+        Costly::SignIn,
     ];
 
     #[test]
@@ -164,6 +174,8 @@ mod tests {
             (ClientMsg::FetchMembers, Costly::Members),
             (ClientMsg::CancelScheduled { id: 1 }, Costly::Scheduled),
             (ClientMsg::FetchAttachment { id: AttachmentId([0; 16]), offset: 0 }, Costly::File),
+            (ClientMsg::StartSignIn, Costly::SignIn),
+            (ClientMsg::StoreBackup { backup: Vec::new() }, Costly::SignIn),
         ];
         for (msg, kind) in paced {
             assert_eq!(Costly::of(&msg), Some(kind), "{msg:?}");

@@ -1606,7 +1606,8 @@ pub enum ServerMsg {
     BackupRefused {
         message: String,
     },
-    /// You're signed out here. Open `url` in the browser to sign out at the provider too.
+    /// You're signed out here. Open `url` in the browser to sign out at the provider too. Empty if
+    /// you weren't signed in.
     SignedOut {
         url: String,
     },
