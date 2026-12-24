@@ -19,6 +19,7 @@ crates/
   fireside-audio      capture, playback, Opus, voice activity, noise suppression, echo
                       cancellation, jitter buffer, mixing (no UI);
                       Web Audio in browsers
+  fireside-net        sending over QUIC: congestion control that leaves room for voice, late voice dropped
   fireside-video      screen and camera capture, scaling, H.264 encode/decode (no UI)
   fireside-core       client engine: identity + server list on disk, QUIC connections (no UI);
                       also builds for browsers
@@ -28,6 +29,10 @@ crates/
 
 - **Transport:** one QUIC connection per server. Control messages (join, channels, text) go over
   a reliable stream. Voice goes over unreliable datagrams, since a late audio packet is useless.
+  Voice that can't be sent in time is dropped, and while there is voice, packet loss can't
+  shrink the congestion window below what it needs unless the loss is heavy
+  (`cargo run -p fireside-net --example voice_link` simulates it). A screen share's sound goes the
+  same way.
 - **Voice routing:** the server forwards Opus packets to everyone else in the channel without
   decoding them (an SFU, like Mumble). Server CPU stays tiny.
 - **Video (screen sharing and cameras):** each encoded video frame goes on its own QUIC stream,

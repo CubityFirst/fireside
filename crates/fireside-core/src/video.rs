@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use fireside_audio::app_sound::{AppSound, AppSoundSource, AppSoundState};
 use fireside_audio::stream_sound::{StreamSound, StreamSounds};
+use fireside_net::VoiceLink;
 use fireside_proto::stream_sound::{self, SoundPacket};
 use fireside_proto::video::{self, Frame, Limits, ShareRequest, ShareSource, StreamId, VideoStream};
 use fireside_proto::{ClientMsg, ServerMsg, SessionId};
@@ -156,7 +157,7 @@ pub struct SharingStatus {
 /// Sends encoded frames to the server, one stream each, and tells the sharer when to hold off.
 struct Uploader {
     tx: mpsc::UnboundedSender<EncodedFrame>,
-    conn: quinn::Connection,
+    link: VoiceLink,
     stream: StreamId,
     state: Arc<UploadState>,
 }
@@ -185,10 +186,10 @@ impl FrameSink for Uploader {
             in_flight.front().map(|(sent, _)| sent.elapsed())
         };
         let mut uplink = self.uplink.lock().unwrap();
-        let ready = uplink.ready(self.stream, self.conn.rtt(), oldest, Instant::now());
+        let ready = uplink.ready(self.stream, self.link.conn().rtt(), oldest, Instant::now());
         if !ready && uplink.measuring() {
             // Too short for a voice packet, so the server ignores it. Its acknowledgement is enough.
-            let _ = self.conn.send_datagram(vec![0].into());
+            self.link.send(vec![0].into());
         }
         ready
     }
@@ -221,12 +222,7 @@ impl Drop for Uploader {
 }
 
 impl Uploader {
-    fn start(
-        stream: StreamId,
-        conn: quinn::Connection,
-        uplink: Arc<Mutex<Uplink>>,
-        runtime: &tokio::runtime::Handle,
-    ) -> Self {
+    fn start(stream: StreamId, link: VoiceLink, uplink: Arc<Mutex<Uplink>>, runtime: &tokio::runtime::Handle) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<EncodedFrame>();
         uplink.lock().unwrap().join(stream);
         let state = Arc::new(UploadState {
@@ -236,7 +232,7 @@ impl Uploader {
             lost: AtomicBool::new(false),
         });
         runtime.spawn({
-            let (conn, state) = (conn.clone(), state.clone());
+            let (conn, state) = (link.conn().clone(), state.clone());
             async move {
                 while let Some(frame) = rx.recv().await {
                     state.queued.fetch_sub(1, Ordering::Relaxed);
@@ -277,7 +273,7 @@ impl Uploader {
                 }
             }
         });
-        Self { tx, conn, stream, state }
+        Self { tx, link, stream, state }
     }
 }
 
@@ -317,7 +313,7 @@ struct WatchCounters {
 }
 
 struct ServerVideo {
-    conn: quinn::Connection,
+    link: VoiceLink,
     /// Our session on this server.
     session: SessionId,
     /// Control messages on this connection.
@@ -456,13 +452,13 @@ impl Video {
     pub fn connected(
         self: &Arc<Self>,
         server: ServerId,
-        conn: quinn::Connection,
+        link: VoiceLink,
         session: SessionId,
         control: mpsc::UnboundedSender<ClientMsg>,
     ) -> VideoGuard {
-        let id = conn.stable_id();
+        let id = link.conn().stable_id();
         let entry = ServerVideo {
-            conn,
+            link,
             session,
             control,
             uplink: Arc::new(Mutex::new(Uplink::new(Instant::now()))),
@@ -484,7 +480,7 @@ impl Video {
         let gone = {
             let mut servers = self.servers.lock().unwrap();
             // Unless it has been replaced already.
-            let current = servers.get(&server).is_some_and(|s| s.conn.stable_id() == conn);
+            let current = servers.get(&server).is_some_and(|s| s.link.conn().stable_id() == conn);
             current.then(|| servers.remove(&server))
         };
         // Joins its players' threads; outside the lock.
@@ -511,7 +507,7 @@ impl Video {
                 let over = |key: &Key| !list.iter().any(|st| (st.session, st.stream) == *key);
                 let ended: Vec<Watch> = s.watching.extract_if(|key, _| over(key)).map(|(_, watch)| watch).collect();
                 for (&stream, active) in self.streams.lock().unwrap().iter() {
-                    if active.conn == s.conn.stable_id() {
+                    if active.conn == s.link.conn().stable_id() {
                         let watched = !unwatched(list, (s.session, stream));
                         active.sharer.set_watched(watched);
                         active.watched.store(watched, Ordering::Relaxed);
@@ -579,12 +575,12 @@ impl Video {
             }
         }
         let kind = target.kind();
-        let (conn, control, uplink, limits, sound_bitrate) = {
+        let (link, control, uplink, limits, sound_bitrate) = {
             let servers = self.servers.lock().unwrap();
             let s = servers.get(&server).ok_or("not connected to that server")?;
             let limits = s.limits.unwrap_or_default();
             let sound_bitrate = limits.max_sound_bitrate;
-            (s.conn.clone(), s.control.clone(), s.uplink.clone(), limits.for_source(kind), sound_bitrate)
+            (s.link.clone(), s.control.clone(), s.uplink.clone(), limits.for_source(kind), sound_bitrate)
         };
         let config = ShareConfig { fps: fps.clamp(1, limits.max_fps.max(1)), resolution, limits };
         let planned = match &target {
@@ -597,21 +593,21 @@ impl Video {
         let sound = target.sound().filter(|_| sound && sound_bitrate > 0);
         let sound_bitrate = sound_bitrate.clamp(*stream_sound::BITRATES.start(), *stream_sound::BITRATES.end());
         let request = ShareRequest { source: kind, width, height, fps: config.fps, sound: sound.is_some() };
-        let conn_id = conn.stable_id();
+        let conn_id = link.conn().stable_id();
         let watched = Arc::new(AtomicBool::new(false));
         let sound = sound.map_or(OwnSound::Off, |source| {
-            let (conn, passed_on, watched) = (conn.clone(), self.passed_on.clone(), watched.clone());
+            let (link, passed_on, watched) = (link.clone(), self.passed_on.clone(), watched.clone());
             let heard = move || passed_on.load(Ordering::Relaxed) && watched.load(Ordering::Relaxed);
             OwnSound::Asked(Box::new(move || {
                 AppSound::start(source, sound_bitrate, heard.clone(), move |seq, captured_us, opus| {
                     // Fire and forget, like voice.
                     if heard() {
-                        let _ = conn.send_datagram(SoundPacket { seq, stream, captured_us, opus }.encode().into());
+                        link.send(SoundPacket { seq, stream, captured_us, opus }.encode().into());
                     }
                 })
             }))
         });
-        let uploader = Uploader::start(stream, conn, uplink, &tokio::runtime::Handle::current());
+        let uploader = Uploader::start(stream, link, uplink, &tokio::runtime::Handle::current());
         let (say, news) = std::sync::mpsc::channel();
         let on_event = move |event| drop(say.send(event));
         let sharer = match &target {
@@ -633,7 +629,7 @@ impl Video {
             ActiveStream { run, server, conn: conn_id, control, sharer, request, accepted: None, sound, watched };
         self.begin(stream, active, news);
         // Disconnected (or reconnected) while the capture started: nothing would end it otherwise.
-        let live = self.servers.lock().unwrap().get(&server).is_some_and(|s| s.conn.stable_id() == conn_id);
+        let live = self.servers.lock().unwrap().get(&server).is_some_and(|s| s.link.conn().stable_id() == conn_id);
         if !live {
             self.end_run(stream, run, "disconnected from the server".into());
         }

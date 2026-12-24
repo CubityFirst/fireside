@@ -6,7 +6,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Context;
 use rustls::crypto::CryptoProvider;
@@ -75,13 +74,8 @@ pub fn quic_server_config(tls: &ServerTls, web: Option<&WebCerts>) -> anyhow::Re
     }
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(crypto)?;
 
-    let mut transport = quinn::TransportConfig::default();
-    transport
-        .keep_alive_interval(Some(Duration::from_secs(10)))
-        .max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
-
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    config.transport_config(Arc::new(transport));
+    config.transport_config(Arc::new(fireside_net::transport()));
     Ok(config)
 }
 

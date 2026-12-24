@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 fireside-identity = { workspace = true }
+fireside-net = { workspace = true }
 fireside-proto = { workspace = true }
 fireside-update = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }

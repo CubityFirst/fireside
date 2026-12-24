@@ -27,6 +27,7 @@ web-time = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+fireside-net = { workspace = true }
 fireside-video = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time"] }
 quinn = { workspace = true }

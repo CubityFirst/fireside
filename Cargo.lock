@@ -1161,6 +1161,7 @@ dependencies = [
  "directories",
  "fireside-audio",
  "fireside-identity",
+ "fireside-net",
  "fireside-proto",
  "fireside-update",
  "fireside-video",
@@ -1206,6 +1207,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fireside-net"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "quinn",
+ "quinn-proto",
+ "rcgen",
+ "rustls",
+ "tokio",
+]
+
+[[package]]
 name = "fireside-proto"
 version = "0.2.0"
 dependencies = [
@@ -1228,6 +1241,7 @@ dependencies = [
  "clap",
  "emojis",
  "fireside-identity",
+ "fireside-net",
  "fireside-proto",
  "fireside-update",
  "flate2",
