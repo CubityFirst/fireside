@@ -29,6 +29,7 @@
 //!   `PROBE_RES` (`720p`, `1080p`, `1440p`, `source`; default 1080p) pick the settings. Prints how
 //!   many pictures the share's own preview got, and how many differed from the one before.
 //!   `PROBE_SOUND=1` sends sound with it: a generated tone for the pattern (monitors have none).
+//!   `PROBE_HARDWARE=0` keeps all encoding on the processor.
 //! - `PROBE_CAMERAS=2` also sends that many cameras (generated 1280x720 pictures, streams 1, 2,
 //!   ...); `PROBE_CAMERAS=device:0` turns on the first real camera instead.
 //! - `PROBE_WATCH=1` watches every stream others send in the voice channel and prints what each
@@ -143,6 +144,7 @@ fn main() -> anyhow::Result<()> {
     if talk {
         core.send(Command::PushToTalk(true));
     }
+    core.send(Command::SetHardwareEncoding(std::env::var("PROBE_HARDWARE").as_deref() != Ok("0")));
     if let Some(path) = std::env::var_os("PROBE_AVATAR") {
         core.send(Command::SetAvatar(Some(std::fs::read(path)?)));
     }
@@ -177,7 +179,7 @@ fn main() -> anyhow::Result<()> {
             Event::Sharing(status) => {
                 let st = &status.stats;
                 println!(
-                    "SEND #{} {}x{} (from {}x{}) {:.1} fps {} kbps (target {}) keyframes {} skipped {} encode {:.1} ms viewers {}",
+                    "SEND #{} {}x{} (from {}x{}) {:.1} fps {} kbps (target {}) keyframes {} skipped {} encode {:.1} ms on the {} viewers {}",
                     status.stream,
                     st.width,
                     st.height,
@@ -189,6 +191,7 @@ fn main() -> anyhow::Result<()> {
                     st.keyframes,
                     st.skipped,
                     st.encode_ms,
+                    if st.hardware { "graphics card" } else { "processor" },
                     status.viewers
                 );
                 println!("SOUND #{} {:?}", status.stream, status.sound);

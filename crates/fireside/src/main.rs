@@ -428,6 +428,7 @@ fn main() {
             }
         });
     });
+    core.send(fireside_core::Command::SetHardwareEncoding(settings.hardware_encoding));
     let app = app.init(move || {
         let mut state = State::new(me, bookmarks, settings, Some(core), Some(paths.servers()), Some(paths.settings()));
         state.identities.paths = Some(paths);
@@ -3688,7 +3689,8 @@ fn watching(s: &mut State) {
         frames: 1_788,
         keyframes: 4,
         skipped: 0,
-        encode_ms: 9.0,
+        encode_ms: 3.0,
+        hardware: true,
         paused: false,
     };
     s.apply(fireside_core::Event::Sharing(SharingStatus {

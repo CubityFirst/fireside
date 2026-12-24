@@ -2311,6 +2311,12 @@ impl State {
         self.save_settings();
     }
 
+    pub fn toggle_hardware_encoding(&mut self) {
+        self.settings.hardware_encoding = !self.settings.hardware_encoding;
+        self.save_settings();
+        self.command(Command::SetHardwareEncoding(self.settings.hardware_encoding));
+    }
+
     pub fn set_voice_mode(&mut self, mode: VoiceMode) {
         self.settings.voice_mode = mode;
         self.save_settings();

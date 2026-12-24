@@ -4,14 +4,17 @@
 //!
 //! - **Capture** ([`capture`], [`camera`]): Windows.Graphics.Capture for screens and Media
 //!   Foundation for cameras, on Windows. Other platforms can't send video yet, but can watch.
-//! - **Codec** ([`codec`]): H.264 with OpenH264, built from source (C/C++ only, no cmake or
-//!   system libraries), tuned for screen content and low latency.
+//! - **Codec** ([`codec`]): H.264, encoded by the graphics card on Windows where that works, and
+//!   otherwise with OpenH264, built from source (C/C++ only, no cmake or system libraries). Tuned
+//!   for screen content and low latency.
 //! - **Pixels** ([`convert`]): area-averaging downscale and BGRA to I420 in integer arithmetic.
 
 pub mod camera;
 pub mod capture;
 pub mod codec;
 pub mod convert;
+#[cfg(windows)]
+mod media_foundation;
 mod player;
 mod preview;
 mod share_preview;
@@ -20,6 +23,7 @@ pub mod synthetic;
 
 pub use camera::{CameraDevice, CameraId};
 pub use capture::{CaptureSource, SourceId, Thumbnail};
+pub use codec::{HARDWARE_ENCODING, set_hardware_encoding};
 use fireside_proto::video::{VideoLimits, fit_within};
 pub use player::{Picture, PictureSink, Player};
 pub use preview::{CameraPreview, Preview};

@@ -217,6 +217,8 @@ pub struct Settings {
     pub noise_suppression: bool,
     /// Take out more of it, with more work: see [`Self::noise_suppression_level`]. Not in browsers.
     pub strong_noise_suppression: bool,
+    /// Let the graphics card encode the video you send, where it can.
+    pub hardware_encoding: bool,
     pub local_users: std::collections::BTreeMap<String, LocalUser>,
     /// The same for the sound of what each person shares, apart from their voice.
     pub stream_volumes: std::collections::BTreeMap<String, LocalUser>,
@@ -288,6 +290,7 @@ impl Default for Settings {
             echo_cancellation: true,
             noise_suppression: true,
             strong_noise_suppression: false,
+            hardware_encoding: true,
             local_users: Default::default(),
             stream_volumes: Default::default(),
             show_link_images: false,
