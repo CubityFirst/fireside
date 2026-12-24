@@ -429,6 +429,7 @@ fn main() {
         });
     });
     core.send(fireside_core::Command::SetHardwareEncoding(settings.hardware_encoding));
+    core.send(fireside_core::Command::SetHardwareDecoding(settings.hardware_decoding));
     let app = app.init(move || {
         let mut state = State::new(me, bookmarks, settings, Some(core), Some(paths.servers()), Some(paths.settings()));
         state.identities.paths = Some(paths);
@@ -3716,6 +3717,7 @@ fn watching(s: &mut State) {
         latency_ms: Some(34.0),
         frames: 1_204,
         keyframe_requests: 1,
+        hardware: true,
         sound: None,
     };
     s.apply(fireside_core::Event::WatchStats { server: 1, session: 2, stream: 0, stats });

@@ -144,7 +144,9 @@ fn main() -> anyhow::Result<()> {
     if talk {
         core.send(Command::PushToTalk(true));
     }
-    core.send(Command::SetHardwareEncoding(std::env::var("PROBE_HARDWARE").as_deref() != Ok("0")));
+    let hardware = std::env::var("PROBE_HARDWARE").as_deref() != Ok("0");
+    core.send(Command::SetHardwareEncoding(hardware));
+    core.send(Command::SetHardwareDecoding(hardware));
     if let Some(path) = std::env::var_os("PROBE_AVATAR") {
         core.send(Command::SetAvatar(Some(std::fs::read(path)?)));
     }
@@ -206,14 +208,15 @@ fn main() -> anyhow::Result<()> {
             }
             Event::WatchStats { session, stream, stats, .. } => {
                 println!(
-                    "WATCH {session}#{stream} {}x{} {:.1} fps {} kbps latency {} frames {} keyframe requests {}",
+                    "WATCH {session}#{stream} {}x{} {:.1} fps {} kbps latency {} frames {} keyframe requests {} on the {}",
                     stats.width,
                     stats.height,
                     stats.fps,
                     stats.bitrate / 1000,
                     stats.latency_ms.map_or("?".into(), |ms| format!("{ms:.1} ms")),
                     stats.frames,
-                    stats.keyframe_requests
+                    stats.keyframe_requests,
+                    if stats.hardware { "graphics card" } else { "processor" }
                 );
                 if let Some(sound) = stats.sound {
                     println!("SOUND {session}#{stream} {sound:?}");

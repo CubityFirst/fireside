@@ -63,6 +63,8 @@ pub struct WatchStats {
     pub latency_ms: Option<f32>,
     pub frames: u64,
     pub keyframe_requests: u64,
+    /// The graphics card decodes it. Browsers don't tell.
+    pub hardware: bool,
     /// Its sound, `None` for streams that never have any (cameras).
     pub sound: Option<SoundStats>,
 }

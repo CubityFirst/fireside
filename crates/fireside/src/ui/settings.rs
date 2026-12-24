@@ -526,17 +526,27 @@ fn voice(s: &State, window_width: f32, p: &Palette) -> El {
         VoiceMode::PushToTalk => c.child(push_to_talk_key(s, p)),
     };
     let c = c.child(mic_test(s, window_width, p));
-    col().w_full().gap(16.0).child(c).children(fireside_core::video::HARDWARE_ENCODING.then(|| video(s, p)))
+    col().w_full().gap(16.0).child(c).children(fireside_core::video::HARDWARE_VIDEO.then(|| video(s, p)))
 }
 
-/// How the screens and cameras you share are encoded.
+/// What the graphics card does for video.
 fn video(s: &State, p: &Palette) -> El {
-    let hint = "Your graphics card encodes the screens and cameras you share, if it can. That looks better and leaves \
-                the processor free. Turn it off if people see your video garbled.";
-    let toggle = toggle("video/hardware-encoding", "Hardware video encoding", s.settings.hardware_encoding, p)
-        .on_press(|s: &mut State| s.toggle_hardware_encoding());
-    let hint = text(hint).font(theme::LABEL).color(p.faint).w_full().wrap();
-    card(p).child(col().w_full().child(toggle).child(hint))
+    let switch = |toggle: El, hint: &'static str| {
+        col().w_full().child(toggle).child(text(hint).font(theme::LABEL).color(p.faint).w_full().wrap())
+    };
+    let encoding = switch(
+        toggle("video/hardware-encoding", "Hardware video encoding", s.settings.hardware_encoding, p)
+            .on_press(|s: &mut State| s.toggle_hardware_encoding()),
+        "Your graphics card encodes the screens and cameras you share, if it can. That looks better and leaves \
+         the processor free. Turn it off if people see your video garbled.",
+    );
+    let decoding = switch(
+        toggle("video/hardware-decoding", "Hardware video decoding", s.settings.hardware_decoding, p)
+            .on_press(|s: &mut State| s.toggle_hardware_decoding()),
+        "Your graphics card decodes the larger videos you watch, if it can. Turn it off if other people's video looks \
+         garbled to you.",
+    );
+    card(p).child(col().w_full().gap(10.0).child(encoding).child(decoding))
 }
 
 /// Noise suppression and echo cancellation.

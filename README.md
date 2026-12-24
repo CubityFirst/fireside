@@ -393,8 +393,13 @@ and separate from the volume of their voice. Deafening yourself silences it too.
   Hold the pointer over your share in the voice panel to see which one is at work, and turn the
   graphics card's off with **Hardware video encoding** in the Voice settings. So far it has only
   been tried on NVIDIA cards.
-- **OpenH264** also does all the decoding. It's compiled from source by the `openh264` crate, which
-  needs only a C compiler, so every platform the release workflow builds can encode and decode.
+- **Decoding** works the same way on Windows, for video from 1280x720 up. OpenH264 shows a stream
+  from its first frame, and the graphics card takes over within a few frames of the next keyframe
+  (one comes at least every 10 seconds of motion). Smaller video stays with OpenH264, which is
+  quick at it and needs less memory. **Hardware video decoding** in the Voice settings turns it off.
+- **OpenH264** does everything where there's no graphics card to do it, macOS and Linux included.
+  It's compiled from source by the `openh264` crate, which needs only a C compiler, so every
+  platform the release workflow builds can encode and decode.
   On x86_64, install [NASM](https://www.nasm.us) too: without it OpenH264 silently builds without
   its assembly, and encoding takes about twice as long. If you had already built Fireside, run
   `cargo clean -p openh264-sys2` (add `--release` for release builds) so it's built again.
@@ -882,8 +887,8 @@ generated cameras alongside it, and `PROBE_WATCH=1` watches every stream in the 
 print their numbers every second. See the top of
 [`probe.rs`](crates/fireside-core/examples/probe.rs) for the rest.
 `cargo run -p fireside-video --example cameras` lists the cameras Media Foundation sees, and
-`cargo run --release -p fireside-video --example bench` times the processor's encoder and the
-graphics card's.
+`cargo run --release -p fireside-video --example bench` times encoding and decoding on the
+processor and on the graphics card.
 
 ### Headless UI checks
 
@@ -960,7 +965,8 @@ notarised yet, so the first launch needs right-click → Open.
 - [x] The sound of a shared window on Windows, with its own volume for each viewer
 - [x] Cameras on Windows, several per person, in a call view
 - [x] Hardware video encoding on Windows
-- [ ] Hardware video decoding, and AV1 where everyone watching can play it
+- [x] Hardware video decoding on Windows
+- [ ] AV1 where everyone watching can play it
 - [ ] Screen and camera capture on macOS and Linux
 - [x] Roles and permissions, `@mentions` of people, roles, `@everyone` and `@here`
 - [x] Editing your own messages (pencil on hover, right-click, or Up in an empty message box)

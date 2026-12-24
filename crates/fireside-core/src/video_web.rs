@@ -43,10 +43,12 @@ const NO_DECODER: &str = "This browser can't decode video. Try a current Chrome,
 const OLD_SERVER: &str = "This server is too old to send video to a browser. Watch in the app instead.";
 const NO_H264: &str = "This browser can't play H.264 video. Try Chrome, Edge or Safari, or the app.";
 
-/// Browsers send no video.
-pub const HARDWARE_ENCODING: bool = false;
+/// Browsers send no video, and decide for themselves how to decode it.
+pub const HARDWARE_VIDEO: bool = false;
 
 pub fn set_hardware_encoding(_: bool) {}
+
+pub fn set_hardware_decoding(_: bool) {}
 
 #[wasm_bindgen]
 extern "C" {
@@ -333,6 +335,7 @@ impl Video {
                     latency_ms: w.view.latency_us.get().map(|us| us as f32 / 1000.0),
                     frames: w.frames,
                     keyframe_requests: w.keyframe_requests,
+                    hardware: false,
                     sound: w.view.sound.as_ref().map(|s| s.stats()),
                 };
                 events.push(Event::WatchStats { server, session, stream, stats });

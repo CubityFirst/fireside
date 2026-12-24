@@ -19,11 +19,10 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateSample, MFMediaType_Video, MFNominalRange_16_235, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_FRIENDLY_NAME_Attribute,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601,
     eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{Error, GUID, Interface};
 
@@ -214,19 +213,8 @@ impl Drop for Transform {
 
 fn encoders() -> windows::core::Result<Vec<IMFActivate>> {
     let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
-    let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
-    let mut count = 0;
-    unsafe {
-        let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
-        MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, None, Some(&output), &mut list, &mut count)?;
-        if list.is_null() {
-            return Ok(Vec::new());
-        }
-        // Taken, so each is released once it isn't needed.
-        let found = std::slice::from_raw_parts_mut(list, count as usize).iter_mut().filter_map(Option::take).collect();
-        CoTaskMemFree(Some(list.cast()));
-        Ok(found)
-    }
+    let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+    media_foundation::transforms(MFT_CATEGORY_VIDEO_ENCODER, flags, None, Some(&output))
 }
 
 /// What the encoder's input and output have in common.
