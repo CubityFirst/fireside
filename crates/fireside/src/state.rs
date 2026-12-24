@@ -4331,6 +4331,8 @@ mod tests {
             height: 720,
             fps: 30,
             viewers: vec![],
+            av1: false,
+            av1_viewers: vec![],
         };
         s.apply(msg(ServerMsg::VideoStreams(vec![share])));
         let server = s.current().unwrap();

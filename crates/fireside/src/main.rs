@@ -3641,6 +3641,8 @@ fn stream(
         height,
         fps: 30,
         sound: false,
+        av1: false,
+        av1_viewers: Vec::new(),
         viewers,
     }
 }
@@ -3691,6 +3693,8 @@ fn watching(s: &mut State) {
         keyframes: 4,
         skipped: 0,
         encode_ms: 3.0,
+        h264: false,
+        av1: true,
         hardware: true,
         paused: false,
     };
@@ -3717,6 +3721,7 @@ fn watching(s: &mut State) {
         latency_ms: Some(34.0),
         frames: 1_204,
         keyframe_requests: 1,
+        av1: false,
         hardware: true,
         sound: None,
     };

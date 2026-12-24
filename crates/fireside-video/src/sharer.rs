@@ -7,6 +7,10 @@
 //! adding delay, and the encoder's references stay intact, so no keyframe is needed afterwards.
 //! The network also says how many bits per second it has room for ([`FrameSink::bitrate`]).
 //!
+//! Everyone gets H.264, except viewers that can play AV1 if the graphics card can make it
+//! ([`Sharer::set_av1_viewers`]). While there are viewers for both, each picture is encoded twice,
+//! and the two share the bitrate there's room for.
+//!
 //! While nobody is watching ([`Sharer::set_watched`]) nothing is encoded or sent either, once a
 //! first frame has gone out. Capture and your own preview carry on, and the newest picture is kept,
 //! so whoever comes next starts with a keyframe of what's there now.
@@ -16,11 +20,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use fireside_proto::video::{FrameHeader, SCREEN_STREAM, StreamId, VideoLimits};
+use fireside_proto::video::{Codec, FrameHeader, SCREEN_STREAM, StreamId, VideoLimits};
 
 use crate::camera::{self, CameraId};
 use crate::capture::{self, Capture, CapturedFrame, Next, SourceId};
-use crate::codec::{self, Encoder};
+use crate::codec::{self, Av1Encoder, Av1Outcome, Encoded, Encoder};
 use crate::convert;
 use crate::preview::Preview;
 use crate::share_preview::SharePreview;
@@ -29,10 +33,10 @@ use crate::{Resolution, output_size};
 
 /// Keyframes are forced at most this often, however many viewers ask.
 const MIN_KEYFRAME_INTERVAL: Duration = Duration::from_millis(300);
-/// Sequence number of the next frame sent on each stream id. One counter per id for the whole
-/// process, so a later share on the same id is always ahead of an earlier one and viewers never
+/// Sequence number of the next frame sent on each stream id in each [`Codec`]. One counter for the
+/// whole process, so a later share on the same id is always ahead of an earlier one and viewers never
 /// take its frames for stale ones, while streams running side by side each count without gaps.
-static NEXT_SEQ: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+static NEXT_SEQ: [[AtomicU32; 256]; 2] = [const { [const { AtomicU32::new(0) }; 256] }; 2];
 
 /// How long to wait for a changed frame before checking for stop and keyframe requests.
 const IDLE_WAIT: Duration = Duration::from_millis(100);
@@ -100,6 +104,9 @@ pub struct ShareStats {
     pub encode_ms: f32,
     /// The graphics card encoded the last frame, not the processor.
     pub hardware: bool,
+    /// What the last frame was encoded as. Both while there are viewers for both.
+    pub h264: bool,
+    pub av1: bool,
     /// Nobody is watching, so nothing is encoded or sent.
     pub paused: bool,
 }
@@ -110,8 +117,19 @@ pub enum SharerEvent {
     /// The encoded size is now this: the first frame's, or a new one (a window was resized). Also
     /// reported while nobody is watching.
     Resized { width: u32, height: u32 },
+    /// Encoding AV1 failed, so there won't be any (more). The share goes on in H.264.
+    Av1Failed(String),
     /// The share can't go on: the window closed, the camera was unplugged, or encoding failed.
     Ended(String),
+}
+
+/// Which of the viewers get AV1 as soon as there is some.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Av1Viewers {
+    #[default]
+    None,
+    Some,
+    All,
 }
 
 /// What the server said about who's watching.
@@ -121,6 +139,7 @@ struct Audience {
     empty: bool,
     /// The last time a viewer needed a keyframe.
     asked: Option<Instant>,
+    av1: Av1Viewers,
 }
 
 impl Audience {
@@ -131,7 +150,8 @@ impl Audience {
 
 struct Control {
     stop: AtomicBool,
-    keyframe: AtomicBool,
+    /// For each [`Codec`].
+    keyframe: [AtomicBool; 2],
     audience: Mutex<Audience>,
     config: Mutex<ShareConfig>,
     stats: Mutex<ShareStats>,
@@ -139,6 +159,24 @@ struct Control {
     preview: Mutex<Option<Preview>>,
     /// The same for a screen share, made from the frames sent.
     share_preview: Mutex<Option<SharePreview>>,
+}
+
+impl Control {
+    fn ask_key(&self, codec: Codec) {
+        self.keyframe[codec as usize].store(true, Ordering::Relaxed);
+    }
+
+    fn wants_key(&self, codec: Codec) -> bool {
+        self.keyframe[codec as usize].load(Ordering::Relaxed)
+    }
+}
+
+/// What has been sent in one codec.
+#[derive(Default)]
+struct Lane {
+    last_key: Option<Instant>,
+    /// Its viewers have the last picture.
+    up_to_date: bool,
 }
 
 /// A running share. Dropping it stops capturing and encoding.
@@ -238,7 +276,7 @@ impl Sharer {
     ) -> Self {
         let control = Arc::new(Control {
             stop: AtomicBool::new(false),
-            keyframe: AtomicBool::new(false),
+            keyframe: Default::default(),
             audience: Mutex::default(),
             config: Mutex::new(config),
             stats: Mutex::default(),
@@ -267,8 +305,8 @@ impl Sharer {
     }
 
     /// A viewer needs a keyframe. Sent with the next frame (at most every 300 ms).
-    pub fn request_keyframe(&self) {
-        self.control.keyframe.store(true, Ordering::Relaxed);
+    pub fn request_keyframe(&self, codec: Codec) {
+        self.control.ask_key(codec);
         self.control.audience.lock().unwrap().asked = Some(Instant::now());
     }
 
@@ -276,6 +314,11 @@ impl Sharer {
     /// certain, as nothing is encoded or sent then (after the first frame).
     pub fn set_watched(&self, watched: bool) {
         self.control.audience.lock().unwrap().empty = !watched;
+    }
+
+    /// Who gets AV1. None until told otherwise.
+    pub fn set_av1_viewers(&self, viewers: Av1Viewers) {
+        self.control.audience.lock().unwrap().av1 = viewers;
     }
 
     /// New frame rate, resolution or server limits. Takes effect on the next frame.
@@ -324,7 +367,13 @@ fn run(
     mut on_event: impl FnMut(SharerEvent),
 ) {
     let started = Instant::now();
+    // Neither exists while it has no viewers.
     let mut encoder: Option<(Encoder, ShareConfig)> = None;
+    let mut av1: Option<(Av1Encoder, ShareConfig)> = None;
+    // AV1 frames are being sent. It takes the encoder about a second to get there.
+    let mut av1_runs = false;
+    let mut av1_failed = false;
+    let mut lanes: [Lane; 2] = Default::default();
     let mut scaled = Vec::new();
     let mut i420 = Vec::new();
     // The last converted picture: its size and when it was captured. While the screen is still
@@ -346,7 +395,7 @@ fn run(
     // The size last reported with `Resized`.
     let mut reported: Option<(u32, u32)> = None;
 
-    let mut last_key: Option<Instant> = None;
+    let mut any_key = false;
     let mut next_at = Instant::now();
     let mut window = Window::default();
     let mut window_start = Instant::now();
@@ -394,7 +443,12 @@ fn run(
             }
         };
         if sink.take_lost() {
-            control.keyframe.store(true, Ordering::Relaxed);
+            if encoder.is_some() {
+                control.ask_key(Codec::H264);
+            }
+            if av1_runs {
+                control.ask_key(Codec::Av1);
+            }
         }
         // Also while nobody is watching: it's what they're offered. A camera's real size is only
         // known from its frames.
@@ -405,7 +459,7 @@ fn run(
         }
         // Never before the first keyframe: starting the encoder and sending over a connection that
         // hasn't carried much yet are slow, and the first viewer would have to wait for both.
-        let was_paused = std::mem::replace(&mut paused, last_key.is_some() && control.audience.lock().unwrap().gone());
+        let was_paused = std::mem::replace(&mut paused, any_key && control.audience.lock().unwrap().gone());
         if paused {
             if let (Some(frame), Some((width, height))) = (&frame, size) {
                 (stats.width, stats.height) = (width, height);
@@ -430,13 +484,15 @@ fn run(
                     _ => {}
                 }
             }
+            // Whoever comes next starts with H.264.
+            (av1, av1_runs) = (None, false);
             held = frame;
             continue;
         }
         if was_paused {
             // Whoever came starts from a keyframe. Their request for one may not have come through:
             // the server passes on only so many.
-            control.keyframe.store(true, Ordering::Relaxed);
+            control.ask_key(Codec::H264);
             if let Some(frame) = frame.as_mut().filter(|_| !new) {
                 // Still what's on screen, not that old.
                 frame.captured_us = capture::now_us();
@@ -446,7 +502,11 @@ fn run(
             window = Window::default();
             window_start = Instant::now();
         }
-        let want_key = control.keyframe.load(Ordering::Relaxed);
+        if !av1_runs && control.keyframe[Codec::Av1 as usize].swap(false, Ordering::Relaxed) {
+            // They still get H.264.
+            control.ask_key(Codec::H264);
+        }
+        let want_key = Codec::ALL.iter().any(|&codec| control.wants_key(codec));
         let resend = skipping.is_some() || (want_key && last.is_some());
         if (frame.is_none() && !resend) || !sink.ready() {
             held = frame;
@@ -481,82 +541,136 @@ fn run(
             source.recycle(frame.bgra);
             last = Some((ow, oh, captured_us));
             skipping = None;
+            lanes.iter_mut().for_each(|lane| lane.up_to_date = false);
         } else {
             let at;
             (ow, oh, at) = last.expect("checked above");
             captured_us = if skipping.is_some() { at } else { capture::now_us() };
         }
 
-        // A new size, frame rate or server cap needs a new encoder (which starts with a keyframe), and
-        // so does turning the graphics card's on or off.
-        let fresh = match &encoder {
-            Some((enc, made_with)) => {
-                enc.size() != (ow, oh)
-                    || made_with.fps != config.fps
-                    || made_with.limits != config.limits
-                    || enc.outdated()
-            }
-            None => true,
+        // A new size, frame rate or server cap needs new encoders (which start with a keyframe).
+        let outdated = |size: (u32, u32), made_with: &ShareConfig| {
+            size != (ow, oh) || made_with.fps != config.fps || made_with.limits != config.limits
         };
+        let av1_viewers = control.audience.lock().unwrap().av1;
+        let ran = av1_runs;
+        if av1_viewers == Av1Viewers::None || stream != SCREEN_STREAM || av1_failed || !codec::offers_av1(ow, oh) {
+            (av1, av1_runs) = (None, false);
+        } else if av1.as_ref().is_none_or(|(enc, made_with)| outdated(enc.size(), made_with)) {
+            let wanted = codec::bitrate_for(ow, oh, config.fps, config.limits.max_bitrate);
+            av1 = Some((Av1Encoder::start(ow, oh, config.fps, wanted), config));
+            av1_runs = false;
+        }
+        let mut in_h264 = !av1_runs || av1_viewers != Av1Viewers::All || control.wants_key(Codec::H264);
+
+        // Shared evenly between the two, if there's a pair.
+        let share = u32::from(in_h264) + u32::from(av1_runs);
         let wanted = codec::bitrate_for(ow, oh, config.fps, config.limits.max_bitrate);
-        let bitrate = sink.bitrate(wanted).min(wanted);
-        if fresh {
-            let new_encoder = if stream == SCREEN_STREAM { Encoder::new } else { Encoder::camera };
-            match new_encoder(ow, oh, config.fps, bitrate) {
-                Ok(enc) => {
-                    encoder = Some((enc, config));
-                }
-                Err(e) => {
-                    on_event(SharerEvent::Ended(e));
-                    return;
-                }
-            }
-        }
-        let (enc, _) = encoder.as_mut().expect("made above");
-        if enc.bitrate() != bitrate
-            && let Err(e) = enc.set_bitrate(bitrate)
-        {
-            tracing::warn!("kept the old bitrate: {e}");
-        }
-        stats.target_bitrate = enc.bitrate();
-        let key_due = last_key.is_none_or(|t| t.elapsed() >= MIN_KEYFRAME_INTERVAL);
+        let bitrate = (sink.bitrate(wanted.saturating_mul(share)) / share).min(wanted);
         let overdue = skipping.is_some_and(|since| since.elapsed() >= MAX_SKIPPING);
-        let force = fresh || ((want_key || overdue) && key_due);
+        // Whether to encode this picture in a codec, and if so, whether as a keyframe.
+        let plan = |codec: Codec, lane: &Lane, fresh: bool| {
+            let key_due = lane.last_key.is_none_or(|t| t.elapsed() >= MIN_KEYFRAME_INTERVAL);
+            let force = fresh || ((control.wants_key(codec) || (overdue && !lane.up_to_date)) && key_due);
+            (force || !lane.up_to_date).then_some(force)
+        };
         let at_ms = started.elapsed().as_millis() as u64;
-        let encoded = enc.encode(&i420, force, at_ms);
-        let went = matches!(encoded, Ok(Some(_)));
-        stats.hardware = enc.on_hardware();
-        match encoded {
-            Ok(Some(out)) => {
-                sent = Some((ow, oh, captured_us));
-                last_sent = true;
-                skipping = None;
-                if out.keyframe {
-                    last_key = Some(Instant::now());
-                    control.keyframe.store(false, Ordering::Relaxed);
-                    stats.keyframes += 1;
-                }
-                window.frames += 1;
-                window.bytes += out.data.len() as u64;
-                stats.frames += 1;
-                let header = FrameHeader {
-                    keyframe: out.keyframe,
-                    stream,
-                    seq: NEXT_SEQ[usize::from(stream)].fetch_add(1, Ordering::Relaxed),
-                    captured_us,
-                    width: ow.min(u16::MAX as u32) as u16,
-                    height: oh.min(u16::MAX as u32) as u16,
-                };
-                sink.send(EncodedFrame { header, data: out.data });
+        let mut went = false;
+        let mut send = |codec: Codec, only: bool, lane: &mut Lane, out: Encoded, stats: &mut ShareStats| {
+            lane.up_to_date = true;
+            went = true;
+            if out.keyframe {
+                lane.last_key = Some(Instant::now());
+                any_key = true;
+                control.keyframe[codec as usize].store(false, Ordering::Relaxed);
+                stats.keyframes += 1;
             }
-            // Skipped to stay within the bitrate. Nothing's missing if this picture went before.
-            Ok(None) if last_sent => {}
-            Ok(None) => skipping = skipping.or(Some(t0)),
-            Err(e) => {
-                on_event(SharerEvent::Ended(e));
-                return;
+            window.bytes += out.data.len() as u64;
+            let header = FrameHeader {
+                codec,
+                only: only && out.keyframe,
+                keyframe: out.keyframe,
+                stream,
+                seq: NEXT_SEQ[codec as usize][usize::from(stream)].fetch_add(1, Ordering::Relaxed),
+                captured_us,
+                width: ow.min(u16::MAX as u32) as u16,
+                height: oh.min(u16::MAX as u32) as u16,
+            };
+            sink.send(EncodedFrame { header, data: out.data });
+        };
+
+        let [h264_lane, av1_lane] = &mut lanes;
+        if let Some((enc, _)) = &mut av1
+            // While it starts, each picture asks whether it's ready.
+            && let Some(force) = plan(Codec::Av1, av1_lane, !av1_runs)
+        {
+            match enc.encode(&i420, force, at_ms, bitrate) {
+                Ok(Av1Outcome::NotReady) => {}
+                Ok(Av1Outcome::Done(Some(out))) => {
+                    av1_runs = true;
+                    send(Codec::Av1, false, av1_lane, out, &mut stats);
+                }
+                // To stay within the bitrate.
+                Ok(Av1Outcome::Done(None)) => {}
+                Err(e) => {
+                    tracing::info!("no AV1: {e}");
+                    (av1, av1_runs, av1_failed) = (None, false, true);
+                    on_event(SharerEvent::Av1Failed(e));
+                }
             }
         }
+        if ran && !av1_runs {
+            // Back to H.264 for everyone, from a keyframe.
+            in_h264 = true;
+            h264_lane.up_to_date = false;
+            control.ask_key(Codec::H264);
+        }
+        if in_h264 {
+            // Turning the graphics card's on or off takes a new one too.
+            let fresh =
+                encoder.as_ref().is_none_or(|(enc, made_with)| outdated(enc.size(), made_with) || enc.outdated());
+            if fresh {
+                let new_encoder = if stream == SCREEN_STREAM { Encoder::new } else { Encoder::camera };
+                match new_encoder(ow, oh, config.fps, bitrate) {
+                    Ok(enc) => encoder = Some((enc, config)),
+                    Err(e) => {
+                        on_event(SharerEvent::Ended(e));
+                        return;
+                    }
+                }
+            }
+            let (enc, _) = encoder.as_mut().expect("made above");
+            if enc.bitrate() != bitrate
+                && let Err(e) = enc.set_bitrate(bitrate)
+            {
+                tracing::warn!("kept the old bitrate: {e}");
+            }
+            if let Some(force) = plan(Codec::H264, h264_lane, fresh) {
+                match enc.encode(&i420, force, at_ms) {
+                    Ok(Some(out)) => send(Codec::H264, !av1_runs, h264_lane, out, &mut stats),
+                    // Skipped to stay within the bitrate.
+                    Ok(None) => {}
+                    Err(e) => {
+                        on_event(SharerEvent::Ended(e));
+                        return;
+                    }
+                }
+            }
+            stats.target_bitrate = enc.bitrate() + if av1_runs { bitrate } else { 0 };
+            stats.hardware = enc.on_hardware();
+        } else {
+            encoder = None;
+            (stats.target_bitrate, stats.hardware) = (bitrate, true);
+        }
+        (stats.h264, stats.av1) = (in_h264, av1_runs);
+        if went {
+            sent = Some((ow, oh, captured_us));
+            last_sent = true;
+            window.frames += 1;
+            stats.frames += 1;
+        }
+        let behind = (in_h264 && !lanes[0].up_to_date) || (av1_runs && !lanes[1].up_to_date);
+        skipping = if behind { skipping.or(Some(t0)) } else { None };
         let busy = t0.elapsed();
         window.encode += busy;
 
@@ -644,7 +758,7 @@ mod tests {
         assert_eq!((first.header.width, first.header.height), (1280, 720));
         // Wait out the keyframe interval, then ask for one.
         std::thread::sleep(MIN_KEYFRAME_INTERVAL);
-        sharer.request_keyframe();
+        sharer.request_keyframe(Codec::H264);
         let mut seqs = vec![first.header.seq];
         let got_key = (0..30).any(|_| {
             let f = rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -731,7 +845,7 @@ mod tests {
             viewer.decode(&first.data, Some(&mut seen)).unwrap();
             let before = tries.load(Ordering::Relaxed);
             if ask {
-                sharer.request_keyframe();
+                sharer.request_keyframe(Codec::H264);
             }
             let bgra = vec![230u8; (w * h * 4) as usize];
             slot.put(CapturedFrame { width: w, height: h, stride, bgra, captured_us: 2 });
@@ -951,7 +1065,7 @@ mod tests {
         screen.show(640, 360, 80);
         screen.expect_nothing();
         let asked = Instant::now();
-        screen.sharer.request_keyframe();
+        screen.sharer.request_keyframe(Codec::H264);
         screen.expect_key(80);
         // An older list, from before that viewer came, changes nothing.
         screen.sharer.set_watched(false);

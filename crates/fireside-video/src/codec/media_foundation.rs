@@ -20,11 +20,14 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_FRIENDLY_NAME_Attribute,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601,
-    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High,
+    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MFVideoTransferMatrix_BT601, eAVEncAV1VProfile_Main_420_8, eAVEncCommonRateControlMode_CBR,
+    eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{Error, GUID, Interface};
+
+use fireside_proto::video::Codec;
 
 use super::{CAMERA_MIN_QP, Content, Format};
 use crate::media_foundation::{self, Mf};
@@ -51,13 +54,13 @@ pub struct Transform {
 impl Transform {
     /// The first hardware encoder on this computer that takes `format`, in Windows' order of
     /// preference. Media Foundation has to stay started for as long as it lives.
-    pub fn open(_: &Mf, format: Format, bitrate: u32) -> Result<Self, String> {
-        let mut why = "this computer has no H.264 encoder in hardware".to_owned();
-        for activate in encoders().map_err(|e| format!("couldn't list hardware encoders: {e}"))? {
+    pub fn open(_: &Mf, codec: Codec, format: Format, bitrate: u32) -> Result<Self, String> {
+        let mut why = format!("this computer has no {} encoder in hardware", name(codec));
+        for activate in encoders(codec).map_err(|e| format!("couldn't list hardware encoders: {e}"))? {
             let name = media_foundation::string(&activate, &MFT_FRIENDLY_NAME_Attribute)
                 .unwrap_or_else(|| "hardware encoder".into());
             // Being listed doesn't mean it works: its graphics card may be turned off.
-            match Self::activate(&activate, name.clone(), format, bitrate) {
+            match Self::activate(&activate, name.clone(), codec, format, bitrate) {
                 Ok(transform) => return Ok(transform),
                 Err(e) => {
                     let _ = unsafe { activate.ShutdownObject() };
@@ -69,7 +72,13 @@ impl Transform {
         Err(why)
     }
 
-    fn activate(activate: &IMFActivate, name: String, format: Format, bitrate: u32) -> windows::core::Result<Self> {
+    fn activate(
+        activate: &IMFActivate,
+        name: String,
+        codec: Codec,
+        format: Format,
+        bitrate: u32,
+    ) -> windows::core::Result<Self> {
         let vendor = media_foundation::string(activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute).unwrap_or_default();
         unsafe {
             let transform: IMFTransform = activate.ActivateObject()?;
@@ -93,10 +102,14 @@ impl Transform {
                 let _ = set(&CODECAPI_AVEncVideoMinQP, CAMERA_MIN_QP.into());
             }
 
-            let output = video_type(&MFVideoFormat_H264, format)?;
+            let output = video_type(&subtype(codec), format)?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
             // A little more work to decode than OpenH264's Baseline, and clearly better looking.
-            output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            let profile = match codec {
+                Codec::H264 => eAVEncH264VProfile_High.0,
+                Codec::Av1 => eAVEncAV1VProfile_Main_420_8.0,
+            };
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
             transform.SetOutputType(0, &output, 0)?;
             let input = video_type(&MFVideoFormat_NV12, format)?;
             input.SetUINT32(&MF_MT_DEFAULT_STRIDE, format.width)?;
@@ -211,10 +224,26 @@ impl Drop for Transform {
     }
 }
 
-fn encoders() -> windows::core::Result<Vec<IMFActivate>> {
-    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+pub fn encoders(codec: Codec) -> windows::core::Result<Vec<IMFActivate>> {
+    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype(codec) };
     let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
     media_foundation::transforms(MFT_CATEGORY_VIDEO_ENCODER, flags, None, Some(&output))
+}
+
+/// Media Foundation's name for a codec.
+pub fn subtype(codec: Codec) -> GUID {
+    match codec {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Av1 => MFVideoFormat_AV1,
+    }
+}
+
+/// And ours.
+pub fn name(codec: Codec) -> &'static str {
+    match codec {
+        Codec::H264 => "H.264",
+        Codec::Av1 => "AV1",
+    }
 }
 
 /// What the encoder's input and output have in common.

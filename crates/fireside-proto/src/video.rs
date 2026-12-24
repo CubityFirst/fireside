@@ -14,18 +14,40 @@
 //! Clients use [`SCREEN_STREAM`] for the screen share and higher ids for cameras, but that's only
 //! a convention.
 //!
+//! # Two codecs
+//!
+//! Every stream comes in H.264, which everyone can play. Since [`AV1_SINCE`] it may come in AV1 too,
+//! which looks better at the same bitrate. The sharer then encodes the same pictures twice, for as
+//! long as there are viewers for both:
+//!
+//! 1. A sharer that has an encoder for it offers AV1, with [`ShareRequest::av1`].
+//! 2. Viewers see that in [`VideoStream::av1`]. One that can play it gets its decoder ready, and
+//!    says so by asking to watch again with `av1` set in [`crate::ClientMsg::WatchVideo`].
+//! 3. The sharer finds it among the [`VideoStream::av1_viewers`], gets its encoder ready, and sends
+//!    AV1 frames too (see [`FrameHeader::codec`]). The server sends each viewer one or the other,
+//!    and changes viewers over at a keyframe.
+//! 4. Once every viewer gets AV1, the sharer stops sending H.264. When it has to go back to that (its
+//!    AV1 encoder failed, or has to be made again for another size), the first keyframe is marked
+//!    [`FrameHeader::only`], and goes to everyone.
+//!
+//! Each codec counts its own frames, so whoever changes over goes by when they were captured.
+//!
+//! Older viewers never say they can play AV1, and older servers never tell the sharer that anyone
+//! can, so neither ever gets any.
+//!
 //! # Frames travel on QUIC unidirectional streams, one stream per frame
 //!
-//! A frame is an H.264 access unit (Annex B), often tens of kilobytes and sometimes a few hundred
-//! (keyframes). Splitting that into datagrams means any lost fragment ruins the frame and every
-//! frame after it until the next keyframe, so a lossy link turns into a keyframe storm. A stream
-//! per frame lets QUIC retransmit the missing piece instead, while frames still never wait behind
-//! each other (no head-of-line blocking across streams). Stale frames are abandoned with a stream
-//! reset, so nothing queues without bound. Voice keeps using datagrams.
+//! A frame is an H.264 access unit (Annex B) or an AV1 temporal unit (low-overhead format), often
+//! tens of kilobytes and sometimes a few hundred (keyframes). Splitting that into datagrams means
+//! any lost fragment ruins the frame and every frame after it until the next keyframe, so a lossy
+//! link turns into a keyframe storm. A stream per frame lets QUIC retransmit the missing piece
+//! instead, while frames still never wait behind each other (no head-of-line blocking across
+//! streams). Stale frames are abandoned with a stream reset, so nothing queues without bound. Voice
+//! keeps using datagrams.
 //!
 //! ```text
-//! client -> server:  [STREAM_VIDEO_FRAME][FrameHeader (20 bytes)][H.264 access unit ...] FIN
-//! server -> client:  [STREAM_VIDEO_FRAME][sender: u32 LE][FrameHeader][H.264 access unit ...] FIN
+//! client -> server:  [STREAM_VIDEO_FRAME][FrameHeader (20 bytes)][encoded frame ...] FIN
+//! server -> client:  [STREAM_VIDEO_FRAME][sender: u32 LE][FrameHeader][encoded frame ...] FIN
 //! ```
 //!
 //! The first byte names the stream type so other features can use unidirectional streams later.
@@ -37,7 +59,9 @@ use crate::{ChannelId, SessionId};
 
 /// First byte of a unidirectional stream that carries one video frame.
 pub const STREAM_VIDEO_FRAME: u8 = 0x56;
-/// Largest H.264 access unit either side accepts in one frame.
+/// First version with AV1 (see the module docs).
+pub const AV1_SINCE: u32 = 55;
+/// Largest encoded frame either side accepts in one frame.
 pub const MAX_VIDEO_FRAME: usize = 4 << 20;
 /// Size of [`FrameHeader`] on the wire.
 pub const FRAME_HEADER_LEN: usize = 20;
@@ -48,6 +72,18 @@ pub const MIN_DIMENSION: u32 = 16;
 pub type StreamId = u8;
 /// The stream clients use for their screen share. Cameras use the ids after it.
 pub const SCREEN_STREAM: StreamId = 0;
+
+/// What a frame is encoded with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Codec {
+    #[default]
+    H264,
+    Av1,
+}
+
+impl Codec {
+    pub const ALL: [Self; 2] = [Self::H264, Self::Av1];
+}
 
 /// What a stream shows. Decides which of the server's [`Limits`] apply.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -75,6 +111,9 @@ pub struct ShareRequest {
     /// where [`Limits::max_sound_bitrate`] allows some; what the server accepted says if it's on.
     #[serde(default)]
     pub sound: bool,
+    /// It can come in AV1 too, for viewers that can play it.
+    #[serde(default)]
+    pub av1: bool,
 }
 
 /// The server's limits for one stream. Sent back with [`crate::ServerMsg::VideoAccepted`].
@@ -176,17 +215,26 @@ pub struct VideoStream {
     pub sound: bool,
     /// Sessions watching right now.
     pub viewers: Vec<SessionId>,
+    /// It can come in AV1 too.
+    #[serde(default)]
+    pub av1: bool,
+    /// Those of `viewers` that get AV1 as soon as there is some. Empty unless `av1` is set.
+    #[serde(default)]
+    pub av1_viewers: Vec<SessionId>,
 }
 
 /// Per-frame metadata at the start of every video stream (after the stream type byte, and after
 /// the sender on relayed streams).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameHeader {
-    /// An IDR frame: decodable without anything before it.
+    pub codec: Codec,
+    /// For an H.264 keyframe: there's no AV1 (any more), so it's for everyone.
+    pub only: bool,
+    /// An IDR or AV1 key frame: decodable without anything before it.
     pub keyframe: bool,
     /// Which of the sender's streams the frame belongs to.
     pub stream: StreamId,
-    /// Increments by one per frame of this stream, wrapping. Gaps mean frames were dropped on the way.
+    /// Increments by one per frame of this stream in this codec, wrapping. Gaps mean frames were dropped on the way.
     pub seq: u32,
     /// Sharer's wall clock when the frame was captured, microseconds since the Unix epoch. Only
     /// meaningful for latency if both clocks agree (e.g. tests on one machine).
@@ -196,13 +244,15 @@ pub struct FrameHeader {
 }
 
 const FLAG_KEYFRAME: u8 = 1;
+const FLAG_ONLY: u8 = 2;
 
 impl FrameHeader {
     pub fn encode(&self) -> [u8; FRAME_HEADER_LEN] {
         let mut out = [0u8; FRAME_HEADER_LEN];
-        out[0] = if self.keyframe { FLAG_KEYFRAME } else { 0 };
+        out[0] = if self.keyframe { FLAG_KEYFRAME } else { 0 } | if self.only { FLAG_ONLY } else { 0 };
         out[1] = self.stream;
-        // out[2..4] reserved.
+        out[2] = self.codec as u8;
+        // out[3] reserved.
         out[4..8].copy_from_slice(&self.seq.to_le_bytes());
         out[8..16].copy_from_slice(&self.captured_us.to_le_bytes());
         out[16..18].copy_from_slice(&self.width.to_le_bytes());
@@ -212,6 +262,9 @@ impl FrameHeader {
 
     pub fn decode(bytes: &[u8; FRAME_HEADER_LEN]) -> Self {
         Self {
+            // Before AV1 this was reserved, and always 0.
+            codec: if bytes[2] == Codec::Av1 as u8 { Codec::Av1 } else { Codec::H264 },
+            only: bytes[0] & FLAG_ONLY != 0,
             keyframe: bytes[0] & FLAG_KEYFRAME != 0,
             stream: bytes[1],
             seq: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
@@ -340,6 +393,8 @@ mod tests {
 
     fn header(seq: u32) -> FrameHeader {
         FrameHeader {
+            codec: if seq.is_multiple_of(3) { Codec::H264 } else { Codec::Av1 },
+            only: seq.is_multiple_of(4),
             keyframe: seq.is_multiple_of(2),
             stream: (seq % 3) as u8,
             seq,
@@ -408,13 +463,14 @@ mod tests {
         // Odd sizes round down to even.
         assert_eq!(fit_within(1001, 777, 4000, 4000), (1000, 776));
         let limits = VideoLimits { max_width: 1920, max_height: 1080, max_fps: 30, max_bitrate: 1 };
-        let req = ShareRequest { source: ShareSource::Window, width: 2560, height: 1600, fps: 60, sound: true };
+        let req =
+            ShareRequest { source: ShareSource::Window, width: 2560, height: 1600, fps: 60, sound: true, av1: true };
         assert_eq!(limits.clamp(req), ShareRequest { width: 1728, height: 1080, fps: 30, ..req });
     }
 
-    /// What peers from before stream sound send, and what they make of what's new.
+    /// What peers from before stream sound and AV1 send, and what they make of what's new.
     #[test]
-    fn sound_is_off_with_older_peers() {
+    fn sound_and_av1_are_off_with_older_peers() {
         use crate::ClientMsg;
 
         #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -431,6 +487,17 @@ mod tests {
             max_cameras: u8,
         }
         #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct OldStream {
+            session: SessionId,
+            stream: StreamId,
+            channel: ChannelId,
+            source: ShareSource,
+            width: u32,
+            height: u32,
+            fps: u32,
+            viewers: Vec<SessionId>,
+        }
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
         enum OldMsg {
             StartVideo { stream: StreamId, request: OldRequest },
             WatchVideo { session: SessionId, stream: StreamId },
@@ -441,20 +508,37 @@ mod tests {
             ciborium::from_reader(wire.as_slice()).unwrap()
         }
         let old = || OldRequest { source: ShareSource::Window, width: 64, height: 32, fps: 30 };
-        let new = |sound| ShareRequest { source: ShareSource::Window, width: 64, height: 32, fps: 30, sound };
-        // From old to new: no sound.
+        let new = |on| ShareRequest { source: ShareSource::Window, width: 64, height: 32, fps: 30, sound: on, av1: on };
+        let source = ShareSource::Window;
+        let old_stream = || OldStream {
+            session: 7,
+            stream: 0,
+            channel: 3,
+            source,
+            width: 64,
+            height: 32,
+            fps: 30,
+            viewers: vec![8],
+        };
+        // From old to new: neither.
         assert_eq!(over::<_, ShareRequest>(&old()), new(false));
         let limits = Limits::default();
         let sent = OldLimits { screen: limits.screen, camera: limits.camera, max_cameras: 4 };
         let old_server = over::<_, Limits>(&sent);
         assert_eq!((old_server.max_sound_bitrate, old_server.browsers), (0, false));
         let watch = over::<_, ClientMsg>(&OldMsg::WatchVideo { session: 7, stream: 0 });
-        assert_eq!(watch, ClientMsg::WatchVideo { session: 7, stream: 0, sound: false });
+        assert_eq!(watch, ClientMsg::WatchVideo { session: 7, stream: 0, sound: false, av1: false });
+        let mut stream = over::<_, VideoStream>(&old_stream());
+        assert!(!stream.sound && !stream.av1 && stream.av1_viewers.is_empty());
         // From new to old: the rest is still understood.
         let start = ClientMsg::StartVideo { stream: 0, request: new(true) };
         assert_eq!(over::<_, OldMsg>(&start), OldMsg::StartVideo { stream: 0, request: old() });
         assert_eq!(over::<_, OldLimits>(&Limits { max_sound_bitrate: 9, browsers: true, ..limits }), sent);
-        let watch = ClientMsg::WatchVideo { session: 7, stream: 0, sound: true };
+        let watch = ClientMsg::WatchVideo { session: 7, stream: 0, sound: true, av1: true };
         assert_eq!(over::<_, OldMsg>(&watch), OldMsg::WatchVideo { session: 7, stream: 0 });
+        (stream.sound, stream.av1, stream.av1_viewers) = (true, true, vec![8]);
+        assert_eq!(over::<_, OldStream>(&stream), old_stream());
+        // Frames from before AV1 had a zero where the codec is.
+        assert_eq!(FrameHeader { codec: Codec::H264, ..header(4) }.encode()[2], 0);
     }
 }

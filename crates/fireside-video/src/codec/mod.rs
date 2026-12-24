@@ -12,6 +12,9 @@
 //! that is (it takes about half a second). If it fails later, OpenH264 takes over again. Either
 //! way the stream carries on from a keyframe, and viewers can't tell. A [`Decoder`] does the same,
 //! for pictures big enough to be worth it.
+//!
+//! AV1 ([`Av1Encoder`], [`Av1Decoder`]) is only ever done by the graphics card, for those who have one
+//! that can. See `fireside_proto::video` for how it goes along with H.264.
 
 #[cfg(windows)]
 mod hardware;
@@ -27,6 +30,8 @@ mod software;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(windows)]
+use fireside_proto::video::Codec;
 use software::{Software, SoftwareDecoder};
 
 /// The finest a camera may be encoded, as an H.264 quantiser (lower is finer). Below it, the bits
@@ -50,6 +55,11 @@ static HARDWARE_DECODE: AtomicBool = AtomicBool::new(!cfg!(test));
 /// frame.
 pub fn set_hardware_decoding(on: bool) {
     HARDWARE_DECODE.store(on, Ordering::Relaxed);
+}
+
+/// Whether decoders may use the graphics card.
+pub fn hardware_decoding() -> bool {
+    HARDWARE_DECODE.load(Ordering::Relaxed)
 }
 
 /// Whether this build can encode and decode on the graphics card at all.
@@ -112,7 +122,7 @@ impl Encoder {
             bitrate,
             software: Some(Software::new(format, bitrate)?),
             #[cfg(windows)]
-            hardware: may_use_hardware.then(|| hardware::Hardware::start(format, bitrate)),
+            hardware: may_use_hardware.then(|| hardware::Hardware::start(Codec::H264, format, bitrate)),
             may_use_hardware,
         })
     }
@@ -273,7 +283,7 @@ impl Decoder {
                 hardware.follow(data, picture);
             }
             (none, Some((w, h))) if may_use_hardware && !self.given_up && w * h >= HARDWARE_DECODING_FROM => {
-                *none = Some(hardware_decode::Hardware::start());
+                *none = Some(hardware_decode::Hardware::start(Codec::H264));
             }
             _ => {}
         }
@@ -292,6 +302,126 @@ impl Decoder {
             Some(software) => software,
             none => none.insert(SoftwareDecoder::new()?),
         })
+    }
+}
+
+/// An AV1 encoder for one size and frame rate, on the graphics card. There's none for the
+/// processor: H.264 does for everyone.
+pub struct Av1Encoder {
+    #[cfg(windows)]
+    hardware: hardware::Hardware,
+    size: (u32, u32),
+}
+
+/// What became of a picture.
+#[derive(Debug)]
+pub enum Av1Outcome {
+    /// It's still starting.
+    NotReady,
+    /// `None` if it was skipped to stay within the bitrate.
+    Done(Option<Encoded>),
+}
+
+impl Av1Encoder {
+    /// Starts one, for a screen or window. It's ready after about a second.
+    #[cfg(windows)]
+    pub fn start(width: u32, height: u32, fps: u32, bitrate: u32) -> Self {
+        let format = Format { width, height, fps, content: Content::Screen };
+        Self { hardware: hardware::Hardware::start(Codec::Av1, format, bitrate), size: (width, height) }
+    }
+
+    #[cfg(not(windows))]
+    pub fn start(width: u32, height: u32, _: u32, _: u32) -> Self {
+        Self { size: (width, height) }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Encodes one I420 picture of its size, aiming for `bitrate` from there on. The first is a
+    /// keyframe. After an error this is no use any more.
+    #[cfg(windows)]
+    pub fn encode(&mut self, i420: &[u8], keyframe: bool, at_ms: u64, bitrate: u32) -> Result<Av1Outcome, String> {
+        Ok(match self.hardware.encode(i420, keyframe, at_ms, bitrate)? {
+            hardware::Outcome::NotReady => Av1Outcome::NotReady,
+            hardware::Outcome::Done(encoded) => Av1Outcome::Done(encoded),
+        })
+    }
+
+    #[cfg(not(windows))]
+    pub fn encode(&mut self, _: &[u8], _: bool, _: u64, _: u32) -> Result<Av1Outcome, String> {
+        Err("there's no AV1 encoder on this system".into())
+    }
+}
+
+/// Whether a screen or window of this size is worth sending in AV1, and this computer looks able to.
+/// The first call only starts finding out, so ask again later.
+pub fn offers_av1(width: u32, height: u32) -> bool {
+    width * height >= AV1_FROM && HARDWARE.load(Ordering::Relaxed) && has_av1_encoder()
+}
+
+/// Pictures from this size on (in pixels) are worth the memory a second codec takes.
+const AV1_FROM: u32 = 1280 * 720;
+
+#[cfg(windows)]
+fn has_av1_encoder() -> bool {
+    use std::sync::Once;
+    static LOOK: Once = Once::new();
+    static FOUND: AtomicBool = AtomicBool::new(false);
+    // On a thread of its own, since drivers may take their time.
+    LOOK.call_once(|| {
+        let look = || {
+            let _mf = crate::media_foundation::Mf::start()?;
+            media_foundation::encoders(Codec::Av1).map_err(|e| e.to_string())
+        };
+        let _ = std::thread::Builder::new().spawn(move || {
+            FOUND.store(look().is_ok_and(|found: Vec<_>| !found.is_empty()), Ordering::Relaxed);
+        });
+    });
+    FOUND.load(Ordering::Relaxed)
+}
+
+#[cfg(not(windows))]
+fn has_av1_encoder() -> bool {
+    false
+}
+
+/// An AV1 decoder on the graphics card, producing RGBA. Elsewhere there's none: such viewers get
+/// H.264.
+pub struct Av1Decoder {
+    #[cfg(windows)]
+    hardware: hardware_decode::Hardware,
+}
+
+impl Av1Decoder {
+    /// Starts one. See [`Self::is_ready`]. Whether it may use the graphics card
+    /// ([`hardware_decoding`]) is for the caller to ask.
+    pub fn start() -> Self {
+        Self {
+            #[cfg(windows)]
+            hardware: hardware_decode::Hardware::start(Codec::Av1),
+        }
+    }
+
+    /// Whether it can decode by now. After an error this is no use any more.
+    pub fn is_ready(&mut self) -> Result<bool, String> {
+        #[cfg(windows)]
+        return self.hardware.is_ready();
+        #[cfg(not(windows))]
+        Err("there's no AV1 decoder on this system".into())
+    }
+
+    /// Decodes one temporal unit, once it's ready, as [`Decoder::decode`] does. `None` if it gave no
+    /// picture. After an error this is no use any more.
+    #[cfg(windows)]
+    pub fn decode(&mut self, data: &[u8], rgba: Option<&mut Vec<u8>>) -> Result<Option<(u32, u32)>, String> {
+        self.hardware.decode(data, rgba)
+    }
+
+    #[cfg(not(windows))]
+    pub fn decode(&mut self, _: &[u8], _: Option<&mut Vec<u8>>) -> Result<Option<(u32, u32)>, String> {
+        Err("there's no AV1 decoder on this system".into())
     }
 }
 

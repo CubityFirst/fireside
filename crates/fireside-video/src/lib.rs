@@ -1,4 +1,4 @@
-//! Fireside video (screen sharing and cameras): capture, scaling, H.264 encode and decode. No UI
+//! Fireside video (screen sharing and cameras): capture, scaling, H.264 and AV1 encode and decode. No UI
 //! code and no networking: a [`Sharer`] hands encoded frames to a [`FrameSink`], and a [`Player`]
 //! turns frames back into RGBA pictures for a [`PictureSink`].
 //!
@@ -6,7 +6,7 @@
 //!   Foundation for cameras, on Windows. Other platforms can't send video yet, but can watch.
 //! - **Codec** ([`codec`]): H.264, encoded by the graphics card on Windows where that works, and
 //!   otherwise with OpenH264, built from source (C/C++ only, no cmake or system libraries). Tuned
-//!   for screen content and low latency.
+//!   for screen content and low latency. AV1 besides, where the graphics cards at both ends can.
 //! - **Pixels** ([`convert`]): area-averaging downscale and BGRA to I420 in integer arithmetic.
 
 pub mod camera;
@@ -23,12 +23,12 @@ pub mod synthetic;
 
 pub use camera::{CameraDevice, CameraId};
 pub use capture::{CaptureSource, SourceId, Thumbnail};
-pub use codec::{HARDWARE_VIDEO, set_hardware_decoding, set_hardware_encoding};
+pub use codec::{HARDWARE_VIDEO, offers_av1, set_hardware_decoding, set_hardware_encoding};
 use fireside_proto::video::{VideoLimits, fit_within};
 pub use player::{Picture, PictureSink, Player};
 pub use preview::{CameraPreview, Preview};
 pub use share_preview::SharePreview;
-pub use sharer::{EncodedFrame, FrameSink, ShareConfig, ShareStats, Sharer, SharerEvent, camera_size};
+pub use sharer::{Av1Viewers, EncodedFrame, FrameSink, ShareConfig, ShareStats, Sharer, SharerEvent, camera_size};
 
 /// Frame rates offered in the share picker.
 pub const FRAME_RATES: [u32; 3] = [15, 30, 60];

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use fireside_audio::stream_sound::SoundStats;
 use fireside_proto::SessionId;
-use fireside_proto::video::{Frame, StreamId};
+use fireside_proto::video::{Codec, Frame, StreamId};
 #[cfg(not(web))]
 pub use fireside_video::Picture;
 
@@ -63,6 +63,8 @@ pub struct WatchStats {
     pub latency_ms: Option<f32>,
     pub frames: u64,
     pub keyframe_requests: u64,
+    /// It comes in AV1, not H.264.
+    pub av1: bool,
     /// The graphics card decodes it. Browsers don't tell.
     pub hardware: bool,
     /// Its sound, `None` for streams that never have any (cameras).
@@ -70,8 +72,14 @@ pub struct WatchStats {
 }
 
 /// Puts one stream's frames back in sequence and decides when a keyframe is needed.
+///
+/// A stream may go on in another codec, from a keyframe. Its frames are counted anew there, so what's
+/// late then goes by when it was captured.
 #[derive(Debug)]
 pub(crate) struct Reorder {
+    /// What it comes in now, and when the last keyframe of that was captured.
+    codec: Codec,
+    since_us: u64,
     /// Sequence number expected next. `None` until the first keyframe.
     next: Option<u32>,
     /// Frames that arrived ahead of `next`.
@@ -125,13 +133,26 @@ fn ahead(seq: u32, next: u32) -> i32 {
 
 impl Reorder {
     pub fn new() -> Self {
-        Self { next: None, pending: Vec::new(), gap_since: None, waiting_key: true, last_request: None }
+        Self {
+            codec: Codec::H264,
+            since_us: 0,
+            next: None,
+            pending: Vec::new(),
+            gap_since: None,
+            waiting_key: true,
+            last_request: None,
+        }
     }
 
     pub fn push(&mut self, frame: Frame, now: Instant) -> Ready {
         let mut ready = Ready::default();
         let seq = frame.header.seq;
-        let offset = self.next.map(|next| ahead(seq, next));
+        let other = frame.header.codec != self.codec;
+        // One in the other codec is either late, or from after a keyframe that isn't here yet.
+        let offset = match self.next {
+            Some(_) if other => Some(if frame.header.captured_us < self.since_us { -1 } else { 1 }),
+            next => next.map(|next| ahead(seq, next)),
+        };
         if frame.header.keyframe && offset.is_none_or(|a| a >= 0) {
             // A keyframe at or past where we are: (re)start from it, dropping anything older.
             self.jump(frame, &mut ready);
@@ -144,7 +165,7 @@ impl Reorder {
         } else {
             // Ahead of a gap, or useless until a keyframe shows up. Hold it in case the frames
             // before it (or the keyframe it follows) are still on their way.
-            if !self.pending.iter().any(|f| f.header.seq == seq) {
+            if !self.pending.iter().any(|f| (f.header.seq, f.header.codec) == (seq, frame.header.codec)) {
                 self.pending.push(frame);
             }
             if !self.waiting_key && self.next.is_some() {
@@ -178,7 +199,9 @@ impl Reorder {
 
     fn jump(&mut self, key: Frame, ready: &mut Ready) {
         let seq = key.header.seq;
-        self.pending.retain(|f| ahead(f.header.seq, seq) > 0);
+        self.codec = key.header.codec;
+        self.since_us = key.header.captured_us;
+        self.pending.retain(|f| f.header.codec == key.header.codec && ahead(f.header.seq, seq) > 0);
         ready.frames.push(key);
         self.next = Some(seq.wrapping_add(1));
         self.waiting_key = false;
@@ -189,12 +212,12 @@ impl Reorder {
     /// Moves frames that are now in sequence from `pending` to `ready`.
     fn drain(&mut self, ready: &mut Ready, now: Instant) {
         let Some(mut next) = self.next else { return };
-        while let Some(i) = self.pending.iter().position(|f| f.header.seq == next) {
+        while let Some(i) = self.pending.iter().position(|f| f.header.seq == next && f.header.codec == self.codec) {
             ready.frames.push(self.pending.swap_remove(i));
             next = next.wrapping_add(1);
         }
         self.next = Some(next);
-        self.pending.retain(|f| ahead(f.header.seq, next) > 0);
+        self.pending.retain(|f| f.header.codec != self.codec || ahead(f.header.seq, next) > 0);
         self.gap_since = if self.pending.is_empty() { None } else { Some(self.gap_since.unwrap_or(now)) };
     }
 
