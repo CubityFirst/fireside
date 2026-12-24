@@ -4,7 +4,8 @@
 //! Frames come as in the app, one stream each (see `conn::web`), and are ordered by the same
 //! [`Reorder`]. The browser's own decoder turns them into pictures
 //! ([WebCodecs](https://developer.mozilla.org/docs/Web/API/WebCodecs_API)); where it has none, or
-//! none for H.264, [`Event::WatchFailed`] says so. The sound of a share plays like the app's.
+//! none for H.264, [`Event::WatchFailed`] says so. It gets AV1 if it says that the graphics card
+//! can play it. The sound of a share plays like the app's.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -13,8 +14,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fireside_audio::stream_sound::{StreamSound, StreamSounds, now_us};
+use fireside_proto::av1;
 use fireside_proto::stream_sound::SoundPacket;
-use fireside_proto::video::{Frame, Limits, VideoStream};
+use fireside_proto::video::{Codec, Frame, Limits, VideoStream};
 use fireside_proto::{ClientMsg, ServerMsg, SessionId};
 use js_sys::{Object, Reflect, Uint8Array, Uint8ClampedArray};
 use tokio::sync::mpsc;
@@ -42,6 +44,13 @@ const MAX_PIXELS: u64 = 3840 * 2160;
 const NO_DECODER: &str = "This browser can't decode video. Try a current Chrome, Edge, Firefox or Safari, or the app.";
 const OLD_SERVER: &str = "This server is too old to send video to a browser. Watch in the app instead.";
 const NO_H264: &str = "This browser can't play H.264 video. Try Chrome, Edge or Safari, or the app.";
+
+/// Browsers send no video, and decide for themselves how to decode it.
+pub const HARDWARE_VIDEO: bool = false;
+
+pub fn set_hardware_encoding(_: bool) {}
+
+pub fn set_hardware_decoding(_: bool) {}
 
 #[wasm_bindgen]
 extern "C" {
@@ -142,6 +151,8 @@ struct Watch {
     reorder: Reorder,
     player: Player,
     view: Rc<View>,
+    /// The server knows that this browser plays AV1.
+    said_av1: bool,
     keyframe_requests: u64,
     frames: u64,
     bytes: u64,
@@ -228,7 +239,8 @@ impl Video {
         }
         let camera = s.streams.iter().any(|st| (st.session, st.stream) == key && st.source.is_camera());
         let sound = (!camera).then(|| self.sounds.open(local_user(volume)));
-        let _ = s.control.send(ClientMsg::WatchVideo { session: key.0, stream: key.1, sound: sound.is_some() });
+        let _ =
+            s.control.send(ClientMsg::WatchVideo { session: key.0, stream: key.1, sound: sound.is_some(), av1: false });
         let view = Rc::new(View {
             output,
             sound,
@@ -241,10 +253,21 @@ impl Video {
             waiting: Cell::new(0),
             lost_track: Cell::new(false),
             unsupported: Cell::new(false),
+            av1: Cell::new(false),
+            plays_av1: Cell::new(None),
         });
         let player = Player::new(view.clone());
         let reorder = Reorder::new();
-        let watch = Watch { reorder, player, view, keyframe_requests: 0, frames: 0, bytes: 0, reported: (0, 0) };
+        let watch = Watch {
+            reorder,
+            player,
+            view,
+            said_av1: false,
+            keyframe_requests: 0,
+            frames: 0,
+            bytes: 0,
+            reported: (0, 0),
+        };
         s.watching.insert(key, watch);
     }
 
@@ -299,6 +322,25 @@ impl Video {
             (self.sink)(Event::WatchFailed { server, session, stream, reason: NO_H264.to_owned() });
         }
         for (&(session, stream), w) in &mut s.watching {
+            let offered = s.streams.iter().any(|st| (st.session, st.stream) == (session, stream) && st.av1);
+            if offered && w.view.plays_av1.get().is_none() {
+                w.view.plays_av1.set(Some(false));
+                let view = w.view.clone();
+                // Goes on by itself.
+                let _ = rt::spawn(async move {
+                    // On the processor it takes more work than H.264, which there's always.
+                    let config = decoder_config(AV1);
+                    let _ = Reflect::set(&config, &"hardwareAcceleration".into(), &"prefer-hardware".into());
+                    if supported(&config).await {
+                        view.plays_av1.set(Some(true));
+                    }
+                });
+            }
+            let av1 = offered && w.view.plays_av1.get() == Some(true);
+            if std::mem::replace(&mut w.said_av1, av1) != av1 {
+                let sound = w.view.sound.is_some();
+                let _ = s.control.send(ClientMsg::WatchVideo { session, stream, sound, av1 });
+            }
             let request = if w.view.lost_track.take() {
                 w.reorder.decoder_failed(now)
             } else {
@@ -328,6 +370,8 @@ impl Video {
                     latency_ms: w.view.latency_us.get().map(|us| us as f32 / 1000.0),
                     frames: w.frames,
                     keyframe_requests: w.keyframe_requests,
+                    av1: w.view.av1.get(),
+                    hardware: false,
                     sound: w.view.sound.as_ref().map(|s| s.stats()),
                 };
                 events.push(Event::WatchStats { server, session, stream, stats });
@@ -381,6 +425,10 @@ struct View {
     lost_track: Cell<bool>,
     /// The browser has no decoder for this; the next tick stops watching.
     unsupported: Cell<bool>,
+    /// The last frame was AV1.
+    av1: Cell<bool>,
+    /// Whether the browser plays AV1, once it has been asked.
+    plays_av1: Cell<Option<bool>>,
 }
 
 struct Canvas {
@@ -464,6 +512,21 @@ impl Drop for Player {
 /// The browser has no decoder for this.
 struct Unsupported;
 
+/// What a 1080p60 share in AV1 is called, to ask whether the browser could play it.
+const AV1: &str = "av01.0.09M.08";
+
+fn decoder_config(codec: &str) -> Object {
+    object(&[("codec", codec.into()), ("optimizeForLatency", true.into())])
+}
+
+async fn supported(config: &Object) -> bool {
+    let answer = match VideoDecoder::is_config_supported(config) {
+        Ok(answer) => JsFuture::from(answer).await,
+        Err(e) => Err(e),
+    };
+    answer.and_then(|answer| Reflect::get(&answer, &"supported".into())).is_ok_and(|s| s.is_truthy())
+}
+
 async fn play(mut frames: mpsc::Receiver<(Frame, Instant)>, view: Rc<View>) -> Result<(), Unsupported> {
     let mut decoder: Option<Decoder> = None;
     while let Some((frame, due)) = frames.recv().await {
@@ -473,11 +536,21 @@ async fn play(mut frames: mpsc::Receiver<(Frame, Instant)>, view: Rc<View>) -> R
         }
         // Nothing decodes until a keyframe arrives, at first and after a mistake.
         decoder = decoder.filter(|d| d.decoder.state() == "configured");
+        let av1 = frame.header.codec == Codec::Av1;
+        view.av1.set(av1);
+        let name = if av1 { av1::codec_name } else { codec };
         if frame.header.keyframe
-            && let Some(codec) = codec(&frame.payload)
+            && let Some(codec) = name(&frame.payload)
             && decoder.as_ref().is_none_or(|d| d.codec != codec)
         {
-            decoder = Decoder::new(codec, &view).await?;
+            decoder = match Decoder::new(codec, &view).await {
+                // It said it could. There's still H.264.
+                Err(Unsupported) if av1 => {
+                    view.plays_av1.set(Some(false));
+                    None
+                }
+                made => made?,
+            };
         }
         let Some(running) = &decoder else { continue };
         let waiting = running.decoder.decode_queue_size();
@@ -501,13 +574,8 @@ struct Decoder {
 impl Decoder {
     /// `Ok(None)` if it couldn't be set up just now.
     async fn new(codec: String, view: &Rc<View>) -> Result<Option<Self>, Unsupported> {
-        let config = object(&[("codec", codec.as_str().into()), ("optimizeForLatency", true.into())]);
-        let supported = match VideoDecoder::is_config_supported(&config) {
-            Ok(answer) => JsFuture::from(answer).await,
-            Err(e) => Err(e),
-        };
-        let supported = supported.and_then(|answer| Reflect::get(&answer, &"supported".into()));
-        if !supported.is_ok_and(|s| s.is_truthy()) {
+        let config = decoder_config(&codec);
+        if !supported(&config).await {
             return Err(Unsupported);
         }
         let shown = view.clone();
@@ -520,6 +588,9 @@ impl Decoder {
         let on_error = Closure::<dyn FnMut(JsValue)>::new(move |e: JsValue| {
             tracing::debug!("the video decoder gave up: {e:?}");
             view.lost_track.set(true);
+            if view.av1.get() {
+                view.plays_av1.set(Some(false));
+            }
         });
         let init = object(&[("output", on_frame.as_ref().clone()), ("error", on_error.as_ref().clone())]);
         let decoder = match VideoDecoder::new(&init) {

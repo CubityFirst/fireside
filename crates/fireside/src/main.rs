@@ -457,6 +457,8 @@ fn main() {
             }
         });
     });
+    core.send(fireside_core::Command::SetHardwareEncoding(settings.hardware_encoding));
+    core.send(fireside_core::Command::SetHardwareDecoding(settings.hardware_decoding));
     let app = app.init(move || {
         let mut state = State::new(me, bookmarks, settings, Some(core), Some(paths.servers()), Some(paths.settings()));
         state.identities.paths = Some(paths);
@@ -3754,6 +3756,8 @@ fn stream(
         height,
         fps: 30,
         sound: false,
+        av1: false,
+        av1_viewers: Vec::new(),
         viewers,
     }
 }
@@ -3803,7 +3807,10 @@ fn watching(s: &mut State) {
         frames: 1_788,
         keyframes: 4,
         skipped: 0,
-        encode_ms: 9.0,
+        encode_ms: 3.0,
+        h264: false,
+        av1: true,
+        hardware: true,
         paused: false,
     };
     s.apply(fireside_core::Event::Sharing(SharingStatus {
@@ -3829,6 +3836,8 @@ fn watching(s: &mut State) {
         latency_ms: Some(34.0),
         frames: 1_204,
         keyframe_requests: 1,
+        av1: false,
+        hardware: true,
         sound: None,
     };
     s.apply(fireside_core::Event::WatchStats { server: 1, session: 2, stream: 0, stats });

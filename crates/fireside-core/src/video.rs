@@ -32,16 +32,17 @@ use fireside_audio::app_sound::{AppSound, AppSoundSource, AppSoundState};
 use fireside_audio::stream_sound::{StreamSound, StreamSounds};
 use fireside_net::VoiceLink;
 use fireside_proto::stream_sound::{self, SoundPacket};
-use fireside_proto::video::{self, Frame, Limits, ShareRequest, ShareSource, StreamId, VideoStream};
+use fireside_proto::video::{self, Codec, Frame, Limits, ShareRequest, ShareSource, StreamId, VideoStream};
 use fireside_proto::{ClientMsg, ServerMsg, SessionId};
 use fireside_video::{
-    CameraPreview, EncodedFrame, FrameSink, PictureSink, Player, Preview, ShareConfig, SharePreview, Sharer,
-    SharerEvent,
+    Av1Viewers, CameraPreview, EncodedFrame, FrameSink, PictureSink, Player, Preview, ShareConfig, SharePreview,
+    Sharer, SharerEvent,
 };
 use tokio::sync::mpsc;
 
 pub use fireside_video::{
-    CAMERA_FRAME_RATES, CameraDevice, CameraId, CaptureSource, FRAME_RATES, Resolution, ShareStats, SourceId, Thumbnail,
+    CAMERA_FRAME_RATES, CameraDevice, CameraId, CaptureSource, FRAME_RATES, HARDWARE_VIDEO, Resolution, ShareStats,
+    SourceId, Thumbnail, set_hardware_decoding, set_hardware_encoding,
 };
 
 pub use fireside_audio::stream_sound::SoundStats;
@@ -284,6 +285,8 @@ impl Uploader {
 struct Watch {
     reorder: Reorder,
     player: Player,
+    /// The server knows that `player` plays AV1.
+    said_av1: bool,
     counters: Arc<WatchCounters>,
     sound: Option<Arc<StreamSound>>,
 }
@@ -293,7 +296,8 @@ impl Watch {
     fn play(&self, frames: Vec<Frame>) {
         for f in frames {
             let hold = self.sound.as_ref().map_or(Duration::ZERO, |s| s.hold());
-            self.player.push_later(f.payload, f.header.keyframe, f.header.captured_us, hold);
+            self.counters.av1.store(f.header.codec == Codec::Av1, Ordering::Relaxed);
+            self.player.push_later(f.payload, f.header.codec, f.header.keyframe, f.header.captured_us, hold);
         }
     }
 }
@@ -308,6 +312,7 @@ struct WatchCounters {
     /// Latest capture-to-screen delay in microseconds, plus one (0 = unknown).
     latency_us: AtomicU64,
     keyframe_requests: AtomicU64,
+    av1: AtomicBool,
     /// The decoder asked for a keyframe; handled on the next tick.
     decoder_failed: AtomicBool,
 }
@@ -341,6 +346,8 @@ struct ActiveStream {
     sharer: Sharer,
     request: ShareRequest,
     accepted: Option<ShareRequest>,
+    /// Its AV1 encoder failed.
+    av1_failed: bool,
 }
 
 /// The sound of a stream you send.
@@ -510,6 +517,7 @@ impl Video {
                     if active.conn == s.link.conn().stable_id() {
                         let watched = !unwatched(list, (s.session, stream));
                         active.sharer.set_watched(watched);
+                        active.sharer.set_av1_viewers(av1_viewers(list, (s.session, stream)));
                         active.watched.store(watched, Ordering::Relaxed);
                     }
                 }
@@ -529,9 +537,9 @@ impl Video {
                     }
                 }
             }
-            ServerMsg::KeyframeRequested { stream } => {
+            ServerMsg::KeyframeRequested { stream, av1 } => {
                 if let Some(active) = self.streams.lock().unwrap().get(stream).filter(|st| st.server == server) {
-                    active.sharer.request_keyframe();
+                    active.sharer.request_keyframe(if *av1 { Codec::Av1 } else { Codec::H264 });
                 }
             }
             ServerMsg::VideoStopped { stream, reason } => {
@@ -592,7 +600,7 @@ impl Video {
         // An older server would take the sound for voice, so it's never sent there.
         let sound = target.sound().filter(|_| sound && sound_bitrate > 0);
         let sound_bitrate = sound_bitrate.clamp(*stream_sound::BITRATES.start(), *stream_sound::BITRATES.end());
-        let request = ShareRequest { source: kind, width, height, fps: config.fps, sound: sound.is_some() };
+        let request = ShareRequest { source: kind, width, height, fps: config.fps, sound: sound.is_some(), av1: false };
         let conn_id = link.conn().stable_id();
         let watched = Arc::new(AtomicBool::new(false));
         let sound = sound.map_or(OwnSound::Off, |source| {
@@ -625,8 +633,18 @@ impl Video {
             }
         }
         // Registered before asking, so the server's answer always finds it.
-        let active =
-            ActiveStream { run, server, conn: conn_id, control, sharer, request, accepted: None, sound, watched };
+        let active = ActiveStream {
+            run,
+            server,
+            conn: conn_id,
+            control,
+            sharer,
+            request,
+            accepted: None,
+            sound,
+            watched,
+            av1_failed: false,
+        };
         self.begin(stream, active, news);
         // Disconnected (or reconnected) while the capture started: nothing would end it otherwise.
         let live = self.servers.lock().unwrap().get(&server).is_some_and(|s| s.link.conn().stable_id() == conn_id);
@@ -647,6 +665,21 @@ impl Video {
         active.request.height = height;
         // Under the lock, like every start and stop: see `take`.
         let _ = active.control.send(ClientMsg::StartVideo { stream, request: active.request });
+    }
+
+    /// Offers your screen share in AV1 while this computer can encode that, and takes it back when not.
+    fn offer_av1(&self) {
+        for (&stream, active) in self.streams.lock().unwrap().iter_mut() {
+            let ShareRequest { source, width, height, .. } = active.request;
+            // Cameras gain next to nothing.
+            let can = !source.is_camera() && !active.av1_failed && fireside_video::offers_av1(width, height);
+            // Asking again before the server has answered would only tell it the same later.
+            if can != active.request.av1 && active.accepted.is_some() {
+                active.request.av1 = can;
+                // Under the lock, like every start and stop: see `take`.
+                let _ = active.control.send(ClientMsg::StartVideo { stream, request: active.request });
+            }
+        }
     }
 
     /// Stops sending a stream's sound and carries on with its picture.
@@ -714,6 +747,12 @@ impl Video {
                 let Some(video) = video.upgrade() else { return };
                 match event {
                     SharerEvent::Resized { width, height } => video.resized(stream, run, (width, height)),
+                    SharerEvent::Av1Failed(_) => {
+                        if let Some(active) = video.streams.lock().unwrap().get_mut(&stream).filter(|st| st.run == run)
+                        {
+                            active.av1_failed = true;
+                        }
+                    }
                     SharerEvent::Ended(reason) => video.end_run(stream, run, reason),
                 }
             }
@@ -772,8 +811,10 @@ impl Video {
         let camera = s.streams.iter().any(|st| (st.session, st.stream) == key && st.source.is_camera());
         let sound = (!camera).then(|| Arc::new(self.sounds.open(local_user(volume))));
         let player = Player::new(Output { output, counters: counters.clone(), sound: sound.clone() });
-        let _ = s.control.send(ClientMsg::WatchVideo { session: key.0, stream: key.1, sound: sound.is_some() });
-        let replaced = s.watching.insert(key, Watch { reorder: Reorder::new(), player, counters, sound });
+        let _ =
+            s.control.send(ClientMsg::WatchVideo { session: key.0, stream: key.1, sound: sound.is_some(), av1: false });
+        let watch = Watch { reorder: Reorder::new(), player, said_av1: false, counters, sound };
+        let replaced = s.watching.insert(key, watch);
         drop(servers);
         // Joins its decoder thread; outside the lock.
         drop(replaced);
@@ -830,6 +871,13 @@ impl Video {
         let mut servers = self.servers.lock().unwrap();
         for s in servers.values_mut() {
             for (&(session, stream), w) in s.watching.iter_mut() {
+                let offered = s.streams.iter().any(|st| (st.session, st.stream) == (session, stream) && st.av1);
+                w.player.offer_av1(offered);
+                let av1 = w.player.plays_av1();
+                if std::mem::replace(&mut w.said_av1, av1) != av1 {
+                    let sound = w.sound.is_some();
+                    let _ = s.control.send(ClientMsg::WatchVideo { session, stream, sound, av1 });
+                }
                 let failed = w.counters.decoder_failed.swap(false, Ordering::Relaxed);
                 let request = if failed {
                     w.reorder.decoder_failed(now)
@@ -844,6 +892,8 @@ impl Video {
                 }
             }
         }
+        drop(servers);
+        self.offer_av1();
     }
 
     fn report(&self, secs: f32, snapshots: &mut HashMap<(ServerId, Key), (u64, u64)>) {
@@ -865,6 +915,8 @@ impl Video {
                         latency_ms: (latency > 0).then(|| (latency - 1) as f32 / 1000.0),
                         frames: c.frames.load(Ordering::Relaxed),
                         keyframe_requests: c.keyframe_requests.load(Ordering::Relaxed),
+                        av1: c.av1.load(Ordering::Relaxed),
+                        hardware: w.player.on_hardware(),
                         sound: w.sound.as_ref().map(|s| s.stats()),
                     };
                     seen.push((server, key));
@@ -906,6 +958,18 @@ fn let_go(what: Option<impl Send + 'static>) {
 /// hasn't started it yet, or won't show it to us) may well have viewers.
 fn unwatched(list: &[VideoStream], key: Key) -> bool {
     list.iter().any(|st| (st.session, st.stream) == key && st.viewers.is_empty())
+}
+
+/// Which of the viewers of `key` get AV1, going by `list`.
+fn av1_viewers(list: &[VideoStream], key: Key) -> Av1Viewers {
+    let Some(st) = list.iter().find(|st| (st.session, st.stream) == key) else { return Av1Viewers::None };
+    if st.av1_viewers.is_empty() {
+        Av1Viewers::None
+    } else if st.viewers.iter().all(|viewer| st.av1_viewers.contains(viewer)) {
+        Av1Viewers::All
+    } else {
+        Av1Viewers::Some
+    }
 }
 
 /// Unregisters a connection when dropped.
@@ -978,7 +1042,16 @@ mod tests {
 
     fn frame(seq: u32, keyframe: bool) -> Frame {
         Frame {
-            header: FrameHeader { keyframe, stream: 0, seq, captured_us: 0, width: 64, height: 64 },
+            header: FrameHeader {
+                codec: Codec::H264,
+                only: false,
+                keyframe,
+                stream: 0,
+                seq,
+                captured_us: 0,
+                width: 64,
+                height: 64,
+            },
             payload: vec![seq as u8],
         }
     }
@@ -1012,7 +1085,8 @@ mod tests {
         let limits = Limits::default().screen;
         let config = ShareConfig { fps: 15, resolution: Resolution::P720, limits };
         let sharer = Sharer::test_pattern(stream, 64, 64, config, Nowhere, on_event);
-        let request = ShareRequest { source: ShareSource::Screen, width: 64, height: 64, fps: 15, sound: false };
+        let request =
+            ShareRequest { source: ShareSource::Screen, width: 64, height: 64, fps: 15, sound: false, av1: false };
         let run = RunId::new();
         (
             ActiveStream {
@@ -1025,6 +1099,7 @@ mod tests {
                 accepted: None,
                 sound: OwnSound::Off,
                 watched: Arc::default(),
+                av1_failed: false,
             },
             news,
             sent,
@@ -1201,6 +1276,8 @@ mod tests {
             height: 64,
             fps: 30,
             viewers,
+            av1: false,
+            av1_viewers: Vec::new(),
             sound: false,
         };
         let list = [stream(1, 0, vec![]), stream(1, 1, vec![2]), stream(2, 1, vec![])];
@@ -1227,8 +1304,21 @@ mod tests {
         video.message(1, &ServerMsg::VideoAccepted { stream, request, limits: limits.screen });
 
         let listed = |viewers| {
-            let ShareRequest { source, width, height, fps, sound } = request;
-            let listed = VideoStream { session: 7, stream, channel: 3, source, width, height, fps, viewers, sound };
+            let ShareRequest { source, width, height, fps, sound, av1 } = request;
+            let av1_viewers = Vec::new();
+            let listed = VideoStream {
+                session: 7,
+                stream,
+                channel: 3,
+                source,
+                width,
+                height,
+                fps,
+                viewers,
+                sound,
+                av1,
+                av1_viewers,
+            };
             video.message(1, &ServerMsg::VideoStreams(vec![listed]));
         };
         // What arrives in half a second, once what was on its way has.
@@ -1297,7 +1387,7 @@ mod tests {
             let player = Player::new(Busy(busy, until));
             player.push(keyframe.clone(), true, 1);
             is_busy.recv_timeout(Duration::from_secs(10)).unwrap();
-            let watch = Watch { reorder: Reorder::new(), player, counters: Arc::default(), sound };
+            let watch = Watch { reorder: Reorder::new(), player, said_av1: false, counters: Arc::default(), sound };
             video.servers.lock().unwrap().get_mut(&1).unwrap().watching.insert((8, 0), watch);
             done
         };
@@ -1422,6 +1512,33 @@ mod tests {
         assert_eq!(seqs(&ready), vec![40]);
         assert!(!ready.request_keyframe);
         assert!(!r.tick(t + GAP_TIMEOUT * 3).request_keyframe);
+    }
+
+    #[test]
+    fn going_on_in_another_codec_takes_a_keyframe_and_leaves_late_frames_behind() {
+        let (mut r, t) = (Reorder::new(), Instant::now());
+        let at = |codec, seq, keyframe, captured_us| {
+            let mut f = frame(seq, keyframe);
+            (f.header.codec, f.header.captured_us) = (codec, captured_us);
+            f
+        };
+        let (h264, av1) = (Codec::H264, Codec::Av1);
+        assert_eq!(seqs(&r.push(at(h264, 100, true, 1000), t)), [100]);
+        assert_eq!(seqs(&r.push(at(h264, 101, false, 1100), t)), [101]);
+        // Its own numbers are lower, and what follows the keyframe came first.
+        assert!(seqs(&r.push(at(av1, 6, false, 1300), t)).is_empty());
+        assert_eq!(seqs(&r.push(at(av1, 5, true, 1200), t)), [5, 6]);
+        // From before that. Its number would even fit.
+        assert!(seqs(&r.push(at(h264, 102, false, 1150), t)).is_empty());
+        assert!(seqs(&r.push(at(h264, 102, true, 1150), t)).is_empty());
+        assert_eq!(seqs(&r.push(at(av1, 7, false, 1400), t)), [7]);
+        assert!(!r.tick(t + GAP_TIMEOUT * 2).request_keyframe, "nothing is missing");
+        // And back.
+        assert_eq!(seqs(&r.push(at(h264, 103, true, 1500), t)), [103]);
+        assert_eq!(seqs(&r.push(at(h264, 104, false, 1600), t)), [104]);
+        // The keyframe to go on from got lost.
+        assert!(seqs(&r.push(at(av1, 9, false, 1800), t)).is_empty());
+        assert!(r.tick(t + GAP_TIMEOUT * 2).request_keyframe);
     }
 
     #[test]

@@ -62,6 +62,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod attachment;
+pub mod av1;
 pub mod bans;
 pub mod bulk;
 pub mod channel_link;
@@ -707,6 +708,9 @@ pub enum ClientMsg {
         /// Send its sound too, if it has any (see [`stream_sound`]).
         #[serde(default)]
         sound: bool,
+        /// You can play AV1 (see [`video`]). Ask again to change this or `sound`.
+        #[serde(default)]
+        av1: bool,
     },
     UnwatchVideo {
         session: SessionId,
@@ -1364,6 +1368,9 @@ pub enum ServerMsg {
     /// A viewer needs a keyframe from one of your streams. Send one soon.
     KeyframeRequested {
         stream: video::StreamId,
+        /// From its AV1 encoder, not the H.264 one (see [`video`]).
+        #[serde(default)]
+        av1: bool,
     },
     /// This server's video limits, sent right after [`ServerMsg::Welcome`] so a client can offer
     /// only sizes and frame rates the server allows.

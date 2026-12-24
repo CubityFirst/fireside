@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use crate::{ImageHash, UserProfile};
 
 /// First version with sign-in. Servers that need it turn older clients away as too old.
-pub const SINCE: u32 = 54;
+pub const SINCE: u32 = 56;
 
 /// In the link: the port on `127.0.0.1` the app listens on.
 pub const PORT_PARAM: &str = "port";

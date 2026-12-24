@@ -29,6 +29,7 @@
 //!   `PROBE_RES` (`720p`, `1080p`, `1440p`, `source`; default 1080p) pick the settings. Prints how
 //!   many pictures the share's own preview got, and how many differed from the one before.
 //!   `PROBE_SOUND=1` sends sound with it: a generated tone for the pattern (monitors have none).
+//!   `PROBE_HARDWARE=0` keeps all encoding on the processor.
 //! - `PROBE_CAMERAS=2` also sends that many cameras (generated 1280x720 pictures, streams 1, 2,
 //!   ...); `PROBE_CAMERAS=device:0` turns on the first real camera instead.
 //! - `PROBE_WATCH=1` watches every stream others send in the voice channel and prints what each
@@ -143,6 +144,9 @@ fn main() -> anyhow::Result<()> {
     if talk {
         core.send(Command::PushToTalk(true));
     }
+    let hardware = std::env::var("PROBE_HARDWARE").as_deref() != Ok("0");
+    core.send(Command::SetHardwareEncoding(hardware));
+    core.send(Command::SetHardwareDecoding(hardware));
     if let Some(path) = std::env::var_os("PROBE_AVATAR") {
         core.send(Command::SetAvatar(Some(std::fs::read(path)?)));
     }
@@ -177,7 +181,7 @@ fn main() -> anyhow::Result<()> {
             Event::Sharing(status) => {
                 let st = &status.stats;
                 println!(
-                    "SEND #{} {}x{} (from {}x{}) {:.1} fps {} kbps (target {}) keyframes {} skipped {} encode {:.1} ms viewers {}",
+                    "SEND #{} {}x{} (from {}x{}) {:.1} fps {} kbps (target {}) keyframes {} skipped {} encode {:.1} ms on the {} in{}{} viewers {}",
                     status.stream,
                     st.width,
                     st.height,
@@ -189,6 +193,9 @@ fn main() -> anyhow::Result<()> {
                     st.keyframes,
                     st.skipped,
                     st.encode_ms,
+                    if st.hardware { "graphics card" } else { "processor" },
+                    if st.av1 { " AV1" } else { "" },
+                    if st.h264 { " H.264" } else { "" },
                     status.viewers
                 );
                 println!("SOUND #{} {:?}", status.stream, status.sound);
@@ -203,14 +210,16 @@ fn main() -> anyhow::Result<()> {
             }
             Event::WatchStats { session, stream, stats, .. } => {
                 println!(
-                    "WATCH {session}#{stream} {}x{} {:.1} fps {} kbps latency {} frames {} keyframe requests {}",
+                    "WATCH {session}#{stream} {}x{} {:.1} fps {} kbps latency {} frames {} keyframe requests {} on the {} in {}",
                     stats.width,
                     stats.height,
                     stats.fps,
                     stats.bitrate / 1000,
                     stats.latency_ms.map_or("?".into(), |ms| format!("{ms:.1} ms")),
                     stats.frames,
-                    stats.keyframe_requests
+                    stats.keyframe_requests,
+                    if stats.hardware { "graphics card" } else { "processor" },
+                    if stats.av1 { "AV1" } else { "H.264" }
                 );
                 if let Some(sound) = stats.sound {
                     println!("SOUND {session}#{stream} {sound:?}");

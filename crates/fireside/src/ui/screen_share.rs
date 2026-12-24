@@ -60,7 +60,7 @@ pub fn sharing_row(s: &State, p: &Palette) -> Option<El> {
             };
             let summary = format!("{}p{:.0} · {}", st.height, st.fps, bitrate(st.bitrate));
             let detail = format!(
-                "Sharing {}: sending {}×{} (captured at {}×{}), {:.1} fps, {} (aiming for {}). Encoding takes {:.0} ms a frame; {} frames skipped while the network caught up.",
+                "Sharing {}: sending {}×{} (captured at {}×{}), {:.1} fps, {} (aiming for {}). Encoding takes {:.0} ms a frame on the {}, in {}; {} frames skipped while the network caught up.",
                 share.name,
                 st.width,
                 st.height,
@@ -70,6 +70,12 @@ pub fn sharing_row(s: &State, p: &Palette) -> Option<El> {
                 bitrate(st.bitrate),
                 bitrate(st.target_bitrate),
                 st.encode_ms,
+                if st.hardware { "graphics card" } else { "processor" },
+                match (st.av1, st.h264) {
+                    (true, true) => "AV1 and H.264",
+                    (true, false) => "AV1",
+                    _ => "H.264",
+                },
                 st.skipped,
             );
             (watching, summary, detail)
