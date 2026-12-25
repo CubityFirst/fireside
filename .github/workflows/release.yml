@@ -99,9 +99,11 @@ jobs:
       matrix:
         # The server gets a runner of its own, so it doesn't hold up the client, which takes several times
         # as long. Not on macOS: GitHub can take many minutes to find a Mac, so one builds both.
+        # The Windows programs are for x86_64 as ever, but GitHub's ARM computers compile them faster,
+        # with the same Visual C++ tools.
         include:
-          - { name: client, bins: "--bin fireside", os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
-          - { name: server, bins: "--bin fireside-server", os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
+          - { name: client, bins: "--bin fireside", os: windows-11-arm, target: x86_64-pc-windows-msvc, ext: ".exe" }
+          - { name: server, bins: "--bin fireside-server", os: windows-11-arm, target: x86_64-pc-windows-msvc, ext: ".exe" }
           - { name: client, bins: "--bin fireside", os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, ext: "" }
           - { name: server, bins: "--bin fireside-server", os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, ext: "" }
           - { name: client, bins: "--bin fireside", os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, ext: "" }
@@ -128,10 +130,16 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The client's audio (cpal) links ALSA on Linux. Opus is pure Rust. OpenH264 needs NASM for its
-      # x86_64 assembly (ARM's is built by the C compiler); the Windows image already has it.
+      # x86_64 assembly (ARM's is built by the C compiler).
       - name: Install Linux build packages
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config nasm
+
+      - name: Install NASM
+        if: runner.os == 'Windows' && matrix.name != 'server'
+        run: |
+          choco install nasm --yes --no-progress
+          "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
 
       # Naming both packages, whichever program this is, keeps their dependencies' features the same as
       # when they're built together.
