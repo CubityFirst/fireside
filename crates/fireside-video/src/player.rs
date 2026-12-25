@@ -276,18 +276,20 @@ mod tests {
         let (tx, rx) = std_mpsc::channel();
         let player = Player::new(Tap(tx));
         let start = Instant::now();
-        let hold = Duration::from_millis(150);
+        // Far enough apart that a busy computer isn't late for one by the time the next is due, as
+        // the player then skips to that.
+        let (gap, hold) = (Duration::from_millis(120), Duration::from_millis(400));
         for i in 0..8u64 {
             let frame = enc.encode(&pattern.i420(i * 40), i == 0, i * 40).unwrap().unwrap();
             player.push_later(frame.data, Codec::H264, frame.keyframe, i + 1, hold);
-            std::thread::sleep(Duration::from_millis(30));
+            std::thread::sleep(gap);
         }
         // Each comes that much later, and none is skipped for the ones already waiting behind it.
         for i in 0..8u64 {
             let Seen::Picture(n) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("lost track") };
             assert_eq!(n, i + 1);
         }
-        assert!(start.elapsed() >= hold + Duration::from_millis(7 * 30));
+        assert!(start.elapsed() >= hold + 7 * gap);
     }
 
     #[test]
