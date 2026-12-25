@@ -74,14 +74,13 @@ use fireside_proto::{
 };
 use rune::{App, AppSpec, ImageCache, MessageDialog, Titlebar};
 
-use crate::state::{Page, ServerTab, State, Status, UserTab};
+use crate::state::{ServerTab, State, Status, UserTab};
 
 /// Twemoji (https://github.com/discord/twemoji, graphics CC-BY 4.0) as a COLR colour font, built by
 /// `assets/twemoji/build_font.py`. Emoji draw with it rather than the system's emoji font, so they
 /// look the same everywhere and flags show on Windows, whose font has none.
 static TWEMOJI: &[u8] = include_bytes!("../assets/twemoji/Twemoji.ttf");
 
-/// The app's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Starts the app afresh: a new process natively, a reload in the browser.
@@ -451,7 +450,10 @@ fn main() {
     #[cfg(not(target_arch = "wasm32"))]
     let window_state = app.handle();
     // Browsers always load the site's current version.
-    let auto_update = cfg!(not(target_arch = "wasm32")) && settings.auto_update_check && auto_check_enabled();
+    #[cfg(target_arch = "wasm32")]
+    let auto_update = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    let auto_update = settings.auto_update_check && fireside_core::update::auto_check_enabled();
     let config = fireside_core::CoreConfig {
         identity,
         paths: paths.clone(),
@@ -616,7 +618,7 @@ fn demo(s: &mut State) {
     let categories = vec![category(10, "Info", 0), category(11, "Chat", 1), category(12, "Voice", 2)];
     let user = |session, nick: &str, voice_channel, roles: &[RoleId], voice: VoiceState| UserInfo {
         session,
-        uid: format!("{nick}-uid-0000000000000000000"),
+        uid: demo_uid(nick),
         nickname: nick.into(),
         avatar: None,
         roles: roles.to_vec(),
@@ -650,22 +652,7 @@ fn demo(s: &mut State) {
         ],
     };
     users[0].profile = ember_profile();
-    let message = |id, nick: &str, body: &str| TextMessage {
-        id,
-        channel: 1,
-        author_uid: format!("{nick}-uid-0000000000000000000"),
-        author_nickname: nick.into(),
-        body: body.into(),
-        sent_at: 0,
-        pings: Vec::new(),
-        mass: None,
-        role_pings: Vec::new(),
-        reply: None,
-        edited_at: None,
-        pinned: None,
-        reactions: Vec::new(),
-        attachments: Vec::new(),
-    };
+    let message = |id, nick: &str, body: &str| chat_message(id, nick, 0, body, None);
     let event = ServerEvent::Connected {
         version: fireside_proto::PROTOCOL_VERSION,
         session: 1,
@@ -704,6 +691,15 @@ fn demo(s: &mut State) {
     );
     s.servers[0].messages = history;
     s.select(0);
+}
+
+/// The demo server's word on something.
+fn demo_says(s: &mut State, msg: ServerMsg) {
+    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+}
+
+fn demo_uid(nick: &str) -> String {
+    format!("{nick}-uid-0000000000000000000")
 }
 
 /// The local user's profile details in the demo.
@@ -755,10 +751,7 @@ fn set_roles(s: &mut State, roles: Vec<Role>, mine: &[RoleId]) {
     if let Some(me) = server.users.iter_mut().find(|u| u.session == 1) {
         me.roles = mine.to_vec();
     }
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::RolesUpdated(roles)),
-    });
+    demo_says(s, ServerMsg::RolesUpdated(roles));
 }
 
 /// Roles tab on Moderator: Text and Voice management on, so their children show as granted.
@@ -815,12 +808,10 @@ fn role_icon_refused(s: &mut State) {
     s.set_role_icon(Some(fireside_proto::RoleIcon::Emoji(1)));
     s.save_role();
     for msg in [
-        fireside_proto::ServerMsg::Error {
-            message: "that emoji isn't on this server, so it can't be a role's icon".into(),
-        },
-        fireside_proto::ServerMsg::RoleUpdateDone { role: MODERATOR },
+        ServerMsg::Error { message: "that emoji isn't on this server, so it can't be a role's icon".into() },
+        ServerMsg::RoleUpdateDone { role: MODERATOR },
     ] {
-        s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+        demo_says(s, msg);
     }
 }
 
@@ -839,15 +830,12 @@ fn role_icon_names(s: &mut State) {
     for (id, uid, body) in
         [(6, "Wren", "back"), (7, "Wren", "level 23 now, let me in"), (8, "Bramble", "nice, see you in Lounge")]
     {
-        let author_uid = format!("{uid}-uid-0000000000000000000");
+        let author_uid = demo_uid(uid);
         list.push(TextMessage { id, author_uid, author_nickname: uid.into(), body: body.into(), ..last.clone() });
     }
     server.messages.insert(1, list);
     s.select_text_channel(1);
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::Members(demo_members())),
-    });
+    demo_says(s, ServerMsg::Members(demo_members()));
 }
 
 /// Unsaved edits to Moderator: a new colour and Ban members, so the save bar shows.
@@ -927,10 +915,7 @@ fn roles_refused(s: &mut State) {
     let message = "that would leave nobody with the Administrator permission, and nobody could manage the server; \
                    give it to someone else first"
         .to_owned();
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::Error { message }),
-    });
+    demo_says(s, ServerMsg::Error { message });
 }
 
 /// Reconnecting with a role edit unsaved, which has to wait.
@@ -946,10 +931,7 @@ fn roles_lost_owner(s: &mut State) {
     own_server(s);
     s.toggle_role_permission(Permissions::BAN_MEMBERS);
     s.set_role_color(Some(0x7C8CF0));
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::ServerOwner { uid: None }),
-    });
+    lose_server(s);
 }
 
 /// The owner on @everyone, which has no name or colour to edit.
@@ -1003,31 +985,25 @@ fn roles_long_refused(s: &mut State) {
 fn owner_lost(s: &mut State) {
     roles_top_owner_plain(s);
     for msg in [
-        fireside_proto::ServerMsg::Error { message: "only the server's owner can transfer ownership".into() },
-        fireside_proto::ServerMsg::ServerOwner { uid: None },
+        ServerMsg::Error { message: "only the server's owner can transfer ownership".into() },
+        ServerMsg::ServerOwner { uid: None },
     ] {
-        s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+        demo_says(s, msg);
     }
 }
 
 /// Makes the local user the demo server's owner, as the server would announce it.
 fn own_server(s: &mut State) {
     let uid = s.servers[0].me().map(|me| me.uid.clone());
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::ServerOwner { uid }),
-    });
+    demo_says(s, ServerMsg::ServerOwner { uid });
 }
 
 /// Takes the server from its owner.
 fn lose_server(s: &mut State) {
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::ServerOwner { uid: None }),
-    });
+    demo_says(s, ServerMsg::ServerOwner { uid: None });
 }
 
-/// The same for the server's owner: theirs to edit.
+/// The top role for the server's owner: theirs to edit.
 fn roles_top_owner(s: &mut State) {
     roles_top(s);
     own_server(s);
@@ -1084,10 +1060,7 @@ fn members_hidden(s: &mut State) {
 /// The member list with everyone who's been here before under Offline, faded, by name.
 fn members_offline(s: &mut State) {
     members(s);
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::Members(demo_members())),
-    });
+    demo_says(s, ServerMsg::Members(demo_members()));
 }
 
 /// The same with the Offline section folded shut.
@@ -1130,10 +1103,7 @@ fn demo_overrides(s: &mut State) {
         ow(MODERATOR, Permissions::VIEW_CHANNELS, Permissions::NONE),
     ];
     channels.push(staff);
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::ChannelsUpdated(channels)),
-    });
+    demo_says(s, ServerMsg::ChannelsUpdated(channels));
 }
 
 /// The permissions dialog on #announcements, showing Moderator's overrides.
@@ -1175,10 +1145,7 @@ fn channel_perms_many(s: &mut State) {
         });
     }
     set_roles(s, roles, &[ADMIN]);
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::ChannelsUpdated(channels)),
-    });
+    demo_says(s, ServerMsg::ChannelsUpdated(channels));
     s.open_channel_dialog(channel_admin::DialogKind::ChannelPermissions(7));
     s.select_override_role(MODERATOR);
 }
@@ -1207,10 +1174,7 @@ fn channel_readonly(s: &mut State) {
         .filter(|c| me.channel_permissions(&server.roles, c).has(Permissions::VIEW_CHANNELS))
         .cloned()
         .collect();
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::ChannelsUpdated(seen)),
-    });
+    demo_says(s, ServerMsg::ChannelsUpdated(seen));
     s.select_text_channel(7);
 }
 
@@ -1218,10 +1182,7 @@ fn channel_readonly(s: &mut State) {
 fn no_channels(s: &mut State) {
     demo(s);
     set_roles(s, demo_roles(), &[MEMBER]);
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::ChannelsUpdated(Vec::new())),
-    });
+    demo_says(s, ServerMsg::ChannelsUpdated(Vec::new()));
 }
 
 /// A browser's first visit: what do you want to be known as?
@@ -1242,23 +1203,17 @@ fn no_text_channels(s: &mut State) {
     set_roles(s, demo_roles(), &[MEMBER]);
     let voice: Vec<_> =
         s.servers[0].channels.iter().filter(|c| c.kind == fireside_proto::ChannelKind::Voice).cloned().collect();
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::ChannelsUpdated(voice)),
-    });
+    demo_says(s, ServerMsg::ChannelsUpdated(voice));
 }
 
 /// Server settings → Members as an admin: online people first, then the offline ones by rank.
 fn members_tab(s: &mut State) {
     demo(s);
     s.open_server_settings(ServerTab::Members);
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::Members(demo_members())),
-    });
+    demo_says(s, ServerMsg::Members(demo_members()));
 }
 
-/// Thirty members, six of them online (the demo's users), with mixed roles, join methods and
+/// Thirty members, seven of them online (the demo's users), with mixed roles, join methods and
 /// security levels: enough for the Members table to page.
 fn demo_members() -> Vec<fireside_proto::Member> {
     use fireside_proto::JoinMethod;
@@ -1267,7 +1222,7 @@ fn demo_members() -> Vec<fireside_proto::Member> {
     let key = |key: &str, group: &str| JoinMethod::PrivilegeKey { key: key.into(), group: group.into() };
     let member =
         |nick: &str, roles: &[RoleId], ago: i64, joined: i64, level: u8, how: JoinMethod| fireside_proto::Member {
-            uid: format!("{nick}-uid-0000000000000000000"),
+            uid: demo_uid(nick),
             nickname: nick.into(),
             avatar: None,
             roles: roles.to_vec(),
@@ -1322,10 +1277,7 @@ fn members_mod(s: &mut State) {
     set_roles(s, roles, &[MODERATOR]);
     let mut me = demo_members().remove(0);
     me.roles = vec![MODERATOR];
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::MemberUpdated(me)),
-    });
+    demo_says(s, ServerMsg::MemberUpdated(me));
     s.sort_members_by(state::MemberColumn::LastSeen);
     s.set_member_page(1);
 }
@@ -1334,12 +1286,9 @@ fn members_mod(s: &mut State) {
 fn members_bulk(s: &mut State) {
     members_tab(s);
     for nick in ["kestrel", "Moss", "Bramble", "Rook"] {
-        s.toggle_member_selected(&format!("{nick}-uid-0000000000000000000"));
+        s.toggle_member_selected(&demo_uid(nick));
     }
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::PruneResult { count: 3, dry_run: false }),
-    });
+    demo_says(s, ServerMsg::PruneResult { count: 3, dry_run: false });
 }
 
 /// The prune dialog with a count back for its options.
@@ -1349,51 +1298,33 @@ fn members_prune(s: &mut State) {
     s.set_prune_options(state::PruneOptions { days: 90, include_roles: false });
     // Answers for the first (30 day) dry run and then the 90 day one, in order.
     for count in [9, 5] {
-        s.apply(fireside_core::Event::Server {
-            server: 1,
-            event: ServerEvent::Message(fireside_proto::ServerMsg::PruneResult { count, dry_run: true }),
-        });
+        demo_says(s, ServerMsg::PruneResult { count, dry_run: true });
     }
-}
-
-/// The demo server's word on something.
-fn demo_says(s: &mut State, msg: ServerMsg) {
-    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
-}
-
-fn demo_uid(nick: &str) -> String {
-    format!("{nick}-uid-0000000000000000000")
-}
-
-/// Everyone who's been here, on a server that takes bans by identity.
-fn moderating(s: &mut State) {
-    members_offline(s);
-    s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
 }
 
 /// Kicking someone, from any of the menus, with a reason typed in.
 fn kick_dialog(s: &mut State) {
-    moderating(s);
+    members_offline(s);
     s.open_moderation(bans::Action::Kick, &demo_uid("Juniper"));
     s.moderation_reason = rune::TextEdit::new("Take a breather and come back tomorrow");
 }
 
 /// Banning someone who isn't connected.
 fn ban_dialog(s: &mut State) {
-    moderating(s);
+    members_offline(s);
     s.open_moderation(bans::Action::Ban, &demo_uid("Rook"));
 }
 
 /// The longest name, and more of a reason than fits.
 fn ban_dialog_long(s: &mut State) {
-    moderating(s);
+    members_offline(s);
     s.open_moderation(bans::Action::Ban, &demo_uid("Elderberry Wintersong of the Northern Reaches"));
     s.moderation_reason = rune::TextEdit::new("Posting the same link in every channel, again. ".repeat(5));
 }
 
 /// They were promoted while the dialog was open.
 fn ban_dialog_refused(s: &mut State) {
-    moderating(s);
+    members_offline(s);
     s.open_moderation(bans::Action::Ban, &demo_uid("Rook"));
     s.moderation_reason = rune::TextEdit::new("spam");
     let mut rook = demo_members().into_iter().find(|m| m.nickname == "Rook").expect("a demo member");
@@ -1428,7 +1359,7 @@ fn demo_bans() -> Vec<fireside_proto::bans::Ban> {
 }
 
 fn show_bans(s: &mut State, bans: Vec<fireside_proto::bans::Ban>) {
-    moderating(s);
+    members_offline(s);
     s.open_server_settings(ServerTab::Bans);
     demo_says(s, ServerMsg::Bans { after: None, bans, next: None });
 }
@@ -1442,7 +1373,7 @@ fn ban_list_empty(s: &mut State) {
 }
 
 fn ban_list_loading(s: &mut State) {
-    moderating(s);
+    members_offline(s);
     s.open_server_settings(ServerTab::Bans);
 }
 
@@ -1482,7 +1413,7 @@ fn demo_removes(s: &mut State, reason: &str, banned: bool) {
 
 /// The card of someone who isn't connected, who can still be banned.
 fn ban_offline_card(s: &mut State) {
-    moderating(s);
+    members_offline(s);
     s.open_offline_card(
         demo_uid("Alder"),
         "Alder".into(),
@@ -1493,19 +1424,19 @@ fn ban_offline_card(s: &mut State) {
 
 /// Kicked with a reason: what and why, in the chat's place.
 fn kicked(s: &mut State) {
-    moderating(s);
+    members_offline(s);
     demo_removes(s, "Take a breather and come back tomorrow", false);
 }
 
 /// Banned with no reason given.
 fn banned(s: &mut State) {
-    moderating(s);
+    members_offline(s);
     demo_removes(s, "", true);
 }
 
 /// Turned away when connecting, with the longest reason, from a server with a long name.
 fn banned_long(s: &mut State) {
-    moderating(s);
+    members_offline(s);
     s.servers[0].bookmark.name = "The Northern Reaches Birdwatching and Raid Planning Society".into();
     let reason = demo_bans().swap_remove(1).reason;
     s.apply(fireside_core::Event::Server {
@@ -1517,7 +1448,7 @@ fn banned_long(s: &mut State) {
 
 /// A server that lets nobody in who hasn't signed in with its provider.
 fn sign_in_needed(s: &mut State) {
-    moderating(s);
+    members_offline(s);
     let (provider, url) = ("cubityfir.st".into(), "https://chat.example/auth/start?ticket=a".into());
     s.apply(fireside_core::Event::Server {
         server: 1,
@@ -1540,7 +1471,7 @@ fn sign_in_failed(s: &mut State) {
 }
 
 fn demo_offers_sign_in(s: &mut State, account: Option<&str>) {
-    moderating(s);
+    members_offline(s);
     let offer = fireside_proto::sign_in::SignIn {
         provider: "cubityfir.st".into(),
         required: false,
@@ -1598,7 +1529,7 @@ fn recovery_profile(s: &mut State) {
 
 /// Banned from one server while looking at another.
 fn banned_elsewhere(s: &mut State) {
-    moderating(s);
+    members_offline(s);
     s.select(2);
     demo_removes(s, "Spam", true);
 }
@@ -1632,25 +1563,9 @@ fn message_edit(s: &mut State) {
 /// channel and server.
 fn mentions(s: &mut State) {
     members(s);
-    let message = |id, nick: &str, body: &str| TextMessage {
-        id,
-        channel: 1,
-        author_uid: format!("{nick}-uid-0000000000000000000"),
-        author_nickname: nick.into(),
-        body: body.into(),
-        sent_at: 0,
-        pings: Vec::new(),
-        mass: None,
-        role_pings: Vec::new(),
-        reply: None,
-        edited_at: None,
-        pinned: None,
-        reactions: Vec::new(),
-        attachments: Vec::new(),
-    };
-    let uid = |nick: &str| format!("{nick}-uid-0000000000000000000");
+    let message = |id, nick: &str, body: &str| chat_message(id, nick, 0, body, None);
     let pinging = |mut m: TextMessage, who: &[&str]| {
-        m.pings = who.iter().map(|n| uid(n)).collect();
+        m.pings = who.iter().map(|n| demo_uid(n)).collect();
         m
     };
     let server = &mut s.servers[0];
@@ -1722,7 +1637,6 @@ fn unread_line(s: &mut State) {
 fn unread_far(s: &mut State) {
     unread(s);
     s.select_text_channel(1);
-    s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
     let now = state::unix_now();
     let lines = [
         ("Wren", "anyone up for the lava level?"),
@@ -1758,7 +1672,6 @@ fn unread_jumped(s: &mut State) {
 fn mentions_list(s: &mut State) {
     unread(s);
     s.select_text_channel(1);
-    s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
     // As if it had just been counted.
     behind(&mut s.servers[0], 2, 12, 2);
     s.toggle_mentions();
@@ -1799,7 +1712,6 @@ fn mentions_unread(s: &mut State) {
 /// Nobody has mentioned you yet, and nothing is unread.
 fn mentions_none(s: &mut State) {
     members(s);
-    s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
     s.toggle_mentions();
     let none = fireside_proto::ServerMsg::Mentions { id: s.mentions.asked, messages: Vec::new(), next: None };
     s.mentions_saw(0, &none);
@@ -1909,8 +1821,7 @@ fn scheduled(s: &mut State) {
         item(1, now + 40 * 60, "Raid starts in 15, grab your gear\nBring potions this time", None),
         item(2, now + 26 * 3600, "Happy birthday Juniper! 🎂", None),
     ];
-    let msg = ServerMsg::ScheduledTexts(list);
-    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    demo_says(s, ServerMsg::ScheduledTexts(list));
     s.schedule.list_open = true;
 }
 
@@ -1919,13 +1830,8 @@ fn scheduled(s: &mut State) {
 fn pins(s: &mut State) {
     members(s);
     let now = state::unix_now();
-    let pin = |by: &str, ago: i64| {
-        Some(fireside_proto::Pin {
-            by_uid: format!("{by}-uid-0000000000000000000"),
-            by_nickname: by.into(),
-            at: now - ago,
-        })
-    };
+    let pin =
+        |by: &str, ago: i64| Some(fireside_proto::Pin { by_uid: demo_uid(by), by_nickname: by.into(), at: now - ago });
     let list = s.servers[0].messages.get_mut(&1).unwrap();
     list[3].sent_at = now - 3 * 3600;
     list[3].pinned = pin("Juniper", 20 * 60);
@@ -1973,7 +1879,6 @@ fn message_pinned(s: &mut State) {
 /// The search panel after a search over every channel, with more to show.
 fn search_results(s: &mut State) {
     members(s);
-    s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
     let id = s.servers[0].bookmark.id;
     s.search.open = Some(id);
     s.search.text = rune::TextEdit::new("raid night");
@@ -2127,23 +2032,9 @@ fn profile_card_chat(s: &mut State) {
 
 /// Adds an old message from Rook, who has left, at the top of #general. Returns Rook's UID.
 fn rook_message(s: &mut State) -> String {
-    let uid = "Rook-uid-0000000000000000000".to_owned();
-    let message = TextMessage {
-        id: 6,
-        channel: 1,
-        author_uid: uid.clone(),
-        author_nickname: "Rook".into(),
-        body: "heading out for the night, save me a seat in Lounge tomorrow".into(),
-        sent_at: 0,
-        pings: Vec::new(),
-        mass: None,
-        role_pings: Vec::new(),
-        reply: None,
-        edited_at: None,
-        pinned: None,
-        reactions: Vec::new(),
-        attachments: Vec::new(),
-    };
+    let body = "heading out for the night, save me a seat in Lounge tomorrow";
+    let message = chat_message(6, "Rook", 0, body, None);
+    let uid = message.author_uid.clone();
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.insert(0, message);
     }
@@ -2364,12 +2255,13 @@ fn server_overview(s: &mut State) {
 fn server_update(s: &mut State) {
     demo(s);
     s.open_server_settings(ServerTab::Overview);
-    s.apply(fireside_core::Event::Server {
-        server: s.current().unwrap().bookmark.id,
-        event: ServerEvent::Message(fireside_proto::ServerMsg::ServerUpdate(
-            fireside_proto::ServerUpdateState::Available { current: "0.1.0".into(), latest: "0.2.0".into() },
-        )),
-    });
+    demo_says(
+        s,
+        ServerMsg::ServerUpdate(fireside_proto::ServerUpdateState::Available {
+            current: "0.1.0".into(),
+            latest: "0.2.0".into(),
+        }),
+    );
 }
 
 /// The confirmation a rail icon's "Leave server" asks for.
@@ -2382,7 +2274,6 @@ fn channel_settings(s: &mut State) {
     demo(s);
     s.open_server_settings(ServerTab::Channels);
     s.edit_channel(4);
-    debug_assert_eq!(s.page, Page::ServerSettings(ServerTab::Channels));
 }
 
 fn channel_edit(s: &mut State) {
@@ -2415,30 +2306,12 @@ fn chat_embeds(s: &mut State) {
     demo(s);
     s.select_text_channel(1);
     let photo = "https://images.example.com/campfire.png";
-    let message = |id, nick: &str, body: String| TextMessage {
-        id,
-        channel: 1,
-        author_uid: format!("{nick}-uid-0000000000000000000"),
-        author_nickname: nick.into(),
-        body,
-        sent_at: 0,
-        pings: Vec::new(),
-        mass: None,
-        role_pings: Vec::new(),
-        reply: None,
-        edited_at: None,
-        pinned: None,
-        reactions: Vec::new(),
-        attachments: Vec::new(),
-    };
+    let message = |id, nick: &str, body: &str| chat_message(id, nick, 0, body, None);
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
-        list.push(message(6, "Juniper", format!("sunset from the campsite last night {photo}")));
-        list.push(message(7, "kestrel", "loot from the raid: https://cdn.example.org/raid-loot.jpg".into()));
+        list.push(message(6, "Juniper", &format!("sunset from the campsite last night {photo}")));
+        list.push(message(7, "kestrel", "loot from the raid: https://cdn.example.org/raid-loot.jpg"));
     }
-    // Headless runs may not have set up the app's image cache yet.
-    if s.image_cache.is_none() {
-        s.image_cache = Some(ImageCache::new(std::sync::Arc::new(|| {})));
-    }
+    ensure_image_cache(s);
     let png = sunset_png(640, 360);
     // As if clicked: no core here, so this only marks it as loading.
     s.load_link_image(photo);
@@ -2643,22 +2516,7 @@ fn privacy_settings(s: &mut State) {
 fn chat_formatting(s: &mut State) {
     demo(s);
     s.select_text_channel(1);
-    let message = |id, nick: &str, body: &str| TextMessage {
-        id,
-        channel: 1,
-        author_uid: format!("{nick}-uid-0000000000000000000"),
-        author_nickname: nick.into(),
-        body: body.into(),
-        sent_at: 0,
-        pings: Vec::new(),
-        mass: None,
-        role_pings: Vec::new(),
-        reply: None,
-        edited_at: None,
-        pinned: None,
-        reactions: Vec::new(),
-        attachments: Vec::new(),
-    };
+    let message = |id, nick: &str, body: &str| chat_message(id, nick, 0, body, None);
     let history = vec![
         message(
             1,
@@ -2690,22 +2548,7 @@ fn chat_formatting(s: &mut State) {
 fn message_stack(s: &mut State) {
     demo(s);
     s.select_text_channel(1);
-    let message = |id, nick: &str, sent_at, body: &str| TextMessage {
-        id,
-        channel: 1,
-        author_uid: format!("{nick}-uid-0000000000000000000"),
-        author_nickname: nick.into(),
-        body: body.into(),
-        sent_at,
-        pings: Vec::new(),
-        mass: None,
-        role_pings: Vec::new(),
-        reply: None,
-        edited_at: None,
-        pinned: None,
-        reactions: Vec::new(),
-        attachments: Vec::new(),
-    };
+    let message = |id, nick: &str, sent_at, body: &str| chat_message(id, nick, sent_at, body, None);
     let history = vec![
         message(1, "Juniper", 0, "anyone up for a round later?"),
         message(2, "Wren", 60, "ok I'm in"),
@@ -2726,12 +2569,12 @@ fn message_stack_hover(s: &mut State) {
     s.hovered_message = Some(3);
 }
 
-/// A chat message for the reply scenes, from one of the demo people.
+/// A chat message from one of the demo people.
 fn chat_message(id: i64, nick: &str, sent_at: i64, body: &str, reply: Option<fireside_proto::Reply>) -> TextMessage {
     TextMessage {
         id,
         channel: 1,
-        author_uid: format!("{nick}-uid-0000000000000000000"),
+        author_uid: demo_uid(nick),
         author_nickname: nick.into(),
         body: body.into(),
         sent_at,
@@ -2746,7 +2589,7 @@ fn chat_message(id: i64, nick: &str, sent_at: i64, body: &str, reply: Option<fir
     }
 }
 
-/// What a reply to `history[i]` carries: its id and a preview (the server builds this).
+/// What a reply to message `id` carries: its id and a preview (the server builds this).
 fn answering(history: &[TextMessage], id: i64) -> Option<fireside_proto::Reply> {
     let m = history.iter().find(|m| m.id == id)?;
     let original = fireside_proto::Original::of(&m.author_uid, &m.author_nickname, &m.body);
@@ -2897,8 +2740,7 @@ fn multi_device(s: &mut State) {
         .map(|(session, of)| UserInfo { session, voice_channel: None, ..server.users[of].clone() })
         .collect();
     for user in devices {
-        let msg = ServerMsg::UserJoined(user);
-        s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+        demo_says(s, ServerMsg::UserJoined(user));
     }
     let now = slow_mode::now_ms();
     for session in [2, 10] {
@@ -2923,7 +2765,7 @@ fn voice_moved(s: &mut State) {
         ServerMsg::UserUpdated(me),
         ServerMsg::UserUpdated(laptop),
     ] {
-        s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+        demo_says(s, msg);
     }
 }
 
@@ -2935,8 +2777,7 @@ fn channel_gone(s: &mut State) {
     s.draft.focused = true;
     let mut channels = s.servers[0].channels.clone();
     channels.retain(|c| c.id != 2);
-    let msg = ServerMsg::ChannelsUpdated(channels);
-    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    demo_says(s, ServerMsg::ChannelsUpdated(channels));
 }
 
 /// Editing `#general`, with slow mode set to 30 seconds.
@@ -2947,7 +2788,7 @@ fn slow_mode_dialog(s: &mut State) {
     s.open_channel_dialog(channel_admin::DialogKind::EditChannel(1));
 }
 
-/// Gives the demo server three emoji of its own, drawn here, with their images loaded.
+/// Gives the demo server four emoji of its own, drawn here, with their images loaded.
 fn demo_custom_emoji(s: &mut State) {
     let mut list = Vec::new();
     for (name, shape) in [("ember_blob", 0), ("campfire", 1), ("gold_star", 2), ("wide_logs", 3)] {
@@ -3026,23 +2867,9 @@ fn custom_emoji_chat(s: &mut State) {
     chat_formatting(s);
     demo_custom_emoji(s);
     let list = ui::custom_emoji::current(s).to_vec();
-    let message = |id, nick: &str, body: &str| TextMessage {
-        id,
-        channel: 1,
-        author_uid: format!("{nick}-uid-0000000000000000000"),
-        author_nickname: nick.into(),
-        // As the server stores them: each of its emoji as a `<:name:id>` token.
-        body: fireside_proto::emoji::tag(body, &list),
-        sent_at: 0,
-        pings: Vec::new(),
-        mass: None,
-        role_pings: Vec::new(),
-        reply: None,
-        edited_at: None,
-        pinned: None,
-        reactions: Vec::new(),
-        attachments: Vec::new(),
-    };
+    // As the server stores them: each of its emoji as a `<:name:id>` token.
+    let message =
+        |id, nick: &str, body: &str| chat_message(id, nick, 0, &fireside_proto::emoji::tag(body, &list), None);
     let history = vec![
         message(1, "ember", "new emoji just dropped :ember_blob: :campfire: :gold_star: and the wide one :wide_logs:"),
         message(2, "Juniper", ":campfire::campfire::campfire:"),
@@ -3064,7 +2891,6 @@ fn custom_emoji_chat(s: &mut State) {
 /// The emoji picker on its first tab: favourites, then recently used, the server's own among them.
 fn emoji_saved(s: &mut State) {
     custom_emoji_chat(s);
-    s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
     let unicode = |e: &str| fireside_core::store::SavedEmoji { emoji: e.into(), server: None, id: 0 };
     let own = |name: &str, id| fireside_core::store::SavedEmoji { emoji: name.into(), server: Some(1), id };
     s.settings.favourite_emoji = vec![unicode("🔥"), own("campfire", 2), unicode("❤️"), unicode("😂")];
@@ -3085,7 +2911,7 @@ fn reactions_chat(s: &mut State) {
     let r = |emoji: &str, count, nicks: &[&str]| fireside_proto::Reaction {
         emoji: emoji.into(),
         count,
-        uids: nicks.iter().map(|n| format!("{n}-uid-0000000000000000000")).collect(),
+        uids: nicks.iter().map(|n| demo_uid(n)).collect(),
     };
     let list = s.servers[0].messages.get_mut(&1).expect("custom_emoji_chat loads #general");
     list[0].reactions = vec![
@@ -3285,7 +3111,7 @@ fn demo_integrations(s: &mut State) {
     let avatars = vec![("webhook.1".to_owned(), images[2]), ("app.1".to_owned(), images[1])];
     let listing = Listing { webhooks, apps, webhooks_available: true, commands_available: true };
     for msg in [ServerMsg::Available(Available { commands, avatars }), ServerMsg::Integrations(listing)] {
-        s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+        demo_says(s, msg);
     }
 }
 
@@ -3313,8 +3139,7 @@ fn app_edit(s: &mut State) {
     let mut listing = s.integrations.listing(1).expect("demo_integrations lists some").clone();
     listing.webhooks.clear();
     listing.apps.remove(0);
-    let msg = ServerMsg::Integrations(listing);
-    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    demo_says(s, ServerMsg::Integrations(listing));
     s.open_server_settings(ServerTab::Integrations);
     s.edit_integration(integrations::Editing::App(Some(2)), &mut rune::Tx::default());
 }
@@ -3323,8 +3148,7 @@ fn app_edit(s: &mut State) {
 fn app_channel_gone(s: &mut State) {
     app_edit(s);
     let left = s.servers[0].channels.iter().filter(|c| c.id != 7).cloned().collect();
-    let msg = ServerMsg::ChannelsUpdated(left);
-    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    demo_says(s, ServerMsg::ChannelsUpdated(left));
 }
 
 /// The same, after someone else deleted the webhook being changed.
@@ -3334,8 +3158,7 @@ fn webhook_gone(s: &mut State) {
     s.edit_integration(integrations::Editing::Webhook(Some(1)), &mut rune::Tx::default());
     let mut listing = s.integrations.listing(1).expect("demo_integrations lists some").clone();
     listing.webhooks.retain(|w| w.id != 1);
-    let msg = ServerMsg::Integrations(listing);
-    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    demo_says(s, ServerMsg::Integrations(listing));
 }
 
 /// The same, changing a webhook while reconnecting.
@@ -3379,10 +3202,7 @@ fn webhook_chat(s: &mut State) {
     ];
     let reply = answering(&list, 4);
     list.push(chat_message(7, "kestrel", at + 300, "that's the flaky one again", reply));
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(ServerMsg::History { channel: 1, messages: list }),
-    });
+    demo_says(s, ServerMsg::History { channel: 1, messages: list });
 }
 
 /// The pins panel with a webhook's message and an app's.
@@ -3413,24 +3233,20 @@ fn command_failed(s: &mut State) {
     s.draft = rune::TextEdit::new("/deploy lantern");
     s.send_draft();
     let error = Some("Workshop deployment assistant v2 took too long to answer".into());
-    s.apply(fireside_core::Event::Server {
-        server: 1,
-        event: ServerEvent::Message(ServerMsg::CommandDone { id: 1, posted: false, error }),
-    });
+    demo_says(s, ServerMsg::CommandDone { id: 1, posted: false, error });
 }
 
 /// The same command after Enter, once its app has been deleted.
 fn command_gone(s: &mut State) {
     command_failed(s);
-    let msg = ServerMsg::Available(Default::default());
-    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+    demo_says(s, ServerMsg::Available(Default::default()));
     s.send_draft();
 }
 
 // ---------------------------------------------------------------------------------------------
 // GIF scenes (made-up previews; nothing is fetched)
 
-/// A server offering GIF search with the picker open, showing `gifs` for `query`.
+/// A server offering GIF search with the picker open, showing `results` for `query`.
 fn gif_picker_with(s: &mut State, query: &str, results: ui::gif_picker::Results) {
     demo(s);
     s.select_text_channel(1);
@@ -3440,9 +3256,7 @@ fn gif_picker_with(s: &mut State, query: &str, results: ui::gif_picker::Results)
 fn open_gif_picker(s: &mut State, query: &str, results: ui::gif_picker::Results) {
     use ui::gif_picker::GifPicker;
     s.settings.show_link_images = true;
-    if s.image_cache.is_none() {
-        s.image_cache = Some(ImageCache::new(std::sync::Arc::new(|| {})));
-    }
+    ensure_image_cache(s);
     let id = s.servers[0].bookmark.id;
     let channel = s.servers[0].text_channel.expect("a channel is open");
     let offer =
@@ -3581,22 +3395,7 @@ fn gifs_sent(s: &mut State) {
     s.gifs.picker = None;
     let shown_url = "https://static.klipy.com/ii/demo0/md.gif";
     let waiting_url = "https://static.klipy.com/ii/demo1/md.gif";
-    let message = |id, nick: &str, body: &str| TextMessage {
-        id,
-        channel: 1,
-        author_uid: format!("{nick}-uid-0000000000000000000"),
-        author_nickname: nick.into(),
-        body: body.into(),
-        sent_at: 0,
-        pings: Vec::new(),
-        mass: None,
-        role_pings: Vec::new(),
-        reply: None,
-        edited_at: None,
-        pinned: None,
-        reactions: Vec::new(),
-        attachments: Vec::new(),
-    };
+    let message = |id, nick: &str, body: &str| chat_message(id, nick, 0, body, None);
     if let Some(list) = s.servers[0].messages.get_mut(&1) {
         list.push(message(6, "Juniper", shown_url));
         list.push(message(7, "kestrel", waiting_url));
@@ -3609,18 +3408,8 @@ fn gifs_sent(s: &mut State) {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn auto_check_enabled() -> bool {
-    fireside_core::update::auto_check_enabled()
-}
-
-#[cfg(target_arch = "wasm32")]
-fn auto_check_enabled() -> bool {
-    false
-}
-
-// Video scenes: generated pictures, never a real screen or camera. The browser build has no
-// video, so there they show the demo.
+// Video scenes: generated pictures, never a real screen or camera. A browser can't share or make
+// them, so there these show the demo.
 #[cfg(target_arch = "wasm32")]
 use {
     demo as share_picker, demo as watching, demo as watching_full, demo as call_grid, demo as call_focus,
@@ -3645,8 +3434,7 @@ fn test_picture(w: u32, h: u32, t_ms: u64, max_w: u32, max_h: u32) -> (u32, u32,
 
 #[cfg(not(target_arch = "wasm32"))]
 fn screen_share_limits(s: &mut State) {
-    let event = ServerEvent::Message(ServerMsg::VideoLimits(fireside_proto::video::Limits::default()));
-    s.apply(fireside_core::Event::Server { server: 1, event });
+    demo_says(s, ServerMsg::VideoLimits(fireside_proto::video::Limits::default()));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3702,7 +3490,7 @@ fn share_picker_screen(s: &mut State) {
 #[cfg(not(target_arch = "wasm32"))]
 fn sound_allowed(s: &mut State) {
     let limits = fireside_proto::video::Limits { max_sound_bitrate: 128_000, ..Default::default() };
-    s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(ServerMsg::VideoLimits(limits)) });
+    demo_says(s, ServerMsg::VideoLimits(limits));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3789,8 +3577,7 @@ fn stream(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn set_streams(s: &mut State, streams: Vec<fireside_proto::video::VideoStream>) {
-    let event = ServerEvent::Message(ServerMsg::VideoStreams(streams));
-    s.apply(fireside_core::Event::Server { server: 1, event });
+    demo_says(s, ServerMsg::VideoStreams(streams));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3840,10 +3627,8 @@ fn watching(s: &mut State) {
     };
     s.apply(fireside_core::Event::Sharing(SharingStatus {
         run,
-        server: 1,
         stream: 0,
         stats,
-        accepted: None,
         viewers: 1,
         sound: Default::default(),
     }));
@@ -3913,10 +3698,8 @@ fn call_grid(s: &mut State) {
     let stats = ShareStats { width: 1280, height: 720, fps: 30.0, bitrate: 1_610_000, ..Default::default() };
     s.apply(fireside_core::Event::Sharing(SharingStatus {
         run,
-        server: 1,
         stream: 1,
         stats,
-        accepted: None,
         viewers: 2,
         sound: Default::default(),
     }));
@@ -3978,10 +3761,8 @@ fn share_screen(s: &mut State, w: u32, h: u32) {
         ShareStats { width: w, height: h, source_width: w, source_height: h, paused: true, ..Default::default() };
     s.apply(fireside_core::Event::Sharing(SharingStatus {
         run,
-        server: 1,
         stream: 0,
         stats,
-        accepted: None,
         viewers: 0,
         sound: Default::default(),
     }));
@@ -4064,7 +3845,7 @@ fn demo_conversations(s: &mut State) {
         }
     };
     let contact = |nick: &str, seen_on: &[u64]| Contact {
-        uid: format!("{nick}-uid-0000000000000000000"),
+        uid: demo_uid(nick),
         public_key: [0; 32],
         nickname: nick.into(),
         avatar: None,
@@ -4133,8 +3914,7 @@ fn presence(s: &mut State) {
         let mut user = s.servers[0].users.iter().find(|u| u.nickname == nick).expect("demo user").clone();
         user.presence = presence;
         user.idle = idle;
-        let msg = ServerMsg::UserUpdated(user);
-        s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
+        demo_says(s, ServerMsg::UserUpdated(user));
     }
 }
 

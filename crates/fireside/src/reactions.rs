@@ -201,25 +201,6 @@ mod tests {
 
     use super::*;
 
-    fn message(id: MessageId, reactions: Vec<Reaction>) -> TextMessage {
-        TextMessage {
-            id,
-            channel: 1,
-            author_uid: "author".into(),
-            author_nickname: "Author".into(),
-            body: "hi".into(),
-            sent_at: 0,
-            pings: Vec::new(),
-            mass: None,
-            role_pings: Vec::new(),
-            reply: None,
-            edited_at: None,
-            pinned: None,
-            reactions,
-            attachments: Vec::new(),
-        }
-    }
-
     fn reacted(emoji: &str, uid: &str, added: bool) -> fireside_core::Event {
         let msg = ServerMsg::Reacted { channel: 1, message: 1, emoji: emoji.into(), uid: uid.into(), added };
         fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) }
@@ -241,7 +222,7 @@ mod tests {
         assert_eq!(first(&s).len(), before + 1);
 
         // An edit leaves them as they are.
-        let mut edited = message(1, Vec::new());
+        let mut edited = crate::chat_message(1, "Juniper", 0, "hi", None);
         edited.body = "changed".into();
         edited.edited_at = Some(5);
         s.apply(fireside_core::Event::Server {
@@ -251,7 +232,7 @@ mod tests {
         assert_eq!(first(&s).len(), before + 1);
         assert_eq!(s.current().unwrap().message(1, 1).unwrap().body, "changed");
         // So does pinning it.
-        let mut pinned = message(1, Vec::new());
+        let mut pinned = crate::chat_message(1, "Juniper", 0, "hi", None);
         pinned.pinned = Some(fireside_proto::Pin { by_uid: me.clone(), by_nickname: "ember".into(), at: 9 });
         s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(ServerMsg::PinChanged(pinned)) });
         assert_eq!(first(&s).len(), before + 1);
@@ -272,7 +253,10 @@ mod tests {
         s.core = Some(core);
         let mut asked = |s: &mut State| {
             let thumb = Reaction { emoji: "👍".into(), count: 1, uids: vec!["stranger".into()] };
-            s.servers[0].messages.insert(1, vec![message(1, vec![thumb])]);
+            s.servers[0].messages.insert(
+                1,
+                vec![TextMessage { reactions: vec![thumb], ..crate::chat_message(1, "Juniper", 0, "hi", None) }],
+            );
             s.look_up_reactors(1, 1, "👍");
             std::iter::from_fn(|| rx.try_recv().ok())
                 .filter(|c| matches!(c, Command::Send { msg: ClientMsg::FetchUser { uid }, .. } if uid == "stranger"))

@@ -380,10 +380,8 @@ mod tests {
         let status = |sound| {
             Event::Sharing(SharingStatus {
                 run: share.run,
-                server: 1,
                 stream: share.stream,
                 stats: Default::default(),
-                accepted: None,
                 viewers: 0,
                 sound,
             })

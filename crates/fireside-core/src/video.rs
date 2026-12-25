@@ -143,11 +143,8 @@ impl RunId {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharingStatus {
     pub run: RunId,
-    pub server: ServerId,
     pub stream: StreamId,
     pub stats: ShareStats,
-    /// What the server accepted, once it has.
-    pub accepted: Option<ShareRequest>,
     pub viewers: usize,
     pub sound: ShareSound,
 }
@@ -972,10 +969,8 @@ impl Video {
                     .map_or(0, |st| st.viewers.len());
                 events.push(Event::Sharing(SharingStatus {
                     run: active.run,
-                    server: active.server,
                     stream,
                     stats: active.sharer.stats(),
-                    accepted: active.accepted,
                     viewers,
                     sound: active.sound.status(),
                 }));
