@@ -1,0 +1,64 @@
+# Lints and tests every pull request, so nobody has to run the whole workspace's on their own computer.
+# GitHub's runners are free for public repositories.
+
+name: Checks
+
+on:
+  pull_request:
+  # Fills the cache that pull requests start from: they can't use each other's.
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to a pull request replaces the run for the one before.
+  group: checks-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Nobody debugs these builds, and without it they're smaller and quicker.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  lint:
+    name: Format and Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+      - run: cargo fmt --all --check
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install Linux build packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config nasm
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Clippy for browsers
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p fireside -p fireside-audio --target wasm32-unknown-unknown -- -D warnings
+
+  # Windows is what Fireside is developed on, and has the most code of its own.
+  test:
+    name: Test on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --locked --workspace --no-fail-fast
+      # The parts only Windows compiles.
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
