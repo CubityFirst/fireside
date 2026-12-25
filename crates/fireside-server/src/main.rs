@@ -17,6 +17,7 @@ mod attachments;
 mod bans;
 mod bulk;
 mod channel_links;
+mod clean_up;
 mod config;
 mod conn;
 mod db;
@@ -158,6 +159,8 @@ pub struct Ctx {
     pub attachments: attachments::Store,
     /// Wakes the scheduled message loop when a message is scheduled.
     pub scheduler: tokio::sync::Notify,
+    /// Wakes [`clean_up::run`] when a channel was deleted.
+    pub cleaner: tokio::sync::Notify,
     /// Self-updates requested by administrators.
     pub updater: update::Updater,
     /// Webhooks and apps.
@@ -196,6 +199,7 @@ impl Ctx {
             reads: Default::default(),
             marks: Default::default(),
             scheduler: Default::default(),
+            cleaner: Default::default(),
             updater: Default::default(),
             integrations: Default::default(),
         };
@@ -314,6 +318,24 @@ impl Ctx {
     /// roles or someone's roles. Takes anyone out of a voice channel they may no longer be in.
     pub async fn channels_changed(&self, only: Option<&str>) -> anyhow::Result<()> {
         let _guard = self.channel_lock.lock().await;
+        self.reload_channels(only).await
+    }
+
+    /// Deletes a channel, and tells everyone. What was in it is cleaned up after (see [`clean_up`]).
+    pub async fn delete_channel(&self, channel: ChannelId) -> anyhow::Result<()> {
+        // From before it's gone until nobody can see it, so nothing is stored about it in between.
+        let _guard = self.channel_lock.lock().await;
+        self.db.delete_channel(channel).await?;
+        self.cleaner.notify_one();
+        self.attachments.sweep_soon();
+        for info in self.hub.evict_channel(channel) {
+            self.video.moved(self, info.session, None);
+        }
+        self.reload_channels(None).await
+    }
+
+    /// [`Ctx::channels_changed`] with `channel_lock` held.
+    async fn reload_channels(&self, only: Option<&str>) -> anyhow::Result<()> {
         let channels = Arc::new(self.db.channels().await?);
         self.slow_mode.set_channels(&channels);
         *self.channels.write().unwrap() = channels;
@@ -481,6 +503,7 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
     irc::start(&ctx, &data).await?;
     tokio::spawn(dm::purge_loop(ctx.clone()));
     tokio::spawn(attachments::run(ctx.clone()));
+    tokio::spawn(clean_up::run(ctx.clone()));
     if let Some(web) = &web {
         web::site::spawn(web, ctx.clone(), invite.clone())?;
     }

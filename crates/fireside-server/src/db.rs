@@ -634,11 +634,6 @@ impl Db {
         Ok(true)
     }
 
-    pub async fn delete_channel(&self, id: ChannelId) -> anyhow::Result<bool> {
-        let done = sqlx::query("DELETE FROM channels WHERE id = ?").bind(id).execute(&self.pool).await?;
-        Ok(done.rows_affected() > 0)
-    }
-
     pub async fn has_image(&self, hash: &ImageHash) -> anyhow::Result<bool> {
         let row: Option<(i64,)> =
             sqlx::query_as("SELECT 1 FROM images WHERE hash = ?").bind(&hash[..]).fetch_optional(&self.pool).await?;
