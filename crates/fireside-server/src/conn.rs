@@ -4940,7 +4940,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_connection_that_closes_leaves_its_fetches_but_not_what_it_said() {
         let s = server().await;
-        let general = channel_named(&s.ctx, "general").await;
+        let general = general(&s.ctx);
         let mut misty = Device::connect(&s.ctx, "misty", false).await;
         let (mut stream, _queue, rx, served) = serve(Device::connect(&s.ctx, "ash", false).await);
         misty.received();

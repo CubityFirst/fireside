@@ -311,7 +311,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn on_one_stream_chat_passes_the_pictures_that_wait() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let mut pictures = Vec::new();
         for n in 0..30 {
             let picture = vec![n; fireside_proto::MAX_IMAGE_BYTES];
