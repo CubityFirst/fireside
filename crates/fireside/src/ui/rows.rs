@@ -91,7 +91,7 @@ struct Drawn {
     rect: Live<[f32; 4]>,
     /// 0 when it's as drawn.
     laid: Cell<f32>,
-    /// It was built with none of the rows next to it, as it's far from the screen.
+    /// It was last built away from those near the screen, with others left out in between.
     apart: Cell<bool>,
 }
 
@@ -118,6 +118,8 @@ struct Placed {
     /// If its height is measured.
     drawn: Option<Rc<Drawn>>,
     built: bool,
+    /// Built for being near the screen, or where a jump goes.
+    near: bool,
 }
 
 impl Placed {
@@ -239,7 +241,7 @@ impl Lists {
             let kept = row.keep || shown.focused == Some(row.id) || shown.selected == Some(row.id);
             tops.push(end + row.gap);
             end += row.gap + if height > 0.0 { height } else { ROW };
-            placed.push(Placed { gap: row.gap, height, drawn, built: kept || height == 0.0 });
+            placed.push(Placed { gap: row.gap, height, drawn, built: kept || height == 0.0, near: false });
         }
         let bottom = |i: usize| tops.get(i + 1).map_or(end, |top| top - rows[i + 1].gap);
 
@@ -269,21 +271,11 @@ impl Lists {
         if let Some(i) = aim {
             near.push((tops[i] - AROUND_JUMP * height, bottom(i) + AROUND_JUMP * height));
         }
-        // Rune slides rows that were there to their new places, but not ones just built. That would
-        // leave a hole where older messages arrive above during a jump, or next to one that was
-        // built on its own. Those go straight to where they belong.
-        let mut snaps = Vec::with_capacity(rows.len());
         for (i, place) in placed.iter_mut().enumerate() {
-            let is_near = near.iter().any(|&(from, to)| bottom(i) >= from && tops[i] <= to);
+            place.near = near.iter().any(|&(from, to)| bottom(i) >= from && tops[i] <= to);
             #[cfg(test)]
-            let is_near = is_near || self.all.get();
-            place.built |= is_near;
-            if let Some(drawn) = &place.drawn {
-                snaps.push(aim.is_some() || !is_near || drawn.apart.get());
-                drawn.apart.set(!is_near);
-            } else {
-                snaps.push(aim.is_some());
-            }
+            (place.near |= self.all.get());
+            place.built |= place.near;
         }
         // The rows Tab goes to next, from what's on screen, from the focused row, and from either
         // end of the list.
@@ -298,6 +290,18 @@ impl Lists {
         }
         for &i in stops.first().into_iter().chain(stops.last()) {
             placed[i].built = true;
+        }
+
+        // Rune slides rows that were there to their new places, but not ones just built. That would
+        // leave a hole where older messages arrive above during a jump, or next to one that was
+        // built on its own. Those go straight to where they belong.
+        let mut snaps = Vec::with_capacity(rows.len());
+        for run in placed.chunk_by(|a, b| a.built == b.built) {
+            let apart = !run.iter().any(|row| row.near);
+            snaps.extend(run.iter().map(|row| {
+                let was_apart = row.drawn.as_ref().is_some_and(|drawn| drawn.apart.replace(apart));
+                aim.is_some() || apart || was_apart
+            }));
         }
 
         let mut out = col().w_full().live_offset(&shown.slip);
