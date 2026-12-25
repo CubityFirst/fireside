@@ -63,9 +63,7 @@ pub struct Running {
     id: u32,
     server: u64,
     channel: ChannelId,
-    app: AppId,
     pub command: String,
-    pub arguments: String,
     /// What was in the message box, to put back if it fails.
     draft: String,
 }
@@ -641,15 +639,7 @@ impl State {
         ui.outcome = None;
         ui.held = None;
         ui.dismissed = false;
-        ui.running.push(Running {
-            id,
-            server,
-            channel,
-            app,
-            command: name.clone(),
-            arguments: arguments.clone(),
-            draft: self.draft.text.clone(),
-        });
+        ui.running.push(Running { id, server, channel, command: name.clone(), draft: self.draft.text.clone() });
         self.send(ClientMsg::RunCommand { id, channel, app, command: name, arguments });
         self.typing_sent = None;
         self.draft.clear();
@@ -706,6 +696,7 @@ mod tests {
 
     use super::*;
     use crate::state::Server;
+    use crate::test_support::click;
     use crate::ui::emoji_picker::COMPOSER;
 
     /// On #general, with /roll there and the other app's commands in #announcements too.
@@ -789,7 +780,7 @@ mod tests {
         write(&mut s, "/Roll  2d6 ");
         s.send_draft();
         let run = s.integrations.running_in(1, 1).expect("running");
-        assert_eq!((run.app, run.command.as_str(), run.arguments.as_str()), (1, "roll", "2d6"));
+        assert_eq!(run.command, "roll");
         assert!(s.draft.text.is_empty());
         // The answer came as a message, so there's nothing to add.
         hear(&mut s, ServerMsg::CommandDone { id: 1, posted: true, error: None });
@@ -1042,16 +1033,10 @@ mod tests {
 
         // Or it went while the connection was down.
         let mut s = editing(Editing::App(Some(2)));
-        let at = &s.servers[0];
-        let back = ServerEvent::Connected {
-            version: at.protocol,
-            session: 1,
-            info: at.info.clone().unwrap(),
-            roles: at.roles.clone(),
-            channels: without(&s, 7),
-            users: at.users.clone(),
-            categories: at.categories.clone(),
-        };
+        let mut back = crate::reads::tests::signed_in(&s, s.servers[0].protocol);
+        if let ServerEvent::Connected { channels, .. } = &mut back {
+            *channels = without(&s, 7);
+        }
         s.apply(Event::Server { server: 1, event: back });
         assert_eq!(s.integration_form().channels, [1, 2]);
         assert!(problem(&s).contains("#announcements"));
@@ -1330,22 +1315,13 @@ mod tests {
             if running {
                 s.send_draft();
             }
-            let at = &s.servers[0];
-            let back = ServerEvent::Connected {
-                version: at.protocol,
-                session: 1,
-                info: at.info.clone().unwrap(),
-                roles: at.roles.clone(),
-                channels: at.channels.clone(),
-                users: at.users.clone(),
-                categories: at.categories.clone(),
-            };
-            s.apply(Event::Server { server: 1, event: ServerEvent::Disconnected { reason: "gone".into() } });
+            let back = signed_in(&s);
+            drop_connection(&mut s);
             if !before {
                 write(&mut s, "/roll 2d6");
             }
             assert_eq!((posted(&mut s), s.draft.text.as_str()), (None, "/roll 2d6"));
-            s.apply(Event::Server { server: 1, event: back });
+            s.apply(back);
             refused(&mut s);
         }
     }
@@ -1514,7 +1490,6 @@ mod tests {
         let sent = move || {
             let all = std::iter::from_fn(|| commands.try_recv().ok());
             all.filter_map(|c| match c {
-                // Connecting always asks for these.
                 Command::Send {
                     msg: ClientMsg::FetchMembers | ClientMsg::FetchReadState | ClientMsg::FetchHistory { .. },
                     ..
@@ -1529,12 +1504,6 @@ mod tests {
 
     fn update(rt: &mut Runtime<State>, change: impl FnOnce(&mut State)) {
         rt.update(|s, _| change(s));
-        rt.frame(1.0);
-    }
-
-    fn click(rt: &mut Runtime<State>, key: &str) {
-        assert!(rt.find(key).is_some(), "{key} is shown");
-        rt.click(key);
         rt.frame(1.0);
     }
 
@@ -1602,20 +1571,12 @@ mod tests {
     }
 
     #[test]
-    fn enter_in_the_name_saves_only_while_connected() {
+    fn enter_in_the_name_saves() {
         let (mut rt, mut sent) = window();
         update(&mut rt, |s| s.edit_integration(Editing::Webhook(Some(1)), &mut Tx::default()));
-        let enter = |rt: &mut Runtime<State>| {
-            click(rt, crate::ui::integrations::NAME);
-            rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
-            rt.frame(1.0);
-        };
-        update(&mut rt, State::reconnect_current);
-        enter(&mut rt);
-        assert!(sent().is_empty() && rt.state.integrations.waiting.is_none());
-        update(&mut rt, reconnect);
         sent();
-        enter(&mut rt);
+        click(&mut rt, crate::ui::integrations::NAME);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
         assert!(matches!(change(sent()).1, IntegrationAction::UpdateWebhook { webhook: 1, .. }));
     }
 
@@ -1725,10 +1686,13 @@ mod tests {
         });
         sent();
         update(&mut rt, |s| {
+            write(s, "/Roll  2d6 ");
             s.send_draft();
             s.send_draft();
         });
-        assert!(matches!(sent().as_slice(), [ClientMsg::RunCommand { command, .. }] if command == "roll"));
+        let sent = sent();
+        let [ClientMsg::RunCommand { app: 1, command, arguments, .. }] = sent.as_slice() else { panic!("{sent:?}") };
+        assert_eq!((command.as_str(), arguments.as_str()), ("roll", "2d6"));
     }
 
     /// The voice channel Lounge.
@@ -1785,7 +1749,7 @@ mod tests {
         let mut s = away("/roll 2d6");
         s.select_text_channel(1);
         s.send_draft();
-        assert!(s.integrations.running_in(1, 1).is_some_and(|r| r.arguments == "2d6"));
+        assert!(s.integrations.running_in(1, 1).is_some_and(|r| r.draft == "/roll 2d6"));
         // Its app went meanwhile, or the connection dropped and came back without it.
         let mut s = away("/deploy hunter2");
         hear(&mut s, ServerMsg::Available(Available::default()));

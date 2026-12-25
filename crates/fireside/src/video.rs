@@ -422,9 +422,6 @@ impl State {
 
     /// Closes the windows of streams that ended, or whose channel you left after arriving in it.
     fn check_popouts(&mut self) {
-        if self.video.popouts.is_empty() {
-            return;
-        }
         for mut popout in std::mem::take(&mut self.video.popouts) {
             match self.at_stream(popout.key, popout.arrived) {
                 Some(arrived) => {
@@ -592,31 +589,8 @@ mod tests {
 
     #[test]
     fn a_streams_volume_is_its_own_and_remembered_for_the_person() {
-        let me = IdentitySummary {
-            uid: "me".into(),
-            nickname: "ember".into(),
-            security_level: 8,
-            avatar: None,
-            profile: Default::default(),
-        };
-        let user = |session, uid: &str| UserInfo {
-            session,
-            uid: uid.into(),
-            nickname: uid.into(),
-            avatar: None,
-            roles: vec![],
-            first_seen: 0,
-            voice_channel: Some(3),
-            voice: Default::default(),
-            security_level: 8,
-            profile: Default::default(),
-            public_key: [0; 32],
-            presence: Default::default(),
-            idle: false,
-            entry_sound: None,
-        };
-        let settings = fireside_core::store::Settings::default();
-        let mut s = State::new(me, Vec::new(), settings, None, None, None);
+        let user = |session, uid: &str| UserInfo { voice_channel: Some(3), ..crate::test_support::user(session, uid) };
+        let mut s = crate::test_support::state();
         let bookmark =
             fireside_core::store::Bookmark { id: 1, name: "x".into(), address: "x.example".into(), fingerprint: None };
         let mut server = Server::new(bookmark);

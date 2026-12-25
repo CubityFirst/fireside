@@ -471,3 +471,21 @@ mod switch_tests {
         assert_eq!(on(&rt, "members/select-page"), Some(Toggled::Mixed));
     }
 }
+
+/// A reason that's part of a sentence, as one of its own.
+pub fn sentence(why: &str) -> String {
+    let mut chars = why.chars();
+    let first: String = chars.next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    format!("{first}{}{}", chars.as_str(), if why.ends_with(['.', '?', '!']) { "" } else { "." })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasons_read_as_sentences() {
+        assert_eq!(sentence("that webhook is gone"), "That webhook is gone.");
+        assert_eq!(sentence(""), ".");
+    }
+}

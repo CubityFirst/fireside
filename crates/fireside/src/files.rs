@@ -11,7 +11,7 @@ pub struct Picked {
     pub bytes: Vec<u8>,
 }
 
-pub(crate) const PICKER_FAILED: &str = "Couldn't open the file picker. Try again, or restart Fireside.";
+const PICKER_FAILED: &str = "Couldn't open the file picker. Try again, or restart Fireside.";
 
 /// Where a file to attach comes from.
 pub enum Incoming {
@@ -35,6 +35,11 @@ pub struct Read {
 const MAX_PICKED_BYTES: u64 = 16 * 1024 * 1024;
 
 impl State {
+    pub(crate) fn picker_failed(&mut self, e: impl std::fmt::Display) {
+        tracing::error!("file dialog failed: {e}");
+        self.error = Some(PICKER_FAILED.into());
+    }
+
     /// Asks for a file, then calls `then` with it, or with why it couldn't be read. Nothing
     /// happens if the person cancels.
     pub(crate) fn pick_file(
@@ -49,10 +54,7 @@ impl State {
             }
             Ok(Some(handle)) => s.read_handle(handle, then),
             Ok(None) => {}
-            Err(e) => {
-                tracing::error!("file dialog failed: {e}");
-                s.error = Some(PICKER_FAILED.into());
-            }
+            Err(e) => s.picker_failed(e),
         });
     }
 
@@ -69,11 +71,7 @@ impl State {
             let handle = match result {
                 Ok(Some(handle)) => handle,
                 Ok(None) => return,
-                Err(e) => {
-                    tracing::error!("file dialog failed: {e}");
-                    s.error = Some(PICKER_FAILED.into());
-                    return;
-                }
+                Err(e) => return s.picker_failed(e),
             };
             // Asked for only now: it may have changed while the dialog was open.
             match contents(s) {

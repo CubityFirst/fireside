@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-use fireside_core::{Command, NoiseSuppression};
+use fireside_core::{Command, NoiseSuppression, SILENCE_DB};
 
 use crate::state::{MIC_FLOOR_DB, Page, State, UserTab};
 
@@ -153,9 +153,6 @@ impl State {
     }
 }
 
-/// What the engine reports for digital silence, in dBFS.
-const SILENCE_DB: f32 = -100.0;
-
 /// Why standard noise suppression is in use with strong chosen.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum StrongStopped {
@@ -190,20 +187,13 @@ impl StrongStopped {
 
 #[cfg(test)]
 mod tests {
+    use fireside_core::Event;
     use fireside_core::store::Settings;
-    use fireside_core::{Event, IdentitySummary};
 
     use super::*;
 
     fn state(settings: Settings, path: Option<std::path::PathBuf>) -> State {
-        let me = IdentitySummary {
-            uid: "me".into(),
-            nickname: "me".into(),
-            security_level: 8,
-            avatar: None,
-            profile: Default::default(),
-        };
-        State::new(me, Vec::new(), settings, None, None, path)
+        State::new(crate::test_support::summary("me"), Vec::new(), settings, None, None, path)
     }
 
     fn testing() -> State {
@@ -313,11 +303,9 @@ mod tests {
 
     #[test]
     fn the_switches_are_separate_and_saved() {
-        let dir = std::env::temp_dir().join(format!("fireside-mic-cleanup-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.toml");
+        let dir = crate::test_support::Scratch::new("mic-cleanup");
         // From before there were any: both on.
-        std::fs::write(&path, "input_volume = 1.5\n").unwrap();
+        let path = dir.file("settings.toml", b"input_volume = 1.5\n");
         let settings = Settings::load(&path).unwrap();
         assert!(settings.noise_suppression && settings.echo_cancellation);
         let mut s = state(settings, Some(path.clone()));
@@ -329,7 +317,6 @@ mod tests {
         let saved = Settings::load(&path).unwrap();
         assert_eq!((saved.noise_suppression, saved.echo_cancellation), (true, false));
         assert_eq!(saved.input_volume, 1.5);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     use NoiseSuppression::{Off, Standard, Strong};

@@ -24,17 +24,6 @@ fn call(beside: bool) -> (State, Told) {
     (s, rx)
 }
 
-fn moved(s: &mut State, channel: Option<ChannelId>) {
-    let mut me = s.servers[0].me().expect("you").clone();
-    me.voice_channel = channel;
-    apply(s, ServerMsg::UserUpdated(me));
-}
-
-fn without(s: &mut State, channel: ChannelId) {
-    let channels = s.servers[0].channels.iter().filter(|c| c.id != channel).cloned().collect();
-    apply(s, ServerMsg::ChannelsUpdated(channels));
-}
-
 fn attachments(s: &mut State, limits: Option<AttachmentLimits>) {
     let info = s.servers[0].info.clone().unwrap();
     apply(s, ServerMsg::ServerUpdated(fireside_proto::ServerInfo { attachments: limits, ..info }));
@@ -288,16 +277,7 @@ fn the_next_call_doesnt_start_muted() {
 fn being_back_in_the_same_call_after_a_reconnect_still_waits() {
     for frame_between in [false, true] {
         let (mut s, mut rx) = waiting();
-        let sv = &s.servers[0];
-        let back = ServerEvent::Connected {
-            version: sv.protocol,
-            session: sv.session.unwrap(),
-            info: sv.info.clone().unwrap(),
-            roles: sv.roles.clone(),
-            channels: sv.channels.clone(),
-            users: sv.users.clone(),
-            categories: sv.categories.clone(),
-        };
+        let back = crate::reads::tests::signed_in(&s, s.servers[0].protocol);
         s.apply(Event::Server { server: 1, event: ServerEvent::Disconnected { reason: "lost".into() } });
         assert!(s.voice_server().is_none());
         if frame_between {

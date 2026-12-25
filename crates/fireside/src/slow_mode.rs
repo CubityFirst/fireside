@@ -62,16 +62,7 @@ impl Cooldowns {
             .map(|at| (at.saturating_add(interval_secs as i64 * 1000), TextLimit::SlowMode));
         let server = self.server.get(&key).copied();
         // The later deadline wins, so a longer wait from the server overrides ours.
-        let (until, reason) = match (own, server) {
-            (Some(a), Some(b)) => {
-                if b.0 > a.0 {
-                    b
-                } else {
-                    a
-                }
-            }
-            (a, b) => a.or(b)?,
-        };
+        let (until, reason) = [server, own].into_iter().flatten().max_by_key(|w| w.0)?;
         (until > now).then(|| Wait { remaining_ms: (until - now) as u64, reason })
     }
 
@@ -362,30 +353,14 @@ mod tests {
 
     /// Online on server 1 in text channel 7 (slow mode 6h), as someone who isn't an admin.
     fn online_state() -> State {
-        let me = IdentitySummary {
-            uid: "me".into(),
-            nickname: "me".into(),
-            security_level: 8,
-            avatar: None,
-            profile: Default::default(),
-        };
         let bookmark = Bookmark { id: 1, name: "test".into(), address: String::new(), fingerprint: None };
-        let mut s = State::new(me, vec![bookmark], Settings::default(), None, None, None);
+        let mut s = crate::test_support::state();
+        s.servers.push(crate::state::Server::new(bookmark));
         s.select(0);
         let server = &mut s.servers[0];
         server.status = Status::Online;
         server.text_channel = Some(7);
-        server.channels.push(Channel {
-            id: 7,
-            name: "general".into(),
-            kind: ChannelKind::Text,
-            position: 0,
-            voice: VoiceSettings::default(),
-            topic: String::new(),
-            category: None,
-            slow_mode_secs: 21_600,
-            overwrites: Vec::new(),
-        });
+        server.channels.push(Channel { slow_mode_secs: 21_600, ..crate::test_support::channel(7, "general") });
         s
     }
 

@@ -139,12 +139,6 @@ pub fn details(s: &State, p: &Palette) -> El {
         )
 }
 
-/// "that isn't a valid web address" as a sentence.
-fn sentence(msg: &str) -> String {
-    let mut chars = msg.chars();
-    chars.next().map(|c| c.to_uppercase().chain(chars).collect::<String>() + ".").unwrap_or_default()
-}
-
 /// What the preview shows while you type: whatever parts of the form are valid so far.
 fn preview(form: &crate::profile::ProfileForm, saved: &UserProfile) -> UserProfile {
     if let Ok(draft) = form.draft() {

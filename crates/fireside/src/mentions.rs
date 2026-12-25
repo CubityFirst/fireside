@@ -179,14 +179,15 @@ impl State {
         }
     }
 
-    /// The channels you can see on `server`, or your roles there, changed: the list is no longer
+    /// The channels you can see on the server at `index`, or your roles there, changed: the list is no longer
     /// right. Nothing stays of channels that are gone, even until the new one arrives.
-    pub(crate) fn mentions_changed(&mut self, server: u64, channels: &[Channel]) {
-        if self.mentions.open != Some(server) {
+    pub(crate) fn mentions_changed(&mut self, index: usize) {
+        let server = &self.servers[index];
+        if self.mentions.open != Some(server.bookmark.id) {
             return;
         }
         if let Some(list) = &mut self.mentions.list {
-            list.retain(|f| channels.iter().any(|c| c.id == f.message.channel));
+            list.retain(|f| server.channels.iter().any(|c| c.id == f.message.channel));
         }
         self.fetch_mentions(None);
     }
@@ -213,7 +214,7 @@ mod tests {
     use fireside_proto::{MessageId, READS_SINCE};
 
     use super::*;
-    use crate::reads::tests::{ME, apply, connected, text};
+    use crate::reads::tests::{ME, apply, connected, signed_in, text};
 
     fn ping(channel: i64, id: MessageId) -> TextMessage {
         TextMessage { pings: vec![ME.into()], ..text(channel, id, "Wren") }
@@ -314,7 +315,7 @@ mod tests {
         assert_eq!(listed(&s), [102, 101, 80, 40]);
 
         // The list from before stays while a new one is on its way.
-        s.mentions_changed(s.servers[0].bookmark.id, &s.servers[0].channels.clone());
+        s.mentions_changed(0);
         apply(&mut s, ServerMsg::Text(ping(2, 103)));
         page(&mut s, &[102, 101, 80, 40], None);
         assert_eq!(listed(&s), [103, 102, 101, 80, 40]);
@@ -375,18 +376,8 @@ mod tests {
         s.toggle_mentions();
         page(&mut s, &[90], None);
         sent();
-        let server = &s.servers[0];
-        let id = server.bookmark.id;
-        let back = |version| ServerEvent::Connected {
-            version,
-            session: server.session.unwrap(),
-            info: server.info.clone().unwrap(),
-            roles: server.roles.clone(),
-            channels: server.channels.clone(),
-            users: server.users.clone(),
-            categories: server.categories.clone(),
-        };
-        let (older, same) = (back(READS_SINCE - 1), back(READS_SINCE));
+        let id = s.servers[0].bookmark.id;
+        let (older, same) = (signed_in(&s, READS_SINCE - 1), signed_in(&s, READS_SINCE));
         let happens = |s: &mut State, event| s.apply(Event::Server { server: id, event });
         happens(&mut s, ServerEvent::Disconnected { reason: "lost".into() });
         // Nothing goes out while it's away.

@@ -52,7 +52,7 @@ pub mod voice_messages;
 mod welcome;
 mod widgets;
 
-pub use widgets::date;
+pub use widgets::{date, sentence};
 
 use crate::VERSION as CURRENT_VERSION;
 use fireside_core::UpdateEvent;
@@ -234,12 +234,14 @@ fn titlebar(s: &State, leading: f32, trailing: f32, p: &Palette) -> El {
         bar = bar.child(text("/").font(theme::LABEL).color(p.faint)).child(crumb);
     }
     bar = bar.child(spacer());
-    if s.update_ready() {
-        let help = match &s.update {
-            Some(UpdateEvent::Installed { version }) => format!("Fireside {version} is installed. Restart to use it."),
-            Some(UpdateEvent::Available { version, .. }) => format!("Fireside {version} is available"),
-            _ => String::new(),
-        };
+    let update = match &s.update {
+        Some(UpdateEvent::Installed { version }) => {
+            Some(format!("Fireside {version} is installed. Restart to use it."))
+        }
+        Some(UpdateEvent::Available { version, .. }) => Some(format!("Fireside {version} is available")),
+        _ => None,
+    };
+    if let Some(help) = update {
         bar = bar.child(
             el().key("titlebar/update")
                 .role("button")

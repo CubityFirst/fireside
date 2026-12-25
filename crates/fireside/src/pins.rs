@@ -122,40 +122,19 @@ impl State {
 #[cfg(test)]
 mod tests {
     use fireside_core::ServerEvent;
-    use fireside_core::store::{Bookmark, Settings};
+    use fireside_core::store::Bookmark;
     use fireside_proto::Pin;
 
     use super::*;
     use crate::state::Page;
 
     fn message(id: MessageId, pinned_at: Option<i64>) -> TextMessage {
-        TextMessage {
-            id,
-            channel: 1,
-            author_uid: "them".into(),
-            author_nickname: "them".into(),
-            body: format!("m{id}"),
-            sent_at: 0,
-            pings: Vec::new(),
-            mass: None,
-            role_pings: Vec::new(),
-            reply: None,
-            edited_at: None,
-            pinned: pinned_at.map(|at| Pin { by_uid: "mod".into(), by_nickname: "Mod".into(), at }),
-            reactions: Vec::new(),
-            attachments: Vec::new(),
-        }
+        let pinned = pinned_at.map(|at| Pin { by_uid: "mod".into(), by_nickname: "Mod".into(), at });
+        TextMessage { pinned, ..crate::chat_message(id, "them", 0, &format!("m{id}"), None) }
     }
 
     fn state() -> State {
-        let me = fireside_core::IdentitySummary {
-            uid: "me".into(),
-            nickname: "me".into(),
-            security_level: 8,
-            avatar: None,
-            profile: Default::default(),
-        };
-        let mut s = State::new(me, Vec::new(), Settings::default(), None, None, None);
+        let mut s = crate::test_support::state();
         let bookmark = Bookmark { id: 1, name: "a".into(), address: "a.example:7710".into(), fingerprint: None };
         s.servers.push(Server::new(bookmark));
         s.selected = Some(0);

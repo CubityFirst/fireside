@@ -13,13 +13,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use fireside_core::Command;
 use fireside_core::files::{self, FileCommand, FileKey, OutgoingFile, Source};
 use fireside_core::voice_message::{
     End, LEAST_BYTES, MAX_BYTES, MEDIA_TYPE, Progress, Recording as Recorded, VoiceMessage, bar, claimed_ms, file_name,
     whole_seconds,
 };
 use fireside_core::voice_messages::{RunId, VoiceMessageCommand, VoiceMessageEvent};
+use fireside_core::{Command, SILENCE_DB};
 use rune::Tx;
 
 use crate::attach::{Draft, Item, Spot};
@@ -30,8 +30,6 @@ use crate::state::{State, Status};
 pub const RECENT: usize = 48;
 /// Reports in a row of nothing at all before saying so: about 2 seconds.
 const SILENT: usize = 32;
-/// What the engine reports for digital silence, in dBFS.
-const SILENCE_DB: f32 = -100.0;
 /// A recording that never gets louder than this has nothing to hear in it.
 const NOTHING_DB: f32 = -65.0;
 /// Most recordings waiting in message boxes.
@@ -41,7 +39,7 @@ const MAX_LOADED: usize = 12;
 
 /// What the microphone is recording.
 pub struct Recording {
-    run: RunId,
+    pub(crate) run: RunId,
     pub spot: Spot,
     pub ms: u32,
     /// How loud it was, oldest first.
@@ -88,7 +86,7 @@ pub enum Stage {
 
 /// What's playing, or paused. One at a time.
 pub struct Playing {
-    run: RunId,
+    pub(crate) run: RunId,
     pub what: What,
     /// The message box on screen when it was started. It stops when that isn't any more.
     spot: Spot,
@@ -96,18 +94,6 @@ pub struct Playing {
     pub stage: Stage,
     /// Its position is being dragged.
     seeking: bool,
-}
-
-impl Playing {
-    pub fn run(&self) -> RunId {
-        self.run
-    }
-}
-
-/// A voice message that was fetched.
-enum Loaded {
-    Ready(Arc<VoiceMessage>),
-    Failed(String),
 }
 
 /// You're still muted in a call after a recording.
@@ -134,8 +120,8 @@ pub struct VoiceMessages {
     /// The microphone is being kept from calls, as the core and servers were last told.
     held: bool,
     pub playing: Option<Playing>,
-    /// Last played last.
-    loaded: Vec<(FileKey, Loaded)>,
+    /// Messages that were fetched, or why one can't be played. Last played last.
+    loaded: Vec<(FileKey, Result<Arc<VoiceMessage>, String>)>,
 }
 
 impl VoiceMessages {
@@ -169,10 +155,7 @@ impl VoiceMessages {
 
     /// A message that has been fetched, or why it can't be played.
     pub fn loaded(&self, key: &FileKey) -> Option<Result<&Arc<VoiceMessage>, &str>> {
-        self.loaded.iter().find(|(k, _)| k == key).map(|(_, loaded)| match loaded {
-            Loaded::Ready(message) => Ok(message),
-            Loaded::Failed(why) => Err(why.as_str()),
-        })
+        self.loaded.iter().find(|(k, _)| k == key).map(|(_, loaded)| loaded.as_ref().map_err(String::as_str))
     }
 
     /// Whether a fetch of this is for playing it.
@@ -193,16 +176,12 @@ impl VoiceMessages {
         self.kept.keys().chain(self.problems.keys()).chain(ending).chain(self.recording.as_ref().map(|r| &r.spot))
     }
 
-    pub fn recording_run(&self) -> Option<RunId> {
-        self.recording.as_ref().map(|r| r.run)
-    }
-
     fn next_run(&mut self) -> RunId {
         self.run += 1;
         self.run
     }
 
-    fn keep_loaded(&mut self, key: FileKey, loaded: Loaded) {
+    fn keep_loaded(&mut self, key: FileKey, loaded: Result<Arc<VoiceMessage>, String>) {
         self.loaded.retain(|(k, _)| *k != key);
         self.loaded.push((key, loaded));
         if self.loaded.len() > MAX_LOADED {
@@ -636,7 +615,7 @@ impl State {
                     kept.note = Some(format!("{why}."));
                 }
             }
-            What::Message(key) => self.voice_messages.keep_loaded(key, Loaded::Failed(why)),
+            What::Message(key) => self.voice_messages.keep_loaded(key, Err(why)),
         }
     }
 
@@ -653,10 +632,10 @@ impl State {
         self.voice_messages.playing = None;
         match message {
             Ok(message) => {
-                self.voice_messages.keep_loaded(key.clone(), Loaded::Ready(Arc::new(message)));
+                self.voice_messages.keep_loaded(key.clone(), Ok(Arc::new(message)));
                 self.play_from(What::Message(key.clone()), 0);
             }
-            Err(why) => self.voice_messages.keep_loaded(key.clone(), Loaded::Failed(why)),
+            Err(why) => self.voice_messages.keep_loaded(key.clone(), Err(why)),
         }
     }
 

@@ -402,10 +402,7 @@ impl State {
             _ if s.attach.identity != identity => {}
             Ok(Some(handles)) => s.attach_files(spot, handles.into_iter().map(Incoming::Handle).collect()),
             Ok(None) => {}
-            Err(e) => {
-                tracing::error!("file dialog failed: {e}");
-                s.error = Some(crate::files::PICKER_FAILED.into());
-            }
+            Err(e) => s.picker_failed(e),
         });
     }
 
@@ -1030,10 +1027,7 @@ impl State {
                 s.command(Command::File(FileCommand::Fetch(source)));
             }
             Ok(None) => {}
-            Err(e) => {
-                tracing::error!("file dialog failed: {e}");
-                s.error = Some(crate::files::PICKER_FAILED.into());
-            }
+            Err(e) => s.picker_failed(e),
         });
     }
 
@@ -1140,9 +1134,11 @@ mod tests {
     use rune::{ClipboardImage, Env, Key, KeyEvent, Mods, Runtime};
 
     use super::*;
+    use crate::test_support::Scratch;
     use crate::ui::emoji_picker::COMPOSER;
 
     const HERE: Spot = Spot::Channel(1, 1);
+    const PEER: &str = "Juniper-uid-0000000000000000000";
 
     fn app(scene: fn(&mut State)) -> Runtime<State> {
         let mut s = crate::offline_state();
@@ -1182,29 +1178,6 @@ mod tests {
 
     fn screenshot() -> ClipboardContent {
         ClipboardContent::new("").with_image(ClipboardImage::from_rgba(2, 1, &[255; 8]).unwrap())
-    }
-
-    /// A scratch folder with made-up files, removed at the end.
-    struct Scratch(std::path::PathBuf);
-
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("fireside-attach-{}-{name}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        fn file(&self, name: &str, contents: &[u8]) -> std::path::PathBuf {
-            let path = self.0.join(name);
-            std::fs::write(&path, contents).unwrap();
-            path
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
     }
 
     /// The message `job` is posted as, from the server.
@@ -1284,7 +1257,7 @@ mod tests {
 
     #[test]
     fn files_can_be_dropped_and_picked() {
-        let dir = Scratch::new("drop");
+        let dir = Scratch::new("attach-drop");
         let (notes, photo) = (dir.file("notes.txt", b"hi"), dir.file("photo.txt", &crate::sunset_png(8, 8)));
         let mut rt = app(chat);
         rt.drag_files(vec![notes.clone()], Some((600.0, 400.0)));
@@ -1318,7 +1291,7 @@ mod tests {
         assert_eq!(names(s, &HERE), ["ok.bin"]);
         assert!(s.attach.problem(&HERE).unwrap().contains("big.bin is 101 B"));
         // From disk too, where a big one isn't even read.
-        let dir = Scratch::new("limits");
+        let dir = Scratch::new("attach-limits");
         let big = dir.file("huge.bin", &[0; 500]);
         s.attach_files(HERE, vec![Incoming::Handle(FileHandle::from_path(big))]);
         assert!(s.attach.problem(&HERE).unwrap().contains("huge.bin is 500 B"));
@@ -1349,7 +1322,7 @@ mod tests {
                 rt.state.servers[0].info.as_mut().unwrap().attachments = None;
             }
             draw(&mut rt, 0.1);
-            assert!(rt.find("attach/button").is_none());
+            assert!(rt.find("attach/button").is_none() && rt.find("chat/search").is_some());
             rt.state.attach_files(HERE, vec![bytes("a", 1)]);
             assert!(rt.state.attach.drafts(&HERE).is_empty());
         }
@@ -1482,8 +1455,7 @@ mod tests {
 
     #[test]
     fn a_message_that_went_out_isnt_put_back() {
-        let peer = "Juniper-uid-0000000000000000000".to_owned();
-        for spot in [HERE, Spot::Dm(peer)] {
+        for spot in [HERE, Spot::Dm(PEER.into())] {
             let mut rt = app(if spot == HERE { chat } else { crate::dms });
             let s = &mut rt.state;
             let mut asked = commands(s);
@@ -1507,8 +1479,8 @@ mod tests {
             assert!(matches!(s.attach.outgoing[0].stage, Stage::Failed(_)));
             s.retry_job(job);
             s.apply(Event::File(FileEvent::Sent(job)));
-            apply(s, ServerMsg::Error { message: "no".into() });
             asked();
+            apply(s, ServerMsg::Error { message: "no".into() });
             s.discard_job(job);
             assert!(matches!(asked()[..], [Command::File(FileCommand::Cancel(j))] if j == job));
             assert!(s.attach.outgoing.is_empty());
@@ -1631,7 +1603,7 @@ mod tests {
         // Direct messages too, with nothing but a file.
         let mut rt = app(crate::dms);
         let s = &mut rt.state;
-        let peer = "Juniper-uid-0000000000000000000".to_owned();
+        let peer = PEER.to_owned();
         let spot = Spot::Dm(peer.clone());
         for body in ["", "look"] {
             s.replies.dm = Some((peer.clone(), [7; 16]));
@@ -1737,26 +1709,18 @@ mod tests {
     }
 
     #[test]
-    fn the_core_hears_when_a_message_is_posted_or_given_up_on() {
+    fn the_core_hears_when_a_message_is_posted() {
         let mut rt = app(chat);
         let s = &mut rt.state;
         let mut asked = commands(s);
-        for given_up in [false, true] {
-            let job = send_look(s, &HERE, 1);
-            s.apply(Event::File(FileEvent::Sent(job)));
-            asked();
-            if given_up {
-                apply(s, ServerMsg::Error { message: "no".into() });
-                s.discard_job(job);
-                assert!(matches!(asked()[..], [Command::File(FileCommand::Cancel(j))] if j == job));
-            } else {
-                // Found while looking somewhere in the history.
-                let messages = vec![posted(s, job)];
-                apply(s, ServerMsg::HistoryAround { channel: 1, message: 90, messages, start: true, end: true });
-                assert!(matches!(asked()[..], [Command::File(FileCommand::Posted(j))] if j == job));
-            }
-            assert!(s.attach.outgoing.is_empty());
-        }
+        let job = send_look(s, &HERE, 1);
+        s.apply(Event::File(FileEvent::Sent(job)));
+        asked();
+        // Found while looking somewhere in the history.
+        let messages = vec![posted(s, job)];
+        apply(s, ServerMsg::HistoryAround { channel: 1, message: 90, messages, start: true, end: true });
+        assert!(matches!(asked()[..], [Command::File(FileCommand::Posted(j))] if j == job));
+        assert!(s.attach.outgoing.is_empty());
     }
 
     #[test]
@@ -1796,17 +1760,6 @@ mod tests {
     }
 
     #[test]
-    fn a_server_from_before_files_can_still_be_searched() {
-        let mut rt = app(chat);
-        rt.state.servers[0].protocol = fireside_proto::SEARCH_SINCE;
-        draw(&mut rt, 0.1);
-        assert!(rt.find("chat/search").is_some());
-        assert!(rt.find("attach/button").is_none());
-        rt.state.attach_files(HERE, vec![bytes("a", 1)]);
-        assert!(rt.state.attach.drafts(&HERE).is_empty());
-    }
-
-    #[test]
     fn long_names_get_numbers_too() {
         let extension = format!("{}.{}", "a".repeat(5), "x".repeat(MAX_NAME - 6));
         for name in [
@@ -1829,7 +1782,7 @@ mod tests {
 
     #[test]
     fn files_asked_for_as_someone_else_dont_turn_up() {
-        let dir = Scratch::new("identity");
+        let dir = Scratch::new("attach-identity");
         let to = dir.0.join("maps.zip");
         let mut rt = app(crate::attachments);
         let switch = |rt: &mut Runtime<State>| {
@@ -1882,8 +1835,7 @@ mod tests {
     #[test]
     fn direct_messages_take_files() {
         let mut rt = app(crate::dms);
-        let peer = "Juniper-uid-0000000000000000000".to_owned();
-        let spot = Spot::Dm(peer);
+        let spot = Spot::Dm(PEER.into());
         rt.click("dms/composer");
         draw(&mut rt, 0.0);
         rt.paste_content(screenshot());
@@ -1959,7 +1911,7 @@ mod tests {
 
     #[test]
     fn saving_writes_the_whole_file_or_nothing() {
-        let dir = Scratch::new("save");
+        let dir = Scratch::new("attach-save");
         let to = dir.0.join("maps.zip");
         let mut rt = app(crate::attachments);
         let key = FileKey { place: Place::Server(1), id: fireside_proto::AttachmentId([3; 16]) };
@@ -2002,6 +1954,13 @@ mod tests {
         Item { source, name: "a.png".into(), media_type: "image/png".into() }
     }
 
+    fn dm_picture(key: u8) -> Item {
+        let (id, name) = (fireside_proto::AttachmentId([1; 16]), "a.png".to_owned());
+        let media_type = "image/png".to_owned();
+        let file = fireside_proto::dm::DmAttachment { id, key: [key; 32], name, media_type, size: 40 };
+        Item { source: Source::Dm { peer: PEER.into(), file }, ..picture_of(1, 1) }
+    }
+
     /// A picture with something after its end, which only the file as it was sent still has.
     fn original_png() -> Vec<u8> {
         let mut png = crate::sunset_png(16, 9);
@@ -2039,7 +1998,7 @@ mod tests {
 
     #[test]
     fn a_loaded_picture_opens_and_saves_without_downloading_it_again() {
-        let dir = Scratch::new("held");
+        let dir = Scratch::new("attach-held");
         let (mut rt, item, mut asked) = loaded_picture();
         assert!(!open_downloads(&mut rt.state, &item, &mut asked));
 
@@ -2113,25 +2072,17 @@ mod tests {
         let mut rt = app(crate::dms);
         let s = &mut rt.state;
         let mut asked = commands(s);
-        let dm = |key: u8| {
-            let (id, name) = (fireside_proto::AttachmentId([1; 16]), "a.png".to_owned());
-            let media_type = "image/png".to_owned();
-            let file = fireside_proto::dm::DmAttachment { id, key: [key; 32], name, media_type, size: 40 };
-            let source = Source::Dm { peer: "Juniper-uid-0000000000000000000".into(), file };
-            Item { source, ..picture_of(1, 1) }
-        };
-        crate::load_demo_picture(s, dm(1).source, Ok(original_png()));
-        assert!(!open_downloads(s, &dm(1), &mut asked));
-        assert!(open_downloads(s, &dm(2), &mut asked));
+        crate::load_demo_picture(s, dm_picture(1).source, Ok(original_png()));
+        assert!(!open_downloads(s, &dm_picture(1), &mut asked));
+        assert!(open_downloads(s, &dm_picture(2), &mut asked));
         assert!(open_downloads(s, &item, &mut asked));
         // No server you share is connected.
         s.servers.iter_mut().for_each(|s| s.status = Status::Offline);
-        assert!(open_downloads(s, &dm(1), &mut asked));
+        assert!(open_downloads(s, &dm_picture(1), &mut asked));
     }
 
     #[test]
     fn a_direct_messages_picture_isnt_held_once_a_server_that_may_have_had_it_is_gone() {
-        const PEER: &str = "Juniper-uid-0000000000000000000";
         type Lose = fn(&mut State);
         let lost: [(&str, Lose); 4] = [
             ("reconnecting", |s| s.connect(0)),
@@ -2152,10 +2103,7 @@ mod tests {
             (other.status, other.info, other.protocol) = (Status::Online, info, protocol);
             let id = other.bookmark.id;
             s.dms.conversations.get_mut(PEER).unwrap().contact.seen_on.extend([1, id]);
-            let (id, name, media_type) =
-                (fireside_proto::AttachmentId([1; 16]), "a.png".to_owned(), "image/png".to_owned());
-            let file = fireside_proto::dm::DmAttachment { id, key: [1; 32], name, media_type, size: 40 };
-            let item = Item { source: Source::Dm { peer: PEER.into(), file }, ..picture_of(1, 1) };
+            let item = dm_picture(1);
             crate::load_demo_picture(s, item.source.clone(), Ok(original_png()));
             let asked = commands(s);
             (item, asked)
@@ -2190,7 +2138,7 @@ mod tests {
             assert!(open_downloads(s, &item, &mut asked), "{why}");
         }
         // Nor is one that was being saved then, though the picture was asked for since.
-        let dir = Scratch::new("overlap");
+        let dir = Scratch::new("attach-overlap");
         for ((why, lose), open) in lost.into_iter().flat_map(|l| [(l, false), (l, true)]) {
             let mut rt = app(crate::dms);
             let (item, mut asked) = shared(&mut rt.state);
@@ -2275,7 +2223,6 @@ mod tests {
                 s.picture_seen(&source, false);
             }
         }
-        s.attach.trim();
         assert_eq!(s.attach.pictures.len(), MAX_PICTURES);
         assert_eq!(s.attach.pictures.values().filter(|p| s.attach.on_screen(p)).count(), 3);
     }

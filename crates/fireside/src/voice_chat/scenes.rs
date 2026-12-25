@@ -14,7 +14,7 @@ fn apply(s: &mut State, msg: ServerMsg) {
     s.apply(Event::Server { server: 1, event: ServerEvent::Message(msg) });
 }
 
-fn edit_channel(s: &mut State, id: ChannelId, edit: impl FnOnce(&mut Channel)) {
+pub(super) fn edit_channel(s: &mut State, id: ChannelId, edit: impl FnOnce(&mut Channel)) {
     let mut channels = s.servers[0].channels.clone();
     edit(channels.iter_mut().find(|c| c.id == id).expect("demo channel"));
     apply(s, ServerMsg::ChannelsUpdated(channels));

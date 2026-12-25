@@ -16,9 +16,9 @@ use fireside_proto::mention;
 use fireside_proto::perms::{self, Hierarchy};
 use fireside_proto::{
     AdminAction, Category, CategoryId, Channel, ChannelId, ChannelKind, ClientMsg, EVERYONE_ROLE, ImageHash,
-    JoinMethod, MEMBER_LIST_VERSION, MassMention, Member, MessageId, NameColor, PRESENCE_VERSION, Permissions,
-    Presence, RejectReason, Role, RoleColor, RoleIcon, RoleId, ServerInfo, ServerMsg, ServerUpdateState, SessionId,
-    TextMessage, UserInfo, VoiceSettings, role_color, role_icon,
+    JoinMethod, MEMBER_LIST_VERSION, MassMention, Member, MessageId, NameColor, Permissions, Presence, RejectReason,
+    Role, RoleColor, RoleIcon, RoleId, ServerInfo, ServerMsg, ServerUpdateState, SessionId, TextMessage, UserInfo,
+    VoiceSettings, role_color, role_icon,
 };
 use rune::{
     AppHandle, FileDialogOptions, ImageCache, Key, KeyEvent, PointerPress, PopupAnchor, PopupItem, PopupMenu, Shortcut,
@@ -703,8 +703,8 @@ pub enum MemberColumn {
 }
 
 impl MemberColumn {
-    /// The direction a first click sorts in: names A to Z, everything else biggest or newest
-    /// first.
+    /// The direction a first click sorts in: names A to Z, join methods in [`join_order`]'s order,
+    /// the rest biggest or newest first.
     fn first_descending(self) -> bool {
         !matches!(self, MemberColumn::Name | MemberColumn::Join | MemberColumn::Activity)
     }
@@ -1516,23 +1516,7 @@ impl State {
                 motd: TextEdit::new(info.as_ref().map_or("", |i| i.motd.as_str())),
                 min_level: info.as_ref().map_or(fireside_core::DEFAULT_SECURITY_LEVEL, |i| i.min_security_level),
                 icon: info.as_ref().and_then(|i| i.icon),
-                editing_channel: None,
-                channel_name: TextEdit::new(""),
-                channel_voice: VoiceSettings::default(),
-                new_channel: TextEdit::new(""),
-                new_channel_kind: ChannelKind::Voice,
-                role: None,
-                creating_role: None,
-                member_filter: TextEdit::new(""),
-                member_sort: MemberSort::default(),
-                member_page: 0,
-                member_page_for: (String::new(), MemberSort::default()),
-                member_page_size: MEMBER_PAGE_SIZES[0],
-                member_selection: HashSet::new(),
-                ban_filter: TextEdit::new(""),
-                bans_shown: crate::bans::BANS_SHOWN,
-                notice: None,
-                lost_edits: None,
+                ..ServerForm::empty()
             });
             // Another server can have a sound with the same id, or an emoji of the same name.
             self.soundboard.renaming = None;
@@ -1626,18 +1610,7 @@ impl State {
         };
         let i = match self.servers.iter().position(|s| s.bookmark.address.eq_ignore_ascii_case(&invite.address)) {
             Some(i) => i,
-            None => {
-                let id = self.new_server_id();
-                let name = invite.address.rsplit_once(':').map_or(invite.address.as_str(), |(h, _)| h).to_owned();
-                self.servers.push(Server::new(Bookmark {
-                    id,
-                    name,
-                    address: invite.address,
-                    fingerprint: invite.fingerprint,
-                }));
-                self.save_bookmarks();
-                self.servers.len() - 1
-            }
+            None => self.add_server(invite.address, invite.fingerprint),
         };
         if invite.privilege_key.is_some() {
             self.servers[i].pending_key = invite.privilege_key;
@@ -1655,6 +1628,14 @@ impl State {
         let highest = self.servers.iter().map(|s| s.bookmark.id).max().unwrap_or(0).max(self.last_server_id);
         self.last_server_id = (highest + 1).max(now);
         self.last_server_id
+    }
+
+    fn add_server(&mut self, address: String, fingerprint: Option<String>) -> usize {
+        let id = self.new_server_id();
+        let name = address.rsplit_once(':').map_or(address.as_str(), |(h, _)| h).to_owned();
+        self.servers.push(Server::new(Bookmark { id, name, address, fingerprint }));
+        self.save_bookmarks();
+        self.servers.len() - 1
     }
 
     /// Handles the "add a server" form.
@@ -1676,13 +1657,8 @@ impl State {
             self.select(i);
             return;
         }
-        let id = self.new_server_id();
-        let name = invite.address.rsplit_once(':').map_or(invite.address.as_str(), |(h, _)| h).to_owned();
-        let mut server = Server::new(Bookmark { id, name, address: invite.address, fingerprint: invite.fingerprint });
-        server.pending_key = invite.privilege_key;
-        self.servers.push(server);
-        self.save_bookmarks();
-        let index = self.servers.len() - 1;
+        let index = self.add_server(invite.address, invite.fingerprint);
+        self.servers[index].pending_key = invite.privilege_key;
         self.connect(index);
         self.add_input.clear();
         self.add_error = None;
@@ -1818,11 +1794,7 @@ impl State {
         self.draft.clear();
         self.draft_edited();
         self.replies.to = None;
-        self.mention_pick = None;
-        self.mention_dismissed = None;
-        self.tab_cycle = None;
-        self.chosen_pings.clear();
-        self.who = None;
+        self.forget_picks();
         // Without a name it was another identity's, which this one may not know of.
         let what = name.unwrap_or("The channel you were in");
         let mut notice = format!("{what} was removed, or you can no longer see it.");
@@ -1874,18 +1846,15 @@ impl State {
     // -----------------------------------------------------------------------------------------
     // Presence
 
-    /// You, as the selected server sees you, or else as the first server you're connected to,
-    /// counting only servers new enough for statuses.
+    /// You, as the selected server sees you, or else as the first server you're connected to.
     pub fn my_info(&self) -> Option<&UserInfo> {
-        let statuses = |s: &&Server| s.supports(PRESENCE_VERSION);
-        let current = self.current().filter(statuses).and_then(Server::me);
-        current.or_else(|| self.servers.iter().filter(statuses).find_map(Server::me))
+        self.current().and_then(Server::me).or_else(|| self.servers.iter().find_map(Server::me))
     }
 
     /// Sets your status on every server you're connected to. Each server remembers it for your
     /// next connection, and shares it with your other devices there.
     pub fn set_presence(&mut self, presence: Presence) {
-        for server in self.servers.iter().filter(|s| s.status == Status::Online && s.supports(PRESENCE_VERSION)) {
+        for server in self.servers.iter().filter(|s| s.status == Status::Online) {
             let msg = ClientMsg::SetPresence { presence };
             self.command(Command::Send { server: server.bookmark.id, msg });
         }
@@ -2015,6 +1984,15 @@ impl State {
             return self.tab_complete(m.shift);
         }
         false
+    }
+
+    /// The message box holds something else now: what was picked and offered for it goes.
+    pub(crate) fn forget_picks(&mut self) {
+        self.mention_pick = None;
+        self.mention_dismissed = None;
+        self.tab_cycle = None;
+        self.chosen_pings.clear();
+        self.who = None;
     }
 
     /// A pick lasts only while the draft still mentions its name: deleting the mention forgets it,
@@ -2268,11 +2246,7 @@ impl State {
         self.typing_sent = None;
         self.draft.clear();
         self.restore_refused();
-        self.mention_pick = None;
-        self.mention_dismissed = None;
-        self.tab_cycle = None;
-        self.chosen_pings.clear();
-        self.who = None;
+        self.forget_picks();
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2401,11 +2375,6 @@ impl State {
         }
     }
 
-    /// Saves after a drag ends, rather than on every pointer move.
-    pub fn commit_threshold(&mut self) {
-        self.save_settings();
-    }
-
     pub fn toggle_hardware_encoding(&mut self) {
         self.settings.hardware_encoding = !self.settings.hardware_encoding;
         self.save_settings();
@@ -2426,9 +2395,8 @@ impl State {
     }
 
     pub fn nudge_threshold(&mut self, delta: f32) {
-        self.settings.voice_activity_threshold = (self.settings.voice_activity_threshold + delta).clamp(-80.0, 0.0);
+        self.set_threshold(self.settings.voice_activity_threshold + delta);
         self.save_settings();
-        self.audio_settings_changed();
     }
 
     /// Hands mode, threshold and devices to the audio engine.
@@ -2452,11 +2420,6 @@ impl State {
                 output: self.settings.output_volume,
             });
         }
-    }
-
-    /// Saves after a slider drag ends.
-    pub fn commit_volume(&mut self) {
-        self.save_settings();
     }
 
     /// The microphones (`input`) or speakers there are, once listed.
@@ -2769,7 +2732,7 @@ impl State {
         picked: Result<crate::files::Picked, String>,
         max_bytes: usize,
         max_side: u32,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(ImageHash, Vec<u8>)> {
         let bytes = match picked {
             Ok(picked) => picked.bytes,
             Err(why) => {
@@ -2789,7 +2752,7 @@ impl State {
             tracing::info!("shrank a picked picture from {picked} to {} bytes", bytes.len());
         }
         match fireside_proto::image::validate(&bytes) {
-            Ok(_) => Some(bytes),
+            Ok(hash) => Some((hash, bytes)),
             Err(why) => {
                 self.error = Some(format!("Can't use that picture: {why}."));
                 None
@@ -2864,10 +2827,6 @@ impl State {
         self.core.take()
     }
 
-    pub fn update_ready(&self) -> bool {
-        matches!(self.update, Some(UpdateEvent::Available { .. } | UpdateEvent::Installed { .. }))
-    }
-
     pub fn set_auto_update(&mut self, on: bool) {
         self.settings.auto_update_check = on;
         self.save_settings();
@@ -2923,8 +2882,7 @@ impl State {
         then: impl FnOnce(&mut State, ImageHash) + Send + 'static,
     ) {
         self.pick_file(tx, image_dialog(title), move |s, picked| {
-            let Some(bytes) = s.check_picked_image(picked, max_bytes, max_side) else { return };
-            let Ok(hash) = fireside_proto::image::validate(&bytes) else { return };
+            let Some((hash, bytes)) = s.check_picked_image(picked, max_bytes, max_side) else { return };
             if let Some(cache) = &s.image_cache {
                 s.images.load(cache, hash, bytes.as_slice());
             }
@@ -4024,8 +3982,7 @@ impl State {
             self.relabel_found(index);
         }
         if connected || channels_changed || roles_moved {
-            let channels = self.servers[index].channels.clone();
-            self.mentions_changed(id, &channels);
+            self.mentions_changed(index);
         }
         // Before the history, so where the unread messages begin is known when that arrives.
         self.sync_reads(index, connected);
@@ -4206,17 +4163,13 @@ fn device_label(device: &AudioDevice, devices: &[AudioDevice]) -> String {
 
 /// What `None` means for a device setting.
 fn default_device_label(input: bool) -> &'static str {
-    match (input, cfg!(windows)) {
-        (true, _) => "Default",
-        (false, true) => "Default communications device",
-        (false, false) => "Default",
-    }
+    if !input && cfg!(windows) { "Default communications device" } else { "Default" }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fireside_core::IdentitySummary;
+    use crate::test_support::{Scratch, channel, state, summary};
 
     #[test]
     fn devices_with_the_same_name_show_their_ids() {
@@ -4271,35 +4224,23 @@ mod tests {
 
     #[test]
     fn the_member_list_toggle_is_saved() {
-        let dir = std::env::temp_dir().join(format!("fireside-members-toggle-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.toml");
+        let dir = Scratch::new("members-toggle");
         // A settings file from before the toggle existed still shows the list.
-        std::fs::write(&path, "mention_sound = true\n").unwrap();
+        let path = dir.file("settings.toml", b"mention_sound = true\n");
         let settings = Settings::load(&path).unwrap();
         assert!(settings.show_members);
-        let me = IdentitySummary {
-            uid: "me".into(),
-            nickname: "me".into(),
-            security_level: 8,
-            avatar: None,
-            profile: Default::default(),
-        };
-        let mut s = State::new(me, Vec::new(), settings, None, None, Some(path.clone()));
+        let mut s = State::new(summary("me"), Vec::new(), settings, None, None, Some(path.clone()));
         s.toggle_members();
         assert!(!s.settings.show_members);
         assert!(!Settings::load(&path).unwrap().show_members);
         s.toggle_members();
         assert!(Settings::load(&path).unwrap().show_members);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_file_that_couldnt_be_loaded_isnt_saved_over() {
-        let dir = std::env::temp_dir().join(format!("fireside-unread-files-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (settings, servers) = (dir.join("settings.toml"), dir.join("servers.toml"));
+        let dir = Scratch::new("unread-files");
+        let (settings, servers) = (dir.0.join("settings.toml"), dir.0.join("servers.toml"));
         let mut s = crate::offline_state();
         s.settings_path = Some(settings.clone());
         s.servers_path = Some(servers.clone());
@@ -4319,13 +4260,12 @@ mod tests {
         s.add_startup_invite("one.example:7710");
         assert_eq!(s.error, None);
         assert_eq!(store::load_bookmarks(&servers).unwrap().len(), 1);
-        assert_eq!(std::fs::read_to_string(dir.join("servers.damaged-1")).unwrap(), "[[server");
+        assert_eq!(std::fs::read_to_string(dir.0.join("servers.damaged-1")).unwrap(), "[[server");
 
         // One that can't be written says so. This is where it would be written first.
-        std::fs::create_dir(dir.join("servers.tmp")).unwrap();
+        std::fs::create_dir(dir.0.join("servers.tmp")).unwrap();
         s.add_startup_invite("two.example:7710");
         assert!(s.error.take().unwrap().contains("Couldn't save your server list"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4352,14 +4292,8 @@ mod tests {
 
     #[test]
     fn improve_target_stays_above_a_level_past_40() {
-        let me = IdentitySummary {
-            uid: "me".into(),
-            nickname: "me".into(),
-            security_level: 45,
-            avatar: None,
-            profile: Default::default(),
-        };
-        let mut s = State::new(me, Vec::new(), Settings::default(), None, None, None);
+        let mut s = state();
+        s.me.security_level = 45;
         s.nudge_target_level(1);
         assert_eq!(s.settings.target_security_level, 47);
         s.nudge_target_level(-1);
@@ -4368,14 +4302,7 @@ mod tests {
 
     #[test]
     fn a_deleted_mention_forgets_who_it_picked() {
-        let me = IdentitySummary {
-            uid: "me".into(),
-            nickname: "me".into(),
-            security_level: 8,
-            avatar: None,
-            profile: Default::default(),
-        };
-        let mut s = State::new(me, Vec::new(), Settings::default(), None, None, None);
+        let mut s = state();
         let alex = |uid: &str| Pick::Person { uid: uid.into(), nickname: "Alex".into() };
         // Picks one Alex from the `@` list, deletes the mention, then picks the other.
         s.draft = TextEdit::new("@Al");
@@ -4420,49 +4347,17 @@ mod tests {
     }
 
     fn role(id: RoleId, position: i32, permissions: Permissions) -> Role {
-        let name = format!("r{id}");
-        Role {
-            id,
-            name,
-            color: None,
-            permissions,
-            position,
-            hoist: false,
-            mentionable: false,
-            icon: None,
-            color_end: None,
-        }
+        Role { position, ..crate::test_support::role(id, permissions) }
     }
 
     fn user(session: SessionId, roles: &[RoleId]) -> UserInfo {
-        UserInfo {
-            session,
-            uid: format!("uid{session}"),
-            nickname: format!("u{session}"),
-            avatar: None,
-            roles: roles.to_vec(),
-            first_seen: 0,
-            voice_channel: None,
-            voice: Default::default(),
-            security_level: 8,
-            profile: Default::default(),
-            public_key: [0; 32],
-            presence: Default::default(),
-            idle: false,
-            entry_sound: None,
-        }
+        let uid = format!("uid{session}");
+        UserInfo { nickname: format!("u{session}"), roles: roles.to_vec(), ..crate::test_support::user(session, &uid) }
     }
 
     fn online(roles: Vec<Role>, users: Vec<UserInfo>) -> State {
-        let me = IdentitySummary {
-            uid: "uid1".into(),
-            nickname: "u1".into(),
-            security_level: 8,
-            avatar: None,
-            profile: Default::default(),
-        };
         let bookmark = Bookmark { id: 1, name: "s".into(), address: "a".into(), fingerprint: None };
-        let mut s = State::new(me, vec![bookmark], Settings::default(), None, None, None);
+        let mut s = State::new(summary("uid1"), vec![bookmark], Settings::default(), None, None, None);
         let info = ServerInfo {
             name: "s".into(),
             motd: String::new(),
@@ -4588,17 +4483,7 @@ mod tests {
         use fireside_proto::{Channel, ChannelKind, Overwrite, VoiceSettings};
         let roles = vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE), role(2, 1, Permissions::NONE)];
         let mut s = online(roles, vec![user(1, &[]), user(2, &[2])]);
-        let channel = |id, name: &str, overwrites: Vec<Overwrite>| Channel {
-            id,
-            name: name.into(),
-            kind: ChannelKind::Text,
-            position: id as i32,
-            voice: VoiceSettings::default(),
-            topic: String::new(),
-            category: None,
-            slow_mode_secs: 30,
-            overwrites,
-        };
+        let channel = |id, name, overwrites| Channel { slow_mode_secs: 30, overwrites, ..channel(id, name) };
         let read_only = Overwrite { role: EVERYONE_ROLE, allow: Permissions::NONE, deny: Permissions::SEND_MESSAGES };
         let skip = Overwrite { role: 2, allow: Permissions::BYPASS_SLOW_MODE, deny: Permissions::NONE };
         let channels = vec![channel(1, "news", vec![read_only, skip]), channel(2, "chat", vec![])];
@@ -4628,17 +4513,8 @@ mod tests {
         sharer.voice_channel = Some(3);
         let mut s = online(roles, vec![user(1, &[]), sharer]);
         let deny = |deny| Overwrite { role: EVERYONE_ROLE, allow: Permissions::NONE, deny };
-        let lounge = Channel {
-            id: 3,
-            name: "Lounge".into(),
-            kind: ChannelKind::Voice,
-            position: 0,
-            voice: VoiceSettings::default(),
-            topic: String::new(),
-            category: None,
-            slow_mode_secs: 0,
-            overwrites: vec![deny(Permissions::CONNECT_VOICE | Permissions::SPEAK)],
-        };
+        let overwrites = vec![deny(Permissions::CONNECT_VOICE | Permissions::SPEAK)];
+        let lounge = Channel { kind: ChannelKind::Voice, overwrites, ..channel(3, "Lounge") };
         let msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
         s.apply(msg(ServerMsg::ChannelsUpdated(vec![lounge.clone()])));
         let share = VideoStream {
@@ -4683,34 +4559,9 @@ mod tests {
         let roles = vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE), role(5, 1, Permissions::ADMINISTRATOR)];
         let mut s = online(roles, vec![user(1, &[5])]);
         assert_eq!(s.current().unwrap().default_settings_tab(), ServerTab::Overview);
-        let msg = |id| TextMessage {
-            id,
-            channel: 9,
-            author_uid: "uid1".into(),
-            author_nickname: "u1".into(),
-            body: "hi".into(),
-            sent_at: 0,
-            pings: Vec::new(),
-            mass: None,
-            role_pings: Vec::new(),
-            reply: None,
-            edited_at: None,
-            pinned: None,
-            reactions: Vec::new(),
-            attachments: Vec::new(),
-        };
-        let general = fireside_proto::Channel {
-            id: 9,
-            name: "general".into(),
-            kind: fireside_proto::ChannelKind::Text,
-            position: 0,
-            voice: Default::default(),
-            topic: String::new(),
-            category: None,
-            slow_mode_secs: 0,
-            overwrites: Vec::new(),
-        };
-        s.servers[0].channels.push(general);
+        let msg =
+            |id| TextMessage { channel: 9, author_uid: "uid1".into(), ..crate::chat_message(id, "u1", 0, "hi", None) };
+        s.servers[0].channels.push(channel(9, "general"));
         s.servers[0].messages.insert(9, vec![msg(1), msg(2)]);
         let server_msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
         s.apply(server_msg(ServerMsg::MessageDeleted { channel: 9, message: 1 }));
@@ -4921,19 +4772,8 @@ mod tests {
     #[test]
     fn a_draft_never_follows_a_channel_taken_away() {
         let mut s = online(vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE)], vec![user(1, &[])]);
-        let text = |id: ChannelId, name: &str| Channel {
-            id,
-            name: name.into(),
-            kind: ChannelKind::Text,
-            position: id as i32,
-            voice: VoiceSettings::default(),
-            topic: String::new(),
-            category: None,
-            slow_mode_secs: 0,
-            overwrites: Vec::new(),
-        };
         let server_msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
-        s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![text(1, "general"), text(2, "staff")])));
+        s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![channel(1, "general"), channel(2, "staff")])));
         let write = |s: &mut State| {
             s.draft = TextEdit::new("@Alex the staff plan");
             s.chosen_pings = vec![("Alex".to_owned(), Target::Person("alex".into()))];
@@ -4980,35 +4820,11 @@ mod tests {
     fn channels_with_new_messages_from_others_are_unread_until_you_look() {
         let mut s =
             online(vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE)], vec![user(1, &[]), user(2, &[])]);
-        let text = |id: ChannelId| Channel {
-            id,
-            name: format!("c{id}"),
-            kind: ChannelKind::Text,
-            position: id as i32,
-            voice: VoiceSettings::default(),
-            topic: String::new(),
-            category: None,
-            slow_mode_secs: 0,
-            overwrites: Vec::new(),
-        };
+        let text = |id: ChannelId| channel(id, &format!("c{id}"));
         let server_msg = |m| Event::Server { server: 1, event: ServerEvent::Message(m) };
         let said = |id, channel, author: &str| {
-            server_msg(ServerMsg::Text(TextMessage {
-                id,
-                channel,
-                author_uid: author.into(),
-                author_nickname: author.into(),
-                body: "hi".into(),
-                sent_at: 0,
-                pings: Vec::new(),
-                mass: None,
-                role_pings: Vec::new(),
-                reply: None,
-                edited_at: None,
-                pinned: None,
-                reactions: Vec::new(),
-                attachments: Vec::new(),
-            }))
+            let message = crate::chat_message(id, author, 0, "hi", None);
+            server_msg(ServerMsg::Text(TextMessage { channel, author_uid: author.into(), ..message }))
         };
         let unread = |s: &State| -> Vec<ChannelId> { (1..=2).filter(|id| s.servers[0].reads.is_unread(*id)).collect() };
         s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![text(1), text(2)])));

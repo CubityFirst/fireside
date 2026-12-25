@@ -41,7 +41,7 @@ pub fn made_up_file(ms: u32) -> Vec<u8> {
 
 /// Says how a recording goes, as the microphone would.
 pub fn hear(s: &mut State, ms: u32, silent: bool) {
-    let run = s.voice_messages.recording_run().expect("it's recording");
+    let run = s.voice_messages.recording.as_ref().expect("it's recording").run;
     for at in (1..=ms / 60).map(|n| n * 60) {
         let t = at as f32 / 1000.0;
         let db =
@@ -54,7 +54,7 @@ pub fn hear(s: &mut State, ms: u32, silent: bool) {
 /// Records `ms` in the message box on screen and stops.
 pub fn record(s: &mut State, ms: u32) {
     s.record_voice();
-    let run = s.voice_messages.recording_run().expect("it's recording");
+    let run = s.voice_messages.recording.as_ref().expect("it's recording").run;
     hear(s, ms, false);
     s.stop_recording(None);
     s.apply(Event::VoiceMessage(VoiceMessageEvent::Recorded(made_up(run, ms))));
@@ -72,7 +72,7 @@ pub fn fetch(s: &mut State, source: &Source, result: Result<Vec<u8>, String>) {
 }
 
 pub fn play_until(s: &mut State, ms: u32) {
-    let run = s.voice_messages.playing.as_ref().expect("it's playing").run();
+    let run = s.voice_messages.playing.as_ref().expect("it's playing").run;
     s.apply(Event::VoiceMessage(VoiceMessageEvent::Playing { run, ms }));
 }
 
@@ -153,7 +153,7 @@ pub fn voice_preview(s: &mut State) {
 pub fn voice_preview_full(s: &mut State) {
     history(s, 2);
     s.record_voice();
-    let run = s.voice_messages.recording_run().expect("it's recording");
+    let run = s.voice_messages.recording.as_ref().expect("it's recording").run;
     hear(s, 21_000, false);
     s.apply(Event::VoiceMessage(VoiceMessageEvent::Recorded(made_up(run, 21_000))));
 }
@@ -190,7 +190,7 @@ pub fn call_recording(s: &mut State) {
 pub fn call_preview(s: &mut State) {
     beside_call(s);
     s.record_voice();
-    let run = s.voice_messages.recording_run().expect("it's recording");
+    let run = s.voice_messages.recording.as_ref().expect("it's recording").run;
     hear(s, 21_000, false);
     s.apply(Event::VoiceMessage(VoiceMessageEvent::Recorded(made_up(run, 21_000))));
 }

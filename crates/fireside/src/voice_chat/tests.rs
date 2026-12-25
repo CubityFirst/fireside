@@ -4,7 +4,7 @@ use fireside_proto::{ClientMsg, EVERYONE_ROLE, Overwrite, Permissions, ServerMsg
 use rune::{Env, Runtime, Tx};
 
 use super::*;
-use crate::reads::tests::{ME, apply, come_back, connected, reconnect_on, signed_in, text};
+use crate::reads::tests::{ME, apply, come_back, connected, moved, reconnect_on, signed_in, text, without};
 
 const GENERAL: ChannelId = 1;
 const SCREENSHOTS: ChannelId = 2;
@@ -36,19 +36,6 @@ fn typed(s: &mut State, body: &str) {
     s.draft = TextEdit::new(body);
 }
 
-/// You're moved to `channel`'s call, or out of voice.
-fn moved(s: &mut State, channel: Option<ChannelId>) {
-    let mut me = s.servers[0].users.iter().find(|u| u.session == 1).expect("you").clone();
-    me.voice_channel = channel;
-    apply(s, ServerMsg::UserUpdated(me));
-}
-
-fn without(s: &mut State, channel: ChannelId) {
-    let mut channels = s.servers[0].channels.clone();
-    channels.retain(|c| c.id != channel);
-    apply(s, ServerMsg::ChannelsUpdated(channels));
-}
-
 fn sent_to(sent: Vec<ClientMsg>) -> Vec<(ChannelId, String)> {
     let texts = sent.into_iter().filter_map(|m| match m {
         ClientMsg::SendText { channel, body, .. } => Some((channel, body)),
@@ -69,7 +56,7 @@ fn closing_and_opening_the_chat_keeps_its_draft_out_of_other_channels() {
     assert!(s.call_visible() && !s.call_chat_open());
     assert_eq!((open(&s), s.draft.text.as_str()), (Some(GENERAL), "for general"));
 
-    // Each voice channel's is its own. Text channels share theirs, as before.
+    // Each voice channel's is its own. Text channels share theirs.
     s.select_text_channel(PARTY);
     assert!(!s.call_visible(), "another call's chat isn't beside this one");
     assert_eq!(s.draft.text, "");
@@ -112,7 +99,7 @@ fn a_draft_for_a_text_channel_taken_away_meanwhile_isnt_sent_elsewhere() {
     s.toggle_call_chat();
     assert!(open(&s).is_some_and(|id| id != GENERAL));
     assert_eq!(s.draft.text, "");
-    assert!(s.servers[0].notice.as_ref().is_some_and(|n| n.contains("was cleared")));
+    assert!(cleared(&s));
 }
 
 #[test]
@@ -271,10 +258,8 @@ fn the_permissions_dialog_explains_every_row_and_fits() {
 
 /// `channel` overwritten to deny `deny` to everyone.
 fn deny(s: &mut State, channel: ChannelId, deny: Permissions) {
-    let mut channels = s.servers[0].channels.clone();
-    let c = channels.iter_mut().find(|c| c.id == channel).expect("demo channel");
-    c.overwrites = vec![Overwrite { role: EVERYONE_ROLE, allow: Permissions::NONE, deny }];
-    apply(s, ServerMsg::ChannelsUpdated(channels));
+    let overwrites = vec![Overwrite { role: EVERYONE_ROLE, allow: Permissions::NONE, deny }];
+    super::scenes::edit_channel(s, channel, |c| c.overwrites = overwrites);
 }
 
 /// Muted, server-muted, deafened or out of the call: only Send messages decides.
@@ -559,7 +544,7 @@ fn a_reply_to_something_deleted_meanwhile_is_dropped() {
 }
 
 /// What one identity was writing in voice channels isn't the next one's to send. The text
-/// channels' draft stays where it was, as before voice channels had chats.
+/// channels' draft stays where it was.
 #[test]
 fn switching_identity_clears_what_was_written_in_voice_chats() {
     let write = |s: &mut State, channel, id, body: &str| {

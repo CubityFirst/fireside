@@ -481,18 +481,22 @@ impl State {
         }
         let d = &self.channel_dialog;
         let name = d.name.text.trim().to_owned();
-        if let DialogKind::DeleteMessage(channel, message) = kind {
-            self.delete_message(channel, message);
-            self.close_channel_dialog();
-            return;
-        }
-        if let DialogKind::ChannelPermissions(_) = kind {
-            // Changes apply as they're made; this is "Done".
-            self.close_channel_dialog();
-            return;
-        }
         let action = match kind {
-            DialogKind::DeleteMessage(..) | DialogKind::ChannelPermissions(_) => return,
+            DialogKind::DeleteMessage(channel, message) => {
+                self.delete_message(channel, message);
+                self.close_channel_dialog();
+                return;
+            }
+            // Changes apply as they're made; this is "Done".
+            DialogKind::ChannelPermissions(_) => return self.close_channel_dialog(),
+            DialogKind::EditChannel(_)
+            | DialogKind::NewChannel(_)
+            | DialogKind::NewCategory
+            | DialogKind::RenameCategory(_)
+                if name.is_empty() =>
+            {
+                return;
+            }
             DialogKind::Prune => {
                 // Nothing to prune, or the count isn't back yet for these options.
                 if self.prune_count().is_none_or(|n| n == 0) {
@@ -502,9 +506,6 @@ impl State {
                 AdminAction::PruneMembers { days, include_roles, dry_run: false }
             }
             DialogKind::EditChannel(channel) => {
-                if name.is_empty() {
-                    return;
-                }
                 // Fields you can't change go back as they were, so the server sees no change.
                 let Some(server) = self.current() else { return };
                 let Some(c) = server.channel(channel) else { return };
@@ -517,24 +518,9 @@ impl State {
                     if server.can(Permissions::SET_TOPICS) { d.topic.text.trim().to_owned() } else { c.topic.clone() };
                 AdminAction::UpdateChannel { channel, name, voice, topic, slow_mode_secs }
             }
-            DialogKind::NewChannel(category) => {
-                if name.is_empty() {
-                    return;
-                }
-                AdminAction::CreateChannel { name, kind: d.kind, category }
-            }
-            DialogKind::NewCategory => {
-                if name.is_empty() {
-                    return;
-                }
-                AdminAction::CreateCategory { name }
-            }
-            DialogKind::RenameCategory(category) => {
-                if name.is_empty() {
-                    return;
-                }
-                AdminAction::RenameCategory { category, name }
-            }
+            DialogKind::NewChannel(category) => AdminAction::CreateChannel { name, kind: d.kind, category },
+            DialogKind::NewCategory => AdminAction::CreateCategory { name },
+            DialogKind::RenameCategory(category) => AdminAction::RenameCategory { category, name },
             DialogKind::DeleteChannel(channel) => AdminAction::DeleteChannel { channel },
             DialogKind::DeleteRole(role) => AdminAction::DeleteRole { role },
             DialogKind::TransferOwnership => {
@@ -648,21 +634,11 @@ pub enum Dragged {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::Server;
+    use crate::test_support::{role, user};
     use fireside_core::store::Bookmark;
 
     fn channel(id: ChannelId, category: Option<CategoryId>, position: i32) -> Channel {
-        Channel {
-            id,
-            name: format!("c{id}"),
-            kind: ChannelKind::Text,
-            position,
-            voice: VoiceSettings::default(),
-            topic: String::new(),
-            category,
-            slow_mode_secs: 0,
-            overwrites: Vec::new(),
-        }
+        Channel { position, category, ..crate::test_support::channel(id, &format!("c{id}")) }
     }
 
     fn server() -> Server {
@@ -686,46 +662,11 @@ mod tests {
     /// Signs in to `s` holding a role with `perms`.
     fn signed_in(s: &mut Server, perms: Permissions) {
         s.roles = vec![
-            fireside_proto::Role {
-                id: fireside_proto::EVERYONE_ROLE,
-                name: "@everyone".into(),
-                color: None,
-                permissions: Permissions::DEFAULT_EVERYONE,
-                position: 0,
-                hoist: false,
-                mentionable: false,
-                icon: None,
-                color_end: None,
-            },
-            fireside_proto::Role {
-                id: 1,
-                name: "r".into(),
-                color: None,
-                permissions: perms,
-                position: 1,
-                hoist: false,
-                mentionable: false,
-                icon: None,
-                color_end: None,
-            },
+            role(fireside_proto::EVERYONE_ROLE, Permissions::DEFAULT_EVERYONE),
+            fireside_proto::Role { position: 1, ..role(1, perms) },
         ];
         s.session = Some(1);
-        s.users = vec![fireside_proto::UserInfo {
-            session: 1,
-            uid: "me".into(),
-            nickname: "me".into(),
-            avatar: None,
-            roles: vec![1],
-            first_seen: 0,
-            voice_channel: None,
-            voice: Default::default(),
-            security_level: 8,
-            profile: Default::default(),
-            public_key: [0; 32],
-            presence: Default::default(),
-            idle: false,
-            entry_sound: None,
-        }];
+        s.users = vec![fireside_proto::UserInfo { roles: vec![1], ..user(1, "me") }];
     }
 
     #[test]

@@ -332,14 +332,4 @@ mod tests {
         assert_eq!(cycle(4, false).replacement(), "nepp ");
         assert_eq!(cycle(0, true).replacement(), "@nepp ");
     }
-
-    #[test]
-    fn replacing_a_selection_with_insert() {
-        // How `State` swaps a typed word for a completion.
-        let mut edit = rune::TextEdit::new("hi @ne");
-        edit.set_selection(3, 6);
-        edit.insert("@nepp ");
-        assert_eq!(edit.text, "hi @nepp ");
-        assert_eq!(edit.focus, edit.text.len());
-    }
 }

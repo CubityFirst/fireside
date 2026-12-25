@@ -222,16 +222,11 @@ mod tests {
 
     /// What the first server says on connecting.
     fn connected(rt: &Runtime<State>, version: u32, roles: Vec<Role>) -> ServerEvent {
-        let s = &rt.state.servers[0];
-        ServerEvent::Connected {
-            version,
-            session: s.session.unwrap(),
-            info: s.info.clone().unwrap(),
-            roles,
-            channels: s.channels.clone(),
-            users: s.users.clone(),
-            categories: s.categories.clone(),
+        let mut event = crate::reads::tests::signed_in(&rt.state, version);
+        if let ServerEvent::Connected { roles: theirs, .. } = &mut event {
+            *theirs = roles;
         }
+        event
     }
 
     /// The one role update sent.

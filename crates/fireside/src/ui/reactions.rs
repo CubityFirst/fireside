@@ -177,10 +177,7 @@ mod tests {
 
     /// Whether the message menu, opened on message `id`, has Add reaction.
     fn menu_reacts(rt: &mut Runtime<State>, id: i64) -> bool {
-        let (x, y) = rt.find(&format!("msg-{id}")).expect("message on screen");
-        rt.secondary_down(x, y);
-        rt.secondary_up(x, y);
-        rt.frame(0.0);
+        crate::test_support::right_click(rt, &format!("msg-{id}"));
         let found = rt.popup_menu().expect("the message menu").find("react").is_some();
         rt.resolve_popup(None).unwrap();
         rt.frame(0.0);

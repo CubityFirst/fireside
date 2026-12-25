@@ -347,7 +347,7 @@ fn month(word: &str) -> Option<i8> {
     if word.len() < 3 {
         return None;
     }
-    let found = MONTHS.iter().position(|m| m.starts_with(word)).or_else(|| (word == "sept").then_some(8))?;
+    let found = MONTHS.iter().position(|m| m.starts_with(word))?;
     Some(found as i8 + 1)
 }
 

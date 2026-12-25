@@ -23,7 +23,6 @@ pub enum Action {
 }
 
 impl Action {
-    /// "kick", "ban" or "unban".
     pub fn verb(self) -> &'static str {
         match self {
             Self::Kick => "kick",
@@ -64,7 +63,6 @@ impl Removed {
         Self { banned, reason: bans::given(&bans::clean_reason(reason)).map(str::to_owned) }
     }
 
-    /// "kicked" or "banned".
     pub fn how(&self) -> &'static str {
         if self.banned { "banned" } else { "kicked" }
     }
@@ -316,6 +314,7 @@ mod tests {
     use rune::{Env, Runtime};
 
     use super::*;
+    use crate::test_support::{click, right_click};
 
     const JUNIPER: &str = "Juniper-uid-0000000000000000000";
     const ROOK: &str = "Rook-uid-0000000000000000000";
@@ -341,19 +340,6 @@ mod tests {
 
     fn says(rt: &mut Runtime<State>, msg: ServerMsg) {
         event(rt, ServerEvent::Message(msg));
-    }
-
-    fn click(rt: &mut Runtime<State>, key: &str) {
-        assert!(rt.find(key).is_some(), "{key} is shown");
-        rt.click(key);
-        rt.frame(1.0);
-    }
-
-    fn right_click(rt: &mut Runtime<State>, key: &str) {
-        let (x, y) = rt.find(key).expect(key);
-        rt.secondary_down(x, y);
-        rt.secondary_up(x, y);
-        rt.frame(1.0);
     }
 
     fn pick(rt: &mut Runtime<State>, item: &str) {
