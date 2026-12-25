@@ -903,6 +903,9 @@ impl Db {
     /// `used_by`, which references the deleted row. Returns who was removed.
     pub async fn prune_members(&self, uids: &[String], cutoff: i64) -> anyhow::Result<Vec<String>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Direct messages go with whoever sent them. Without this index, which only ever exists in
+        // here, each member removed takes a look through all that are waiting.
+        sqlx::query("CREATE INDEX pruned_senders ON direct_messages(sender_uid)").execute(&mut *tx).await?;
         let mut removed = Vec::new();
         for uid in uids {
             let gone: Option<(String,)> =
@@ -921,6 +924,7 @@ impl Db {
             sqlx::query("DELETE FROM users WHERE uid = ?").bind(uid).execute(&mut *tx).await?;
             removed.push(uid.clone());
         }
+        sqlx::query("DROP INDEX pruned_senders").execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(removed)
     }
@@ -2212,6 +2216,38 @@ mod tests {
         // They can come back as a newcomer.
         assert!(db.upsert_user("stale", &[0; 32], "stale", 8).await.unwrap().is_new);
         assert!(db.member_roles("stale").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pruning_takes_their_direct_messages_and_leaves_no_index() {
+        let (db, _guard) = open().await;
+        let schema = "SELECT group_concat(name || ' ' || COALESCE(sql, ''), x'0a') FROM sqlite_schema";
+        let before: String = sqlx::query_scalar(schema).fetch_one(&db.pool).await.unwrap();
+        for uid in ["stale", "gone", "ash", "misty"] {
+            add_user(&db, uid).await;
+        }
+        for (from, to) in [("stale", "ash"), ("ash", "stale"), ("gone", "stale"), ("gone", "misty"), ("ash", "misty")] {
+            sqlx::query(
+                "INSERT INTO direct_messages (recipient_uid, sender_uid, format, nonce, ciphertext, stored_at)
+                 VALUES (?, ?, 1, x'00', x'00', 1)",
+            )
+            .bind(to)
+            .bind(from)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        for uid in ["stale", "gone"] {
+            set_last_seen(&db, uid, 100).await;
+        }
+        let uids = ["stale", "gone"].map(String::from);
+        assert_eq!(db.prune_members(&uids, now() - 60).await.unwrap(), uids);
+        // And again, with nobody to remove.
+        assert!(db.prune_members(&uids, now() - 60).await.unwrap().is_empty());
+        let left: Vec<(String, String)> =
+            sqlx::query_as("SELECT sender_uid, recipient_uid FROM direct_messages").fetch_all(&db.pool).await.unwrap();
+        assert_eq!(left, [("ash".to_owned(), "misty".to_owned())]);
+        assert_eq!(sqlx::query_scalar::<_, String>(schema).fetch_one(&db.pool).await.unwrap(), before);
     }
 
     #[tokio::test]
