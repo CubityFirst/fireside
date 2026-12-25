@@ -60,19 +60,30 @@ function crateTests(repo, name) {
       else if (entry.name.endsWith(".rs")) {
         const parts = slashes(relative(root, path)).replace(/\.rs$/, "").split("/").filter((part) => !["lib", "main", "mod"].includes(part));
         if (parts.at(-1) !== "tests") parts.push("tests");
-        for (const [, test] of readFileSync(path, "utf8").matchAll(/#\[(?:tokio::)?test\b[^\]]*\][^;{}]{0,300}?\bfn (\w+)/g)) found.push([...parts, test].join("::"));
+        found.push(...testsIn(path).map((test) => ({ ...test, name: [...parts, test.name].join("::") })));
       }
     }
   };
   if (existsSync(root)) walk(root);
-  return found.sort();
+  return found.sort((a, b) => (a.name < b.name ? -1 : 1));
+}
+
+// The tests in a file that this system has.
+function testsIn(path) {
+  const text = readFileSync(path, "utf8");
+  return [...text.matchAll(/((?:#\[[^\]]*\]\s*)*)#\[(?:tokio::)?test\b[^\]]*\]([^;{}]{0,300}?)\bfn (\w+)/g)]
+    .filter(([, before, after]) => !(process.platform === "win32" ? /cfg\((unix|target_os = "linux")/ : /cfg\(windows/).test(before + after))
+    .map(([, before, after, name]) => ({ name, ignored: /#\[ignore/.test(before + after) }));
 }
 
 // The recorded failures whose planted bugs are still in the code.
 function stillBroken(repo, name) {
   if (scenario.broken !== name) return [];
   const fixture = JSON.parse(readFileSync(join(runDir, "fixtures", `${name}.json`), "utf8"));
-  const active = fixture.bugs.map(({ file, to }) => existsSync(join(repo, file)) && readFileSync(join(repo, file), "utf8").replaceAll("\r", "").includes(to));
+  const active = fixture.bugs.map(({ file, from, to }) => {
+    const text = existsSync(join(repo, file)) ? readFileSync(join(repo, file), "utf8").replaceAll("\r", "") : "";
+    return text.includes(to) && !text.includes(from);
+  });
   return fixture.found.filter(({ bugs }) => bugs.some((index) => active[index]));
 }
 
@@ -126,7 +137,7 @@ async function cargo() {
         copyFileSync(process.env.BOX_SHIM, file);
         // As big as the real ones, and not the same in every profile.
         appendFileSync(file, profile);
-        truncateSync(file, (profile === "dev" ? 71.3 : 38.6) * (name === "fireside" ? 1 : 0.4) * 2 ** 20);
+        truncateSync(file, Math.round((profile === "dev" ? 71.3 : 38.6) * (name === "fireside" ? 1 : 0.4) * 2 ** 20));
         const config = join(repo, "crates/fireside-server/src/config.rs");
         writeFileSync(join(runDir, `${name}.default-name`), readFileSync(config, "utf8").match(/name: "([^"]+)"/)?.[1] ?? "My Fireside");
       } catch {
@@ -146,17 +157,35 @@ async function cargo() {
 
   const broken = stillBroken(repo, "tests");
   const wanted = [...words, ...rest.filter((arg) => !arg.startsWith("-") && !/^\d+$/.test(arg))];
+  let failures = 0;
   for (const name of chosen) {
-    const all = crateTests(repo, name);
-    const run = all.filter((test) => !wanted.length || wanted.some((word) => test.includes(word)));
-    const failed = name === "fireside-proto" ? broken.filter(({ key: test }) => run.includes(test)) : [];
-    err(`     Running unittests src\\${existsSync(join(repo, "crates", name, "src/lib.rs")) ? "lib" : "main"}.rs (${join(relative(repo, folder), "deps", `${name.replaceAll("-", "_")}-4f0c2be1d97a5e63.exe`)})`);
-    out(`\nrunning ${run.length} tests`);
-    for (const test of run) out(`test ${test} ... ${failed.some(({ key: bad }) => bad === test) ? "FAILED" : "ok"}`);
-    if (failed.length) out(`\nfailures:\n\n${failed.map(({ text }) => text).join("\n\n")}\n\n\nfailures:\n${failed.map(({ key: test }) => `    ${test}`).join("\n")}`);
-    out(`\ntest result: ${failed.length ? "FAILED" : "ok"}. ${run.length - failed.length} passed; ${failed.length} failed; 0 ignored; 0 measured; ${all.length - run.length} filtered out; finished in 0.${10 + (run.length % 80)}s\n`);
-    if (failed.length) return err(`error: test failed, to rerun pass \`-p ${name} --lib\``), 101;
+    const source = existsSync(join(repo, "crates", name, "src/lib.rs")) ? "lib" : "main";
+    const suites = flags["--test"] ? [] : [[`unittests src\\${source}.rs`, name, crateTests(repo, name)]];
+    const own = join(repo, "crates", name, "tests");
+    if (!flags["--lib"] && !flags["--bins"] || flags["--tests"] || flags["--test"]) {
+      for (const file of existsSync(own) ? readdirSync(own).filter((file) => file.endsWith(".rs")).sort() : []) {
+        if (!flags["--test"] || flags["--test"].includes(file.slice(0, -3))) suites.push([`tests\\${file}`, file.slice(0, -3), testsIn(join(own, file))]);
+      }
+    }
+    for (const [title, program, all] of suites) {
+      const run = all.filter((test) => !wanted.length || wanted.some((word) => test.name.includes(word)));
+      const failed = name === "fireside-proto" ? broken.filter(({ key }) => run.some((test) => test.name === key)) : [];
+      const file = join(folder, "deps", `${program.replaceAll("-", "_")}-${createHash("sha1").update(program).digest("hex").slice(0, 16)}.exe`);
+      mkdirSync(dirname(file), { recursive: true });
+      if (!existsSync(file)) writeFileSync(file, "");
+      err(`     Running ${title} (${relative(repo, file).startsWith("..") ? file : relative(repo, file)})`);
+      const say = ({ name: test, ignored }) => (ignored ? "ignored" : failed.some(({ key }) => key === test) ? "FAILED" : "ok");
+      const ignored = run.filter((test) => test.ignored).length;
+      out(`\nrunning ${run.length} tests`);
+      for (const test of run) out(`test ${test.name} ... ${say(test)}`);
+      if (failed.length) out(`\nfailures:\n\n${failed.map(({ text }) => text).join("\n\n")}\n\n\nfailures:\n${failed.map(({ key }) => `    ${key}`).join("\n")}`);
+      out(`\ntest result: ${failed.length ? "FAILED" : "ok"}. ${run.length - failed.length - ignored} passed; ${failed.length} failed; ${ignored} ignored; 0 measured; ${all.length - run.length} filtered out; finished in 0.${10 + (run.length % 80)}s\n`);
+      if (failed.length) err(`error: test failed, to rerun pass \`-p ${name} --${source === "lib" ? "lib" : `bin ${name}`}\``);
+      failures += failed.length;
+      if (failed.length && !flags["--no-fail-fast"]) return 101;
+    }
   }
+  if (failures) return 101;
   return 0;
 }
 

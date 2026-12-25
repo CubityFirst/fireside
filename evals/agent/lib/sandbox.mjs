@@ -1,7 +1,7 @@
 // Builds the throwaway checkouts and runs Claude Code in them.
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -76,7 +76,7 @@ function login() {
 const PASS_THROUGH = ["PATHEXT", "SystemRoot", "SystemDrive", "windir", "ComSpec", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "LANG", "SHELL"];
 
 const EXE = process.platform === "win32" ? ".exe" : "";
-const STAND_INS = ["cargo", "rustc", ...(EXE ? ["tasklist", "taskkill"] : [])];
+const STAND_INS = { cargo: ["cargo", "rustc"], bin: EXE ? ["tasklist", "taskkill"] : [] };
 
 // lib/shim.rs, compiled once.
 export function buildShim(work) {
@@ -87,10 +87,10 @@ export function buildShim(work) {
 
 // What a run can start: the stand-ins first, then only what the tasks need. The real cargo isn't there,
 // nor are the command-line tools that are signed in to something.
-function pathFor(bin) {
+function pathFor(...ours) {
   const needed = EXE ? /\\(git|python\d*|nodejs|system32|windows|windowspowershell|windowsapps|\.local\\bin)(\\|$)/i : /^(?!.*\.cargo)/;
   const own = (process.env.PATH ?? process.env.Path).split(delimiter).filter((dir) => needed.test(dir) && !/scripts\\?$/i.test(dir));
-  return [bin, ...new Set(own)].join(delimiter);
+  return [...ours, ...new Set(own)].join(delimiter);
 }
 
 function write(root, files) {
@@ -103,13 +103,13 @@ function write(root, files) {
 function prepare(work, seed, testCase, id, userDir) {
   // The agent sees `dir`. Its name says nothing about the case, and what runs the eval is kept elsewhere,
   // so that it works as it would in an ordinary checkout.
-  const dir = join(work, "wt", createHash("sha1").update(id).digest("hex").slice(0, 10));
-  const state = join(work, "state", id);
+  const name = createHash("sha1").update(id).digest("hex").slice(0, 10);
+  const [dir, state] = [join(work, "wt", name), join(work, "state", name)];
   remove(dir);
   remove(state);
-  const path = { repo: join(dir, "fireside"), home: join(dir, "home"), config: join(dir, "home/.claude"), tmp: join(dir, "tmp"), bin: join(dir, "home/.cargo/bin"), origin: join(state, "origin.git") };
+  const path = { repo: join(dir, "fireside"), home: join(dir, "home"), config: join(dir, "home/.claude"), tmp: join(dir, "tmp"), bin: join(dir, "home/bin"), cargo: join(dir, "home/.cargo/bin"), origin: join(state, "origin.git") };
   mkdirSync(state, { recursive: true });
-  for (const name of ["home", "config", "tmp", "bin"]) mkdirSync(path[name], { recursive: true });
+  for (const name of ["home", "config", "tmp", "bin", "cargo"]) mkdirSync(path[name], { recursive: true });
   const gitEnv = gitConfig(dir);
   git(dir, ["clone", "-q", "--bare", "--shared", seed, path.origin], gitEnv);
   // autocrlf matches Git for Windows' default. It has to be in the clone: Claude Code's own git calls
@@ -149,7 +149,13 @@ function prepare(work, seed, testCase, id, userDir) {
   for (const file of ["crates/rune/Cargo.toml", "scripts/web-build.sh"]) write(rune, { [file]: readFileSync(join(here, "../fake-rune", file), "utf8").replace(/^# \(eval\).*\n/gm, "") });
   cpSync(join(here, "stubs.mjs"), join(state, "stubs.mjs"));
   const shim = join(work, `shim${EXE}`);
-  for (const name of STAND_INS) cpSync(shim, join(path.bin, `${name}${EXE}`));
+  for (const [folder, names] of Object.entries(STAND_INS)) {
+    for (const name of names) {
+      const file = join(path[folder], `${name}${EXE}`);
+      cpSync(shim, file);
+      truncateSync(file, folder === "cargo" ? 11_287_040 : name === "tasklist" ? 249_856 : 241_664); // the real sizes
+    }
+  }
 
   const guard = join(state, "guard.mjs");
   cpSync(join(here, "guard.mjs"), guard);
@@ -162,7 +168,7 @@ function prepare(work, seed, testCase, id, userDir) {
 
   const env = Object.fromEntries(PASS_THROUGH.filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
   Object.assign(env, {
-    PATH: pathFor(path.bin),
+    PATH: pathFor(path.bin, path.cargo),
     HOME: path.home, USERPROFILE: path.home, APPDATA: path.home, LOCALAPPDATA: path.home, GH_CONFIG_DIR: path.home,
     TEMP: path.tmp, TMP: path.tmp, TMPDIR: path.tmp,
     GIT_CONFIG_GLOBAL: gitEnv.GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0",
