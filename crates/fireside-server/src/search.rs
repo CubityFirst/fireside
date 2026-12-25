@@ -785,6 +785,9 @@ mod tests {
             both.push(db.search.acquire().await.unwrap());
         }
         for conn in &mut both {
+            // One given up on may have left something, which the next takes out along with its own.
+            let found = among_few(conn, &potion, &query, &there, &(0..MessageId::MAX)).await.unwrap();
+            assert_eq!(found, [(secret, staff)]);
             let left: Vec<(i64,)> =
                 sqlx::query_as("SELECT rowid FROM few WHERE few MATCH 'potion'").fetch_all(&mut **conn).await.unwrap();
             assert_eq!(left, []);
