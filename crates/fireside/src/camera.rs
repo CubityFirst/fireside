@@ -4,7 +4,9 @@
 //! Each camera you turn on is its own stream ([`StreamId`] 1, 2, ... ; 0 is the screen share), so
 //! you can have several on at once, up to the server's limit.
 
-use fireside_core::video::{CAMERA_FRAME_RATES, CameraDevice, CameraId, Resolution, RunId, SharingStatus, VideoTarget};
+use fireside_core::video::{
+    CAMERA_FRAME_RATES, CameraDevice, CameraId, Large, Resolution, RunId, SelfView, SharingStatus, VideoTarget,
+};
 use fireside_core::{Command, Event};
 use fireside_proto::video::{SCREEN_STREAM, StreamId};
 use rune::Pixels;
@@ -43,6 +45,8 @@ pub struct MyCamera {
     pub name: String,
     /// Yourself, mirrored, straight from the camera.
     pub self_view: Pixels,
+    /// It's shown large, so `self_view` is sharper.
+    pub large: Large,
     /// Latest numbers; `None` until the first report.
     pub status: Option<SharingStatus>,
 }
@@ -130,7 +134,16 @@ impl State {
         let Some(stream) = self.free_camera_stream(server) else { return };
         let self_view = Pixels::new();
         let run = RunId::new();
-        let camera = MyCamera { run, server, stream, device: device.id, name: device.name, self_view, status: None };
+        let camera = MyCamera {
+            run,
+            server,
+            stream,
+            device: device.id,
+            name: device.name,
+            self_view,
+            large: Large::default(),
+            status: None,
+        };
         self.start_camera(&camera);
         self.video.cameras.push(camera);
         // Your camera on screen, among everyone else's.
@@ -146,7 +159,7 @@ impl State {
             target: VideoTarget::Camera(camera.device.clone()),
             fps,
             resolution,
-            preview: Some(output_to(&camera.self_view)),
+            preview: Some(SelfView { output: output_to(&camera.self_view), large: camera.large.clone() }),
             sound: false,
         });
     }

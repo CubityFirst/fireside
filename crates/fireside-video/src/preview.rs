@@ -13,9 +13,31 @@ use crate::capture::{CapturedFrame, Next};
 use crate::convert;
 use crate::player::Picture;
 
-/// Where self-view pictures go, at a size that fits in a call tile.
+/// Whether your own camera or share is shown large, which takes a sharper picture than a call tile
+/// does. Whoever shows it keeps a copy, and can change it at any time.
+#[derive(Debug, Clone, Default)]
+pub struct Large(Arc<AtomicBool>);
+
+impl Large {
+    pub fn set(&self, large: bool) {
+        self.0.store(large, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// The box pictures of yourself fit in: plenty for a tile and cheap to make 30 times a second, or
+/// for showing it `large`.
+pub(crate) fn picture_box(large: bool) -> (u32, u32) {
+    if large { (1920, 1080) } else { (640, 360) }
+}
+
+/// Where self-view pictures go, at a size that fits in a call tile, or sharper while it's [`Large`].
 pub struct Preview {
     sink: Box<dyn FnMut(Picture) -> Option<Vec<u8>> + Send>,
+    large: Large,
     /// Flipped left to right, like a mirror, which is how people expect to see themselves.
     mirror: bool,
     /// Buffers kept between pictures: scratch space, and a spent picture.
@@ -23,13 +45,15 @@ pub struct Preview {
     scaled: Vec<u8>,
 }
 
-/// Self-view pictures fit in this box: plenty for a tile, cheap to make 30 times a second.
-const PREVIEW_BOX: (u32, u32) = (640, 360);
-
 impl Preview {
     /// `sink` gets each picture and may hand back a spent buffer for reuse.
     pub fn new(mirror: bool, sink: impl FnMut(Picture) -> Option<Vec<u8>> + Send + 'static) -> Self {
-        Self { sink: Box::new(sink), mirror, scratch: Default::default(), scaled: Vec::new() }
+        Self { sink: Box::new(sink), large: Large::default(), mirror, scratch: Default::default(), scaled: Vec::new() }
+    }
+
+    /// Makes its pictures sharper while `large` says so.
+    pub fn sized_by(self, large: Large) -> Self {
+        Self { large, ..self }
     }
 
     /// Makes a picture from a captured BGRA frame (rows tightly packed).
@@ -37,7 +61,10 @@ impl Preview {
         if frame.stride != frame.width as usize * 4 || frame.width < 2 || frame.height < 2 {
             return;
         }
-        let (w, h) = fit_within(frame.width, frame.height, PREVIEW_BOX.0, PREVIEW_BOX.1);
+        let (w, h) = {
+            let (box_w, box_h) = picture_box(self.large.get());
+            fit_within(frame.width, frame.height, box_w, box_h)
+        };
         let mut rgba = std::mem::take(&mut self.scaled);
         let size = (frame.width, frame.height);
         convert::bgra_to_small_rgba(&frame.bgra, size, (w, h), self.scratch.each_mut(), &mut rgba);
@@ -132,5 +159,33 @@ mod tests {
         let last = p.rgba.len() - 4;
         assert!(near(&p.rgba[last..], [0, 0, 255, 255]), "{:?}", &p.rgba[last..]);
         assert!(p.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn shown_large_its_as_sharp_as_the_camera() {
+        let (tx, rx) = mpsc::channel();
+        let large = Large::default();
+        let mut preview = Preview::new(true, move |p: Picture| {
+            let _ = tx.send((p.width, p.height, p.rgba.len()));
+            None
+        })
+        .sized_by(large.clone());
+        let mut size = |(width, height): (u32, u32), on: bool| {
+            large.set(on);
+            let stride = width as usize * 4;
+            preview.show(&CapturedFrame {
+                width,
+                height,
+                stride,
+                bgra: vec![9; stride * height as usize],
+                captured_us: 7,
+            });
+            let (w, h, len) = rx.recv().unwrap();
+            assert_eq!(len, (w * h * 4) as usize);
+            (w, h)
+        };
+        assert_eq!(size((1280, 720), true), (1280, 720));
+        assert_eq!(size((2560, 1440), true), (1920, 1080));
+        assert_eq!(size((1280, 720), false), (640, 360), "small again in a tile");
     }
 }

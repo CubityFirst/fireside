@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 
 use fireside_core::video::{
-    CaptureSource, FRAME_RATES, Resolution, RunId, ShareSound, SharingStatus, SourceId, VideoTarget, check_sound,
+    CaptureSource, FRAME_RATES, Large, Resolution, RunId, SelfView, ShareSound, SharingStatus, SourceId, VideoTarget,
+    check_sound,
 };
 use fireside_core::{Command, Event};
 use fireside_proto::video::{SCREEN_STREAM, StreamId};
@@ -50,9 +51,11 @@ pub struct MyShare {
     pub stream: StreamId,
     /// What you picked, e.g. "Screen 1" or a window title.
     pub name: String,
-    /// What's being sent, small, straight from this device. Each share gets its own, so an
+    /// What's being sent, straight from this device. Each share gets its own, so an
     /// earlier one's last pictures never show here.
     pub preview: Pixels,
+    /// It's shown large, so `preview` is sharper.
+    pub large: Large,
     /// Its application's sound was asked for, and hasn't been turned off since.
     pub with_sound: bool,
     /// Latest numbers; `None` until the first report.
@@ -64,9 +67,10 @@ impl MyShare {
     fn start(server: u64, source: CaptureSource, fps: u32, resolution: Resolution, sound: bool) -> (Self, Command) {
         let target = VideoTarget::Screen { source: source.id, size: (source.width, source.height) };
         let (run, stream, preview) = (RunId::new(), SCREEN_STREAM, Pixels::new());
-        let output = Some(output_to(&preview));
-        let command = Command::StartVideo { run, server, stream, target, fps, resolution, preview: output, sound };
-        (Self { run, server, stream, name: source.name, preview, with_sound: sound, status: None }, command)
+        let large = Large::default();
+        let self_view = Some(SelfView { output: output_to(&preview), large: large.clone() });
+        let command = Command::StartVideo { run, server, stream, target, fps, resolution, preview: self_view, sound };
+        (Self { run, server, stream, name: source.name, preview, large, with_sound: sound, status: None }, command)
     }
 
     /// What's happening with its sound.
@@ -267,7 +271,9 @@ mod tests {
     #[test]
     fn starting_a_share_asks_for_its_own_pictures() {
         let (share, command) = MyShare::start(1, source(11, "One"), 30, Resolution::P1080, false);
-        let Command::StartVideo { preview: Some(output), .. } = command else { panic!("no preview asked for") };
+        let Command::StartVideo { preview: Some(SelfView { output, .. }), .. } = command else {
+            panic!("no preview asked for")
+        };
         (output.0)(picture(9));
         assert_eq!(share.preview.rgba(), vec![9; 32]);
     }
@@ -442,6 +448,7 @@ mod tests {
             device: fireside_core::video::CameraId("cam".into()),
             name: "Cam".into(),
             self_view: Pixels::new(),
+            large: Large::default(),
             status: None,
         });
         run
@@ -557,7 +564,9 @@ mod tests {
     fn a_running_share_moves_with_nobody_watching_and_keeps_its_shape() {
         for (size, want) in [((1600, 400), (640, 160)), ((400, 800), (180, 360))] {
             let (share, command) = MyShare::start(1, source(11, "One"), 30, Resolution::P720, false);
-            let Command::StartVideo { preview: Some(output), .. } = command else { panic!("no preview asked for") };
+            let Command::StartVideo { preview: Some(SelfView { output, .. }), .. } = command else {
+                panic!("no preview asked for")
+            };
             let limits = fireside_proto::video::Limits::default().screen;
             let config = ShareConfig { fps: 30, resolution: Resolution::P720, limits };
             let sharer = Sharer::test_pattern(SCREEN_STREAM, size.0, size.1, config, Nowhere, |_| {});

@@ -99,6 +99,28 @@ fn tiles(s: &State, server: &Server) -> Vec<Tile> {
     tiles
 }
 
+/// The stream a tile shows: what pressing it shows large. `None` for someone without one.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn tile_stream(s: &State, server: &Server, tile: Tile) -> Option<FeedKey> {
+    let id = server.bookmark.id;
+    match tile {
+        Tile::Person(_) => None,
+        Tile::Stream { session, stream } => Some((id, session, stream)),
+        #[cfg(not(target_arch = "wasm32"))]
+        Tile::MyCamera(i) => Some((id, server.session?, s.video.cameras.get(i)?.stream)),
+        #[cfg(not(target_arch = "wasm32"))]
+        Tile::MyShare => Some((id, server.session?, s.video.sharing.as_ref()?.stream)),
+    }
+}
+
+/// Makes a tile a button that shows its stream large.
+fn focusable(tile: El, (_, session, stream): FeedKey, help: String) -> El {
+    tile.role("button").label(help.clone()).help(help).on_press(move |s: &mut State, tx: &mut Tx| {
+        tx.instant();
+        s.focus_stream(session, stream)
+    })
+}
+
 /// Columns for `n` tiles of 16:9 in a `w` x `h` area, and the tile size: whatever makes the
 /// tiles biggest.
 fn grid_size(n: usize, w: f32, h: f32) -> (usize, f32, f32) {
@@ -142,20 +164,24 @@ fn tile_el(s: &State, server: &Server, tile: Tile, size: (f32, f32), p: &Palette
             } else {
                 nick.to_owned()
             };
-            video_tile(base(format!("tile-me-{}", camera.stream)), &camera.self_view, me, &label, talking, s, p)
-                .help(format!("Your camera: {}", camera.name))
+            let tile = base(format!("tile-me-{}", camera.stream));
+            let tile = video_tile(tile, &camera.self_view, me, &label, talking, s, p);
+            match tile_stream(s, server, Tile::MyCamera(i)) {
+                Some(key) => focusable(tile, key, format!("Show your camera large: {}", camera.name)),
+                None => tile,
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         Tile::MyShare => {
             let tile = base("tile-my-share".into());
-            let Some(share) = &s.video.sharing else { return tile };
+            let key = tile_stream(s, server, Tile::MyShare);
+            let (Some(share), Some(key)) = (&s.video.sharing, key) else { return tile };
             if share.has_picture() {
                 let sound = matches!(share.sound(), ShareSound::Waiting | ShareSound::On { .. });
                 let (label, with) =
                     if sound { ("Your share, with sound", " and its sound") } else { ("Your share", "") };
-                return my_share_picture(tile, share)
-                    .help(format!("You're sharing {}{with}", share.name))
-                    .child(name_overlay(label, Some(&icons::SCREEN_SHARE), p));
+                let tile = my_share_picture(tile, share).child(name_overlay(label, Some(&icons::SCREEN_SHARE), p));
+                return focusable(tile, key, format!("You're sharing {}{with}. Press to show it large.", share.name));
             }
             tile.center().fill(stage_fill()).child(
                 col()
@@ -207,15 +233,7 @@ fn tile_el(s: &State, server: &Server, tile: Tile, size: (f32, f32), p: &Palette
             } else {
                 format!("Show {nick}'s {what} large")
             };
-            let tile = tile
-                .role("button")
-                .label(help.clone())
-                .help(help)
-                .outline(if focused { 2.0 } else { 0.0 }, 0.0, p.accent)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    tx.instant();
-                    s.focus_stream(session, stream)
-                });
+            let tile = focusable(tile, key, help).outline(if focused { 2.0 } else { 0.0 }, 0.0, p.accent);
             // A browser page has only the one window.
             if popped_out || cfg!(target_arch = "wasm32") {
                 return tile;
@@ -333,11 +351,8 @@ pub fn view(s: &State, server: &Server, window: (f32, f32), beside: Option<(El, 
     let body = match s.video.focus_on(server.bookmark.id) {
         Some(focus) => {
             let key = focus.key;
-            let strip: Vec<Tile> = tiles
-                .into_iter()
-                .filter(|t| !matches!(t, Tile::Person(_)))
-                .filter(|t| !matches!(t, Tile::Stream { session, stream } if (server.bookmark.id, *session, *stream) == key))
-                .collect();
+            let strip: Vec<Tile> =
+                tiles.into_iter().filter(|&t| tile_stream(s, server, t).is_some_and(|shows| shows != key)).collect();
             // Smaller where the chat leaves less room for them. Past that, the strip scrolls.
             let n = strip.len().max(1) as f32;
             let tw = ((w + 8.0 - GAP * (n - 1.0)) / n).clamp(STRIP_MIN_W, STRIP_W);
@@ -471,12 +486,18 @@ fn stage(s: &State, key: FeedKey, full: bool, popout: bool, (room, trailing): (f
     let (server_id, session, stream) = key;
     let server = s.servers.iter().find(|sv| sv.bookmark.id == server_id);
     let nick = server.and_then(|sv| sv.user(session)).map_or("Someone", |u| u.nickname.as_str());
+    let mine = s.my_stream(key);
     let source = s.video.stream(server_id, session, stream).map_or(ShareSource::Screen, |st| st.source);
-    let what = noun(source);
+    let camera = mine.as_ref().map_or(source.is_camera(), |m| m.camera);
+    let whose = match &mine {
+        Some(m) => if m.camera { "Your camera" } else { "Your share" }.to_owned(),
+        None => format!("{nick}'s {}", noun(source)),
+    };
     let feed = s.video.feeds.get(&key);
     let failed = feed.and_then(|f| f.failed.as_deref());
     let stats = match feed.and_then(|f| f.stats.as_ref()) {
         _ if failed.is_some() => String::new(),
+        _ if mine.is_some() => mine.as_ref().map_or("", |m| m.name).to_owned(),
         Some(st) if st.frames > 0 => {
             let mut line = format!("{}×{} · {:.0} fps · {}", st.width, st.height, st.fps, bitrate(st.bitrate));
             if let Some(ms) = st.latency_ms {
@@ -486,7 +507,7 @@ fn stage(s: &State, key: FeedKey, full: bool, popout: bool, (room, trailing): (f
         }
         _ => "Connecting…".to_owned(),
     };
-    let badge = if source.is_camera() { icon(&icons::VIDEOCAM, 20.0).color(p.text) } else { live_badge(p) };
+    let badge = if camera { icon(&icons::VIDEOCAM, 20.0).color(p.text) } else { live_badge(p) };
     let mut header = row()
         .key("stage/header")
         .w_full()
@@ -496,14 +517,14 @@ fn stage(s: &State, key: FeedKey, full: bool, popout: bool, (room, trailing): (f
         .gap(10.0)
         .center_y()
         .child(badge)
-        .child(text(format!("{nick}'s {what}")).font(theme::TITLE).color(p.text).single_line().truncate_fade().shrink())
+        .child(text(whose.clone()).font(theme::TITLE).color(p.text).single_line().truncate_fade().shrink())
         .child(text(stats).font(theme::LABEL).color(p.faint).single_line().truncate_fade().grow(1.0).shrink());
-    let volume = stream_volume(s, key, nick, room < ROOM_FOR_VOLUME, p).filter(|_| failed.is_none());
+    let volume = stream_volume(s, key, nick, room < ROOM_FOR_VOLUME, p).filter(|_| failed.is_none() && mine.is_none());
     // Beside the chat in a small window there's only room for it on a line of its own.
     let (volume, below) = if room < ROOM_FOR_VOLUME { (None, volume) } else { (volume, None) };
     header = header.children(volume);
-    // A browser page has only the one window.
-    if !popout && cfg!(not(target_arch = "wasm32")) {
+    // A browser page has only the one window, and windows are for what's received.
+    if !popout && mine.is_none() && cfg!(not(target_arch = "wasm32")) {
         header = header.child(
             icon_button("stage/pop-out", &icons::POP_OUT, "Open in a new window", p.muted, p)
                 .on_press(move |s: &mut State, tx: &mut Tx| pop_out(s, key, tx)),
@@ -521,35 +542,42 @@ fn stage(s: &State, key: FeedKey, full: bool, popout: bool, (room, trailing): (f
     }
     let (full_icon, full_help) =
         if full { (&icons::FULLSCREEN_EXIT, "Exit full screen") } else { (&icons::FULLSCREEN, "Full screen") };
-    let close_help = match (popout, source.is_camera()) {
+    let to_everyone = camera || mine.is_some();
+    let close_help = match (popout, to_everyone) {
         (true, _) => "Close this window",
         (_, true) => "Back to everyone",
         _ => "Stop watching",
     };
-    header =
-        header.child(icon_button("stage/full-screen", full_icon, full_help, p.muted, p).on_press(toggle_full)).child(
-            icon_button("stage/stop", &icons::CLOSE, close_help, p.muted, p).on_press(|s: &mut State, tx: &mut Tx| {
+    header = header
+        .child(icon_button("stage/full-screen", full_icon, full_help, p.muted, p).on_press(toggle_full))
+        .child(icon_button("stage/stop", &icons::CLOSE, close_help, p.muted, p).on_press(
+            move |s: &mut State, tx: &mut Tx| {
                 // Closing a pop-out leaves what's in the main window alone.
                 if s.video.popout_in(tx.window_key()).is_some() {
                     tx.close_window();
                     return;
                 }
                 leave_full(s, tx);
-                s.unfocus();
-            }),
-        );
+                if to_everyone { s.show_everyone() } else { s.unfocus() }
+            },
+        ));
 
-    let waiting = failed.map_or_else(|| format!("Waiting for {nick}'s {what}…"), str::to_owned);
-    let picture = match feed.filter(|f| f.pixels.size().0 > 0) {
-        Some(feed) => el()
+    let waiting = match failed {
+        Some(why) => why.to_owned(),
+        None if mine.is_some() => "Waiting for its first picture…".to_owned(),
+        None => format!("Waiting for {whose}…"),
+    };
+    let pixels = mine.map(|m| m.pixels).or(feed.map(|f| &f.pixels));
+    let picture = match pixels.filter(|pixels| pixels.size().0 > 0) {
+        Some(pixels) => el()
             .key("stage/video")
             .role("img")
-            .label(format!("{nick}'s {what}"))
+            .label(whose)
             // Out of the layout: its own height would push the page past the bottom of a short window.
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .pixels_fit(&feed.pixels, SurfaceFit::Fit),
+            .pixels_fit(pixels, SurfaceFit::Fit),
         None => el()
             .w_full()
             .grow(1.0)
@@ -558,6 +586,15 @@ fn stage(s: &State, key: FeedKey, full: bool, popout: bool, (room, trailing): (f
             .padding(24.0)
             .child(text(waiting).font(theme::BODY).color(p.faint).wrap()),
     };
+    let mut frame = col().key("stage/frame").w_full().h_full().child(picture);
+    // Pressing the picture again goes back, as pressing its tile brought it here. Full screen and a
+    // window of its own have buttons for that: a stray click there would lose more than it's worth.
+    if !full && !popout {
+        frame = frame.role("button").label("Back to everyone").on_press(|s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.show_everyone()
+        });
+    }
     let mut stage =
         col().key("stage").grow(1.0).shrink().w_full().h_full().fill(stage_fill()).child(header).children(below).child(
             el().w_full()
@@ -565,7 +602,7 @@ fn stage(s: &State, key: FeedKey, full: bool, popout: bool, (room, trailing): (f
                 .shrink()
                 .px(if full { 0.0 } else { 12.0 })
                 .pb(if full { 0.0 } else { 12.0 })
-                .child(col().w_full().h_full().child(picture)),
+                .child(frame),
         );
     if full {
         stage = stage.on_escape(leave_full);
@@ -989,6 +1026,70 @@ mod tests {
         rt.click("stage/pop-out");
         settle(&mut rt, 0.4);
         assert_eq!(rt.shared_window_keys(), ["stream-2"]);
+    }
+
+    #[test]
+    fn pressing_a_tile_shows_it_large_and_pressing_it_again_goes_back() {
+        const MY_CAMERA: FeedKey = (1, 1, 1);
+        const MY_SHARE: FeedKey = (1, 1, 0);
+        let mut rt = call_app();
+        rt.update(|s, _| crate::share_screen(s, 1920, 1080));
+        settle(&mut rt, 0.1);
+        let sharp = |s: &State| (s.video.cameras[0].large.get(), s.video.sharing.as_ref().unwrap().large.get());
+        // Someone else's screen and camera, then your own camera and share, each from the last one's strip.
+        for (i, (tile, key)) in
+            [("tile-2-0", SCREEN), ("tile-3-2", CAMERA), ("tile-me-1", MY_CAMERA), ("tile-my-share", MY_SHARE)]
+                .into_iter()
+                .enumerate()
+        {
+            rt.click(tile);
+            settle(&mut rt, 0.2 + i as f64);
+            assert!(rt.state.video.is_focused(key) && rt.find("call/strip").is_some(), "{tile}");
+            assert!(rt.find(tile).is_none(), "{tile} is large, not in the strip too");
+            assert_eq!(sharp(&rt.state), (key == MY_CAMERA, key == MY_SHARE), "{tile}");
+        }
+        assert!(rt.state.video.feeds.keys().all(|key| key.1 != 1), "yours never come back from the server");
+        assert!(rt.find("stage/pop-out").is_none() && rt.find("stage/volume").is_none());
+
+        rt.click("stage/video");
+        settle(&mut rt, 5.0);
+        assert!(rt.state.video.focus.is_none() && rt.find("call/grid").is_some());
+        assert_eq!(sharp(&rt.state), (false, false));
+        // While it's still waiting for a picture, too.
+        rt.click("tile-2-0");
+        settle(&mut rt, 6.0);
+        rt.click("stage/frame");
+        settle(&mut rt, 7.0);
+        assert!(rt.find("call/grid").is_some());
+
+        // Your share ends: back to everyone, though the server may still list it.
+        rt.click("tile-my-share");
+        settle(&mut rt, 8.0);
+        rt.update(|s, _| s.stop_share());
+        settle(&mut rt, 9.0);
+        assert!(rt.state.video.focus.is_none() && rt.find("call/grid").is_some());
+    }
+
+    #[test]
+    fn a_stream_opened_from_the_chat_goes_back_to_the_call_when_pressed() {
+        let mut rt = call_app();
+        rt.update(|s, _| {
+            s.close_call();
+            s.focus_stream(2, 0)
+        });
+        settle(&mut rt, 0.1);
+        rt.click("stage/frame");
+        settle(&mut rt, 0.2);
+        assert!(rt.state.call_visible() && rt.find("call/grid").is_some());
+        // Its button still stops watching: back to the chat.
+        rt.update(|s, _| {
+            s.close_call();
+            s.focus_stream(2, 0)
+        });
+        settle(&mut rt, 0.3);
+        rt.click("stage/stop");
+        settle(&mut rt, 0.4);
+        assert!(!rt.state.call_visible());
     }
 
     #[test]
