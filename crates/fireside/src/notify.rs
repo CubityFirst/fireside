@@ -434,11 +434,12 @@ impl State {
     // -----------------------------------------------------------------------------------------
     // Alerts
 
-    /// Whether you're on Do Not Disturb as far as server `index` goes: your status there, or where
-    /// you aren't connected, the one you show elsewhere.
+    /// Whether you're on Do Not Disturb as far as server `index` goes: your status there, or on
+    /// one you haven't connected to yet, the one you show elsewhere.
     pub fn do_not_disturb(&self, index: usize) -> bool {
         let Some(server) = self.servers.get(index) else { return false };
-        server.me().or_else(|| self.my_info()).is_some_and(|u| u.presence == Presence::DoNotDisturb)
+        let me = if server.protocol == 0 { self.my_info() } else { server.me() };
+        me.is_some_and(|u| u.presence == Presence::DoNotDisturb)
     }
 
     /// Whether `message`, which has just arrived on server `index` somewhere you aren't looking,
