@@ -424,7 +424,11 @@ mod tests {
         }
         let got = ash.received();
         ash.disconnect();
-        got.into_iter().filter(|m| format!("{m:?}").contains("100") || format!("{m:?}").contains(WORD)).collect()
+        let about = |m: &ServerMsg| {
+            let m = format!("{m:?}");
+            m.contains("channel: 100,") || m.contains(WORD)
+        };
+        got.into_iter().filter(about).collect()
     }
 
     /// The server is killed after every step there is, and each time the channel stays gone.
