@@ -52,13 +52,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Hundreds of tests make a database each, and the drive with the usual temporary folder is slow at
+      # that. This one is on the same drive as the build.
+      - name: Put temporary files on the faster drive
+        shell: bash
+        run: |
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - run: cargo test --locked --workspace --no-fail-fast
+
+  # The parts only Windows compiles. Clippy shares nothing with the test build but the downloads, so it
+  # may as well run beside it.
+  windows-lint:
+    name: Clippy on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --locked --workspace --no-fail-fast
-      # The parts only Windows compiles.
-      - name: Clippy
-        if: ${{ !cancelled() }}
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
