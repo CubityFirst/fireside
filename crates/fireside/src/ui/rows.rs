@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use rune::{El, Live, ScrollPos, ScrollSource, Tx, col, el};
+use rune::{Anim, El, Live, ScrollPos, ScrollSource, Tx, col, el};
 
 use crate::state::State;
 
@@ -22,6 +22,10 @@ mod tests;
 const UNSEEN: f32 = 2000.0;
 /// How high a row is taken to be until it's been drawn. It's built whatever this says.
 const ROW: f32 = 56.0;
+/// How many screens around where a jump goes are built. Rune starts gliding up to two screens away,
+/// with one more in sight there if the jump goes to either end of the list. The other half is so
+/// [`Shown::scrolled`] doesn't ask for more on the way: a new view would cut the glide short.
+const AROUND_JUMP: f32 = 3.6;
 
 /// One row of a list.
 pub struct Row {
@@ -98,8 +102,10 @@ struct Shown {
     known: HashMap<u64, HashMap<u128, Known>>,
     placed: Vec<Placed>,
     at: Option<At>,
-    /// The row a jump is going to.
+    /// The row a jump is going to, until it's on screen.
     aim: Option<Aim>,
+    /// Its place in the last view's rows.
+    aimed: Option<usize>,
     focused: Option<u128>,
     selected: Option<u128>,
     /// How far the rows are moved for a frame (see [`Shown::slip`]).
@@ -138,6 +144,7 @@ impl Lists {
                 placed: Vec::new(),
                 at: None,
                 aim: None,
+                aimed: None,
                 focused: None,
                 selected: None,
                 slip: Live::new([0.0; 2]),
@@ -217,7 +224,7 @@ impl Lists {
             Aim::Id(id) => rows.iter().position(|row| row.id == *id),
         });
         if let Some(i) = aim {
-            near.push((tops[i] - 1.5 * height, bottom(i) + 1.5 * height));
+            near.push((tops[i] - AROUND_JUMP * height, bottom(i) + AROUND_JUMP * height));
         }
         for (i, place) in placed.iter_mut().enumerate() {
             place.built |= near.iter().any(|&(from, to)| bottom(i) >= from && tops[i] <= to);
@@ -251,6 +258,11 @@ impl Lists {
                 left_out = 0.0;
             }
             let mut row = build(i).mt(place.gap);
+            if aim.is_some() {
+                // Older messages above move the rows there were, which would slide into place and
+                // leave a hole next to the ones just built. The jump keeps them where they were.
+                row = row.frame_motion(Anim::INSTANT);
+            }
             if let Some(rect) = &place.rect {
                 row = row.drawn_rect_into(rect);
                 let (id, list) = (rows[i].id, shared.clone());
@@ -278,6 +290,7 @@ impl Lists {
             out = out.child(el().w_full().h(left_out));
         }
         shown.placed = placed;
+        shown.aimed = aim;
         out
     }
 
@@ -289,6 +302,7 @@ impl Lists {
             let mut shown = shown.borrow_mut();
             shown.view = self.views.get();
             shown.placed.clear();
+            shown.aimed = None;
         }
         let after = shown.clone();
         view.on_scroll_offset(move |at| {
@@ -336,6 +350,16 @@ impl Shown {
         Some((runs, end))
     }
 
+    /// Whether any of row `i` is.
+    fn on_screen(&self, i: usize, at: At) -> bool {
+        let height = |row: &Placed| match &row.rect {
+            Some(rect) if row.built => rect.get()[3],
+            _ => row.height,
+        };
+        let top = self.placed[..i].iter().map(|row| row.gap + height(row)).sum::<f32>() + self.placed[i].gap;
+        top < at.top + at.height && top + height(&self.placed[i]) > at.top
+    }
+
     fn at(&self, at: ScrollPos, total: f32) -> At {
         // The list's own top in what scrolls. If nothing scrolls, all of it is on screen anyway.
         let above = if at.max[1] > 0.0 { at.max[1] + at.viewport[1] - total - self.below } else { 0.0 };
@@ -363,7 +387,9 @@ impl Shown {
 
     /// It scrolled, or what's in it changed height. True when other rows should be built now.
     fn scrolled(&mut self, at: ScrollPos, scale: f32) -> bool {
-        self.aim = None;
+        if self.aimed.is_none() || !matches!(at.source, ScrollSource::Programmatic | ScrollSource::None) {
+            self.aim = None;
+        }
         if self.scale != scale {
             let first = self.scale == 0.0;
             self.scale = scale;
@@ -375,6 +401,9 @@ impl Shown {
         let Some((runs, total)) = self.built() else { return false };
         let at = self.at(at, total);
         self.at = Some(at);
+        if self.aimed.is_some_and(|i| self.on_screen(i, at)) {
+            self.aim = None;
+        }
         // Before the screen gets to the end of what's built.
         let from = (at.top - at.height / 2.0).max(0.0);
         let to = (at.top + at.height * 1.5).min(total);

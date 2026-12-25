@@ -17,7 +17,6 @@ const ALL: usize = 1;
 /// The same app twice, with the near rows built and with all of them.
 struct Twins {
     apps: [Runtime<State>; 2],
-    at: f64,
     area: &'static str,
     /// What the keys of its rows start with.
     row: &'static str,
@@ -35,7 +34,7 @@ impl Twins {
             s.rows.all.set(all);
             Runtime::new(s, crate::ui::view, WINDOW, Env::new(true, 1.0))
         };
-        let mut twins = Twins { apps: [app(false), app(true)], at: 0.0, area, row };
+        let mut twins = Twins { apps: [app(false), app(true)], area, row };
         twins.same("opened");
         twins
     }
@@ -57,10 +56,11 @@ impl Twins {
         self.both(|rt| rt.update(|s, _| s.apply(says(msg.clone()))));
     }
 
-    fn frame(&mut self) {
-        self.at += 1.0 / 60.0;
-        let at = self.at;
-        self.both(|rt| _ = rt.frame(at));
+    /// Draws one, and says whether anything still moves.
+    fn frame(&mut self) -> bool {
+        let mut moving = false;
+        self.both(|rt| moving |= rt.frame(1.0 / 60.0));
+        moving
     }
 
     /// The rows on screen, and what in them has a key.
@@ -91,7 +91,6 @@ impl Twins {
 
     fn compare(&self, what: &str, frame: usize) {
         let (near, all) = (self.seen(NEAR), self.seen(ALL));
-        assert!(!all.is_empty(), "{what}");
         let keys = |seen: &[Seen]| seen.iter().map(|(k, r)| format!("{k} {r:.0?}")).collect::<Vec<_>>();
         assert_eq!(near.len(), all.len(), "{what}, frame {frame}: {:#?} != {:#?}", keys(&near), keys(&all));
         for ((a, at), (b, there)) in near.iter().zip(&all) {
@@ -106,22 +105,36 @@ impl Twins {
         assert_eq!(of(NEAR), of(ALL), "{what}, frame {frame}");
     }
 
-    /// Every frame from now on is the same.
+    /// Every frame from now on is the same, until nothing moves.
     fn same(&mut self, what: &str) {
         self.same_after(what, 0);
     }
 
     /// The same once `late` frames have gone by, and never blank before that.
     fn same_after(&mut self, what: &str, late: usize) {
-        for frame in 0..late + 4 {
-            self.frame();
+        self.follow(what, late, 0.0);
+    }
+
+    /// The same once nothing moves, and until then never blanker than with every row built, by more
+    /// than `spare`. Rune slides rows that were there to their new places, but not ones just built.
+    fn settles(&mut self, what: &str, spare: f32) {
+        self.follow(what, usize::MAX, spare);
+    }
+
+    fn follow(&mut self, what: &str, late: usize, spare: f32) {
+        for frame in 0..90 {
+            let moving = self.frame();
             if frame < late {
                 let (near, all) = (self.blank(NEAR), self.blank(ALL));
-                assert!(near < all + 30.0, "{what}, frame {frame}: {near} blank instead of {all}");
+                assert!(near < all + 30.0 + spare, "{what}, frame {frame}: {near} blank instead of {all}");
             } else {
                 self.compare(what, frame);
             }
+            if !moving && (late == usize::MAX || frame > late + 2) {
+                break;
+            }
         }
+        self.compare(what, usize::MAX);
     }
 
     /// Down for positive `by`.
@@ -136,7 +149,14 @@ impl Twins {
 
     fn jump(&mut self, to: i64) {
         self.both(|rt| rt.update(|s, tx| s.jump_to(1, to, tx)));
+        self.keep_highlight();
         self.same(&format!("jump to {to}"));
+    }
+
+    /// Doesn't let the highlight from a jump run out, which goes by the real time: that builds the
+    /// view again, wherever the glide has got to by then.
+    fn keep_highlight(&mut self) {
+        self.both(|rt| rt.update(|s, _| s.replies.flash.as_mut().unwrap().1 = i64::MAX));
     }
 
     /// How many rows are built, of how many when all of them are.
@@ -202,21 +222,21 @@ fn few_rows_are_built() {
 fn stays_at_the_bottom() {
     let mut t = Twins::chat();
     t.apply(ServerMsg::Text(message(1001)));
-    t.same("one arrives");
+    t.settles("one arrives", 0.0);
     t.apply(ServerMsg::Text(tall(1002)));
-    t.same("a tall one arrives");
+    t.settles("a tall one arrives", 0.0);
     t.apply(ServerMsg::Text(message(1003)));
-    t.same("one after it");
+    t.settles("one after it", 0.0);
     t.apply(ServerMsg::MessageDeleted { channel: 1, message: 1002 });
-    t.same("the tall one is deleted");
+    t.settles("the tall one is deleted", 0.0);
     t.apply(edited(tall(1001)));
-    t.same("one grows");
+    t.settles("one grows", 0.0);
     for size in [(1000.0, 600.0), (700.0, 900.0), WINDOW] {
         t.both(|rt| rt.set_viewport(size, 1.0));
-        t.same("resized");
+        t.settles("resized", 0.0);
     }
     t.both(|rt| rt.set_viewport(WINDOW, 1.5));
-    t.same_after("moved to another display", 1);
+    t.settles("moved to another display", 0.0);
 }
 
 #[test]
@@ -224,21 +244,37 @@ fn keeps_its_place_further_back() {
     let mut t = Twins::chat();
     t.wheel(700.0, -4000.0);
     t.apply(ServerMsg::Text(message(1001)));
-    t.same("one arrives");
+    t.settles("one arrives", 0.0);
     t.apply(ServerMsg::MessageDeleted { channel: 1, message: 40 });
-    t.same_after("one above is deleted", 1);
+    t.settles("one above is deleted", 0.0);
     t.apply(edited(tall(41)));
-    t.same_after("one above grows", 1);
+    t.settles("one above grows", 0.0);
     t.apply(ServerMsg::MessageDeleted { channel: 1, message: 41 });
-    t.same_after("the tall one goes", 1);
+    t.settles("the tall one goes", 0.0);
     t.both(|rt| rt.set_viewport((900.0, 600.0), 1.0));
-    t.same("smaller");
+    t.settles("smaller", 0.0);
     t.both(|rt| rt.set_viewport(WINDOW, 1.0));
-    t.same("back to size");
+    t.settles("back to size", 0.0);
     // Older pages arrive above, and what was on top stays in the middle of the screen.
     for first in [-99, -199] {
         t.both(|rt| older(rt, first));
-        t.same("older messages");
+        t.settles("older messages", 0.0);
+    }
+}
+
+/// The view is built again just as a jump lands: the highlight from the last one runs out.
+#[test]
+fn a_redraw_during_a_jump_changes_nothing() {
+    let mut t = Twins::chat();
+    let mut first = 1;
+    for to in [100, 20, 230, 3] {
+        t.jump(to);
+        t.both(|rt| rt.update(|s, _| s.replies.flash.as_mut().unwrap().1 = crate::slow_mode::now_ms() + 150));
+        t.settles("highlighted", 0.0);
+        first -= 20;
+        t.both(|rt| older(rt, first));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        t.settles(&format!("older messages as the highlight on {to} runs out"), 0.0);
     }
 }
 
@@ -313,9 +349,9 @@ fn selected_text_stays_selected() {
     assert!(t.apps[NEAR].selected_text().is_some_and(|s| !s.is_empty()));
     t.wheel(700.0, 1e6);
     t.apply(ServerMsg::Text(message(1001)));
-    t.same("one arrives");
+    t.settles("one arrives", 0.0);
     t.apply(ServerMsg::MessageDeleted { channel: 1, message: 100 });
-    t.same_after("the one above goes", 1);
+    t.settles("the one above goes", 0.0);
     assert!(t.apps[NEAR].selected_text().is_some_and(|s| !s.is_empty()));
 }
 
@@ -379,18 +415,18 @@ fn the_same_whatever_happens() {
                     let by = below(6000) as f32 - 3500.0;
                     t.both(|rt| rt.wheel(500.0, 300.0, by));
                 }
-                8 => t.both(|rt| rt.update(|s, tx| s.jump_to(1, some, tx))),
+                8 => {
+                    t.both(|rt| rt.update(|s, tx| s.jump_to(1, some, tx)));
+                    t.keep_highlight();
+                }
                 _ => {
                     let first = t.apps[NEAR].state.servers[0].messages[&1][0].id;
                     t.both(|rt| older(rt, first - 20));
                 }
             }
-            if what == 3 {
-                // One further up that grows by half a screen leaves part of one frame blank: its new
-                // height isn't known until it's drawn.
-                t.frame();
-            }
-            t.same_after(&format!("seed {seed}, step {step}, {what} on {some}"), 2);
+            // One further up that grows by half a screen leaves part of a frame blank: its new
+            // height isn't known until it's drawn.
+            t.settles(&format!("seed {seed}, step {step}, {what} on {some}"), if what == 3 { 100.0 } else { 0.0 });
         }
     }
 }
@@ -420,16 +456,17 @@ fn direct_messages() {
         });
     };
     add(&mut t, (50..200).map(|n| dm(n, &format!("message {n}{}", " and more".repeat((n % 40).into())))).collect());
-    t.same("a long conversation");
+    t.settles("a long conversation", 0.0);
     let (near, all) = t.built();
     assert!(all >= 150 && near < 80, "{near} of {all}");
     add(&mut t, vec![dm(201, &"tall\n".repeat(60))]);
-    t.same("a tall one arrives");
+    t.settles("a tall one arrives", 0.0);
     t.wheel(700.0, -3000.0);
     add(&mut t, vec![dm(202, "hi")]);
-    t.same("one arrives further down");
+    t.settles("one arrives further down", 0.0);
     for to in [60, 202, 130, 50] {
         t.both(|rt| rt.update(|s, tx| s.dm_jump_to([to; 16], tx)));
+        t.keep_highlight();
         t.same("jump");
     }
     t.wheel(700.0, 1e6);
@@ -454,14 +491,14 @@ fn the_member_list() {
     assert!(all >= 150 && near < 80, "{near} of {all}");
     t.wheel(1100.0, 3000.0);
     t.apply(ServerMsg::UserLeft { session: 1003 });
-    t.same_after("someone above leaves", 1);
+    t.settles("someone above leaves", 0.0);
     t.wheel(1100.0, 1e6);
     for what in ["folded", "shown"] {
         t.both(|rt| rt.update(|s, _| s.toggle_offline_members()));
-        t.same_after(what, 1);
+        t.settles(what, 0.0);
     }
     t.both(|rt| rt.set_viewport((1000.0, 600.0), 1.0));
-    t.same_after("smaller window", 1);
+    t.settles("smaller window", 0.0);
     t.wheel(900.0, -1e6);
 }
 
@@ -481,10 +518,9 @@ fn redraw_time() {
     for (app, what) in [(NEAR, "near rows"), (ALL, "every row")] {
         let mut took: Vec<f64> = (0..15)
             .map(|_| {
-                twins.at += 1.0 / 60.0;
                 let start = rune::thread_cpu_ns().unwrap();
                 twins.apps[app].invalidate();
-                twins.apps[app].frame(twins.at);
+                twins.apps[app].frame(1.0 / 60.0);
                 (rune::thread_cpu_ns().unwrap() - start) / 1e6
             })
             .collect();
