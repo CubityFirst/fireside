@@ -1375,12 +1375,7 @@ impl Client {
                     self.error("a server needs at least one text channel");
                     return Ok(());
                 }
-                ctx.db.delete_channel(channel).await?;
-                ctx.attachments.sweep_soon();
-                for info in ctx.hub.evict_channel(channel) {
-                    ctx.video.moved(&ctx, info.session, None);
-                }
-                ctx.channels_changed(None).await?;
+                ctx.delete_channel(channel).await?;
             }
             // Server mute and deafen are the person's, so another device doesn't get around them,
             // and they're stored, so neither does connecting again or a restart.
