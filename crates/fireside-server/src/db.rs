@@ -1394,6 +1394,9 @@ impl Db {
 
     /// Those of `ids` that are still there, each in its channel, newest first.
     pub async fn messages(&self, ids: &[(MessageId, ChannelId)]) -> anyhow::Result<Vec<TextMessage>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         // CROSS JOIN keeps SQLite from starting with every message there is.
         let sql = concat!(
             "SELECT ",

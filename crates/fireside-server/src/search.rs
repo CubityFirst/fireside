@@ -33,6 +33,8 @@ const CHECK_EVERY: i32 = 10_000;
 
 /// The most messages [`among_few`] looks through.
 const FEW: i64 = 1000;
+/// So few that [`among_few`] takes no longer than finding out whether it's worth it.
+const VERY_FEW: i64 = 100;
 
 /// The connections searches run on. They can only read, but for a table each keeps in memory for
 /// [`among_few`], which nothing else can see.
@@ -128,7 +130,7 @@ async fn find(
         let sent = sent_between(conn, query, channels).await?;
         ids = sent.start..sent.end.min(ids.end);
     }
-    let few = !terms.is_empty() && are_few(conn, query, channels, &ids).await?;
+    let few = !terms.is_empty() && are_few(conn, terms, query, channels, &ids).await?;
     // The steps so far can be too short for the progress handler to have looked.
     if Instant::now() >= deadline {
         return Ok(None);
@@ -217,6 +219,7 @@ async fn sent_between(
 /// [`among_few`]) than to go through everyone's matches for theirs.
 async fn are_few(
     conn: &mut SqliteConnection,
+    terms: &[Term],
     query: &SearchQuery,
     channels: &[ChannelId],
     ids: &Range<MessageId>,
@@ -228,11 +231,28 @@ async fn are_few(
     sql.push(" FROM messages m WHERE m.id >= ").push_bind(ids.start).push(" AND m.id < ").push_bind(ids.end);
     push_about(&mut sql, "", query, channels);
     sql.push(" LIMIT ").push_bind(FEW + 1).push(")");
-    let (theirs, all): (i64, Option<i64>) = sql.build_query_as().fetch_one(conn).await?;
+    let (theirs, all): (i64, Option<i64>) = sql.build_query_as().fetch_one(&mut *conn).await?;
     // The fewer of all messages are theirs, the more of the others' are passed before a page is full:
     // about a page of theirs' worth, `SEARCH_PAGE * all / theirs`. Indexing one costs about as much
     // as passing six.
-    Ok(theirs <= FEW && theirs * theirs <= all.unwrap_or(0) * 4)
+    if theirs > FEW || theirs * theirs > all.unwrap_or(0) * 4 {
+        return Ok(false);
+    }
+    if theirs <= VERY_FEW {
+        return Ok(true);
+    }
+    // If hardly anyone has said it, going through everyone's is quicker still.
+    let (said,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM messages_fts WHERE messages_fts MATCH ? AND rowid >= ? AND rowid < ?
+                               ORDER BY rowid DESC LIMIT ?)",
+    )
+    .bind(match_expression(terms))
+    .bind(ids.start)
+    .bind(ids.end)
+    .bind(theirs)
+    .fetch_one(conn)
+    .await?;
+    Ok(said == theirs)
 }
 
 /// [`find`] for when [`are_few`]: indexes just those messages, and searches that.
@@ -589,6 +609,180 @@ mod tests {
         for _ in 0..AT_ONCE * 2 {
             let found = db.search(&terms, &query, &[9999], None, TIME_LIMIT).await.unwrap();
             assert_eq!(found, Some(Found::default()));
+        }
+    }
+
+    /// What a search found before filters had a quick way, straight from the index: every match there
+    /// is, newest first, checked against the rest of the query.
+    async fn plainly(db: &Db, terms: &[Term], query: &SearchQuery, channels: &[ChannelId]) -> Vec<MessageId> {
+        let mut sql = QueryBuilder::<Sqlite>::new("SELECT m.id FROM messages m WHERE true");
+        if !terms.is_empty() {
+            sql.push(" AND m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ")
+                .push_bind(match_expression(terms))
+                .push(")");
+        }
+        if let Some(author) = &query.author {
+            sql.push(" AND m.author_uid = ").push_bind(author);
+        }
+        sql.push(" AND m.sent_at >= ").push_bind(query.since.unwrap_or(i64::MIN));
+        sql.push(" AND m.sent_at < ").push_bind(query.until.unwrap_or(i64::MAX));
+        sql.push(" AND m.channel_id IN (SELECT value FROM json_each(").push_bind(crate::reads::json(channels));
+        sql.push(")) ORDER BY m.id DESC");
+        sql.build_query_scalar().fetch_all(&db.pool).await.unwrap()
+    }
+
+    /// Whatever the filters, and whichever way they're searched, the same messages are found, page
+    /// after page, while messages are edited and deleted, and with times from a clock that was set back.
+    #[tokio::test]
+    async fn every_way_of_searching_finds_the_same() {
+        const WORDS: &str = "potion potions Pot café CAFE\u{301} naïve İstanbul straße 東京タワー 東京 タワー 🔥 👍🏽 a don't x_y \
+                             https://example.com/pot?a=1 example.com <@ash> :potion: 42 level-42 ñandú Ωmega";
+        const ASKED: &str = "potion|pot|po|a|cafe|café|naive|istanbul|strasse|東京|東|タワ|https://example.com/pot|\
+                             example.com|\"don't a\"|\"東京 pot\"|pot cafe|42|omega level|🔥 pot|nobody";
+        let words: Vec<&str> = WORDS.split(' ').collect();
+        let asked: Vec<&str> = ASKED.split('|').collect();
+        let server = server().await;
+        let db = &server.ctx.db;
+        let mut channels = vec![general(&server)];
+        for name in ["b", "c", "d"] {
+            channels.push(channel(&server, name).await);
+        }
+        let people = ["ash", "misty", "brock"];
+        let mut seed = [0; 8];
+        getrandom::fill(&mut seed).unwrap();
+        let mut state = u64::from_le_bytes(seed) | 1;
+        println!("seed {state}");
+        let mut random = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        let mut body = {
+            let mut random = random.clone();
+            move || (0..1 + random(6)).map(|_| words[random(words.len())]).collect::<Vec<_>>().join(" ")
+        };
+        // Mostly the first channel and person, so some searches have a few to look through and some many.
+        let mut tx = db.pool.begin().await.unwrap();
+        for id in 1..=1200_i64 {
+            let uneven = |n: usize| if n < 85 { 0 } else { 1 + n % 2 + usize::from(n > 97) };
+            let (channel, person) = (channels[uneven(random(100))], people[uneven(random(98))]);
+            // The first few hundred are from before migration 0008, some of them sent while the clock
+            // was behind: it left those the second they say, but counted on from the one before.
+            let behind = if id < 300 && random(4) == 0 { random(200) as i64 } else { 0 };
+            sqlx::query(
+                "INSERT INTO messages (id, channel_id, author_uid, author_nickname, body, sent_at, sent_ms)
+                 VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6)",
+            )
+            .bind(id)
+            .bind(channel)
+            .bind(person)
+            .bind(body())
+            .bind(1000 + id - behind)
+            .bind((1000 + id) * 1000 + 7)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let (mut few, mut many, mut found_any) = (0, 0, 0);
+        for round in 0..300 {
+            let one = random(1200) as i64;
+            match round % 3 {
+                0 => drop(sqlx::query("DELETE FROM messages WHERE id = ?").bind(one).execute(&db.pool).await.unwrap()),
+                1 => {
+                    let edit = sqlx::query("UPDATE messages SET body = ? WHERE id = ?").bind(body()).bind(one);
+                    edit.execute(&db.pool).await.unwrap();
+                }
+                _ => {}
+            }
+            let author = (random(2) == 0).then(|| people[random(3)].to_owned());
+            let text = if author.is_some() && random(5) == 0 { "" } else { asked[random(asked.len())] };
+            let day = |some: bool, at: usize| some.then_some(at as i64);
+            let from = 900 + random(900);
+            let query = SearchQuery {
+                text: text.into(),
+                author,
+                since: day(random(3) == 0, from),
+                until: day(random(3) == 0, from + 1 + random(500)),
+                ..Default::default()
+            };
+            let theirs = match random(3) {
+                0 => channels.clone(),
+                1 => channels[random(4)..].to_vec(),
+                _ => vec![channels[random(4)]],
+            };
+            let terms = query.check().unwrap();
+            let all = plainly(db, &terms, &query, &theirs).await;
+            let mut conn = db.search.acquire().await.unwrap();
+            let ids = 0..MessageId::MAX;
+            match are_few(&mut conn, &terms, &query, &theirs, &ids).await.unwrap() {
+                true => few += 1,
+                false => many += 1,
+            }
+            drop(conn);
+            let (mut paged, mut before) = (Vec::new(), None);
+            loop {
+                let page = db.search(&terms, &query, &theirs, before, TIME_LIMIT).await.unwrap().unwrap();
+                paged.extend(page.messages.iter().map(|(id, _)| *id));
+                before = page.next;
+                if before.is_none() {
+                    break;
+                }
+                assert_eq!(page.messages.len(), SEARCH_PAGE);
+            }
+            assert_eq!(paged, all, "{query:?} in {theirs:?}");
+            found_any += usize::from(!all.is_empty());
+        }
+        assert!(few > 50 && many > 50 && found_any > 150, "{few} {many} {found_any}");
+    }
+
+    /// The messages one search indexes for itself are never found by another, however it ended, and
+    /// never written to the disk.
+    #[tokio::test]
+    async fn nothing_is_left_of_a_search_for_the_next() {
+        let server = server().await;
+        let here = general(&server);
+        let staff = channel(&server, "staff").await;
+        for n in 0..40 {
+            post(&server, here, "ash", &format!("hello {n}")).await;
+        }
+        let secret = post(&server, staff, "misty", "potion for staff").await;
+        let db = &server.ctx.db;
+        let (potion, query, there) = (terms("potion"), text("potion"), [staff]);
+        let mut both = [db.search.acquire().await.unwrap(), db.search.acquire().await.unwrap()];
+        for conn in &mut both {
+            assert!(are_few(conn, &potion, &query, &[staff], &(0..MessageId::MAX)).await.unwrap());
+            // As if one had been stopped halfway.
+            let left = sqlx::query("INSERT INTO few (rowid, body) VALUES (?, 'potion')").bind(secret);
+            left.execute(&mut **conn).await.unwrap();
+            let (store,): (i64,) = sqlx::query_as("PRAGMA temp_store").fetch_one(&mut **conn).await.unwrap();
+            assert_eq!(store, 2);
+            // Everyone's messages are still only for reading.
+            assert!(sqlx::query("DELETE FROM messages").execute(&mut **conn).await.is_err());
+        }
+        drop(both);
+        let mut both = Vec::new();
+        for _ in 0..AT_ONCE {
+            assert_eq!(db.search(&potion, &query, &[here], None, TIME_LIMIT).await.unwrap(), Some(Found::default()));
+            let found = db.search(&potion, &query, &[staff], None, TIME_LIMIT).await.unwrap().unwrap();
+            assert_eq!(found.messages, [(secret, staff)]);
+            // Given up on at once, or stopped for taking too long.
+            tokio::select! {
+                biased;
+                _ = db.search(&potion, &query, &there, None, TIME_LIMIT) => {}
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(db.search(&potion, &query, &[staff], None, Duration::ZERO).await.unwrap(), None);
+            assert_eq!(db.search(&potion, &query, &[here], None, TIME_LIMIT).await.unwrap(), Some(Found::default()));
+            // Then the same on the other one.
+            both.push(db.search.acquire().await.unwrap());
+        }
+        for conn in &mut both {
+            let left: Vec<(i64,)> =
+                sqlx::query_as("SELECT rowid FROM few WHERE few MATCH 'potion'").fetch_all(&mut **conn).await.unwrap();
+            assert_eq!(left, []);
         }
     }
 
