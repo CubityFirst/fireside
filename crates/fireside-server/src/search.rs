@@ -673,7 +673,7 @@ mod tests {
             (state % below as u64) as usize
         };
         let mut body = {
-            let mut random = random.clone();
+            let mut random = random;
             move || (0..1 + random(6)).map(|_| words[random(words.len())]).collect::<Vec<_>>().join(" ")
         };
         // Mostly the first channel and person, so some searches have a few to look through and some many.
