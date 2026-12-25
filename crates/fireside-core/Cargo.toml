@@ -61,6 +61,7 @@ web-sys = { version = "0.3", features = [
     "IdbRequest",
     "IdbTransaction",
     "IdbTransactionMode",
+    "OffscreenCanvas",
 ] }
 
 # Idle detection: time since the last keyboard or mouse input anywhere on the system.

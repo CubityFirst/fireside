@@ -74,6 +74,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     s.images.begin_view();
     s.attach.begin_view();
     s.rows.begin_view(cx.system_text_scale());
+    #[cfg(target_arch = "wasm32")]
+    fireside_core::video::set_shows_canvas(cx.renderer_kind().is_gpu());
     let p = palette();
     cx.caption_color(p.muted);
     let insets = cx.chrome_insets();

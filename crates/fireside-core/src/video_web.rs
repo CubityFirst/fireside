@@ -11,6 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fireside_audio::stream_sound::{StreamSound, StreamSounds, now_us};
@@ -22,6 +23,7 @@ use js_sys::{Object, Reflect, Uint8Array, Uint8ClampedArray};
 use tokio::sync::mpsc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
+use web_sys::OffscreenCanvas;
 
 pub use crate::watch::{Picture, VideoOutput, WatchStats};
 
@@ -51,6 +53,15 @@ pub const HARDWARE_VIDEO: bool = false;
 pub fn set_hardware_encoding(_: bool) {}
 
 pub fn set_hardware_decoding(_: bool) {}
+
+/// Whether the page can show a canvas.
+static SHOWS_CANVAS: AtomicBool = AtomicBool::new(false);
+
+/// Whether to hand over pictures as canvases, which stay on the graphics card. Reading them back from
+/// there holds up the whole page, voice included, for longer than a frame lasts.
+pub fn set_shows_canvas(yes: bool) {
+    SHOWS_CANVAS.store(yes, Ordering::Relaxed);
+}
 
 #[wasm_bindgen]
 extern "C" {
@@ -97,14 +108,6 @@ extern "C" {
 
     #[wasm_bindgen(method, js_name = close)]
     fn close_frame(this: &VideoFrame);
-
-    type OffscreenCanvas;
-
-    #[wasm_bindgen(catch, constructor)]
-    fn new(width: u32, height: u32) -> Result<OffscreenCanvas, JsValue>;
-
-    #[wasm_bindgen(method, catch, js_name = getContext)]
-    fn get_context(this: &OffscreenCanvas, kind: &str, options: &Object) -> Result<CanvasContext, JsValue>;
 
     type CanvasContext;
 
@@ -404,7 +407,7 @@ struct View {
     output: VideoOutput,
     /// Waits for the pictures.
     sound: Option<StreamSound>,
-    /// Turns the decoder's pictures into RGBA.
+    /// Turns the decoder's pictures into ones to show.
     canvas: RefCell<Option<Canvas>>,
     /// A spent buffer.
     spare: RefCell<Vec<u8>>,
@@ -426,8 +429,11 @@ struct View {
 }
 
 struct Canvas {
+    canvas: OffscreenCanvas,
     context: CanvasContext,
     size: (u32, u32),
+    /// Its pictures are read back, so they're better off outside the graphics card.
+    read: bool,
 }
 
 impl View {
@@ -443,9 +449,9 @@ impl View {
         if u64::from(width) * u64::from(height) > MAX_PIXELS {
             return;
         }
-        let rgba = match self.read(frame, width, height) {
-            Ok(rgba) => rgba,
-            Err(e) => return tracing::debug!("couldn't read a picture: {e:?}"),
+        let picture = match self.draw(frame, width, height) {
+            Ok(picture) => picture,
+            Err(e) => return tracing::debug!("couldn't draw a picture: {e:?}"),
         };
         self.shown.set(self.shown.get() + 1);
         self.size.set((width, height));
@@ -455,24 +461,30 @@ impl View {
                 sound.picture_shown(captured_us);
             }
         }
-        let spent = (self.output.0)(Picture { width, height, rgba, captured_us });
+        let spent = (self.output.0)(picture);
         self.spare.replace(spent.unwrap_or_default());
     }
 
-    fn read(&self, frame: &VideoFrame, width: u32, height: u32) -> Result<Vec<u8>, JsValue> {
+    /// Not every browser can show a `VideoFrame` itself with WebGPU, but all can show a canvas.
+    fn draw(&self, frame: &VideoFrame, width: u32, height: u32) -> Result<Picture, JsValue> {
+        let read = !SHOWS_CANVAS.load(Ordering::Relaxed);
         let mut canvas = self.canvas.borrow_mut();
-        if canvas.as_ref().is_none_or(|c| c.size != (width, height)) {
-            let options = object(&[("willReadFrequently", true.into()), ("alpha", false.into())]);
-            let context = OffscreenCanvas::new(width, height)?.get_context("2d", &options)?;
-            *canvas = Some(Canvas { context, size: (width, height) });
+        if canvas.as_ref().is_none_or(|c| (c.size, c.read) != ((width, height), read)) {
+            let new = OffscreenCanvas::new(width, height)?;
+            let options = object(&[("willReadFrequently", read.into()), ("alpha", false.into())]);
+            let context = new.get_context_with_context_options("2d", &options)?.ok_or("no 2D canvas")?;
+            *canvas = Some(Canvas { canvas: new, context: context.unchecked_into(), size: (width, height), read });
         }
-        let context = &canvas.as_ref().expect("made above").context;
+        let Canvas { canvas, context, .. } = canvas.as_ref().expect("made above");
         context.draw_image(frame, 0.0, 0.0)?;
+        if !read {
+            return Ok(Picture::Canvas(canvas.clone()));
+        }
         let data = context.get_image_data(0, 0, width, height)?.data();
         let mut rgba = self.spare.take();
         rgba.resize(data.length() as usize, 0);
         data.copy_to(&mut rgba);
-        Ok(rgba)
+        Ok(Picture::Rgba { width, height, rgba })
     }
 }
 
