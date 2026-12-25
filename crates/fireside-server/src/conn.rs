@@ -28,7 +28,7 @@ use crate::Ctx;
 use crate::bans;
 use crate::db::{Pings, Reacting, Redeemed, Without};
 use crate::integrations::Refusal;
-use crate::link::Link;
+use crate::link::{Link, Sparing};
 use crate::outbox::{self, Sender};
 use crate::sign_in::{self, backups::HandedIn, store::Outcome};
 use crate::throttle::{Costly, Throttle};
@@ -312,6 +312,9 @@ where
     let via = if link.is_web() { "browser" } else { "app" };
     tracing::info!(%remote, %uid, session, "{nickname} connected from the {via} (security level {level}, protocol v{version})");
 
+    // Browsers keep everything on the control stream (see `web::transport`).
+    let bulk = link.native().filter(|_| version >= fireside_proto::bulk::SINCE);
+    let one_stream = bulk.is_none();
     // Writer: drains the outbound queue into the control stream. It ends with the connection, and
     // the queue with it, which tells whoever is waiting to add to the queue (see `Client::pace`).
     let mut writer = tokio::spawn({
@@ -326,7 +329,12 @@ where
                     () = link.closed() => break,
                 };
                 let Some(msg) = for_reader(msg, version, session, &ctx) else { continue };
-                if write_frame(&mut send, &msg).await.is_err() {
+                let written = if one_stream && Stored::answers(&msg) {
+                    write_frame(&mut Sparing::new(&link, &mut send), &msg).await
+                } else {
+                    write_frame(&mut send, &msg).await
+                };
+                if written.is_err() {
                     break;
                 }
             }
@@ -368,8 +376,6 @@ where
         let msg = ClientMsg::SetProfile { nickname: nickname.clone(), avatar: Some(hash), profile };
         client.await_image(hash, msg);
     }
-    // Browsers keep everything on the control stream (see `web::transport`).
-    let bulk = link.native().filter(|_| version >= fireside_proto::bulk::SINCE);
     let result = client.run(&mut recv, bulk).await;
     if tx.has_overflowed() {
         // It stopped reading while messages for it kept coming: cut off rather than queued for
@@ -496,8 +502,7 @@ impl Client {
         bulk: Option<&quinn::Connection>,
     ) -> anyhow::Result<()> {
         // Fetches of pictures and sound clips are answered off to one side (see `send_stored`).
-        // As many may wait as the app ever asks for at once.
-        let (stored, fetches) = mpsc::channel(Costly::Image.allowance().0 as usize);
+        let (stored, fetches) = mpsc::channel(MAX_WAITING);
         let answered = send_stored(self.ctx.clone(), self.session, self.tx.clone(), bulk, fetches);
         let (upload, uploads) = mpsc::channel(1);
         let uploading = async {
@@ -2420,6 +2425,21 @@ enum Stored {
 }
 
 impl Stored {
+    /// What goes first when several are waiting: files, which someone is looking at, then
+    /// pictures, then clips, which nobody has played yet.
+    fn rank(self) -> usize {
+        match self {
+            Self::File(..) => 0,
+            Self::Image(_) => 1,
+            Self::Sound(_) => 2,
+        }
+    }
+
+    /// Whether `msg` is the answer to one.
+    fn answers(msg: &ServerMsg) -> bool {
+        matches!(msg, ServerMsg::Image { .. } | ServerMsg::SoundClip { .. } | ServerMsg::AttachmentChunk { .. })
+    }
+
     fn of(msg: &ClientMsg) -> Option<Self> {
         match *msg {
             ClientMsg::FetchImage { hash } => Some(Self::Image(hash)),
@@ -2465,11 +2485,63 @@ impl Stored {
     }
 }
 
-/// Answers one connection's fetches of pictures and sound clips, each at its turn in what
-/// [`Throttle`] allows and once the client has read most of what it was sent already. The app
-/// asks for every one it lacks at once, so they wait here as hashes, where they don't hold up
-/// whatever it sends next. The answers go on the bulk stream of `bulk` if it's given, which paces
-/// them itself, and otherwise in the queue.
+/// Most fetches of one connection that wait at once: as many as the app ever asks for.
+const MAX_WAITING: usize = Costly::Image.allowance().0 as usize;
+
+/// How many answers of other kinds a fetch lets go first, before it has a turn all the same.
+const PATIENCE: usize = 4;
+
+/// The fetches one connection is waiting for, by [`Stored::rank`], each with the time of its turn
+/// in what [`Throttle`] allows.
+#[derive(Default)]
+struct Waiting {
+    fetches: [VecDeque<(Stored, Instant)>; 3],
+    /// How many answers went ahead of each kind since its last.
+    passed: [usize; 3],
+}
+
+impl Waiting {
+    /// Takes in what `new` has, up to [`MAX_WAITING`].
+    fn take_in(&mut self, new: &mut mpsc::Receiver<(Stored, Instant)>) {
+        while self.has_room()
+            && let Ok(fetch) = new.try_recv()
+        {
+            self.push(fetch);
+        }
+    }
+
+    fn has_room(&self) -> bool {
+        self.fetches.iter().map(VecDeque::len).sum::<usize>() < MAX_WAITING
+    }
+
+    fn push(&mut self, fetch: (Stored, Instant)) {
+        self.fetches[fetch.0.rank()].push_back(fetch);
+    }
+
+    /// When the first of them has its turn, unless there are none.
+    fn next_turn(&self) -> Option<Instant> {
+        self.fetches.iter().filter_map(|of_kind| Some(of_kind.front()?.1)).min()
+    }
+
+    /// The one to answer now: of the first kind there is, unless another has let [`PATIENCE`] go
+    /// first. Those of one kind stay in order.
+    fn pop(&mut self, now: Instant) -> Option<Stored> {
+        let due = |rank: &usize| self.fetches[*rank].front().is_some_and(|(_, turn)| *turn <= now);
+        let due: Vec<usize> = (0..self.fetches.len()).filter(due).collect();
+        let next = *due.iter().find(|&&rank| self.passed[rank] >= PATIENCE).or(due.first())?;
+        for rank in due {
+            self.passed[rank] += 1;
+        }
+        self.passed[next] = 0;
+        self.fetches[next].pop_front().map(|(fetch, _)| fetch)
+    }
+}
+
+/// Answers one connection's fetches of files, pictures and sound clips, each no sooner than its
+/// turn in what [`Throttle`] allows and once the client has read most of what it was sent already.
+/// The app asks for every one it lacks at once, so they wait here as hashes, where they don't hold
+/// up whatever it sends next. The answers go on the bulk stream of `bulk` if it's given, which
+/// paces them itself, and otherwise beside the queue, one at a time.
 async fn send_stored(
     ctx: Arc<Ctx>,
     session: SessionId,
@@ -2478,33 +2550,57 @@ async fn send_stored(
     mut fetches: mpsc::Receiver<(Stored, Instant)>,
 ) {
     let mut bulk = bulk.map(crate::bulk::Answers::new);
-    while let Some((fetch, turn)) = fetches.recv().await {
-        let wait = turn.saturating_duration_since(Instant::now());
-        // Even a sleep of nothing lasts until the timer next ticks, which adds up over the many
-        // pieces of a file.
-        let turn = async {
+    let answering = async {
+        let mut waiting = Waiting::default();
+        loop {
+            waiting.take_in(&mut fetches);
+            let Some(turn) = waiting.next_turn() else {
+                let Some(fetch) = fetches.recv().await else { return };
+                waiting.push(fetch);
+                continue;
+            };
+            let wait = turn.saturating_duration_since(Instant::now());
+            // Even a sleep of nothing lasts until the timer next ticks, which adds up over the
+            // many pieces of a file.
             if !wait.is_zero() {
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    // One of another kind may have its turn sooner.
+                    Some(fetch) = fetches.recv(), if waiting.has_room() => waiting.push(fetch),
+                    () = tokio::time::sleep(wait) => {}
+                }
+                continue;
             }
-        };
-        tokio::select! {
-            biased;
-            // The connection went: nobody is waiting for the fetches it left behind.
-            () = tx.closed() => continue,
-            () = turn => {}
+            let place = if bulk.is_some() {
+                tx.caught_up().await;
+                None
+            } else {
+                let Some(place) = tx.place_aside().await else { return };
+                Some(place)
+            };
+            // Chosen only now that it can go: something more urgent may have been asked for.
+            waiting.take_in(&mut fetches);
+            let Some(fetch) = waiting.pop(Instant::now()) else { continue };
+            // One that can't be read goes without: not worth ending the session for, which may be
+            // in the middle of a request.
+            let answer = fetch.answer(&ctx, session).await.unwrap_or_else(|e| {
+                tracing::warn!("couldn't read what a client fetched: {e:#}");
+                fetch.missing()
+            });
+            match (&mut bulk, place) {
+                (Some(bulk), _) => bulk.send(&answer).await,
+                (None, Some(place)) => place.send(Box::new(answer)),
+                (None, None) => {}
+            }
         }
-        tx.caught_up().await;
-        // One that can't be read goes without: not worth ending the session for, which may be
-        // in the middle of a request.
-        let answer = fetch.answer(&ctx, session).await.unwrap_or_else(|e| {
-            tracing::warn!("couldn't read what a client fetched: {e:#}");
-            fetch.missing()
-        });
-        match &mut bulk {
-            Some(bulk) => bulk.send(&answer).await,
-            None => drop(tx.send(answer)),
-        }
+    };
+    tokio::select! {
+        biased;
+        () = tx.closed() => {}
+        () = answering => {}
     }
+    // The connection went: nobody is waiting for the fetches it left behind, but what it sent after
+    // them is still read.
+    while fetches.recv().await.is_some() {}
 }
 
 /// Closes a connection after a moment, so a [`ServerMsg::Kicked`] queued just before gets out.
@@ -4680,6 +4776,16 @@ pub(crate) mod tests {
         assert!(!misty.client.tx.has_overflowed());
     }
 
+    /// Waits until an answer is ready for the client, which hasn't read it.
+    async fn first_answer(rx: &outbox::Receiver) {
+        let ready = async {
+            while rx.len() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(SOON, ready).await.expect("an answer");
+    }
+
     #[tokio::test]
     async fn a_flood_of_requests_waits_for_the_client_to_read_the_answers() {
         let s = server().await;
@@ -4695,20 +4801,15 @@ pub(crate) mod tests {
             write_frame(&mut stream, &ClientMsg::FetchImage { hash }).await.unwrap();
         }
 
-        // It's answered until a megabyte is waiting unread, and no further.
-        let behind = async {
-            while queue.queued_bytes() <= outbox::BEHIND_BYTES {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        };
-        timeout(SOON, behind).await.expect("answers queue up");
+        // One answer is held for it to read, and no more.
+        first_answer(&rx).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(rx.len(), 2);
+        assert_eq!((rx.len(), queue.queued_bytes()), (1, 0));
         assert!(!served.is_finished() && !queue.has_overflowed());
 
-        // Reading lets the rest through, never more than an answer past the mark at a time.
+        // Reading lets the rest through, still one at a time.
         for n in 0..asked {
-            assert!(queue.queued_bytes() < 2 * outbox::BEHIND_BYTES, "{} queued", queue.queued_bytes());
+            assert!(rx.len() <= 1, "{} held", rx.len());
             let answer = timeout(SOON, rx.recv()).await.unwrap_or_else(|_| panic!("answer {n} never came"));
             assert!(matches!(answer, Some(ServerMsg::Image { hash: h, .. }) if h == hash));
         }
@@ -4727,7 +4828,7 @@ pub(crate) mod tests {
         let hash = image::hash(&bytes);
         s.ctx.db.put_image(&hash, &bytes).await.unwrap();
         let mut misty = Device::connect(&s.ctx, "misty", false).await;
-        let (mut stream, queue, rx, _served) = serve(Device::connect(&s.ctx, "ash", false).await);
+        let (mut stream, queue, mut rx, _served) = serve(Device::connect(&s.ctx, "ash", false).await);
         misty.received();
 
         // More pictures than Ash's link has taken yet (nothing reads them here), and once it's
@@ -4735,12 +4836,7 @@ pub(crate) mod tests {
         for _ in 0..8 {
             write_frame(&mut stream, &ClientMsg::FetchImage { hash }).await.unwrap();
         }
-        let behind = async {
-            while queue.queued_bytes() <= outbox::BEHIND_BYTES {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        };
-        timeout(SOON, behind).await.expect("answers queue up");
+        first_answer(&rx).await;
         write_frame(&mut stream, &ClientMsg::FetchSound { hash: [7; 32] }).await.unwrap();
         write_frame(&mut stream, &say(general, "still here")).await.unwrap();
 
@@ -4754,8 +4850,110 @@ pub(crate) mod tests {
             }
         };
         timeout(SOON, heard).await.expect("the message is passed on");
-        assert!(rx.len() <= 3, "{} answers queued", rx.len());
+        // Ash's own copy goes ahead of every picture, also the one that's ready. The rest wait.
+        assert_eq!(rx.len(), 2, "the message and a picture");
+        assert!(matches!(rx.recv().await, Some(ServerMsg::Text(_))));
+        let (mut pictures, mut clips) = (0, 0);
+        while pictures + clips < 9 {
+            match timeout(SOON, rx.recv()).await.expect("the rest").unwrap() {
+                ServerMsg::Image { .. } => pictures += 1,
+                ServerMsg::SoundClip { .. } => clips += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!((pictures, clips), (8, 1));
         assert!(!queue.has_overflowed());
+    }
+
+    fn file(n: u64) -> Stored {
+        Stored::File(AttachmentId([1; 16]), n)
+    }
+
+    /// The ranks of the next `count` answers, with `refill` asking for more before each.
+    fn order(waiting: &mut Waiting, count: usize, mut refill: impl FnMut(&mut Waiting)) -> Vec<usize> {
+        let now = Instant::now();
+        let mut next = || {
+            refill(waiting);
+            waiting.pop(now).map(Stored::rank)
+        };
+        (0..count).map_while(|_| next()).collect()
+    }
+
+    #[test]
+    fn a_file_goes_before_the_pictures_and_clips_asked_for_earlier() {
+        let mut waiting = Waiting::default();
+        let now = Instant::now();
+        for n in 0..10 {
+            waiting.push((Stored::Sound([n; 32]), now));
+            waiting.push((Stored::Image([n; 32]), now));
+        }
+        for n in 0..5 {
+            waiting.push((file(n), now));
+        }
+        // One of each of the others at most, while the file is on its way.
+        assert_eq!(order(&mut waiting, 7, |_| {}), [0, 0, 0, 0, 1, 2, 0]);
+        // Nothing is left out, and each kind is in the order it was asked for.
+        let mut rest = Vec::new();
+        while let Some(fetch) = waiting.pop(now) {
+            rest.push(fetch);
+        }
+        let of = |rank| rest.iter().filter(move |f| f.rank() == rank);
+        assert!(of(1).map(|f| if let Stored::Image(h) = f { h[0] } else { 0 }).eq(1..10));
+        assert!(of(2).map(|f| if let Stored::Sound(h) = f { h[0] } else { 0 }).eq(1..10));
+        assert_eq!(rest.len(), 18);
+    }
+
+    #[test]
+    fn no_kind_waits_forever_for_another() {
+        // More of every kind is always there.
+        let mut waiting = Waiting::default();
+        let now = Instant::now();
+        let got = order(&mut waiting, 500, |waiting| {
+            waiting.push((file(0), now));
+            waiting.push((Stored::Image([0; 32]), now));
+            waiting.push((Stored::Sound([0; 32]), now));
+        });
+        let share = [0, 1, 2].map(|rank| got.iter().filter(|r| **r == rank).count());
+        assert_eq!(share.iter().sum::<usize>(), 500);
+        assert!(share[0] >= 290 && share[1] >= 95 && share[2] >= 95, "{share:?}");
+        for rank in 0..3 {
+            let turns: Vec<usize> = (0..500).filter(|n| got[*n] == rank).collect();
+            assert!(turns.windows(2).all(|w| w[1] - w[0] <= PATIENCE + 2), "{rank}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn one_whose_turn_hasnt_come_holds_up_nothing_else() {
+        let mut waiting = Waiting::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(5);
+        waiting.push((file(0), later));
+        waiting.push((Stored::Sound([1; 32]), now));
+        assert_eq!(waiting.next_turn(), Some(now));
+        assert_eq!(waiting.pop(now).map(Stored::rank), Some(2));
+        assert_eq!(waiting.next_turn(), Some(later));
+        assert!(waiting.pop(now).is_none());
+        assert_eq!(waiting.pop(later).map(Stored::rank), Some(0));
+        assert_eq!(waiting.next_turn(), None);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_closes_leaves_its_fetches_but_not_what_it_said() {
+        let s = server().await;
+        let general = general(&s.ctx);
+        let mut misty = Device::connect(&s.ctx, "misty", false).await;
+        let (mut stream, _queue, rx, served) = serve(Device::connect(&s.ctx, "ash", false).await);
+        misty.received();
+        for n in 0..50 {
+            write_frame(&mut stream, &ClientMsg::FetchImage { hash: [n; 32] }).await.unwrap();
+        }
+        first_answer(&rx).await;
+        // The connection goes in the middle of them, and its writer with it.
+        drop(rx);
+        write_frame(&mut stream, &say(general, "goodbye")).await.unwrap();
+        drop(stream);
+        timeout(SOON, served).await.expect("the session ends").unwrap().unwrap();
+        assert_eq!(texts(&misty.received()), ["goodbye"]);
     }
 
     #[tokio::test]
@@ -4795,6 +4993,24 @@ pub(crate) mod tests {
         assert_eq!(answer, Some(ServerMsg::ImageUnavailable { hash: [1; 32] }));
         assert!(Instant::now() >= turn);
         sent.abort();
+    }
+
+    #[tokio::test]
+    async fn only_so_many_fetches_wait_for_their_turn() {
+        let s = server().await;
+        let (tx, rx) = outbox::channel();
+        let (stored, fetches) = mpsc::channel(4);
+        let sent = tokio::spawn(send_stored(s.ctx.clone(), 0, tx, None, fetches));
+        let turn = Instant::now() + Duration::from_secs(60);
+        let mut taken = 0;
+        while timeout(Duration::from_millis(200), stored.send((Stored::Image([1; 32]), turn))).await.is_ok() {
+            taken += 1;
+            assert!(taken <= MAX_WAITING + 4, "no end to them");
+        }
+        assert_eq!(taken, MAX_WAITING + 4);
+        // None of it is kept for a connection that closes.
+        drop((rx, stored));
+        timeout(SOON, sent).await.expect("it ends").unwrap();
     }
 
     #[tokio::test]
