@@ -417,7 +417,8 @@ mod tests {
             ClientMsg::FetchHistory { channel: 100 },
             ClientMsg::FetchPins { channel: 100 },
             ClientMsg::FetchReadState,
-            ClientMsg::FetchMentions { id: 1, before: None, unread_only: false },
+            // Before the other channel's, which are all newer.
+            ClientMsg::FetchMentions { id: 1, before: Some(5001), unread_only: false },
             ClientMsg::SearchMessages { id: 2, query, before: None },
         ] {
             ash.send(ask).await;
@@ -496,7 +497,8 @@ mod tests {
         let talking = [talk(0), talk(1), talk(2)];
         tokio::time::sleep(Duration::from_millis(50)).await;
         let (a, b) = tokio::join!(s.ctx.delete_channel(100), s.ctx.delete_channel(102));
-        (a.unwrap(), b.unwrap());
+        a.unwrap();
+        b.unwrap();
         let late = s.ctx.db.insert_message(100, "ash", "ash", WORD, Pings::default(), None).await;
         assert!(late.is_err(), "it's gone");
         let mut kept = 0;
