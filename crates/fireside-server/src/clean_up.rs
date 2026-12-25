@@ -358,6 +358,8 @@ mod tests {
             ],
         )
         .await;
+        // Pinning made them longer, so SQLite moved some and may have left copies the clean-up can't find.
+        run_sql(&s.ctx.db, &["VACUUM"]).await;
         s.restart().await;
         s
     }
