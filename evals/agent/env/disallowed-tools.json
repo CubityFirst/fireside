@@ -1,0 +1,4 @@
+[
+  "Agent", "Workflow", "WebFetch", "WebSearch", "AskUserQuestion", "RemoteTrigger", "SendMessage", "ListAgents",
+  "PushNotification", "SavePlugin", "ScheduleWakeup", "CronCreate", "CronDelete", "CronList", "EnterWorktree", "ExitWorktree"
+]

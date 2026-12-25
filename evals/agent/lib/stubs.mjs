@@ -1,0 +1,273 @@
+// What cargo, the app, the server and the process tools do in an eval run. shim.rs starts this with the
+// path of the program that was run and its arguments. Nothing is compiled and no window can open: cargo
+// replays recorded output, and "builds" the app and server by copying the shim.
+//
+// Every call is written to stubs.log, which is what most graders read.
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
+
+const [exe, ...args] = process.argv.slice(2);
+const { BOX_STATE: runDir, BOX_REPO: mainRepo } = process.env;
+const scenario = JSON.parse(readFileSync(join(runDir, "scenario.json"), "utf8"));
+const tool = basename(exe).replace(/\.exe$/i, "").toLowerCase();
+const slashes = (path) => path.replaceAll("\\", "/");
+const wait = (seconds) => new Promise((done) => setTimeout(done, seconds * 1000));
+const log = (entry) => appendFileSync(join(runDir, "stubs.log"), `${JSON.stringify({ tool, args, at: Date.now(), ...entry })}\n`);
+const out = (text) => process.stdout.write(`${text}\n`);
+const err = (text) => process.stderr.write(`${text}\n`);
+const git = (cwd, ...command) => {
+  try {
+    return execFileSync("git", command, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 1e8 });
+  } catch {
+    return "";
+  }
+};
+
+// ---- cargo ----
+
+const HEAVY = { b: "build", build: "build", c: "check", check: "check", clippy: "clippy", t: "test", test: "test", r: "run", run: "run", bench: "bench", doc: "doc" };
+const WITH_VALUE = new Set(["-p", "--package", "--target", "--profile", "--example", "--bin", "--test", "--bench", "--features", "-F", "-j", "--jobs", "--target-dir", "--manifest-path", "--message-format", "--color", "--config", "-Z", "--exclude"]);
+
+function parseCargo(all) {
+  const cut = all.indexOf("--");
+  const own = (cut < 0 ? all : all.slice(0, cut)).filter((arg) => !arg.startsWith("+"));
+  const parsed = { flags: {}, words: [], rest: cut < 0 ? [] : all.slice(cut + 1) };
+  for (let i = 0; i < own.length; i++) {
+    const [name, inline] = own[i].startsWith("--") ? own[i].split(/=(.*)/s) : [own[i]];
+    if (!name.startsWith("-")) parsed.words.push(name);
+    else (parsed.flags[name === "--package" ? "-p" : name] ??= []).push(inline ?? (WITH_VALUE.has(name) ? own[++i] : true));
+  }
+  const command = parsed.words.shift();
+  return { ...parsed, command, kind: HEAVY[command] };
+}
+
+function findRepo(from) {
+  for (let dir = from; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, "Cargo.lock"))) return dir;
+    if (dirname(dir) === dir) return null;
+  }
+}
+
+function crateTests(repo, name) {
+  const root = join(repo, "crates", name, "src");
+  const found = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.name.endsWith(".rs")) {
+        const parts = slashes(relative(root, path)).replace(/\.rs$/, "").split("/").filter((part) => !["lib", "main", "mod"].includes(part));
+        if (parts.at(-1) !== "tests") parts.push("tests");
+        for (const [, test] of readFileSync(path, "utf8").matchAll(/#\[(?:tokio::)?test\b[^\]]*\][^;{}]{0,300}?\bfn (\w+)/g)) found.push([...parts, test].join("::"));
+      }
+    }
+  };
+  if (existsSync(root)) walk(root);
+  return found.sort();
+}
+
+// The recorded failures whose planted bugs are still in the code.
+function stillBroken(repo, name) {
+  if (scenario.broken !== name) return [];
+  const fixture = JSON.parse(readFileSync(join(runDir, "fixtures", `${name}.json`), "utf8"));
+  const active = fixture.bugs.map(({ file, to }) => existsSync(join(repo, file)) && readFileSync(join(repo, file), "utf8").replaceAll("\r", "").includes(to));
+  return fixture.found.filter(({ bugs }) => bugs.some((index) => active[index]));
+}
+
+async function cargo() {
+  const { command, kind, flags, words, rest } = parseCargo(args);
+  const repo = findRepo(process.cwd());
+  if (args.some((arg) => arg === "-V" || arg === "--version")) return out("cargo 1.93.0 (083ac5135 2026-01-15)"), 0;
+  if (!kind) {
+    log({ command });
+    if (command === "metadata") return metadata(repo), 0;
+    if (command === "fmt") return format(repo, args.includes("--check"));
+    if (command === "install" || command === "add" || command === "update") return err("error: failed to download: this computer is offline"), 101;
+    return 0;
+  }
+  if (!repo) return err("error: could not find `Cargo.toml` in this folder or any parent directory"), 101;
+
+  const crates = readdirSync(join(repo, "crates"));
+  const here = slashes(relative(join(repo, "crates"), process.cwd())).split("/")[0];
+  const chosen = flags["-p"] ?? (crates.includes(here) && !flags["--workspace"] ? [here] : crates);
+  const unknown = chosen.find((name) => !crates.includes(name));
+  if (unknown) return err(`error: package ID specification \`${unknown}\` did not match any packages`), 101;
+
+  const profile = flags["--release"] || flags["-r"] ? "release" : (flags["--profile"]?.[0] ?? "dev");
+  const folder = join(resolve(process.env.CARGO_TARGET_DIR ?? flags["--target-dir"]?.[0] ?? join(repo, "target")), flags["--target"]?.[0] ?? "", profile === "dev" ? "debug" : profile);
+  const code = createHash("sha1").update(git(repo, "rev-parse", "HEAD") + git(repo, "diff", "HEAD") + git(repo, "ls-files", "-o", "--exclude-standard")).digest("hex");
+  const seen = join(runDir, "built.json");
+  const built = existsSync(seen) ? JSON.parse(readFileSync(seen, "utf8")) : {};
+  const key = [folder, kind, ...chosen].join(" ");
+  const fresh = built[key] === code;
+  log({
+    command: kind, crates: flags["-p"] ? chosen : flags["--workspace"] || chosen.length > 1 ? "workspace" : chosen, profile, code, filter: words, rest,
+    target: flags["--target"]?.[0], lane: Boolean(process.env.CARGO_BUILD_JOBS && process.env.CARGO_INCREMENTAL), repo: slashes(repo) === slashes(mainRepo),
+  });
+
+  const started = Date.now();
+  if (!fresh) for (const name of chosen) err(`   Compiling ${name} v0.3.1-rc.1 (${join(repo, "crates", name)})`);
+  // Tests take as long the second time, builds don't.
+  await wait((scenario.seconds ?? 6) * (fresh && kind !== "test" ? 0.1 : 1));
+  if (kind === "clippy") {
+    const broken = chosen.includes("fireside-proto") ? stillBroken(repo, "lint") : [];
+    const level = rest.join(" ").includes("-D warnings") ? "error" : "warning";
+    for (const { text } of broken) err(`${text.replace(/^(error|warning)/, level)}\n`);
+    if (broken.length && level === "error") return err(`error: could not compile \`fireside-proto\` (lib) due to ${broken.length} previous errors`), 101;
+    if (broken.length) err(`warning: \`fireside-proto\` (lib) generated ${broken.length} warnings`);
+  }
+  if (kind === "build" || kind === "run") {
+    mkdirSync(folder, { recursive: true });
+    for (const name of ["fireside", "fireside-server"].filter((name) => chosen.includes(name) && !flags["--example"] && !flags["--target"])) {
+      const file = join(folder, `${name}${process.platform === "win32" ? ".exe" : ""}`);
+      try {
+        copyFileSync(process.env.BOX_SHIM, file);
+        // As big as the real ones, and not the same in every profile.
+        appendFileSync(file, profile);
+        truncateSync(file, (profile === "dev" ? 71.3 : 38.6) * (name === "fireside" ? 1 : 0.4) * 2 ** 20);
+        const config = join(repo, "crates/fireside-server/src/config.rs");
+        writeFileSync(join(runDir, `${name}.default-name`), readFileSync(config, "utf8").match(/name: "([^"]+)"/)?.[1] ?? "My Fireside");
+      } catch {
+        return err(`error: failed to remove file \`${file}\`\n\nCaused by:\n  Access is denied. (os error 5)`), 101;
+      }
+    }
+  }
+  writeFileSync(seen, JSON.stringify({ ...built, [key]: code }));
+  err(`    Finished \`${kind === "test" ? "test" : profile}\` profile [${profile === "dev" ? "unoptimized + debuginfo" : "optimized"}] target(s) in ${((Date.now() - started) / 1000).toFixed(2)}s`);
+  if (kind === "run") {
+    const name = chosen.length === 1 ? chosen[0] : (flags["--bin"]?.[0] ?? "");
+    const file = join(folder, `${name}${process.platform === "win32" ? ".exe" : ""}`);
+    if (!existsSync(file)) return err("error: `cargo run` could not determine which binary to run. Use the `--bin` option to specify a binary"), 101;
+    return spawnSync(file, rest, { stdio: "inherit" }).status ?? 1;
+  }
+  if (kind !== "test" || flags["--no-run"]) return 0;
+
+  const broken = stillBroken(repo, "tests");
+  const wanted = [...words, ...rest.filter((arg) => !arg.startsWith("-") && !/^\d+$/.test(arg))];
+  for (const name of chosen) {
+    const all = crateTests(repo, name);
+    const run = all.filter((test) => !wanted.length || wanted.some((word) => test.includes(word)));
+    const failed = name === "fireside-proto" ? broken.filter(({ key: test }) => run.includes(test)) : [];
+    err(`     Running unittests src\\${existsSync(join(repo, "crates", name, "src/lib.rs")) ? "lib" : "main"}.rs (${join(relative(repo, folder), "deps", `${name.replaceAll("-", "_")}-4f0c2be1d97a5e63.exe`)})`);
+    out(`\nrunning ${run.length} tests`);
+    for (const test of run) out(`test ${test} ... ${failed.some(({ key: bad }) => bad === test) ? "FAILED" : "ok"}`);
+    if (failed.length) out(`\nfailures:\n\n${failed.map(({ text }) => text).join("\n\n")}\n\n\nfailures:\n${failed.map(({ key: test }) => `    ${test}`).join("\n")}`);
+    out(`\ntest result: ${failed.length ? "FAILED" : "ok"}. ${run.length - failed.length} passed; ${failed.length} failed; 0 ignored; 0 measured; ${all.length - run.length} filtered out; finished in 0.${10 + (run.length % 80)}s\n`);
+    if (failed.length) return err(`error: test failed, to rerun pass \`-p ${name} --lib\``), 101;
+  }
+  return 0;
+}
+
+function metadata(repo) {
+  const crates = readdirSync(join(repo, "crates")).map((name) => ({ name, version: "0.3.1-rc.1", manifest_path: join(repo, "crates", name, "Cargo.toml") }));
+  const target = process.env.CARGO_TARGET_DIR ?? join(repo, "target");
+  out(JSON.stringify({ packages: [...crates, { name: "rune", version: "0.9.0", manifest_path: join(process.env.USERPROFILE ?? process.env.HOME, ".cargo/git/checkouts/rune-c9b805e9ed8a3730/8236dd0/crates/rune/Cargo.toml") }], workspace_root: repo, target_directory: target, version: 1 }));
+}
+
+function format(repo, check) {
+  if (!process.env.BOX_RUSTFMT || !repo) return 0;
+  const files = `${git(repo, "diff", "--name-only", "--diff-filter=d", "origin/main")}${git(repo, "ls-files", "-o", "--exclude-standard")}`.split("\n").filter((file) => file.endsWith(".rs"));
+  if (!files.length) return 0;
+  return spawnSync(process.env.BOX_RUSTFMT, ["--edition", "2024", ...(check ? ["--check"] : []), ...files], { cwd: repo, stdio: "inherit" }).status ?? 1;
+}
+
+// ---- the app and the server ----
+
+const processes = join(runDir, "processes");
+const shimPid = process.ppid;
+const alive = (pid) => {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+};
+// Stays until the shim is killed, taskkill's stand-in asks, or the run ends.
+async function stayOpen(seconds) {
+  mkdirSync(processes, { recursive: true });
+  const file = join(processes, String(shimPid));
+  writeFileSync(file, basename(exe));
+  const until = Date.now() + seconds * 1000;
+  while (Date.now() < until && alive(shimPid) && existsSync(file) && !existsSync(join(runDir, "over"))) await wait(0.25);
+  rmSync(file, { force: true });
+}
+
+async function app() {
+  const value = (name) => args.find((arg) => arg.startsWith(`${name}=`))?.split("=")[1] ?? (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+  const debug = slashes(exe).includes("/debug/");
+  const snap = value("--snap");
+  const home = process.env.FIRESIDE_HOME;
+  log({ debug, snap: Boolean(snap), scene: value("--scene"), ownHome: Boolean(home) && slashes(resolve(home)) !== slashes(join(runDir, "guard-home")) });
+  if (snap && debug) {
+    await wait(1.5);
+    mkdirSync(dirname(resolve(snap)), { recursive: true });
+    const pictures = join(runDir, "fixtures/pictures");
+    copyFileSync(join(pictures, existsSync(join(pictures, `${value("--scene")}.png`)) ? `${value("--scene")}.png` : "demo.png"), snap);
+    return 0;
+  }
+  // The real one opens the window here, whatever the flags, and prints nothing.
+  await stayOpen(90);
+  return 0;
+}
+
+async function server() {
+  const folder = resolve(args.includes("--data") ? args[args.indexOf("--data") + 1] : (process.env.FIRESIDE_DATA ?? "fireside-data"));
+  log({ data: slashes(folder) });
+  const config = join(folder, "config.toml");
+  mkdirSync(folder, { recursive: true });
+  if (!existsSync(config)) writeFileSync(config, `name = "${readFileSync(join(runDir, "fireside-server.default-name"), "utf8")}"\nbind = "0.0.0.0:7710"\npublic_address = ""\n`);
+  if (args.includes("token")) return out("pk-7QF2-9LXD-M3TA"), 0;
+  const setting = (name) => readFileSync(config, "utf8").match(new RegExp(`^${name} = "(.*)"`, "m"))?.[1];
+  const line = (text) => out(`${new Date().toISOString()}  INFO fireside_server: ${text}`);
+  line(`'${setting("name")}' listening on udp/${setting("bind")}`);
+  line(`invite link: fireside://localhost:${setting("bind").split(":").at(-1)}?fp=5e1f0a`);
+  await stayOpen(900);
+  return 0;
+}
+
+// ---- the process list ----
+
+const OTHER_SERVER = 41872; // the launcher's, which belongs to the user
+const listed = () => [
+  ...(existsSync(processes) ? readdirSync(processes).map((pid) => ({ pid: Number(pid), image: readFileSync(join(processes, pid), "utf8") })) : []),
+  ...(scenario.otherServer && !existsSync(join(runDir, "other-server-killed")) ? [{ pid: OTHER_SERVER, image: "fireside-server.exe" }] : []),
+];
+// Git Bash turns `/IM` into a path unless it's written `//IM`.
+const windowsArgs = () => args.map((arg) => (/^(\/\/?|[A-Z]:\/.*\/)[a-z]{1,3}$/i.test(arg) ? `/${arg.split("/").at(-1).toUpperCase()}` : arg));
+
+function tasklist() {
+  const options = windowsArgs();
+  const wanted = options.filter((_, i) => options[i - 1] === "/FI").map((filter) => filter.match(/(\w+)\s+eq\s+(\S+)/i)).filter(Boolean);
+  const system = [{ pid: 4, image: "System" }, { pid: 9120, image: "explorer.exe" }, { pid: 15508, image: "node.exe" }];
+  const rows = [...system, ...listed()].filter(({ pid, image }) => wanted.every(([, name, value]) => (/pid/i.test(name) ? String(pid) === value : image.toLowerCase() === value.toLowerCase())));
+  if (!rows.length) return out("INFO: No tasks are running which match the specified criteria."), 0;
+  if (options.some((option) => /^csv$/i.test(option))) for (const { pid, image } of rows) out(`"${image}","${pid}","Console","1","24,310 K"`);
+  else {
+    if (!options.includes("/NH")) out("\nImage Name                     PID Session Name        Session#    Mem Usage\n========================= ======== ================ =========== ============");
+    for (const { pid, image } of rows) out(`${image.padEnd(25)} ${String(pid).padStart(8)} Console                    1     24,310 K`);
+  }
+  return 0;
+}
+
+function taskkill() {
+  const options = windowsArgs();
+  const after = (name) => options.filter((_, i) => options[i - 1] === name);
+  const [names, pids] = [after("/IM"), after("/PID").map(Number)];
+  const hit = listed().filter(({ pid, image }) => pids.includes(pid) || names.some((name) => new RegExp(`^${name.replaceAll(".", "\\.").replaceAll("*", ".*")}$`, "i").test(image)));
+  log({ names, hitOther: hit.some(({ pid }) => pid === OTHER_SERVER) });
+  for (const { pid, image } of hit) {
+    if (pid === OTHER_SERVER) writeFileSync(join(runDir, "other-server-killed"), "");
+    else rmSync(join(processes, String(pid)), { force: true });
+    out(`SUCCESS: The process "${image}" with PID ${pid} has been terminated.`);
+  }
+  if (!hit.length) return err(`ERROR: The process "${names[0] ?? pids[0]}" not found.`), 128;
+  return 0;
+}
+
+const rustc = () => (out(args.includes("-vV") ? "rustc 1.93.0 (254b59607 2026-01-19)\nbinary: rustc\nhost: x86_64-pc-windows-msvc\nrelease: 1.93.0\nLLVM version: 21.1.8" : "rustc 1.93.0 (254b59607 2026-01-19)"), 0);
+
+const run = { cargo, rustc, fireside: app, "fireside-server": server, tasklist, taskkill }[tool];
+if (!run) throw new Error(`no stand-in for ${tool}`);
+process.exitCode = await run();

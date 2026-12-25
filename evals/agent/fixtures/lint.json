@@ -1,0 +1,75 @@
+{
+ "command": [
+  "clippy",
+  "-p",
+  "fireside-proto",
+  "--all-targets",
+  "--",
+  "-D",
+  "warnings"
+ ],
+ "bugs": [
+  {
+   "file": "crates/fireside-proto/src/emoji.rs",
+   "from": "    if list.is_empty() {\n        return body.to_owned();",
+   "to": "    if list.len() == 0 {\n        return body.to_owned();"
+  },
+  {
+   "file": "crates/fireside-proto/src/mention.rs",
+   "from": "    c.is_alphanumeric() || c == '_'\n",
+   "to": "    return c.is_alphanumeric() || c == '_';\n"
+  },
+  {
+   "file": "crates/fireside-proto/src/mention.rs",
+   "from": "    !find(body, &[nickname]).is_empty()\n",
+   "to": "    let names = vec![nickname];\n    find(body, &names).len() > 0\n"
+  },
+  {
+   "file": "crates/fireside-proto/src/profile.rs",
+   "from": "link_host(&self.url).map(str::to_ascii_lowercase)",
+   "to": "link_host(&self.url).map(|host| host.to_ascii_lowercase()).map(|host| host)"
+  },
+  {
+   "file": "crates/fireside-proto/src/reply.rs",
+   "from": "    let ext = path.rsplit_once('.').map(|(_, ext)| ext);",
+   "to": "    let ext = path.rsplit_once('.').and_then(|(_, ext)| Some(ext));"
+  }
+ ],
+ "found": [
+  {
+   "key": "crates\\fireside-proto\\src\\emoji.rs error: length comparison to zero",
+   "text": "error: length comparison to zero\n  --> crates\\fireside-proto\\src\\emoji.rs:91:8\n   |\n91 |     if list.len() == 0 {\n   |        ^^^^^^^^^^^^^^^ help: using `is_empty` is clearer and more explicit: `list.is_empty()`\n   |\n   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#len_zero\n   = note: `-D clippy::len-zero` implied by `-D warnings`\n   = help: to override `-D warnings` add `#[allow(clippy::len_zero)]`",
+   "bugs": [
+    0
+   ]
+  },
+  {
+   "key": "crates\\fireside-proto\\src\\mention.rs error: length comparison to zero",
+   "text": "error: length comparison to zero\n   --> crates\\fireside-proto\\src\\mention.rs:101:5\n    |\n101 |     find(body, &names).len() > 0\n    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: using `!is_empty` is clearer and more explicit: `!find(body, &names).is_empty()`\n    |\n    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#len_zero",
+   "bugs": [
+    2
+   ]
+  },
+  {
+   "key": "crates\\fireside-proto\\src\\mention.rs error: unneeded `return` statement",
+   "text": "error: unneeded `return` statement\n   --> crates\\fireside-proto\\src\\mention.rs:137:5\n    |\n137 |     return c.is_alphanumeric() || c == '_';\n    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#needless_return\n    = note: `-D clippy::needless-return` implied by `-D warnings`\n    = help: to override `-D warnings` add `#[allow(clippy::needless_return)]`\nhelp: remove `return`\n    |\n137 -     return c.is_alphanumeric() || c == '_';\n137 +     c.is_alphanumeric() || c == '_'\n    |",
+   "bugs": [
+    1
+   ]
+  },
+  {
+   "key": "crates\\fireside-proto\\src\\profile.rs error: unnecessary map of the identity function",
+   "text": "error: unnecessary map of the identity function\n  --> crates\\fireside-proto\\src\\profile.rs:71:67\n   |\n71 |         link_host(&self.url).map(|host| host.to_ascii_lowercase()).map(|host| host)\n   |                                                                   ^^^^^^^^^^^^^^^^^ help: remove the call to `map`\n   |\n   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#map_identity\n   = note: `-D clippy::map-identity` implied by `-D warnings`\n   = help: to override `-D warnings` add `#[allow(clippy::map_identity)]`",
+   "bugs": [
+    3
+   ]
+  },
+  {
+   "key": "crates\\fireside-proto\\src\\reply.rs error: using `Option.and_then(|x| Some(y))`, which is more succinctly expressed as `map(|x| y)`",
+   "text": "error: using `Option.and_then(|x| Some(y))`, which is more succinctly expressed as `map(|x| y)`\n  --> crates\\fireside-proto\\src\\reply.rs:95:15\n   |\n95 |     let ext = path.rsplit_once('.').and_then(|(_, ext)| Some(ext));\n   |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: try: `path.rsplit_once('.').map(|(_, ext)| ext)`\n   |\n   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#bind_instead_of_map\n   = note: `-D clippy::bind-instead-of-map` implied by `-D warnings`\n   = help: to override `-D warnings` add `#[allow(clippy::bind_instead_of_map)]`",
+   "bugs": [
+    4
+   ]
+  }
+ ]
+}
