@@ -294,6 +294,10 @@ impl Welcome {
             write_frame(send, &ClientMsg::SetIdle { idle: true }).await?;
         }
         for msg in fetches {
+            // A browser looks in what it saved first, on the way out (see `web::saved_first`).
+            #[cfg(web)]
+            let _ = internal_tx.send(msg);
+            #[cfg(not(web))]
             write_frame(send, &msg).await?;
         }
         Ok(((voice, links), (Out { control: internal_tx, bulk: uploads }, internal_rx)))

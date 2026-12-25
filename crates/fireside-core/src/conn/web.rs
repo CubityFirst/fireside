@@ -264,7 +264,9 @@ async fn session(
     let datagrams = transport.0.datagrams();
     let voice = VoiceLink { id: link, writer: datagrams.datagrams_writable().get_writer().map_err(js_error)? };
     let version = welcome.version;
-    let (links, internal) = welcome.start(&mut send, shared, server, voice, uid, stage, None).await?;
+    let (links, (out, internal_rx)) = welcome.start(&mut send, shared, server, voice, uid, stage, None).await?;
+    let (forwarding, internal_rx) = saved_first(shared.clone(), out.control.clone(), internal_rx);
+    let internal = (out, internal_rx);
     let video = stage.if_wanted(|| shared.video.connected(server, link, internal.0.control.clone()));
     let frames: ReadableStreamDefaultReader =
         transport.0.incoming_unidirectional_streams().get_reader().unchecked_into();
@@ -277,7 +279,7 @@ async fn session(
     let voice_rx = super::AbortOnDrop(rt::spawn(super::receive_voice(next, shared.clone(), server)));
     match super::run(&mut send, recv, shared, server, version, uid, rx, internal).await? {
         End::Closed => {
-            drop((voice_rx, video_rx, links, video));
+            drop((voice_rx, video_rx, forwarding, links, video));
             // As natively: what's still on its way would be lost, so the server hangs up first.
             let _ = rt::timeout(super::LAST_WORDS, async {
                 let _ = send.shutdown().await;
@@ -288,6 +290,39 @@ async fn session(
         }
         End::Lost(reason) => Ok(reason),
     }
+}
+
+/// Answers the fetches among the core's own messages, `from`, with what this browser saved on an earlier
+/// visit. The rest go on to the server, through what this returns, until the task with it is dropped.
+/// `connection` is where those messages were sent: the one the pictures are awaited from.
+fn saved_first(
+    shared: Arc<Shared>,
+    connection: mpsc::UnboundedSender<ClientMsg>,
+    mut from: mpsc::UnboundedReceiver<ClientMsg>,
+) -> (super::AbortOnDrop, mpsc::UnboundedReceiver<ClientMsg>) {
+    let (on, rest) = mpsc::unbounded_channel();
+    let forwarding = rt::spawn(async move {
+        while let Some(msg) = from.recv().await {
+            let (shared, connection, server) = (shared.clone(), connection.clone(), on.clone());
+            match msg {
+                // Each on its own, so nothing waits for the storage but the picture itself.
+                ClientMsg::FetchImage { hash } => drop(rt::spawn(async move {
+                    match shared.images.saved(&hash).await {
+                        Some(bytes) => shared.images.received(hash, &bytes, &connection),
+                        None => drop(server.send(msg)),
+                    }
+                })),
+                ClientMsg::FetchSound { hash } => drop(rt::spawn(async move {
+                    match shared.audio.saved_sound(&hash).await {
+                        Some(bytes) => shared.audio.sound_received(hash, Some(&bytes)),
+                        None => drop(server.send(msg)),
+                    }
+                })),
+                msg => drop(on.send(msg)),
+            }
+        }
+    });
+    (super::AbortOnDrop(forwarding), rest)
 }
 
 /// What a stream's reader read, or `None` at its end.

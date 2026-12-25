@@ -3,7 +3,7 @@
 //! Lives in the platform config directory (e.g. `%APPDATA%\Fireside` on Windows). Set
 //! `FIRESIDE_HOME` to use another directory, e.g. to run two clients with different identities
 //! on one machine. In the browser it's the site's `localStorage` (see [`crate::fs`]), except the
-//! image cache.
+//! image cache, which is in IndexedDB (see `crate::saved`).
 
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -388,10 +388,14 @@ pub const IMAGE_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(web)]
 pub const IMAGE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Most a browser saves for the next visit, of pictures and of clips each: together what the disk's
+/// image cache may take.
+#[cfg(web)]
+const SAVED_BYTES: u64 = 128 * 1024 * 1024;
+
 /// The least a cached file counts for, however small: about what it takes on disk. So the limit
 /// also bounds how many files there can be.
-#[cfg(not(web))]
-const MIN_FILE_COST: u64 = 4096;
+pub(crate) const MIN_FILE_COST: u64 = 4096;
 
 /// Content-addressed image cache on disk, at most [`IMAGE_CACHE_BYTES`] of it. Also keeps
 /// soundboard clips ([`ImageStore::sounds`]), with no limit.
@@ -401,10 +405,11 @@ const MIN_FILE_COST: u64 = 4096;
 /// again. What can't be is never deleted: pictures you picked yourself, and those of the people
 /// you've messaged (see [`ImageStore::keep`]).
 ///
-/// In the browser, images other servers send are only kept in memory, oldest dropped first:
-/// they'd soon fill the site's few megabytes of `localStorage`, and servers send them again after
-/// a reload. Pictures you picked yourself ([`ImageStore::put_local`]) are saved, since a server
-/// may ask for them.
+/// In the browser, what servers send is kept in memory, oldest dropped first, and saved for the next
+/// visit in IndexedDB (see [`Saved`](crate::saved::Saved)), as it would soon fill the site's few
+/// megabytes of `localStorage`. IndexedDB only answers later, so [`ImageStore::get`] doesn't look
+/// there: [`ImageStore::saved`] does, when something is about to be fetched. Pictures you picked
+/// yourself ([`ImageStore::put_local`]) are in `localStorage`, since a server may ask for them.
 #[derive(Debug, Clone)]
 pub struct ImageStore {
     dir: PathBuf,
@@ -412,6 +417,8 @@ pub struct ImageStore {
     check: fn(&[u8]) -> Result<ImageHash, &'static str>,
     max_bytes: u64,
     state: std::sync::Arc<std::sync::Mutex<ImageStoreState>>,
+    #[cfg(web)]
+    saved: std::rc::Rc<crate::saved::Saved>,
 }
 
 #[derive(Debug, Default)]
@@ -438,7 +445,14 @@ impl ImageStore {
 
     /// A cache that keeps at most `max_bytes`.
     pub fn with_limit(dir: PathBuf, max_bytes: u64) -> Self {
-        Self { dir, check: image::validate, max_bytes, state: Default::default() }
+        Self {
+            #[cfg(web)]
+            saved: crate::saved::Saved::open(&dir, SAVED_BYTES),
+            dir,
+            check: image::validate,
+            max_bytes,
+            state: Default::default(),
+        }
     }
 
     /// A cache of soundboard clips (see [`fireside_proto::sound`]) rather than images. It has no
@@ -480,12 +494,25 @@ impl ImageStore {
         Some(bytes)
     }
 
+    /// The bytes for `hash`, if this browser saved them on an earlier visit, under the same
+    /// conditions as [`ImageStore::get`]'s.
+    #[cfg(web)]
+    pub(crate) async fn saved(&self, hash: &ImageHash) -> Option<Vec<u8>> {
+        let bytes = self.saved.read(hash).await?;
+        if (self.check)(&bytes) != Ok(*hash) {
+            self.saved.forget(hash);
+            return None;
+        }
+        Some(bytes)
+    }
+
     /// Never deletes `hash` to make room, from now until the app closes: an image no server
     /// could be asked for again.
     pub fn keep(&self, hash: ImageHash) {
         #[cfg(not(web))]
         self.state.lock().unwrap().kept.insert(hash);
-        // In the browser only pictures you picked are saved, and those are never deleted.
+        // In the browser pictures you picked are never deleted, and others are only shown once a
+        // server mentions them, which can send them again.
         #[cfg(web)]
         let _ = hash;
     }
@@ -495,6 +522,7 @@ impl ImageStore {
         let hash = (self.check)(bytes).map_err(anyhow::Error::msg)?;
         #[cfg(web)]
         {
+            self.saved.save(hash, bytes);
             let mut state = self.state.lock().unwrap();
             if state.memory.insert(hash, bytes.to_vec()).is_none() {
                 state.order.push_back(hash);
@@ -604,6 +632,24 @@ struct CachedFile {
     /// What it counts for towards the limit: its size, or [`MIN_FILE_COST`].
     cost: u64,
     path: PathBuf,
+}
+
+/// Which files to delete so that a cache holding `files` (when each was last used, what it counts for,
+/// and its hash) is an eighth under `max_bytes`: as [`ImageStore::prune`], for the browser's.
+#[cfg(any(web, test))]
+pub(crate) fn unused_longest(mut files: Vec<(u64, u64, ImageHash)>, max_bytes: u64) -> Vec<ImageHash> {
+    files.sort();
+    let mut total: u64 = files.iter().map(|(_, cost, _)| cost).sum();
+    let target = max_bytes - max_bytes / 8;
+    let mut dropped = Vec::new();
+    for (_, cost, hash) in files {
+        if total <= target {
+            break;
+        }
+        total -= cost;
+        dropped.push(hash);
+    }
+    dropped
 }
 
 /// Reads an identity file (see [`Identity::to_file_string`]).
@@ -1104,6 +1150,29 @@ mod tests {
         store.put(&tiny_gif(10)).unwrap();
         store.put(&tiny_gif(10)).unwrap();
         assert_eq!(dir.files(), 7);
+    }
+
+    #[test]
+    fn a_browser_drops_the_same_images_as_a_disk() {
+        let dir = CacheDir::new("browser");
+        let before = ImageStore::with_limit(dir.0.clone(), 100 * MIN_FILE_COST);
+        let mut files = Vec::new();
+        for n in 0..20 {
+            let hash = before.put(&tiny_gif(n)).unwrap();
+            // Out of order, so neither the names nor the order they came in decide.
+            let age = u64::from(n) * 7 % 20 * 10 + 10;
+            last_used(&before, &hash, age);
+            files.push((1000 - age, MIN_FILE_COST, hash));
+        }
+        for limit in [30, 20, 17, 9, 8, 1] {
+            let store = ImageStore::with_limit(dir.0.clone(), limit * MIN_FILE_COST);
+            store.prune(&Default::default());
+            let dropped = unused_longest(files.clone(), store.max_bytes);
+            files.retain(|(.., hash)| !dropped.contains(hash));
+            assert!(files.iter().all(|(.., hash)| store.path(hash).exists()), "room for {limit}");
+            assert_eq!(dir.files(), files.len(), "room for {limit}");
+        }
+        assert!(files.is_empty());
     }
 
     #[test]
