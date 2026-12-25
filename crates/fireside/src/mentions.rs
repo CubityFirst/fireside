@@ -3,7 +3,7 @@
 //! Drawing is in `ui/mentions.rs`.
 
 use fireside_core::Command;
-use fireside_proto::{Channel, ClientMsg, MassMention, MessageId, SearchQuery, ServerMsg, TextMessage};
+use fireside_proto::{ClientMsg, MassMention, MessageId, SearchQuery, ServerMsg, TextMessage};
 
 use crate::search::Found;
 use crate::state::{Server, State, Status};

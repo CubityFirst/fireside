@@ -4480,7 +4480,7 @@ mod tests {
 
     #[test]
     fn channel_overrides_decide_what_you_can_do_and_losing_every_channel_empties_the_chat() {
-        use fireside_proto::{Channel, ChannelKind, Overwrite, VoiceSettings};
+        use fireside_proto::{Channel, Overwrite};
         let roles = vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE), role(2, 1, Permissions::NONE)];
         let mut s = online(roles, vec![user(1, &[]), user(2, &[2])]);
         let channel = |id, name, overwrites| Channel { slow_mode_secs: 30, overwrites, ..channel(id, name) };
@@ -4507,7 +4507,7 @@ mod tests {
     #[test]
     fn no_connect_means_no_watching_and_no_speak_shows_as_muted() {
         use fireside_proto::video::{SCREEN_STREAM, ShareSource, VideoStream};
-        use fireside_proto::{Channel, ChannelKind, Overwrite, VoiceSettings};
+        use fireside_proto::{Channel, ChannelKind, Overwrite};
         let roles = vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE), role(2, 1, Permissions::NONE)];
         let mut sharer = user(2, &[2]);
         sharer.voice_channel = Some(3);
@@ -4783,13 +4783,17 @@ mod tests {
         write(&mut s);
         s.select_text_channel(2);
         assert_eq!(s.draft.text, "@Alex the staff plan");
-        s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![text(1, "general"), text(2, "staff"), text(3, "new")])));
+        s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![
+            channel(1, "general"),
+            channel(2, "staff"),
+            channel(3, "new"),
+        ])));
         assert_eq!(s.draft.text, "@Alex the staff plan");
         assert_eq!(s.chosen_pings.len(), 1);
         assert_eq!(s.servers[0].notice, None);
 
         // #staff goes away: the composer lands in #general, without the draft or its picks.
-        s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![text(1, "general"), text(3, "new")])));
+        s.apply(server_msg(ServerMsg::ChannelsUpdated(vec![channel(1, "general"), channel(3, "new")])));
         assert_eq!(s.servers[0].text_channel, Some(1));
         assert_eq!(s.draft.text, "");
         assert!(s.chosen_pings.is_empty());
@@ -4805,7 +4809,7 @@ mod tests {
             session: 1,
             info,
             roles: vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE)],
-            channels: vec![text(3, "new")],
+            channels: vec![channel(3, "new")],
             users: vec![user(1, &[])],
             categories: vec![],
         };

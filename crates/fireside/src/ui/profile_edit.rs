@@ -6,7 +6,7 @@ use rune::{Color, El, auto_grow, col, edit_access, el, icon, row, spacer, text, 
 
 use super::profile_card::{CARD_WIDTH, CardData, card_body};
 use super::settings::card;
-use super::widgets::{Kind, button, field, icon_button, input};
+use super::widgets::{Kind, button, field, icon_button, input, sentence};
 use crate::icons;
 use crate::profile::BANNER_SWATCHES;
 use crate::state::State;

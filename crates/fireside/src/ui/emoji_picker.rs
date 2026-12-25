@@ -628,7 +628,7 @@ pub fn picker(s: &State, p: &Palette, max_h: f32) -> Vec<El> {
 
 #[cfg(test)]
 mod tests {
-    use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+    use rune::{Env, Key, Runtime, TextEdit};
 
     use super::*;
     use crate::test_support::{press, right_click};

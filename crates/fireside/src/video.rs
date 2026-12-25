@@ -581,7 +581,7 @@ pub fn output_to(pixels: &Pixels) -> VideoOutput {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use fireside_core::{Command, IdentitySummary};
+    use fireside_core::Command;
     use fireside_proto::UserInfo;
 
     use super::*;

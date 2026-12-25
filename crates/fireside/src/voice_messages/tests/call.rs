@@ -5,7 +5,7 @@ use fireside_proto::{AttachmentLimits, ChannelId, ChannelKind, ClientMsg};
 use rune::Tx;
 
 use super::*;
-use crate::reads::tests::{apply, reconnect_on};
+use crate::reads::tests::{apply, moved, reconnect_on, without};
 
 const LOUNGE: ChannelId = 3;
 const PARTY: ChannelId = 4;

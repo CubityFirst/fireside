@@ -9,7 +9,7 @@ use rune::{Color, El, Tx, col, el, icon, row, text};
 
 use super::server::{POPUP_ROW, popup_card};
 use super::settings::card;
-use super::widgets::{self, Kind, button, dropdown, field, icon_button, input, separator};
+use super::widgets::{self, Kind, button, dropdown, field, icon_button, input, sentence, separator};
 use crate::icons;
 use crate::integrations::{CommandList, Confirm, Editing, Form};
 use crate::schedule;

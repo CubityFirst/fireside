@@ -185,7 +185,7 @@ impl VoiceMessages {
         self.loaded.retain(|(k, _)| *k != key);
         self.loaded.push((key, loaded));
         if self.loaded.len() > MAX_LOADED {
-            self.loaded.remove(0);
+            drop(self.loaded.remove(0));
         }
     }
 }

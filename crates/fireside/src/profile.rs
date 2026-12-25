@@ -301,9 +301,7 @@ pub fn ago(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fireside_core::IdentitySummary;
-    use fireside_core::store::{Bookmark, Settings};
-    use fireside_proto::{UserInfo, VoiceState};
+    use fireside_core::store::Bookmark;
 
     #[test]
     fn author_who_left_opens_their_offline_card() {

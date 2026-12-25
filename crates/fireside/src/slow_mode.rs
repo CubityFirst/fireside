@@ -347,9 +347,8 @@ mod tests {
     }
 
     use crate::state::Server;
-    use fireside_core::IdentitySummary;
-    use fireside_core::store::{Bookmark, Settings};
-    use fireside_proto::{Channel, ChannelKind, VoiceSettings};
+    use fireside_core::store::Bookmark;
+    use fireside_proto::Channel;
 
     /// Online on server 1 in text channel 7 (slow mode 6h), as someone who isn't an admin.
     fn online_state() -> State {

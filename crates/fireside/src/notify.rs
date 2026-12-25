@@ -504,8 +504,8 @@ mod tests {
     use fireside_core::store::{Bookmark, Paths, Settings};
     use fireside_core::{CoreHandle, Event, Identity, IdentitySummary, ServerEvent};
     use fireside_proto::{
-        Channel, ChannelRead, ClientMsg, EVERYONE_ROLE, MassMention, Permissions, Role, ServerInfo, ServerMsg,
-        UserInfo, VOICE_CHAT_SINCE, VoiceSettings,
+        Channel, ClientMsg, EVERYONE_ROLE, MassMention, Permissions, Role, ServerInfo, ServerMsg, UserInfo,
+        VOICE_CHAT_SINCE,
     };
     use rune::{Env, Runtime};
 
