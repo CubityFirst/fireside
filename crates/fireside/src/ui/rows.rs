@@ -84,30 +84,58 @@ struct Known {
     drawn: Rc<Drawn>,
 }
 
-/// A row's height as it was last drawn, and its height as laid out while that's not the same: a
-/// row that's on screen grows and shrinks over several frames.
+/// A row's height as it was last drawn, and as laid out while that may not be the same: a row that's
+/// on screen grows and shrinks over several frames.
 struct Drawn {
     /// No height until it's been drawn.
     rect: Live<[f32; 4]>,
-    /// 0 when it's as drawn.
-    laid: Cell<f32>,
+    laid: Cell<Laid>,
     /// It was last built away from those near the screen, with others left out in between.
     apart: Cell<bool>,
 }
 
+/// How high a row is laid out.
+#[derive(Clone, Copy, PartialEq)]
+enum Laid {
+    /// Rune says so in the frame after it's first drawn.
+    Unknown,
+    High(f32),
+    AsDrawn,
+    /// It was left out before it was drawn at this height.
+    LeftOut(f32),
+}
+
 impl Drawn {
-    /// 0 until it's been drawn.
-    fn height(&self) -> f32 {
-        let (drawn, laid) = (self.rect.get()[3], self.laid.get());
-        if (drawn - laid).abs() <= 0.5 {
-            self.laid.set(0.0);
-        }
-        if self.laid.get() > 0.0 { laid } else { drawn }
+    fn new() -> Rc<Self> {
+        Rc::new(Drawn { rect: Live::new([0.0; 4]), laid: Cell::new(Laid::Unknown), apart: Cell::new(false) })
     }
 
-    /// Whether it's yet to be drawn at its full height.
+    /// 0 until it's been drawn.
+    fn height(&self) -> f32 {
+        let drawn = self.rect.get()[3];
+        match self.laid.get() {
+            Laid::High(laid) if (drawn - laid).abs() > 0.5 => laid,
+            Laid::High(_) => {
+                self.laid.set(Laid::AsDrawn);
+                drawn
+            }
+            Laid::LeftOut(laid) => laid,
+            Laid::Unknown | Laid::AsDrawn => drawn,
+        }
+    }
+
+    /// Whether it may not be drawn at its full height yet.
     fn settling(&self) -> bool {
-        self.height() == 0.0 || self.laid.get() > 0.0
+        self.height() == 0.0 || matches!(self.laid.get(), Laid::Unknown | Laid::High(_))
+    }
+
+    /// It's built in this view, or left out.
+    fn build(&self, built: bool) {
+        match self.laid.get() {
+            Laid::High(laid) if !built => self.laid.set(Laid::LeftOut(laid)),
+            Laid::LeftOut(_) if built => self.laid.set(Laid::Unknown),
+            _ => {}
+        }
     }
 }
 
@@ -127,6 +155,10 @@ impl Placed {
     fn height(&self) -> f32 {
         self.drawn.as_ref().filter(|_| self.built).map_or(self.height, |drawn| drawn.rect.get()[3])
     }
+
+    fn settling(&self) -> bool {
+        self.drawn.as_ref().is_some_and(|drawn| drawn.settling())
+    }
 }
 
 struct Shown {
@@ -140,6 +172,10 @@ struct Shown {
     known: HashMap<u64, HashMap<u128, Known>>,
     placed: Vec<Placed>,
     at: Option<At>,
+    /// Which list was shown last.
+    of: u64,
+    /// The space above it in what scrolls.
+    above: Cell<Option<f32>>,
     /// The row a jump is going to, until it's on screen.
     aim: Option<Aim>,
     /// Its place in the last view's rows.
@@ -181,6 +217,8 @@ impl Lists {
                 known: HashMap::new(),
                 placed: Vec::new(),
                 at: None,
+                of: 0,
+                above: Cell::new(None),
                 aim: None,
                 aimed: None,
                 focused: None,
@@ -216,6 +254,10 @@ impl Lists {
             shown.known.clear();
         }
         shown.below = list.below;
+        if shown.of != list.of {
+            shown.of = list.of;
+            shown.above.set(None);
+        }
         let known = shown.known.entry(list.of).or_default();
 
         let mut placed = Vec::with_capacity(rows.len());
@@ -225,12 +267,13 @@ impl Lists {
             let (height, drawn) = match row.height {
                 Some(height) => (height, None),
                 None => {
-                    let drawn =
-                        || Rc::new(Drawn { rect: Live::new([0.0; 4]), laid: Cell::new(0.0), apart: Cell::new(false) });
-                    let new = || Known { look: row.look, stop: stop(i), drawn: drawn() };
+                    let new = || Known { look: row.look, stop: stop(i), drawn: Drawn::new() };
                     let row_known = known.entry(row.id).or_insert_with(new);
                     if row_known.look != row.look {
                         *row_known = new();
+                    } else if row_known.drawn.laid.get() == Laid::Unknown && row_known.drawn.height() > 0.0 {
+                        // It would have been said by now if it weren't.
+                        row_known.drawn.laid.set(Laid::AsDrawn);
                     }
                     if row_known.stop {
                         stops.push(i);
@@ -254,8 +297,7 @@ impl Lists {
         let mut near = vec![(top - height, top + 2.0 * height)];
         if let Some(at) = shown.at {
             // It might not follow the bottom: another channel starts from where this one was.
-            let changing = |row: &Placed| row.drawn.as_ref().is_some_and(|drawn| drawn.settling());
-            let changed = placed.iter().zip(&tops).any(|(row, &top)| top < at.top + at.height && changing(row));
+            let changed = placed.iter().zip(&tops).any(|(row, &top)| top < at.top + at.height && row.settling());
             let around = if changed { AROUND_CHANGE } else { 1.0 } * at.height;
             near.push((at.top - around, at.top + at.height + around));
             if been_away && list.from_bottom {
@@ -307,6 +349,9 @@ impl Lists {
         let mut out = col().w_full().live_offset(&shown.slip);
         let mut left_out = 0.0;
         for (i, place) in placed.iter().enumerate() {
+            if let Some(drawn) = &place.drawn {
+                drawn.build(place.built);
+            }
             if !place.built {
                 left_out += place.gap + place.height;
                 continue;
@@ -324,7 +369,7 @@ impl Lists {
                 if drawn.settling() {
                     let drawn = drawn.clone();
                     row = row.on_layout_any(move |[_, _, _, height], tx| {
-                        drawn.laid.set(height);
+                        drawn.laid.set(Laid::High(height));
                         tx.live_only();
                     });
                 }
@@ -365,6 +410,7 @@ impl Lists {
             let mut shown = shown.borrow_mut();
             shown.view = self.views.get();
             shown.placed.clear();
+            shown.above.set(None);
             shown.aimed = None;
         }
         let after = shown.clone();
@@ -419,8 +465,14 @@ impl Shown {
     }
 
     fn at(&self, at: ScrollPos, total: f32) -> At {
-        // The list's own top in what scrolls. If nothing scrolls, all of it is on screen anyway.
-        let above = if at.max[1] > 0.0 { at.max[1] + at.viewport[1] - total - self.below } else { 0.0 };
+        // If nothing scrolls, all of it is on screen anyway.
+        let mut above = if at.max[1] > 0.0 { at.max[1] + at.viewport[1] - total - self.below } else { 0.0 };
+        // How far it scrolls counts a row's full height at once, and `total` only as it's drawn.
+        match self.above.get().filter(|_| self.placed.iter().any(Placed::settling)) {
+            Some(before) => above = before,
+            None if at.max[1] > 0.0 && !self.placed.is_empty() => self.above.set(Some(above)),
+            None => {}
+        }
         At { top: at.offset[1] - above, height: at.viewport[1], bottom: at.offset[1] >= at.max[1] - 1.0 }
     }
 
