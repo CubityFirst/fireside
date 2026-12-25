@@ -235,14 +235,8 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
 
 #[cfg(not(web))]
 fn agent(limits: &Limits) -> ureq::Agent {
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::Rustls)
-        .unversioned_rustls_crypto_provider(provider)
-        .build();
     ureq::Agent::config_builder()
-        .tls_config(tls)
+        .tls_config(fireside_update::tls_config())
         .user_agent(USER_AGENT)
         .accept("image/png,image/jpeg,image/gif,image/webp")
         // Redirects are followed by hand so every hop gets checked.

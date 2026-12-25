@@ -30,7 +30,7 @@ pub mod dm;
 pub mod file;
 
 /// Domain separation for the security-level hash.
-const LEVEL_DOMAIN: &[u8] = b"fireside/identity/level/v1";
+pub const LEVEL_DOMAIN: &[u8] = b"fireside/identity/level/v1";
 /// Domain separation for UID derivation.
 const UID_DOMAIN: &[u8] = b"fireside/identity/uid/v1";
 /// Domain separation for session-binding signatures.
@@ -78,13 +78,6 @@ impl Uid {
     pub fn parse(s: &str) -> Option<Self> {
         let bytes = URL_SAFE_NO_PAD.decode(s).ok()?;
         Some(Uid(bytes.try_into().ok()?))
-    }
-
-    /// First 8 characters, for compact display.
-    pub fn short(&self) -> String {
-        let mut s = self.to_string();
-        s.truncate(8);
-        s
     }
 }
 
@@ -136,22 +129,11 @@ pub struct SearchProgress {
     pub stop: AtomicBool,
 }
 
-/// Result of a [`search`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SearchOutcome {
-    /// Best level found (at least the level the search started with).
-    pub level: u8,
-    /// Counter for `level`. Equal to the starting counter if nothing better turned up.
-    pub counter: u64,
-    /// Where to continue from next time. Counters below this have been tried (give or take the
-    /// chunks in flight when it stopped, which doesn't matter for a random search).
-    pub resume_from: u64,
-}
-
 /// Multi-threaded proof-of-work search for a counter reaching `target`, starting at counter
 /// `from`. `best` is the identity's current `(level, counter)`. Calls `on_improve` from a worker
 /// thread each time a better counter turns up, so callers can save progress as it goes. Returns
-/// when the target is reached or `progress.stop` is set.
+/// when the target is reached or `progress.stop` is set, with the counter to continue from next time:
+/// every one from `from` up to it has been tried.
 pub fn search(
     public_key: &[u8; 32],
     best: (u8, u64),
@@ -160,7 +142,7 @@ pub fn search(
     threads: usize,
     progress: &SearchProgress,
     on_improve: impl Fn(u8, u64) + Sync,
-) -> SearchOutcome {
+) -> u64 {
     let prefix = level_hasher(public_key);
     let next = AtomicU64::new(from);
     let best = Mutex::new(best);
@@ -191,8 +173,7 @@ pub fn search(
             });
         }
     });
-    let (level, counter) = *best.lock().unwrap();
-    SearchOutcome { level, counter, resume_from: next.load(Ordering::Relaxed) }
+    next.load(Ordering::Relaxed)
 }
 
 /// The public half of an identity, as a server sees it.
@@ -208,16 +189,8 @@ impl PublicIdentity {
         Ok(Self { key, counter })
     }
 
-    pub fn public_key(&self) -> [u8; 32] {
-        self.key.to_bytes()
-    }
-
     pub fn uid(&self) -> Uid {
         Uid::from_public_key(&self.key.to_bytes())
-    }
-
-    pub fn counter(&self) -> u64 {
-        self.counter
     }
 
     pub fn security_level(&self) -> u8 {
@@ -256,12 +229,8 @@ impl Identity {
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).map_err(|e| IdentityError::Random(e.to_string()))?;
         let mut id = Self { key: SigningKey::from_bytes(&seed), counter: 0, nickname: nickname.into() };
-        id.improve_to(DEFAULT_SECURITY_LEVEL, &AtomicBool::new(false));
+        id.improve_to(DEFAULT_SECURITY_LEVEL);
         Ok(id)
-    }
-
-    pub fn public(&self) -> PublicIdentity {
-        PublicIdentity { key: self.key.verifying_key(), counter: self.counter }
     }
 
     pub fn public_key(&self) -> [u8; 32] {
@@ -280,17 +249,13 @@ impl Identity {
         security_level(&self.public_key(), self.counter)
     }
 
-    /// Searches counters upward until the level reaches `target` or `stop` is set. Keeps the
-    /// counter only if it improves the level, so cancelling never makes an identity worse.
-    /// Returns the resulting level. CPU-bound: run it off the UI thread.
-    pub fn improve_to(&mut self, target: u8, stop: &AtomicBool) -> u8 {
+    /// Searches counters upward until the level reaches `target`. Keeps a counter only if it improves
+    /// the level. Returns the resulting level. CPU-bound: run it off the UI thread.
+    pub fn improve_to(&mut self, target: u8) -> u8 {
         let key = self.public_key();
         let mut best = security_level(&key, self.counter);
         let mut counter = self.counter;
         while best < target {
-            if counter & 0xFFFF == 0 && stop.load(Ordering::Relaxed) {
-                break;
-            }
             counter = counter.wrapping_add(1);
             let level = security_level(&key, counter);
             if level > best {
@@ -301,9 +266,6 @@ impl Identity {
         best
     }
 
-    /// Signs TLS exported keying material for this connection, proving key ownership without a
-    /// separate challenge round trip. The server derives the same bytes from its side of the
-    /// session, so a signature is useless on any other connection.
     /// Switches to `counter` if it gives a higher security level. Returns whether it did.
     pub fn adopt_counter(&mut self, counter: u64) -> bool {
         let better = security_level(&self.public_key(), counter) > self.security_level();
@@ -313,6 +275,9 @@ impl Identity {
         better
     }
 
+    /// Signs TLS exported keying material for this connection, proving key ownership without a
+    /// separate challenge round trip. The server derives the same bytes from its side of the
+    /// session, so a signature is useless on any other connection.
     pub fn sign_session(&self, keying_material: &[u8]) -> [u8; 64] {
         self.key.sign(&session_message(keying_material)).to_bytes()
     }
@@ -386,21 +351,23 @@ struct IdentityFile {
 }
 
 fn session_message(keying_material: &[u8]) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(AUTH_DOMAIN.len() + keying_material.len());
-    msg.extend_from_slice(AUTH_DOMAIN);
-    msg.extend_from_slice(keying_material);
-    msg
+    [AUTH_DOMAIN, keying_material].concat()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// `id` as a server sees it.
+    fn public(id: &Identity) -> PublicIdentity {
+        PublicIdentity::new(&id.public_key(), id.counter()).unwrap()
+    }
+
     #[test]
     fn new_identities_reach_the_default_level() {
         let id = Identity::generate("tester").unwrap();
         assert!(id.security_level() >= DEFAULT_SECURITY_LEVEL);
-        assert_eq!(id.public().security_level(), id.security_level());
+        assert_eq!(public(&id).security_level(), id.security_level());
     }
 
     #[test]
@@ -427,15 +394,15 @@ mod tests {
     fn session_signatures_are_bound_to_keying_material() {
         let id = Identity::generate("tester").unwrap();
         let sig = id.sign_session(b"session-a");
-        assert!(id.public().verify_session(b"session-a", &sig).is_ok());
-        assert!(id.public().verify_session(b"session-b", &sig).is_err());
+        assert!(public(&id).verify_session(b"session-a", &sig).is_ok());
+        assert!(public(&id).verify_session(b"session-b", &sig).is_err());
     }
 
     #[test]
     fn improving_never_lowers_the_level() {
         let mut id = Identity::generate("tester").unwrap();
         let before = id.security_level();
-        let after = id.improve_to(before + 2, &AtomicBool::new(false));
+        let after = id.improve_to(before + 2);
         assert!(after >= before + 2);
         assert_eq!(after, id.security_level());
     }
@@ -448,13 +415,14 @@ mod tests {
         let progress = SearchProgress::default();
         let found = std::sync::Mutex::new(Vec::new());
         let start = (id.security_level(), id.counter());
-        let out = search(&id.public_key(), start, 0, 14, 4, &progress, |l, c| found.lock().unwrap().push((l, c)));
-        assert!(out.level >= 14);
-        assert_eq!(security_level(&id.public_key(), out.counter), out.level);
-        assert!(out.resume_from > 0);
+        let next = search(&id.public_key(), start, 0, 14, 4, &progress, |l, c| found.lock().unwrap().push((l, c)));
+        let (level, counter) = *found.lock().unwrap().last().unwrap();
+        assert!(level >= 14);
+        assert_eq!(security_level(&id.public_key(), counter), level);
+        assert!(next > counter);
         assert!(progress.tried.load(Ordering::Relaxed) > 0);
         let mut better = id.clone();
-        assert!(better.adopt_counter(out.counter));
-        assert!(!better.adopt_counter(0) || security_level(&id.public_key(), 0) > out.level);
+        assert!(better.adopt_counter(counter));
+        assert!(!better.adopt_counter(0) || security_level(&id.public_key(), 0) > level);
     }
 }

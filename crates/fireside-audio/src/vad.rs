@@ -19,49 +19,41 @@ pub fn level_db(samples: &[f32]) -> f32 {
         return SILENCE_DB;
     }
     let mean_square = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+    from_mean_square(mean_square)
+}
+
+fn from_mean_square(mean_square: f32) -> f32 {
     if mean_square <= 0.0 { SILENCE_DB } else { (10.0 * mean_square.log10()).max(SILENCE_DB) }
 }
 
-/// [`level_db`] of interleaved audio: the louder channel's level, so a source panned to one side
+/// [`level_db`] of mono or interleaved stereo audio: the louder channel's level, so a source panned to one side
 /// reads as loud as it sounds.
 pub fn level_db_interleaved(samples: &[f32], channels: usize) -> f32 {
-    if channels <= 1 {
+    if channels != 2 {
         return level_db(samples);
     }
-    let frames = samples.len() / channels;
-    if frames == 0 {
+    let frames = samples.as_chunks::<2>().0;
+    if frames.is_empty() {
         return SILENCE_DB;
     }
-    let mut sums = [0.0f32; 8];
-    let channels = channels.min(sums.len());
-    for frame in samples.chunks_exact(channels) {
-        for (sum, s) in sums.iter_mut().zip(frame) {
-            *sum += s * s;
-        }
-    }
-    let loudest = sums[..channels].iter().fold(0.0f32, |m, &s| m.max(s)) / frames as f32;
-    if loudest <= 0.0 { SILENCE_DB } else { (10.0 * loudest.log10()).max(SILENCE_DB) }
+    let sums = frames.iter().fold([0.0f32; 2], |[l, r], [a, b]| [l + a * a, r + b * b]);
+    from_mean_square(sums[0].max(sums[1]) / frames.len() as f32)
 }
 
 #[derive(Debug, Clone)]
 pub struct Vad {
     threshold_db: f32,
     smoothed_db: f32,
-    hangover_frames: u32,
     remaining: u32,
 }
 
 impl Vad {
     pub fn new(threshold_db: f32) -> Self {
-        Self { threshold_db, smoothed_db: SILENCE_DB, hangover_frames: HANGOVER_MS / FRAME_MS, remaining: 0 }
+        Self { threshold_db, smoothed_db: SILENCE_DB, remaining: 0 }
     }
 
     pub fn set_threshold(&mut self, threshold_db: f32) {
         self.threshold_db = threshold_db;
-    }
-
-    pub fn threshold(&self) -> f32 {
-        self.threshold_db
     }
 
     /// Feeds one frame's level (from [`level_db`]). Returns whether the gate is open.
@@ -69,7 +61,7 @@ impl Vad {
         let rate = if level_db > self.smoothed_db { ATTACK } else { RELEASE };
         self.smoothed_db += (level_db - self.smoothed_db) * rate;
         if self.smoothed_db >= self.threshold_db {
-            self.remaining = self.hangover_frames;
+            self.remaining = HANGOVER_MS / FRAME_MS;
             true
         } else if self.remaining > 0 {
             self.remaining -= 1;
@@ -77,11 +69,6 @@ impl Vad {
         } else {
             false
         }
-    }
-
-    /// The smoothed level the gate compares against the threshold.
-    pub fn smoothed(&self) -> f32 {
-        self.smoothed_db
     }
 }
 
@@ -141,7 +128,7 @@ mod tests {
         // One loud frame after silence: smoothing keeps it below a high threshold.
         assert!(!vad.update(-12.0));
         assert!(!vad.update(SILENCE_DB));
-        assert!(vad.smoothed() < -10.0);
+        assert!(vad.smoothed_db < -10.0);
     }
 
     #[test]
@@ -150,7 +137,7 @@ mod tests {
         for _ in 0..10 {
             vad.update(-30.0);
         }
-        assert!(vad.smoothed() < -20.0);
+        assert!(vad.smoothed_db < -20.0);
         vad.set_threshold(-35.0);
         assert!(vad.update(-30.0));
     }

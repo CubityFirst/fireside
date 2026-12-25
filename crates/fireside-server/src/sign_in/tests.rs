@@ -1080,7 +1080,7 @@ async fn the_proof_of_work_comes_back_too() {
     let (mut ash, new) = (Person::new("ash"), Person::new("new"));
     drop(w.leaves_backup(&ash, json!({})).await);
     let (sealed, level) = (ash.identity.counter(), ash.identity.security_level());
-    ash.identity.improve_to(level + 1, &Default::default());
+    ash.identity.improve_to(level + 1);
     assert_ne!(ash.identity.counter(), sealed);
     w.knock(&ash.identity, PROTOCOL_VERSION, None).await;
     let mut device = Device::connect(&w.s.ctx, &new.uid, false).await;

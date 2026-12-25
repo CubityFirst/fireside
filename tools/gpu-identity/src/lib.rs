@@ -14,11 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
-use fireside_identity::{Identity, security_level};
+use fireside_identity::{Identity, LEVEL_DOMAIN, security_level};
 use wgpu::util::DeviceExt;
-
-/// Must match `LEVEL_DOMAIN` in fireside-identity. The self-test catches any mismatch.
-const LEVEL_DOMAIN: &[u8] = b"fireside/identity/level/v1";
 
 const WORKGROUP: u32 = 256;
 const PER_THREAD: u32 = 64;

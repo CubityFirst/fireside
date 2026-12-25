@@ -114,8 +114,6 @@ fn fnv(s: &str) -> u32 {
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 #[serde(default)]
 pub struct Saved {
-    pub worktree: String,
-    pub branch: String,
     pub port: u16,
     /// Name of the current directory in `bin/`.
     pub bin: Option<String>,
@@ -143,7 +141,7 @@ pub struct Worktree {
     pub info: Option<GitInfo>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Inst {
     pub saved: Saved,
     /// Label of the operation running now, if any.
@@ -307,9 +305,7 @@ pub fn refresh_git(model: &Shared) {
             }
             let mut m = lock(model);
             for wt in &list {
-                let inst = m.inst_mut(&wt.key);
-                inst.saved.worktree = wt.path.display().to_string();
-                inst.saved.branch = wt.branch.clone();
+                m.inst_mut(&wt.key); // Reads what's saved about it.
             }
             m.worktrees = list;
             m.git_error = None;
@@ -858,10 +854,6 @@ pub fn launch_client(model: &Shared, key: &str, n: u32) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("creating an identity: {e}"))?;
         identity.save(&identity_path).map_err(|e| anyhow::anyhow!("saving the identity: {e}"))?;
     }
-    let settings = home.join("settings.toml");
-    if !settings.exists() {
-        std::fs::write(&settings, "auto_update_check = false\n")?;
-    }
     let address = format!("{LOOPBACK}:{port}");
     ensure_bookmark(&home, &format!("{branch} (dev)"), &address, &fp)?;
 
@@ -991,7 +983,7 @@ pub fn rebuild_and_restart(model: &Shared, key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Puts a fresh admin invite on the clipboard, for clients that predate `FIRESIDE_INVITE`.
+/// Puts a fresh admin invite on the clipboard, for clients that weren't handed the key at launch.
 pub fn copy_admin_invite(model: &Shared, key: &str) -> anyhow::Result<()> {
     let c = ctx(model, key)?;
     if c.server_pid.is_none() {

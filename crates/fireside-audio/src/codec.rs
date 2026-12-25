@@ -22,11 +22,6 @@ const EXPECTED_LOSS_PERCENT: i32 = 10;
 pub const OUT_CHANNELS: usize = 2;
 pub use fireside_proto::voice::{MAX_PACKET_SAMPLES, packet_samples};
 
-/// Channels in an Opus packet (1 or 2), from its TOC byte.
-pub fn packet_channels(packet: &[u8]) -> Option<usize> {
-    packet.first().map(|toc| if toc & 0x04 != 0 { 2 } else { 1 })
-}
-
 pub struct Encoder {
     inner: OpusEncoder,
     settings: VoiceSettings,
@@ -54,6 +49,7 @@ impl Encoder {
         let channels = settings.codec.channels();
         let mut inner = OpusEncoder::new(SAMPLE_RATE as i32, channels, application).expect("48 kHz is valid");
         inner.complexity = 10;
+        inner.bitrate_bps = settings.bitrate as i32;
         inner.use_cbr = false;
         inner.packet_loss_perc = EXPECTED_LOSS_PERCENT;
         match settings.codec {
@@ -68,24 +64,17 @@ impl Encoder {
                 inner.set_bandwidth(Bandwidth::Fullband);
             }
         }
-        let mut encoder = Self {
+        Self {
             inner,
             settings,
             channels,
             out: vec![0; MAX_OPUS_PAYLOAD],
             convert: Vec::with_capacity(FRAME_SAMPLES * 2),
-        };
-        encoder.set_bitrate(settings.bitrate);
-        encoder
+        }
     }
 
     pub fn settings(&self) -> VoiceSettings {
         self.settings
-    }
-
-    /// Channels coded: 1 for Opus Voice, 2 for Opus Music.
-    pub fn channels(&self) -> usize {
-        self.channels
     }
 
     /// Samples per channel in each packet: 960 (20 ms), or 480 (10 ms) at the highest bitrates.
@@ -101,20 +90,16 @@ impl Encoder {
         if settings.codec != self.settings.codec {
             *self = Self::new(settings);
         } else if settings.bitrate != self.settings.bitrate {
-            self.set_bitrate(settings.bitrate);
+            self.inner.bitrate_bps = settings.bitrate as i32;
             self.settings = settings;
         }
     }
 
-    fn set_bitrate(&mut self, bitrate: u32) {
-        self.inner.bitrate_bps = bitrate as i32;
-    }
-
     /// Encodes one 20 ms frame: [`FRAME_SAMPLES`] per channel, `channels` (1 or 2) interleaved.
     /// Stereo input is averaged for a mono codec and mono input is copied to both sides for a
-    /// stereo one. Calls `emit` with each packet, one or two of them. Returns how many were
-    /// emitted (fewer if the encoder failed).
-    pub fn encode(&mut self, frame: &[f32], channels: usize, mut emit: impl FnMut(&[u8])) -> usize {
+    /// stereo one. Calls `emit` with each packet, one or two of them (fewer if the encoder
+    /// failed).
+    pub fn encode(&mut self, frame: &[f32], channels: usize, mut emit: impl FnMut(&[u8])) {
         debug_assert_eq!(frame.len(), FRAME_SAMPLES * channels);
         let pcm: &[f32] = match (channels, self.channels) {
             (a, b) if a == b => frame,
@@ -130,18 +115,13 @@ impl Encoder {
             }
         };
         let samples = self.packet_samples();
-        let mut sent = 0;
         for chunk in pcm.chunks_exact(samples * self.channels) {
             match self.inner.encode(chunk, samples, &mut self.out) {
-                Ok(len) if len > 0 => {
-                    emit(&self.out[..len]);
-                    sent += 1;
-                }
+                Ok(len) if len > 0 => emit(&self.out[..len]),
                 Ok(_) => {}
                 Err(e) => tracing::warn!("opus encode failed: {e}"),
             }
         }
-        sent
     }
 }
 
@@ -227,6 +207,11 @@ pub(crate) mod tests {
     use super::*;
     use crate::vad::level_db;
 
+    /// Channels in an Opus packet (1 or 2), from its TOC byte.
+    pub(crate) fn packet_channels(packet: &[u8]) -> Option<usize> {
+        packet.first().map(|toc| if toc & 0x04 != 0 { 2 } else { 1 })
+    }
+
     pub(crate) fn sine(freq: f32, amplitude: f32, start: usize) -> Vec<f32> {
         (start..start + FRAME_SAMPLES)
             .map(|i| amplitude * (std::f32::consts::TAU * freq * i as f32 / SAMPLE_RATE as f32).sin())
@@ -271,7 +256,6 @@ pub(crate) mod tests {
             let mut out = Vec::new();
             for n in 0..20 {
                 for packet in encode(&mut enc, &sine(440.0, 0.5, n * FRAME_SAMPLES), 1) {
-                    assert!(packet.len() <= MAX_OPUS_PAYLOAD);
                     assert_eq!(packet_channels(&packet), Some(codec.channels()));
                     out = dec.decode(&packet).to_vec();
                 }
@@ -431,8 +415,6 @@ pub(crate) mod tests {
         assert_eq!(packet_samples(&[3 << 3 | 3, 3]), None); // 180 ms: too long.
         assert_eq!(packet_samples(&[16 << 3 | 3, 0]), None); // No frames.
         assert_eq!(packet_samples(&[16 << 3 | 3]), None); // Count byte missing.
-        assert_eq!(packet_channels(&[31 << 3 | 4]), Some(2));
-        assert_eq!(packet_channels(&[31 << 3]), Some(1));
     }
 
     #[test]
@@ -449,10 +431,10 @@ pub(crate) mod tests {
         let mut enc = Encoder::new(VoiceSettings::default());
         enc.update(VoiceSettings { codec: VoiceCodec::OpusVoice, bitrate: 32_000 });
         assert_eq!(enc.settings().bitrate, 32_000);
-        assert_eq!(enc.channels(), 1);
+        assert_eq!(enc.channels, 1);
         enc.update(VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 1_000_000 });
         assert_eq!(enc.settings(), VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: VoiceSettings::MAX_BITRATE });
-        assert_eq!(enc.channels(), 2);
+        assert_eq!(enc.channels, 2);
         assert_eq!(encode(&mut enc, &sine(440.0, 0.5, 0), 1).len(), 2);
     }
 

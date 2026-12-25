@@ -7,10 +7,6 @@ use crate::capture::FrameSlot;
 
 const UNSUPPORTED: &str = "cameras aren't supported on this platform yet";
 
-pub fn supported() -> bool {
-    false
-}
-
 pub fn list() -> Result<Vec<CameraDevice>, String> {
     Err(UNSUPPORTED.into())
 }

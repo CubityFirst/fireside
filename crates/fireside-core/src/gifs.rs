@@ -272,14 +272,8 @@ pub type Fetch = Arc<dyn Fn(Call) -> Result<Vec<u8>, String> + Send + Sync>;
 /// The real thing: no redirects (the key is in the path), no cookies, a size cap and a timeout.
 pub fn http_fetch() -> Fetch {
     Arc::new(|call| {
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = ureq::tls::TlsConfig::builder()
-            .provider(ureq::tls::TlsProvider::Rustls)
-            .unversioned_rustls_crypto_provider(provider)
-            .build();
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .tls_config(tls)
+            .tls_config(fireside_update::tls_config())
             .user_agent(USER_AGENT)
             .accept("application/json")
             .max_redirects(0)

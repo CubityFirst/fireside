@@ -26,6 +26,15 @@ impl TestPattern {
         out
     }
 
+    /// [`TestPattern::render`], as the encoders take it.
+    #[cfg(test)]
+    pub(crate) fn i420(&mut self, t_ms: u64) -> Vec<u8> {
+        let (w, h) = self.size();
+        let mut i420 = Vec::new();
+        crate::convert::bgra_to_i420(&self.render(t_ms), w, h, w as usize * 4, &mut i420);
+        i420
+    }
+
     pub fn render_into(&mut self, t_ms: u64, out: &mut Vec<u8>) {
         let (w, h) = (self.width as usize, self.height as usize);
         out.clear();

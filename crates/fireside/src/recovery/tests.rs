@@ -334,7 +334,7 @@ fn a_servers_word_for_who_you_are_can_be_left() {
     let mut w = World::new();
     let (mut misty, code, mut theirs) = other("Buy my coins");
     let level = misty.security_level();
-    misty.improve_to(level + 1, &Default::default());
+    misty.improve_to(level + 1);
     (theirs.nickname, theirs.counter) = ("Misty $$$".into(), misty.counter());
     w.finds(vec![theirs]);
     w.types(&code.text());

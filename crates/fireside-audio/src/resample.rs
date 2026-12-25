@@ -19,11 +19,6 @@ pub struct Resampler {
 }
 
 impl Resampler {
-    /// A mono resampler.
-    pub fn new(from_rate: u32, to_rate: u32) -> Self {
-        Self::with_channels(from_rate, to_rate, 1)
-    }
-
     /// A resampler for `channels` (1 or 2) interleaved channels.
     pub fn with_channels(from_rate: u32, to_rate: u32, channels: usize) -> Self {
         assert!((1..=2).contains(&channels), "1 or 2 channels");
@@ -84,7 +79,7 @@ mod tests {
 
     #[test]
     fn passthrough_at_equal_rates() {
-        let mut r = Resampler::new(48_000, 48_000);
+        let mut r = Resampler::with_channels(48_000, 48_000, 1);
         let mut out = Vec::new();
         r.process(&[0.1, 0.2, 0.3], &mut out);
         assert_eq!(out, vec![0.1, 0.2, 0.3]);
@@ -93,7 +88,7 @@ mod tests {
     #[test]
     fn converts_lengths_over_many_blocks() {
         for (from, to) in [(44_100, 48_000), (48_000, 44_100), (16_000, 48_000), (96_000, 48_000)] {
-            let mut r = Resampler::new(from, to);
+            let mut r = Resampler::with_channels(from, to, 1);
             let mut out = Vec::new();
             let block = vec![0.0; 441];
             let blocks = 200;
@@ -107,7 +102,7 @@ mod tests {
 
     #[test]
     fn interpolates_a_ramp() {
-        let mut r = Resampler::new(1, 2);
+        let mut r = Resampler::with_channels(1, 2, 1);
         let mut out = Vec::new();
         r.process(&[0.0, 1.0], &mut out);
         r.process(&[2.0], &mut out);
@@ -118,7 +113,7 @@ mod tests {
     #[test]
     fn knows_how_much_is_left_over() {
         for rate in [8_000, 16_000, 44_100, 48_000, 96_000] {
-            let mut r = Resampler::new(rate, 48_000);
+            let mut r = Resampler::with_channels(rate, 48_000, 1);
             let mut out = Vec::new();
             for len in [441, 100, 7, 333] {
                 r.process(&vec![1.0; len], &mut out);

@@ -275,6 +275,7 @@ impl Spending {
 mod tests {
     use std::time::Instant;
 
+    use super::super::tests::noise;
     use super::super::{Content, Decoder, Encoder};
     use super::*;
     use crate::convert;
@@ -284,19 +285,13 @@ mod tests {
         Format { width, height, fps: 30, content: Content::Screen }
     }
 
-    fn picture(pattern: &mut TestPattern, at_ms: u64) -> Vec<u8> {
-        let ((w, h), mut i420) = (pattern.size(), Vec::new());
-        convert::bgra_to_i420(&pattern.render(at_ms), w, h, w as usize * 4, &mut i420);
-        i420
-    }
-
     /// An encoder that has moved to the graphics card, and the frames it made on the way.
     /// `None`, and the test has nothing to say, on a computer that can't.
     fn on_hardware(format: Format, bitrate: u32, pattern: &mut TestPattern) -> Option<(Encoder, Vec<Encoded>, u64)> {
         let mut encoder = Encoder::with(format, bitrate, true).unwrap();
         let (mut frames, start) = (Vec::new(), Instant::now());
         for i in 0.. {
-            frames.extend(encoder.encode(&picture(pattern, i * 33), false, i * 33).unwrap());
+            frames.extend(encoder.encode(&pattern.i420(i * 33), false, i * 33).unwrap());
             if encoder.on_hardware() {
                 return Some((encoder, frames, i + 1));
             }
@@ -320,7 +315,7 @@ mod tests {
             assert!(frames.last().unwrap().keyframe, "the graphics card's first");
             for i in start..start + 20 {
                 let asked = i == start + 10;
-                let frame = encoder.encode(&picture(&mut pattern, i * 33), asked, i * 33).unwrap().unwrap();
+                let frame = encoder.encode(&pattern.i420(i * 33), asked, i * 33).unwrap().unwrap();
                 assert_eq!(frame.keyframe, asked, "{w}x{h}, frame {i}");
                 frames.push(frame);
             }
@@ -338,22 +333,6 @@ mod tests {
             let off: u64 = source.iter().zip(&seen).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
             assert!(off < 6 * source.len() as u64, "{w}x{h}: off by {} on average", off as f64 / source.len() as f64);
         }
-    }
-
-    /// Noise in 8x8 squares that changes with every frame, so an encoder always wants more bits.
-    fn noise(w: usize, h: usize, seed: &mut u32) -> Vec<u8> {
-        let mut i420 = vec![128u8; w * h * 3 / 2];
-        for y in 0..h {
-            if y % 8 == 0 {
-                for square in i420[y * w..][..w].chunks_mut(8) {
-                    *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    square.fill(96 + (*seed >> 26) as u8);
-                }
-            } else {
-                i420.copy_within((y - 1) * w..y * w, y * w);
-            }
-        }
-        i420
     }
 
     #[test]
@@ -413,7 +392,7 @@ mod tests {
                     Some(Reply::Frame { encoded, made: 1, nv12: request.nv12 })
                 }
             }));
-            let i420 = picture(&mut TestPattern::new(64, 64), 0);
+            let i420 = TestPattern::new(64, 64).i420(0);
             let first = encoder.encode(&i420, false, 0).unwrap().unwrap();
             assert!(first.keyframe && encoder.on_hardware());
             assert!(!encoder.encode(&i420, false, 33).unwrap().unwrap().keyframe);
@@ -430,7 +409,7 @@ mod tests {
     fn a_wrong_picture_is_caught() {
         let format = screen(320, 192);
         let mut pattern = TestPattern::new(320, 192);
-        let i420 = picture(&mut pattern, 0);
+        let i420 = pattern.i420(0);
         let frame = Encoder::with(format, 300_000, false).unwrap().encode(&i420, true, 0).unwrap().unwrap();
         let mut nv12 = Vec::new();
         i420_to_nv12(&i420, &mut nv12);

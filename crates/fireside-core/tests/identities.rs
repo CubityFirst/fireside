@@ -2,7 +2,6 @@
 //! config directory. The last tests sign in to a server of their own, to see what reaches it and
 //! what still comes from it.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -138,7 +137,7 @@ fn create_import_switch_and_delete() {
 
     // A copy of the active one at a higher level raises it.
     let mut raised = alpha.clone();
-    raised.improve_to(alpha.security_level() + 1, &AtomicBool::new(false));
+    raised.improve_to(alpha.security_level() + 1);
     h.core.send(Command::ImportIdentity { text: raised.export_string(), nickname: "x".into() });
     let level = h.wait(|e| match e {
         Event::IdentityRaised(level) => Some(level),

@@ -5,53 +5,17 @@
 //! model, allocates in every block. Only while it runs, though, and not when it's switched off.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
 use fireside_audio::NoiseSuppression::{Off, Standard, Strong};
 use fireside_audio::enhance::Enhancer;
 use fireside_audio::mixer::{Mixer, TICK_LEN};
 use fireside_audio::strong;
 use fireside_audio::{FRAME_SAMPLES, NoiseSuppression};
 
+#[path = "support/counting.rs"]
+mod counting;
 mod support;
 
-thread_local! {
-    static ALLOCATED: Cell<usize> = const { Cell::new(0) };
-    /// Bytes allocated less those freed.
-    static HELD: Cell<isize> = const { Cell::new(0) };
-}
-
-fn count(allocations: usize, bytes: isize) {
-    ALLOCATED.set(ALLOCATED.get() + allocations);
-    HELD.set(HELD.get() + bytes);
-}
-
-struct Counting;
-
-// SAFETY: every call goes to the system allocator unchanged; this only counts them.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count(1, layout.size() as isize);
-        // SAFETY: the caller keeps `alloc`'s contract.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        count(0, -(layout.size() as isize));
-        // SAFETY: the caller keeps `dealloc`'s contract.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        count(1, size as isize - layout.size() as isize);
-        // SAFETY: the caller keeps `realloc`'s contract.
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
+use counting::{ALLOCATED, HELD};
 
 /// Runs a new stream's callback on a thread of its own, as a device does, and returns what it
 /// allocated in its first frame, after it, and while strong ran. `on` says what's switched on in

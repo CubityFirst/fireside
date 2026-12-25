@@ -76,10 +76,6 @@ impl JitterBuffer {
         self.head.is_none()
     }
 
-    pub fn is_playing(&self) -> bool {
-        self.playing
-    }
-
     /// Packets currently buffered (from the head to the newest, gaps included).
     pub fn depth(&self) -> u16 {
         self.frames.keys().next_back().map_or(0, |&d| d + 1)
@@ -378,7 +374,7 @@ mod tests {
         jb.push(101, frame(2));
         assert_eq!(jb.pop(), Playout::Packet(frame(1)));
         jb.push(30000, frame(9));
-        assert!(!jb.is_playing());
+        assert!(!jb.playing);
         assert_eq!(jb.pop(), Playout::Silent);
         assert_eq!(jb.pop(), Playout::Packet(frame(9)));
     }
@@ -411,7 +407,7 @@ mod tests {
             jb.push(n, short(n as u8));
         }
         assert_eq!(jb.packet_samples(), 480);
-        assert!(!jb.is_playing() && jb.depth() == 3);
+        assert!(!jb.playing && jb.depth() == 3);
         jb.push(3, short(3));
         assert_eq!(jb.pop(), Playout::Packet(short(0)));
         // The cap is 100 ms (ten packets); trimming goes back to 60 ms (six).

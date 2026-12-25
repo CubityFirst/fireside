@@ -35,11 +35,6 @@ pub struct CameraDevice {
     pub name: String,
 }
 
-/// Whether this platform can use cameras at all.
-pub fn supported() -> bool {
-    platform::supported()
-}
-
 /// The cameras plugged in right now.
 pub fn list() -> Result<Vec<CameraDevice>, String> {
     platform::list()

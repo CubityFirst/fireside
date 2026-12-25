@@ -49,7 +49,6 @@ const MAX_UNPACK_MEMORY_KIB: u32 = 128 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
-    pub tag: String,
     /// Release page, for showing notes.
     pub page_url: String,
     asset_name: String,
@@ -92,20 +91,23 @@ struct GhAsset {
     size: u64,
 }
 
-fn agent() -> anyhow::Result<ureq::Agent> {
-    // Same rustls + ring stack the QUIC side uses, with Mozilla's root store.
+/// Settings for HTTPS requests: the rustls and ring the QUIC side uses, with Mozilla's root store.
+pub fn tls_config() -> ureq::tls::TlsConfig {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls = ureq::tls::TlsConfig::builder()
+    ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::Rustls)
         .unversioned_rustls_crypto_provider(provider)
-        .build();
-    let config = ureq::Agent::config_builder()
-        .tls_config(tls)
+        .build()
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .tls_config(tls_config())
         .user_agent(format!("fireside-updater/{CURRENT_VERSION}"))
         .timeout_global(Some(std::time::Duration::from_secs(300)))
-        .build();
-    Ok(config.into())
+        .build()
+        .into()
 }
 
 /// Asks GitHub for the latest release. Returns it if it's newer than this build and has `binary`
@@ -113,7 +115,7 @@ fn agent() -> anyhow::Result<ureq::Agent> {
 pub fn check(binary: &str) -> anyhow::Result<Option<Release>> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let mut response =
-        agent()?.get(&url).header("Accept", "application/vnd.github+json").call().map_err(|e| match e {
+        agent().get(&url).header("Accept", "application/vnd.github+json").call().map_err(|e| match e {
             ureq::Error::StatusCode(404) => anyhow!("no releases published yet"),
             e => anyhow!(e).context("checking for updates"),
         })?;
@@ -149,7 +151,6 @@ fn newer(release: GhRelease, binary: &str, current: &semver::Version) -> anyhow:
         packed_url: url_of(&format!("{name}{PACKED_SUFFIX}")),
         sums_url,
         web_app_url: url_of(WEB_APP),
-        tag: release.tag_name,
         page_url: release.html_url,
     }))
 }
@@ -234,14 +235,14 @@ pub fn download_web_app(release: &Release) -> anyhow::Result<Option<Vec<u8>>> {
     let Some(url) = &release.web_app_url else {
         return Ok(None);
     };
-    let agent = agent()?;
+    let agent = agent();
     download(&agent, &download_sums(&agent, release)?, WEB_APP, url).map(Some)
 }
 
 /// Downloads, verifies and installs `release` over the running executable. Blocking. The new
 /// version takes effect after [`restart`].
 pub fn install(release: &Release) -> anyhow::Result<()> {
-    let bytes = download_program(&agent()?, release)?;
+    let bytes = download_program(&agent(), release)?;
 
     // Once replaced, Linux reports the running executable as "<path> (deleted)", so remember
     // where it is for `restart`.
@@ -348,7 +349,7 @@ mod tests {
         assert!(parse_version("nonsense").is_err());
     }
 
-    /// Hits the real GitHub API: `cargo test -p fireside-core -- --ignored live_check`.
+    /// Hits the real GitHub API: `cargo test -p fireside-update -- --ignored live_check`.
     #[test]
     #[ignore = "needs network"]
     fn live_check() {
@@ -429,7 +430,6 @@ mod tests {
     fn release_at(base: &str, web_app: bool) -> Release {
         Release {
             version: "0.2.0".into(),
-            tag: "v0.2.0".into(),
             page_url: format!("{base}/release"),
             asset_name: asset_name(SERVER),
             asset_url: format!("{base}/{}", asset_name(SERVER)),
@@ -478,7 +478,7 @@ mod tests {
         files.extend(packed.map(|b| (packed_name, b.to_vec())));
         let base = serve(files);
         let release = Release { packed_url: Some(format!("{base}/{packed_name}")), ..release_at(&base, false) };
-        download_program(&agent().unwrap(), &release)
+        download_program(&agent(), &release)
     }
 
     #[test]
@@ -507,7 +507,7 @@ mod tests {
     fn a_release_without_compressed_programs_still_downloads() {
         let raw = asset_name(SERVER);
         let base = serve(vec![("SHA256SUMS", sums(&[(&raw, b"program")])), (raw.clone().leak(), b"program".to_vec())]);
-        assert_eq!(download_program(&agent().unwrap(), &release_at(&base, false)).unwrap(), b"program");
+        assert_eq!(download_program(&agent(), &release_at(&base, false)).unwrap(), b"program");
     }
 
     #[test]

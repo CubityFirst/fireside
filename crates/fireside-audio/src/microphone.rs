@@ -72,6 +72,7 @@ mod tests {
     use crate::device::captured_ago;
     use crate::enhance::Enhancer;
     use crate::mixer::Mixer;
+    use crate::support::peak;
     use crate::voice_message::{MAX_BYTES, QUIET_AFTER, Recorder};
     use crate::{NoiseSuppression, SAMPLE_RATE, TransmitMode};
     use crate::{strong, support};
@@ -129,10 +130,6 @@ mod tests {
                 last = std::mem::replace(s, kept);
             }
         }
-    }
-
-    fn peak(samples: &[f32]) -> f32 {
-        samples.iter().fold(0.0, |peak, s| peak.max(s.abs()))
     }
 
     /// Hands over 20 ms captured `age` before `now` and returns the packets with sound in them.

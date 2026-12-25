@@ -14,8 +14,8 @@
 //!   to the output device's channels.
 //! - **Screen shares:** [`app_sound`] captures a shared application's sound, and [`stream_sound`]
 //!   plays the ones being watched in step with their pictures, mixed in beside voice.
-//! - **Threads:** [`Audio`] runs on its own threads (device control, encoding, and the device
-//!   callbacks). Its methods never block for long, so it's safe to call from async code.
+//! - **Threads:** [`Audio`] opens and closes devices on a thread of its own, and encodes and mixes in the
+//!   devices' callbacks. Its methods never block for long, so it's safe to call from async code.
 //!
 //! Opus comes from [`opus_rs`], a pure-Rust port of libopus, so building needs no C toolchain
 //! beyond what cpal itself wants (ALSA headers on Linux).
@@ -64,7 +64,7 @@ pub use device::list_devices;
 pub use engine::Audio;
 pub use settings::{AudioDevice, AudioEvent, AudioSettings, NoiseSuppression};
 #[cfg(target_arch = "wasm32")]
-pub use web::{Audio, list_devices};
+pub use web::Audio;
 
 /// Sample rate of everything between the device conversions.
 pub const SAMPLE_RATE: u32 = 48_000;

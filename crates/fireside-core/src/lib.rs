@@ -1317,9 +1317,9 @@ fn start_improving(shared: &Arc<Shared>, slot: &Arc<Mutex<Option<Arc<SearchProgr
         // Report before the search can finish, so the UI has a status for `Finished` to end.
         report_current();
         tick.tick().await; // The first tick is immediate.
-        let outcome = loop {
+        let next = loop {
             tokio::select! {
-                outcome = &mut search => break outcome,
+                next = &mut search => break next,
                 _ = tick.tick() => report_current(),
             }
         };
@@ -1330,8 +1330,8 @@ fn start_improving(shared: &Arc<Shared>, slot: &Arc<Mutex<Option<Arc<SearchProgr
             if identity.public_key() != public_key {
                 return; // The UI dropped this search's status when the identity changed.
             }
-            if let Ok(outcome) = outcome {
-                shared.search_from_here(identity.uid(), outcome.resume_from);
+            if let Ok(next) = next {
+                shared.search_from_here(identity.uid(), next);
             }
             identity.security_level()
         };

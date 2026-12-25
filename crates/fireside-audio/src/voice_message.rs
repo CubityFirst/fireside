@@ -16,7 +16,7 @@ use fireside_proto::voice::{MAX_OPUS_PAYLOAD, MAX_PACKET_SAMPLES, packet_samples
 use opus_rs::{Application, OpusDecoder, OpusEncoder, Signal};
 
 use crate::codec::OUT_CHANNELS;
-use crate::vad::{SILENCE_DB, level_db_interleaved};
+use crate::vad::{SILENCE_DB, level_db};
 use crate::{FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE};
 
 /// Longest voice message. Recording stops there.
@@ -168,7 +168,7 @@ impl Recorder {
         self.bytes += len + len / 255 + 1;
         self.packets.extend_from_slice(&(len as u16).to_le_bytes());
         self.packets.extend_from_slice(&self.packet[..len]);
-        let db = level_db_interleaved(&self.mono, 1);
+        let db = level_db(&self.mono);
         self.levels.push(db);
         self.db = self.db.max(db);
         self.raw_db = self.raw_db.max(raw_db);
@@ -328,7 +328,8 @@ fn checksum(page: &[u8]) -> u32 {
     })
 }
 
-/// Splits an Ogg file with one stream into its packets, each at most `longest` bytes.
+/// Splits an Ogg file with one stream into its packets. Gives up on one that runs on past
+/// [`MAX_PACKET`].
 fn packets(file: &[u8], mut each: impl FnMut(&[u8]) -> Result<(), &'static str>) -> Result<(), &'static str> {
     let (mut rest, mut serial, mut number, mut ended) = (file, None, 0u32, false);
     let mut packet: Vec<u8> = Vec::new();

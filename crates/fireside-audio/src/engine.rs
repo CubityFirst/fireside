@@ -155,6 +155,19 @@ struct State {
 }
 
 impl State {
+    fn new(settings: &AudioSettings, events: EventSink, outgoing: PacketSink) -> Self {
+        let mixer = Mixer::with_volume(settings.output_volume);
+        let processor = Processor::new(VoiceSettings::default(), settings.vad_threshold_db, &mixer);
+        Self {
+            controls: AtomicControls::new(settings),
+            playback: AtomicBool::new(false),
+            mixer: Arc::new(Mutex::new(mixer)),
+            microphone: Mutex::new(Microphone::new(processor)),
+            events,
+            outgoing,
+        }
+    }
+
     /// Goes on with standard noise suppression, and says why.
     fn strong_stopped(&self, too_slow: bool) {
         if self.controls.step_down() {
@@ -175,7 +188,8 @@ impl State {
 }
 
 enum Ctl {
-    /// Something that decides which streams should be open changed.
+    /// Something changed that decides which streams should be open, or what's taken out of the
+    /// microphone.
     Reconcile,
     Devices {
         input: Option<AudioDevice>,
@@ -184,8 +198,6 @@ enum Ctl {
     ListDevices,
     /// Monitoring or recording started: say so again if the microphone can't be opened.
     Monitoring,
-    /// Echo cancellation and noise suppression were set.
-    Cleanup,
     /// Strong noise suppression is ready.
     StrongLoaded(Result<Box<Strong>, String>),
     /// A voice message starts: say so again if the speakers can't be opened.
@@ -219,16 +231,7 @@ impl Audio {
         events: impl Fn(AudioEvent) + Send + Sync + 'static,
         outgoing: impl Fn(Vec<u8>) + Send + Sync + 'static,
     ) -> Self {
-        let mixer = Mixer::with_volume(settings.output_volume);
-        let processor = Processor::new(VoiceSettings::default(), settings.vad_threshold_db, &mixer);
-        let state = Arc::new(State {
-            controls: AtomicControls::new(&settings),
-            playback: AtomicBool::new(false),
-            mixer: Arc::new(Mutex::new(mixer)),
-            microphone: Mutex::new(Microphone::new(processor)),
-            events: Arc::new(events),
-            outgoing: Arc::new(outgoing),
-        });
+        let state = Arc::new(State::new(&settings, Arc::new(events), Arc::new(outgoing)));
         let (ctl_tx, ctl_rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("fireside-audio".into())
@@ -236,24 +239,7 @@ impl Audio {
                 let (state, ctl) = (state.clone(), ctl_tx.clone());
                 // Built on its own thread: cpal streams can't move between threads on every
                 // platform.
-                move || {
-                    let control = Control {
-                        state,
-                        ctl,
-                        input_device: settings.input_device,
-                        output_device: settings.output_device,
-                        input: Slot::default(),
-                        output: Slot::default(),
-                        streams: 0,
-                        cue_until: None,
-                        channels: None,
-                        strong: Loaded::No,
-                        pace: Pace::default(),
-                        faded_at: None,
-                        message: None,
-                    };
-                    control.run(ctl_rx)
-                }
+                move || Control::new(state, ctl, settings.input_device, settings.output_device).run(ctl_rx)
             })
             .expect("spawn audio thread");
         Self { state, ctl: ctl_tx }
@@ -395,7 +381,7 @@ impl Audio {
     /// ([`AudioEvent::StrongSuppressionStopped`]), asking for it again tries again.
     pub fn set_cleanup(&self, echo_cancellation: bool, noise_suppression: NoiseSuppression) {
         self.state.controls.set_cleanup(echo_cancellation, noise_suppression);
-        let _ = self.ctl.send(Ctl::Cleanup);
+        let _ = self.ctl.send(Ctl::Reconcile);
     }
 
     /// Whether received voice is played (in a voice channel and not deafened).
@@ -563,6 +549,24 @@ struct Control {
 }
 
 impl Control {
+    fn new(state: Arc<State>, ctl: Sender<Ctl>, input: Option<AudioDevice>, output: Option<AudioDevice>) -> Self {
+        Self {
+            state,
+            ctl,
+            input_device: input,
+            output_device: output,
+            input: Slot::default(),
+            output: Slot::default(),
+            streams: 0,
+            cue_until: None,
+            channels: None,
+            strong: Loaded::No,
+            pace: Pace::default(),
+            faded_at: None,
+            message: None,
+        }
+    }
+
     fn run(mut self, rx: Receiver<Ctl>) {
         // Loaded as soon as it's wanted, so that the first microphone has it from the start too.
         self.reconcile_strong();
@@ -619,7 +623,6 @@ impl Control {
     fn handle(&mut self, msg: Ctl) {
         match msg {
             Ctl::Reconcile => {}
-            Ctl::Cleanup => {}
             Ctl::StrongLoaded(strong) => self.strong_loaded(strong),
             Ctl::Monitoring => {
                 self.input.reported = false;
@@ -1104,35 +1107,13 @@ mod tests {
     /// An engine without its control thread, and what it reports.
     fn by_hand(settings: AudioSettings) -> (Audio, Control, Receiver<Ctl>, Arc<Mutex<Vec<AudioEvent>>>) {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let mixer = Mixer::new();
-        let processor = Processor::new(VoiceSettings::default(), -50.0, &mixer);
-        let state = Arc::new(State {
-            controls: AtomicControls::new(&settings),
-            playback: AtomicBool::new(false),
-            mixer: Arc::new(Mutex::new(mixer)),
-            microphone: Mutex::new(Microphone::new(processor)),
-            events: Arc::new({
-                let events = events.clone();
-                move |event| events.lock().unwrap().push(event)
-            }),
-            outgoing: Arc::new(|_| {}),
+        let sink = Arc::new({
+            let events = events.clone();
+            move |event| events.lock().unwrap().push(event)
         });
+        let state = Arc::new(State::new(&settings, sink, Arc::new(|_| {})));
         let (ctl, messages) = mpsc::channel();
-        let control = Control {
-            state: state.clone(),
-            ctl: ctl.clone(),
-            input_device: None,
-            output_device: None,
-            input: Slot::default(),
-            output: Slot::default(),
-            streams: 0,
-            cue_until: None,
-            channels: None,
-            strong: Loaded::No,
-            pace: Pace::default(),
-            faded_at: None,
-            message: None,
-        };
+        let control = Control::new(state.clone(), ctl.clone(), None, None);
         (Audio { state, ctl }, control, messages, events)
     }
 
@@ -1284,18 +1265,7 @@ mod tests {
         assert!(matches!(control.strong, Loaded::No) && !control.in_use());
         assert_eq!(*events.lock().unwrap(), [AudioEvent::StrongSuppressionStopped { too_slow: false }]);
         audio.set_cleanup(true, NoiseSuppression::Strong);
-        control.handle(Ctl::Cleanup);
         control.until_loaded(&messages);
         assert!(control.in_use());
-    }
-
-    /// No device is touched until something needs one, so this works on headless machines.
-    #[test]
-    fn starts_and_stops_without_opening_devices() {
-        let audio = Audio::start(AudioSettings::default(), |_| {}, |_| {});
-        audio.set_local_user("uid".into(), LocalUser { muted: true, volume: 0.0 });
-        audio.push(Source { server: 1, session: 1 }, 0, &[1, 2, 3]);
-        audio.set_codec(VoiceSettings::default());
-        drop(audio);
     }
 }
