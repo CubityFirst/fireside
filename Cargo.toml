@@ -169,3 +169,8 @@ opt-level = 0
 [profile.dev.package.fireside-video]
 # Per-pixel scaling and colour conversion is far too slow unoptimised for live video.
 opt-level = 3
+
+[profile.dev.package.fireside-audio]
+# Its tests put minutes of sound through the microphone clean-up, which takes minutes unoptimised.
+# Overflow checks and debug assertions stay on.
+opt-level = 2
