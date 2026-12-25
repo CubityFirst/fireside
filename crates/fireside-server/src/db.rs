@@ -301,14 +301,35 @@ pub fn now_ms() -> i64 {
 
 impl Db {
     pub async fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::open_with(path, true).await
+    }
+
+    /// The same, but never waiting for the disk. Tests write a lot and don't lose power.
+    #[cfg(test)]
+    pub(crate) async fn open_unflushed(path: &Path) -> anyhow::Result<Self> {
+        Self::open_with(path, false).await
+    }
+
+    /// Closes every connection.
+    #[cfg(test)]
+    pub(crate) async fn close(self) {
+        // The one that can write goes last, as the last to close empties the write-ahead log.
+        for pool in [self.search, self.reads, self.pool] {
+            pool.close().await;
+        }
+    }
+
+    async fn open_with(path: &Path, flushed: bool) -> anyhow::Result<Self> {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(if flushed { SqliteSynchronous::Full } else { SqliteSynchronous::Off })
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new().max_connections(4).connect_with(options.clone()).await?;
         crate::migrations::all().run(&pool).await?;
         let options = options.synchronous(SqliteSynchronous::Normal);
+        let options = if flushed { options } else { options.synchronous(SqliteSynchronous::Off) };
         let reads = SqlitePoolOptions::new().max_connections(1).connect_lazy_with(options);
         let reads_flush = std::sync::Arc::new(crate::reads::Flush::new(path));
         let db = Self { pool, search: crate::search::pool(path), reads, reads_flush };
@@ -1637,23 +1658,10 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A fresh database in its own temp file, removed when the guard drops.
-    struct TempDb(std::path::PathBuf);
-
-    impl Drop for TempDb {
-        fn drop(&mut self) {
-            for ext in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{ext}", self.0.display()));
-            }
-        }
-    }
+    use crate::test_db::TempDb;
 
     async fn open() -> (Db, TempDb) {
-        let mut raw = [0u8; 8];
-        getrandom::fill(&mut raw).unwrap();
-        let path = std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw)));
-        (Db::open(&path).await.unwrap(), TempDb(path))
+        TempDb::open().await
     }
 
     /// Channel names per category, in sidebar order.
@@ -1678,7 +1686,8 @@ mod tests {
 
     #[tokio::test]
     async fn only_what_was_read_doesnt_wait_for_the_disk() {
-        let (db, _guard) = open().await;
+        let guard = TempDb::empty();
+        let db = Db::open(guard.path()).await.unwrap();
         let (full, normal) = (2, 1);
         for (pool, expected) in [(&db.pool, full), (&db.reads, normal)] {
             let (synchronous,): (i64,) = sqlx::query_as("PRAGMA synchronous").fetch_one(pool).await.unwrap();
@@ -1739,12 +1748,6 @@ mod tests {
         assert!(!db.move_category(voice, 0).await.unwrap());
     }
 
-    fn temp_path() -> std::path::PathBuf {
-        let mut raw = [0u8; 8];
-        getrandom::fill(&mut raw).unwrap();
-        std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw)))
-    }
-
     async fn add_user(db: &Db, uid: &str) {
         assert_eq!(db.upsert_user(uid, &[0; 32], uid, 8).await.unwrap().ban, None);
     }
@@ -1774,10 +1777,9 @@ mod tests {
 
     #[tokio::test]
     async fn old_admin_group_becomes_admin_role() {
-        let path = temp_path();
-        let _guard = TempDb(path.clone());
+        let guard = TempDb::empty();
         {
-            let options = SqliteConnectOptions::new().filename(&path).create_if_missing(true).foreign_keys(true);
+            let options = SqliteConnectOptions::new().filename(guard.path()).create_if_missing(true).foreign_keys(true);
             let pool = SqlitePool::connect_with(options).await.unwrap();
             crate::migrations::all().run_to(3, &pool).await.unwrap();
             for uid in ["alice", "bob"] {
@@ -1796,7 +1798,7 @@ mod tests {
                 .unwrap();
             pool.close().await;
         }
-        let db = Db::open(&path).await.unwrap();
+        let db = Db::open_unflushed(guard.path()).await.unwrap();
         assert_eq!(db.member_roles("alice").await.unwrap(), vec![1]);
         assert!(db.member_roles("bob").await.unwrap().is_empty());
         assert!(!db.needs_admin_key().await.unwrap());
@@ -2015,10 +2017,9 @@ mod tests {
 
     #[tokio::test]
     async fn members_from_before_0006_joined_unknown() {
-        let path = temp_path();
-        let _guard = TempDb(path.clone());
+        let guard = TempDb::empty();
         {
-            let options = SqliteConnectOptions::new().filename(&path).create_if_missing(true).foreign_keys(true);
+            let options = SqliteConnectOptions::new().filename(guard.path()).create_if_missing(true).foreign_keys(true);
             let pool = SqlitePool::connect_with(options).await.unwrap();
             crate::migrations::all().run_to(5, &pool).await.unwrap();
             sqlx::query(
@@ -2029,7 +2030,7 @@ mod tests {
             .unwrap();
             pool.close().await;
         }
-        let db = Db::open(&path).await.unwrap();
+        let db = Db::open_unflushed(guard.path()).await.unwrap();
         let old = db.member("old").await.unwrap().unwrap();
         assert_eq!((old.joined_via, old.security_level), (JoinMethod::Unknown, 0));
         // Their next connection doesn't make them a newcomer either.
@@ -2283,10 +2284,8 @@ mod tests {
     /// Roles that could delete messages before pins existed can pin them too.
     #[tokio::test]
     async fn moderators_get_pin_messages() {
-        let mut raw = [0u8; 8];
-        getrandom::fill(&mut raw).unwrap();
-        let guard = TempDb(std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw))));
-        let options = SqliteConnectOptions::new().filename(&guard.0).create_if_missing(true);
+        let guard = TempDb::empty();
+        let options = SqliteConnectOptions::new().filename(guard.path()).create_if_missing(true);
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
         let mut before = crate::migrations::all();
         before.migrations = before.migrations.iter().filter(|m| m.version < 19).cloned().collect::<Vec<_>>().into();
@@ -2303,7 +2302,7 @@ mod tests {
         }
         pool.close().await;
 
-        let db = Db::open(&guard.0).await.unwrap();
+        let db = Db::open_unflushed(guard.path()).await.unwrap();
         let roles = db.roles().await.unwrap();
         let perms = |name: &str| roles.iter().find(|r| r.name == name).unwrap().permissions;
         assert_eq!(perms("Mods"), Permissions::DELETE_MESSAGES | Permissions::PIN_MESSAGES);
@@ -2313,10 +2312,8 @@ mod tests {
     /// Webhooks landed after later migrations had: a server that already has those gets them too.
     #[tokio::test]
     async fn webhooks_come_to_a_server_with_later_migrations() {
-        let mut raw = [0u8; 8];
-        getrandom::fill(&mut raw).unwrap();
-        let guard = TempDb(std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw))));
-        let options = SqliteConnectOptions::new().filename(&guard.0).create_if_missing(true);
+        let guard = TempDb::empty();
+        let options = SqliteConnectOptions::new().filename(guard.path()).create_if_missing(true);
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
         let mut before = crate::migrations::all();
         before.migrations = before.migrations.iter().filter(|m| m.version != 29).cloned().collect::<Vec<_>>().into();
@@ -2330,7 +2327,7 @@ mod tests {
 
         // Twice: it's only applied once.
         for id in 1..=2 {
-            let db = Db::open(&guard.0).await.unwrap();
+            let db = Db::open_unflushed(guard.path()).await.unwrap();
             let has: Vec<(i64,)> = sqlx::query_as(versions).fetch_all(&db.pool).await.unwrap();
             assert_eq!(has[..3], [(28,), (29,), (31,)]);
             assert_eq!(db.owner().await.unwrap().as_deref(), Some("alice"));
@@ -2344,10 +2341,8 @@ mod tests {
     #[tokio::test]
     async fn manage_soundboard_is_split_off_once() {
         use Permissions as P;
-        let mut raw = [0u8; 8];
-        getrandom::fill(&mut raw).unwrap();
-        let guard = TempDb(std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw))));
-        let options = SqliteConnectOptions::new().filename(&guard.0).create_if_missing(true);
+        let guard = TempDb::empty();
+        let options = SqliteConnectOptions::new().filename(guard.path()).create_if_missing(true);
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
         let mut before = crate::migrations::all();
         before.migrations = before.migrations.iter().filter(|m| m.version < 28).cloned().collect::<Vec<_>>().into();
@@ -2373,7 +2368,7 @@ mod tests {
         pool.close().await;
 
         let stored = |roles: &[Role]| roles.iter().map(|r| (r.name.clone(), r.permissions)).collect::<Vec<_>>();
-        let db = Db::open(&guard.0).await.unwrap();
+        let db = Db::open_unflushed(guard.path()).await.unwrap();
         let roles = db.roles().await.unwrap();
         let want = |emoji, too| {
             [
@@ -2397,7 +2392,7 @@ mod tests {
             db.update_role(&Role { permissions: perms, ..role }).await.unwrap();
         }
         db.pool.close().await;
-        let db = Db::open(&guard.0).await.unwrap();
+        let db = Db::open_unflushed(guard.path()).await.unwrap();
         assert_eq!(stored(&db.roles().await.unwrap()), want(P::MANAGE_EMOJI, P::MANAGE_SOUNDBOARD));
     }
 
@@ -2579,10 +2574,8 @@ mod tests {
     /// several in one second.
     #[tokio::test]
     async fn older_messages_get_ordered_millisecond_times() {
-        let mut raw = [0u8; 8];
-        getrandom::fill(&mut raw).unwrap();
-        let guard = TempDb(std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw))));
-        let options = SqliteConnectOptions::new().filename(&guard.0).create_if_missing(true);
+        let guard = TempDb::empty();
+        let options = SqliteConnectOptions::new().filename(guard.path()).create_if_missing(true);
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
         let mut before = crate::migrations::all();
         before.migrations = before.migrations.iter().filter(|m| m.version < 8).cloned().collect::<Vec<_>>().into();
@@ -2611,7 +2604,7 @@ mod tests {
         }
         pool.close().await;
 
-        let db = Db::open(&guard.0).await.unwrap();
+        let db = Db::open_unflushed(guard.path()).await.unwrap();
         let rows: Vec<(i64, i64)> =
             sqlx::query_as("SELECT channel_id, sent_ms FROM messages ORDER BY id").fetch_all(&db.pool).await.unwrap();
         assert_eq!(rows[..5], [(1, 100_000), (1, 100_001), (2, 100_000), (1, 100_002), (1, 101_000)]);

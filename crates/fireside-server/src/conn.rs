@@ -2648,25 +2648,15 @@ pub(crate) mod tests {
     use super::*;
     use crate::config::Config;
     use crate::db::Db;
+    use crate::test_db::TempDb;
     use fireside_proto::integration::{AppSetup, IntegrationAction};
     use fireside_proto::{EVERYONE_ROLE, MAX_IMAGE_BYTES};
 
-    /// A server with a fresh database in a temp file, removed when the guard drops.
+    /// A server with a fresh database in a folder of its own, removed when the guard drops.
     pub(crate) struct Server {
         pub(crate) ctx: Arc<Ctx>,
         pub(crate) path: std::path::PathBuf,
-    }
-
-    impl Drop for Server {
-        fn drop(&mut self) {
-            for ext in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{ext}", self.path.display()));
-            }
-            // Attached files, if a test had any.
-            let _ = std::fs::remove_dir_all(self.path.with_extension("files"));
-            // The config, once a test has changed a setting.
-            let _ = std::fs::remove_file(self.path.with_extension("toml"));
-        }
+        _guard: TempDb,
     }
 
     /// The defaults, with attached files in a folder of the test's own.
@@ -2677,19 +2667,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn server() -> Server {
-        let mut tag = [0u8; 8];
-        getrandom::fill(&mut tag).unwrap();
-        let path = std::env::temp_dir().join(format!("fireside-conn-test-{}.db", hex::encode(tag)));
-        let db = Db::open(&path).await.unwrap();
+        let (db, guard) = TempDb::open().await;
+        let path = guard.path().to_owned();
         let ctx = Arc::new(Ctx::new(test_config(&path), path.with_extension("toml"), db).await.unwrap());
-        Server { ctx, path }
+        Server { ctx, path, _guard: guard }
     }
 
     impl Server {
         /// Stops the server and starts it again on the same database: nobody's connected, and
         /// only what was stored is left.
         pub(crate) async fn restart(&mut self) {
-            let db = Db::open(&self.path).await.unwrap();
+            let db = Db::open_unflushed(&self.path).await.unwrap();
             let path = self.path.with_extension("toml");
             let config = if path.exists() { Config::load_or_create(&path).unwrap() } else { test_config(&self.path) };
             self.ctx = Arc::new(Ctx::new(config, path, db).await.unwrap());

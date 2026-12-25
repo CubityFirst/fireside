@@ -38,6 +38,8 @@ mod scheduled;
 mod search;
 mod sign_in;
 mod slow_mode;
+#[cfg(test)]
+mod test_db;
 mod throttle;
 mod tls;
 mod update;

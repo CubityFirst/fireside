@@ -2733,31 +2733,19 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::conn::tests::Device;
-    use crate::db::Db;
+    use crate::test_db::TempDb;
 
-    /// A server with a fresh database in a temp file, removed when the guard drops.
+    /// A server with a fresh database in a folder of its own, removed when the guard drops.
     struct Server {
         ctx: Arc<Ctx>,
-        path: std::path::PathBuf,
-    }
-
-    impl Drop for Server {
-        fn drop(&mut self) {
-            for ext in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{ext}", self.path.display()));
-            }
-            // Written by `Ctx::update_config`.
-            let _ = std::fs::remove_file(self.path.with_extension("toml"));
-        }
+        _guard: TempDb,
     }
 
     async fn server() -> Server {
-        let mut tag = [0u8; 8];
-        getrandom::fill(&mut tag).unwrap();
-        let path = std::env::temp_dir().join(format!("fireside-irc-test-{}.db", hex::encode(tag)));
-        let db = Db::open(&path).await.unwrap();
-        let ctx = Arc::new(Ctx::new(Config::default(), path.with_extension("toml"), db).await.unwrap());
-        Server { ctx, path }
+        let (db, guard) = TempDb::open().await;
+        let config = guard.path().with_extension("toml");
+        let ctx = Arc::new(Ctx::new(Config::default(), config, db).await.unwrap());
+        Server { ctx, _guard: guard }
     }
 
     /// Makes `uid` a known identity and returns an IRC password for it.
@@ -2917,6 +2905,8 @@ mod tests {
             ["m3", "m4", "m5"]
         );
         assert_eq!(bodies(&c.ask(&format!("CHATHISTORY AFTER #general msgid={} 3", ids[2])).await), ["m3", "m4", "m5"]);
+        // Connected again, for a full flood allowance: past it, each request waits a second.
+        let (mut c, _) = Client::connect(&s.ctx, "ash", CAPS).await;
         // A later line of a long message names the same message.
         assert_eq!(bodies(&c.ask(&format!("CHATHISTORY AFTER #general msgid={}-1 1", ids[2])).await), ["m3"]);
         assert_eq!(bodies(&c.ask(&format!("CHATHISTORY LATEST #general msgid={} 10", ids[7])).await), ["m8", "m9"]);
@@ -2933,6 +2923,7 @@ mod tests {
             bodies(&c.ask(&format!("CHATHISTORY BETWEEN #general msgid={} msgid={} 10", ids[1], ids[6])).await),
             ["m2", "m3", "m4", "m5"]
         );
+        let (mut c, _) = Client::connect(&s.ctx, "ash", CAPS).await;
         // Backwards: counted from the first reference.
         assert_eq!(
             bodies(&c.ask(&format!("CHATHISTORY BETWEEN #general msgid={} msgid={} 2", ids[6], ids[1])).await),
@@ -3007,6 +2998,8 @@ mod tests {
             fail(c.ask("CHATHISTORY BEFORE #general timestamp=yesterday 5").await),
             "CHATHISTORY INVALID_PARAMS BEFORE timestamp=yesterday :Invalid timestamp"
         );
+        // Connected again, for a full flood allowance: past it, each request waits a second.
+        let (mut c, _) = Client::connect(&s.ctx, "ash", CAPS).await;
         assert_eq!(
             fail(c.ask("CHATHISTORY BEFORE #general when=now 5").await),
             "CHATHISTORY INVALID_MSGREFTYPE BEFORE when=now :Unknown message reference type"

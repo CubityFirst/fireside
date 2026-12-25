@@ -250,24 +250,11 @@ pub struct Stored {
 mod tests {
     use fireside_proto::ChannelKind;
 
-    use super::*;
-
-    async fn open() -> (Db, std::path::PathBuf) {
-        let mut raw = [0u8; 8];
-        getrandom::fill(&mut raw).unwrap();
-        let path = std::env::temp_dir().join(format!("fireside-irc-store-{}.db", u64::from_le_bytes(raw)));
-        (Db::open(&path).await.unwrap(), path)
-    }
-
-    fn cleanup(path: &std::path::Path) {
-        for ext in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
-        }
-    }
+    use crate::test_db::TempDb;
 
     #[tokio::test]
     async fn message_times_are_unique_and_increasing_per_channel() {
-        let (db, path) = open().await;
+        let (db, _guard) = TempDb::open().await;
         let general = db.channels().await.unwrap()[0].id;
         let other = db.create_channel("other", ChannelKind::Text, None).await.unwrap();
         let mut last = 0;
@@ -289,12 +276,11 @@ mod tests {
         let newest = db.history_between(general, (i64::MIN, i64::MIN), (i64::MAX, i64::MAX), 3, true).await.unwrap();
         let bodies: Vec<&str> = newest.iter().map(|s| s.message.body.as_str()).collect();
         assert_eq!(bodies, ["m17", "m18", "m19"]);
-        cleanup(&path);
     }
 
     #[tokio::test]
     async fn read_markers_only_move_forward() {
-        let (db, path) = open().await;
+        let (db, _guard) = TempDb::open().await;
         db.upsert_user("ash", &[0; 32], "ash", 8).await.unwrap();
         assert_eq!(db.read_marker("ash", "c:1").await.unwrap(), None);
         assert_eq!(db.set_read_marker("ash", "c:1", 1000).await.unwrap(), (1000, true));
@@ -303,6 +289,5 @@ mod tests {
         assert_eq!(db.set_read_marker("ash", "c:1", 2000).await.unwrap(), (2000, true));
         assert_eq!(db.read_marker("ash", "c:1").await.unwrap(), Some(2000));
         assert_eq!(db.read_marker("ash", "c:2").await.unwrap(), None);
-        cleanup(&path);
     }
 }

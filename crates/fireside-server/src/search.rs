@@ -444,10 +444,8 @@ mod tests {
     /// deleting one still takes its old words out.
     #[tokio::test]
     async fn messages_from_before_the_index_are_found() {
-        let mut raw = [0u8; 8];
-        getrandom::fill(&mut raw).unwrap();
-        let path = std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw)));
-        let options = SqliteConnectOptions::new().filename(&path).create_if_missing(true);
+        let guard = crate::test_db::TempDb::empty();
+        let options = SqliteConnectOptions::new().filename(guard.path()).create_if_missing(true);
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
         let mut before = crate::migrations::all();
         before.migrations = before.migrations.iter().filter(|m| m.version < 22).cloned().collect::<Vec<_>>().into();
@@ -466,7 +464,7 @@ mod tests {
         }
         pool.close().await;
 
-        let db = Db::open(&path).await.unwrap();
+        let db = Db::open_unflushed(guard.path()).await.unwrap();
         db.edit_message(1, 2, "x", "new torch", Pings::default()).await.unwrap().unwrap();
         sqlx::query("DELETE FROM messages WHERE id = 1").execute(&db.pool).await.unwrap();
         for (words, want) in [("lantern", vec![3]), ("torch", vec![2]), ("old", vec![3])] {
@@ -477,10 +475,5 @@ mod tests {
             .execute(&db.pool)
             .await
             .expect("the index matches the messages");
-        db.pool.close().await;
-        db.search.close().await;
-        for end in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{end}", path.display()));
-        }
     }
 }
