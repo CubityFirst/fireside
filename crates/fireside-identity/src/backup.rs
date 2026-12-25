@@ -121,9 +121,6 @@ impl RecoveryCode {
                 _ => check = check << 5 | value,
             }
             chars += 1;
-            if chars > CODE_CHARS {
-                return Err(CodeError::NotACode);
-            }
         }
         if chars != CODE_CHARS {
             return Err(CodeError::NotACode);

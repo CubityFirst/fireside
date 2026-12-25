@@ -290,7 +290,7 @@ where
 
 /// Writes interleaved stereo `(left, right)` to one device frame of any width: averaged for
 /// mono, left and right first with their average in any further channels (centre, surrounds),
-/// which keeps voice audible on every speaker as before stereo.
+/// which keeps voice audible on every speaker.
 fn write_frame<T: SizedSample + FromSample<f32>>(frame: &mut [T], left: f32, right: f32) {
     match frame {
         [mono] => *mono = T::from_sample((left + right) * 0.5),

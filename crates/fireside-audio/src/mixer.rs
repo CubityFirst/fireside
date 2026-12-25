@@ -236,11 +236,6 @@ impl Mixer {
         self.streams.clear();
     }
 
-    /// Senders currently playing audio.
-    pub fn active(&self) -> usize {
-        self.streams.values().filter(|s| s.jitter.is_playing()).count()
-    }
-
     /// Renders the next 20 ms into `out` ([`TICK_LEN`] long, interleaved stereo).
     pub fn render(&mut self, out: &mut [f32]) {
         self.render_at(now_us(), out);
@@ -384,28 +379,6 @@ mod tests {
     }
 
     #[test]
-    fn plays_a_sender() {
-        let p = packets(440.0, 0.3, 10);
-        let mut mixer = Mixer::new();
-        let out = run(&mut mixer, &[(A, &p)], 10);
-        assert!(level_db(&out[8]) > -20.0);
-        assert_eq!(mixer.active(), 1);
-    }
-
-    #[test]
-    fn sums_senders() {
-        let a = packets(440.0, 0.2, 10);
-        let b = packets(660.0, 0.2, 10);
-        let single = run(&mut Mixer::new(), &[(A, &a)], 10);
-        let both = run(&mut Mixer::new(), &[(A, &a), (B, &b)], 10);
-        let only_b = run(&mut Mixer::new(), &[(B, &b)], 10);
-        // Below the soft-clip knee, mixing is plain addition.
-        for i in 0..TICK_LEN {
-            assert!((both[8][i] - (single[8][i] + only_b[8][i])).abs() < 1e-5);
-        }
-    }
-
-    #[test]
     fn applies_volume_and_mute_by_uid() {
         let p = packets(440.0, 0.2, 10);
         let reference = run(&mut Mixer::new(), &[(A, &p)], 10);
@@ -487,6 +460,7 @@ mod tests {
         let both = run(&mut Mixer::new(), &[(A, &voice), (B, &stereo)], 10);
         let only_voice = run(&mut Mixer::new(), &[(A, &voice)], 10);
         let only_music = run(&mut Mixer::new(), &[(B, &stereo)], 10);
+        // Below the soft-clip knee, mixing is plain addition.
         for i in 0..TICK_LEN {
             assert!((both[8][i] - (only_voice[8][i] + only_music[8][i])).abs() < 1e-5);
         }

@@ -6,10 +6,6 @@ use super::{CaptureSource, FrameSlot, SourceId, Thumbnail};
 
 const UNSUPPORTED: &str = "screen sharing isn't supported on this platform yet";
 
-pub fn supported() -> bool {
-    false
-}
-
 pub fn list_sources() -> Result<Vec<CaptureSource>, String> {
     Err(UNSUPPORTED.into())
 }

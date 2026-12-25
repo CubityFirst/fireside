@@ -89,11 +89,6 @@ impl Identity {
         Zeroizing::new(self.key.to_scalar_bytes())
     }
 
-    /// The X25519 public key matching [`Identity::x25519_secret`].
-    pub fn x25519_public(&self) -> [u8; 32] {
-        self.key.verifying_key().to_montgomery().to_bytes()
-    }
-
     /// The key for messages between this identity and `peer`. Checks the peer's key against
     /// their UID first, so a substituted key fails here rather than producing a wrong key.
     pub fn dm_key(&self, peer: &Uid, peer_public_key: &[u8; 32]) -> Result<PairKey, DmError> {
@@ -105,10 +100,7 @@ impl Identity {
         }
         let me = self.uid();
         let (lo, hi) = if me.as_bytes() <= peer.as_bytes() { (me, *peer) } else { (*peer, me) };
-        let mut info = Vec::with_capacity(KDF_INFO.len() + 40);
-        info.extend_from_slice(KDF_INFO);
-        info.extend_from_slice(lo.as_bytes());
-        info.extend_from_slice(hi.as_bytes());
+        let info = [KDF_INFO, lo.as_bytes(), hi.as_bytes()].concat();
         let mut key = [0u8; 32];
         Hkdf::<Sha256>::new(Some(KDF_SALT), &shared)
             .expand(&info, &mut key)
@@ -141,21 +133,12 @@ impl std::fmt::Debug for PairKey {
 }
 
 impl PairKey {
-    pub fn peer(&self) -> Uid {
-        self.peer
-    }
-
     fn cipher(&self) -> XChaCha20Poly1305 {
         XChaCha20Poly1305::new(&(*self.key).into())
     }
 
     fn aad(sender: &Uid, recipient: &Uid) -> Vec<u8> {
-        let mut aad = Vec::with_capacity(AAD_DOMAIN.len() + 41);
-        aad.extend_from_slice(AAD_DOMAIN);
-        aad.push(FORMAT);
-        aad.extend_from_slice(sender.as_bytes());
-        aad.extend_from_slice(recipient.as_bytes());
-        aad
+        [AAD_DOMAIN, &[FORMAT], sender.as_bytes(), recipient.as_bytes()].concat()
     }
 
     /// Encrypts a message from this identity to the peer, with a fresh random nonce.
@@ -196,7 +179,6 @@ mod tests {
         let id = Identity::generate("alice").unwrap();
         // The converted public key is the converted secret times the base point.
         let from_secret = MontgomeryPoint::mul_base_clamped(*id.x25519_secret()).to_bytes();
-        assert_eq!(id.x25519_public(), from_secret);
         assert_eq!(x25519_public(&id.public_key()).unwrap(), from_secret);
     }
 
@@ -212,7 +194,7 @@ mod tests {
             hex_bytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
         );
         assert_eq!(
-            id.x25519_public().to_vec(),
+            x25519_public(&id.public_key()).unwrap().to_vec(),
             hex_bytes("d85e07ec22b0ad881537c2f44d662d1a143cf830c57aca4305d85c7a90f6b62e")
         );
         // libsodium returns the secret clamped; X25519 clamps on use, so compare clamped.

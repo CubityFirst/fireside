@@ -2,8 +2,6 @@
 //! stall the audio: starting, playing, losing packets and going quiet do neither there.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::time::Duration;
 
 use fireside_audio::codec::Encoder;
@@ -11,36 +9,15 @@ use fireside_audio::mixer::{Mixer, TICK_LEN};
 use fireside_audio::stream_sound::now_us;
 use fireside_audio::{FRAME_SAMPLES, LocalUser};
 
-thread_local! {
-    /// Allocations and frees on this thread.
-    static TOUCHED: Cell<usize> = const { Cell::new(0) };
+#[path = "support/counting.rs"]
+mod counting;
+
+use counting::{ALLOCATED, FREED};
+
+/// Allocations and frees on this thread.
+fn touched() -> usize {
+    ALLOCATED.get() + FREED.get()
 }
-
-struct Counting;
-
-// SAFETY: every call goes to the system allocator unchanged; this only counts them.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        TOUCHED.set(TOUCHED.get() + 1);
-        // SAFETY: the caller keeps `alloc`'s contract.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        TOUCHED.set(TOUCHED.get() + 1);
-        // SAFETY: the caller keeps `dealloc`'s contract.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        TOUCHED.set(TOUCHED.get() + 1);
-        // SAFETY: the caller keeps `realloc`'s contract.
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
 
 #[test]
 fn mixing_stream_sounds_never_allocates() {
@@ -57,9 +34,9 @@ fn mixing_stream_sounds_never_allocates() {
     let callback = std::thread::spawn(move || {
         let mut out = [0.0; TICK_LEN];
         while asked.recv().is_ok() {
-            let before = TOUCHED.get();
+            let before = touched();
             mixer.render(&mut out);
-            let touched = TOUCHED.get() - before;
+            let touched = touched() - before;
             answer.send((touched, out.iter().fold(0.0, |m, s| s.abs().max(m)))).unwrap();
         }
     });

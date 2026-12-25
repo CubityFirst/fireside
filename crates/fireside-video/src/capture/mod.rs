@@ -73,11 +73,6 @@ pub struct CapturedFrame {
     pub captured_us: u64,
 }
 
-/// Whether this platform can capture at all.
-pub fn supported() -> bool {
-    platform::supported()
-}
-
 /// Monitors first, then windows, front to back.
 pub fn list_sources() -> Result<Vec<CaptureSource>, String> {
     platform::list_sources()

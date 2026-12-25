@@ -1551,7 +1551,7 @@ mod tests {
             let ((busy, is_busy), (done, until)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
             let sound = Some(Arc::new(video.sounds.open(Default::default())));
             let player = Player::new(Busy(busy, until));
-            player.push(keyframe.clone(), true, 1);
+            player.push_later(keyframe.clone(), Codec::H264, true, 1, Duration::ZERO);
             is_busy.recv_timeout(Duration::from_secs(10)).unwrap();
             let watch = Watch { reorder: Reorder::new(), player, said_av1: false, counters: Arc::default(), sound };
             video.servers.lock().unwrap().get_mut(&1).unwrap().watching.insert((8, 0), watch);

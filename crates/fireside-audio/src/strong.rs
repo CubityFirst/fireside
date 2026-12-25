@@ -253,7 +253,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::support;
+    use crate::support::{self, peak};
 
     /// One for a stream of this many channels that never gives up. There are a few to copy from,
     /// as copies of the same one run in turns, and tests would wait for each other.
@@ -334,10 +334,6 @@ pub(crate) mod tests {
         static SAID: LazyLock<Vec<f32>> = LazyLock::new(|| support::babble(1, 115.0, 8.0));
         let said = SAID.as_chunks::<BLOCK>().0;
         said[block % said.len()]
-    }
-
-    fn peak(samples: &[f32]) -> f32 {
-        samples.iter().fold(0.0, |peak, s| peak.max(s.abs()))
     }
 
     /// What comes out is a sum of what went in, weighed by what the network makes of it. So with

@@ -212,11 +212,8 @@ mod tests {
     fn stream(w: u32, h: u32, count: u64) -> Vec<Vec<u8>> {
         let mut pattern = TestPattern::new(w, h);
         let mut encoder = Encoder::new(w, h, 30, 8_000_000).unwrap();
-        let mut i420 = Vec::new();
-        let frames = (0..count).filter_map(|i| {
-            convert::bgra_to_i420(&pattern.render(i * 33), w, h, w as usize * 4, &mut i420);
-            encoder.encode(&i420, i == 0, i * 33).unwrap().map(|frame| frame.data)
-        });
+        let frames = (0..count)
+            .filter_map(|i| encoder.encode(&pattern.i420(i * 33), i == 0, i * 33).unwrap().map(|frame| frame.data));
         frames.collect()
     }
 

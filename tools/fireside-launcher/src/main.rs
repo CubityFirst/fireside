@@ -14,14 +14,13 @@
 
 mod work;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
-use work::{Saved, Shared, Worktree, lock};
+use work::{Inst, Shared, Worktree, lock};
 
 const GREEN: Color32 = Color32::from_rgb(90, 200, 120);
 const AMBER: Color32 = Color32::from_rgb(230, 170, 60);
@@ -111,17 +110,12 @@ enum Action {
 /// A worktree and its instance, copied out of the model so drawing doesn't hold the lock.
 struct Row {
     wt: Worktree,
-    saved: Saved,
-    busy: Option<String>,
-    error: Option<String>,
-    notice: Option<String>,
-    server: Option<u32>,
-    clients: BTreeMap<u32, Option<u32>>,
+    inst: Inst,
 }
 
 impl Row {
     fn running_clients(&self) -> usize {
-        self.clients.values().filter(|p| p.is_some()).count()
+        self.inst.clients.values().filter(|p| p.is_some()).count()
     }
 }
 
@@ -144,18 +138,7 @@ impl App {
         let rows = m
             .worktrees
             .iter()
-            .map(|wt| {
-                let inst = m.inst.get(&wt.key);
-                Row {
-                    wt: wt.clone(),
-                    saved: inst.map(|i| i.saved.clone()).unwrap_or_default(),
-                    busy: inst.and_then(|i| i.busy.clone()),
-                    error: inst.and_then(|i| i.error.clone()),
-                    notice: inst.and_then(|i| i.notice.clone()),
-                    server: inst.and_then(|i| i.server_pid),
-                    clients: inst.map(|i| i.clients.clone()).unwrap_or_default(),
-                }
-            })
+            .map(|wt| Row { wt: wt.clone(), inst: m.inst.get(&wt.key).cloned().unwrap_or_default() })
             .collect();
         (rows, m.repo.clone(), m.base.clone(), m.git_error.clone())
     }
@@ -300,20 +283,20 @@ fn dot(ui: &mut egui::Ui, color: Color32) {
 impl App {
     fn list_row(&mut self, ui: &mut egui::Ui, row: &Row) {
         let selected = self.selected.as_deref() == Some(row.wt.key.as_str());
-        let color = if row.error.is_some() {
+        let color = if row.inst.error.is_some() {
             RED
-        } else if row.busy.is_some() {
+        } else if row.inst.busy.is_some() {
             AMBER
-        } else if row.server.is_some() {
+        } else if row.inst.server_pid.is_some() {
             GREEN
         } else {
             Color32::GRAY
         };
         let mut summary = Vec::new();
-        if let Some(busy) = &row.busy {
+        if let Some(busy) = &row.inst.busy {
             summary.push(format!("{busy}…"));
         }
-        if row.server.is_some() {
+        if row.inst.server_pid.is_some() {
             summary.push(format!("{} running", plural(row.running_clients(), "client")));
         }
         if let Some(info) = &row.wt.info {
@@ -350,7 +333,7 @@ impl App {
 
     fn details(&mut self, ui: &mut egui::Ui, row: &Row, base: &str) -> Vec<Action> {
         let mut out = Vec::new();
-        let idle = row.busy.is_none();
+        let idle = row.inst.busy.is_none();
 
         ui.horizontal(|ui| {
             ui.heading(&row.wt.branch);
@@ -374,7 +357,7 @@ impl App {
                 if run.clicked() {
                     out.push(Action::Run);
                 }
-                let build_label = if row.server.is_some() { "Rebuild & restart" } else { "Build" };
+                let build_label = if row.inst.server_pid.is_some() { "Rebuild & restart" } else { "Build" };
                 if ui
                     .button(build_label)
                     .on_hover_text("cargo build in the worktree; restarts what's running if anything changed")
@@ -383,45 +366,42 @@ impl App {
                     out.push(Action::Build);
                 }
                 ui.separator();
-                if row.server.is_some() {
+                if row.inst.server_pid.is_some() {
                     if ui.button("Stop server").clicked() {
                         out.push(Action::StopServer);
                     }
-                } else if ui.add_enabled(row.saved.bin.is_some(), egui::Button::new("Start server")).clicked() {
+                } else if ui.add_enabled(row.inst.saved.bin.is_some(), egui::Button::new("Start server")).clicked() {
                     out.push(Action::StartServer);
                 }
-                let next = row.clients.keys().max().copied().unwrap_or(0) + 1;
+                let next = row.inst.clients.keys().max().copied().unwrap_or(0) + 1;
                 if ui
-                    .add_enabled(row.saved.bin.is_some(), egui::Button::new("+ New client"))
+                    .add_enabled(row.inst.saved.bin.is_some(), egui::Button::new("+ New client"))
                     .on_hover_text("Another client with its own identity, e.g. to test DMs or voice")
                     .clicked()
                 {
                     out.push(Action::Launch(next));
                 }
-                let me_running = row.clients.get(&work::MAIN_CLIENT).copied().flatten().is_some();
+                let me_running = row.inst.clients.get(&work::MAIN_CLIENT).copied().flatten().is_some();
                 if ui
-                    .add_enabled(row.saved.bin.is_some() && !me_running, egui::Button::new("Open as me"))
+                    .add_enabled(row.inst.saved.bin.is_some() && !me_running, egui::Button::new("Open as me"))
                     .on_hover_text(
                         "A client signed in with your main Fireside identity, copied fresh from your config \
                          folder each launch so level improvements show up. Nothing is written back to your real \
-                         settings or server list.\n\nOne identity can only be connected to a server once, so \
-                         don't also join this dev server with it from your normal Fireside: the two would keep \
-                         replacing each other's connection.",
+                         settings or server list.\n\nJoining voice here takes your normal Fireside out of a \
+                         call on this dev server.",
                     )
                     .clicked()
                 {
                     out.push(Action::Launch(work::MAIN_CLIENT));
                 }
-                let anything = row.server.is_some() || row.running_clients() > 0;
+                let anything = row.inst.server_pid.is_some() || row.running_clients() > 0;
                 if ui.add_enabled(anything, egui::Button::new("Stop all")).clicked() {
                     out.push(Action::StopAll);
                 }
                 ui.separator();
                 if ui
-                    .add_enabled(row.saved.bin.is_some(), egui::Button::new("Copy admin invite"))
-                    .on_hover_text(
-                        "A one-use invite with an admin key, for clients built before FIRESIDE_INVITE existed",
-                    )
+                    .add_enabled(row.inst.saved.bin.is_some(), egui::Button::new("Copy admin invite"))
+                    .on_hover_text("A one-use invite with an admin key, to make another client an admin")
                     .clicked()
                 {
                     out.push(Action::CopyInvite);
@@ -448,16 +428,16 @@ impl App {
                     }
                 }
             });
-            if let Some(busy) = &row.busy {
+            if let Some(busy) = &row.inst.busy {
                 ui.spinner();
                 ui.label(format!("{busy}…"));
             }
         });
 
-        if let Some(e) = &row.error {
+        if let Some(e) = &row.inst.error {
             ui.add_space(4.0);
             ui.colored_label(RED, e);
-        } else if let Some(n) = &row.notice {
+        } else if let Some(n) = &row.inst.notice {
             ui.add_space(4.0);
             ui.label(RichText::new(n).color(GREEN));
         }
@@ -465,22 +445,22 @@ impl App {
 
         egui::Grid::new("status").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
             ui.label(RichText::new("Build").weak());
-            ui.label(match work::built_at(&row.saved) {
+            ui.label(match work::built_at(&row.inst.saved) {
                 Some(t) => format!("built {}", work::ago(t)),
                 None => "not built yet".into(),
             });
             ui.end_row();
             ui.label(RichText::new("Dev server").weak());
             ui.horizontal(|ui| {
-                dot(ui, if row.server.is_some() { GREEN } else { Color32::GRAY });
-                match (row.server, row.saved.port) {
+                dot(ui, if row.inst.server_pid.is_some() { GREEN } else { Color32::GRAY });
+                match (row.inst.server_pid, row.inst.saved.port) {
                     (Some(pid), port) => ui.label(format!("127.0.0.1:{port}  (pid {pid})")),
                     (None, 0) => ui.label("stopped"),
                     (None, port) => ui.label(format!("stopped (port {port})")),
                 };
             });
             ui.end_row();
-            for (n, pid) in &row.clients {
+            for (n, pid) in &row.inst.clients {
                 let name = if *n == work::MAIN_CLIENT { "You".to_owned() } else { format!("Client {n}") };
                 ui.label(RichText::new(name).weak());
                 ui.horizontal(|ui| {
@@ -494,7 +474,10 @@ impl App {
                         }
                         None => {
                             ui.label("stopped");
-                            if ui.add_enabled(row.saved.bin.is_some(), egui::Button::new("Launch").small()).clicked() {
+                            if ui
+                                .add_enabled(row.inst.saved.bin.is_some(), egui::Button::new("Launch").small())
+                                .clicked()
+                            {
                                 out.push(Action::Launch(*n));
                             }
                         }
@@ -509,7 +492,7 @@ impl App {
             ui.selectable_value(&mut self.tab, Tab::Changes, "Changes");
             ui.selectable_value(&mut self.tab, Tab::Build, "Build log");
             ui.selectable_value(&mut self.tab, Tab::Server, "Server log");
-            for n in row.clients.keys() {
+            for n in row.inst.clients.keys() {
                 let name = if *n == work::MAIN_CLIENT { "Your log".to_owned() } else { format!("Client {n} log") };
                 ui.selectable_value(&mut self.tab, Tab::Client(*n), name);
             }

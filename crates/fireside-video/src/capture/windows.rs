@@ -40,7 +40,7 @@ const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 /// Windows bigger than this aren't thumbnailed (the full-size bitmap would be huge).
 const MAX_THUMBNAIL_SOURCE: i32 = 8192;
 
-pub fn supported() -> bool {
+fn supported() -> bool {
     GraphicsCaptureApi::is_supported().unwrap_or(false)
 }
 

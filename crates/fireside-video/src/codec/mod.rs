@@ -445,13 +445,10 @@ mod tests {
         let mut pattern = TestPattern::new(w, h);
         let mut enc = Encoder::new(w, h, 30, 1_000_000).unwrap();
         let mut dec = Decoder::new().unwrap();
-        let mut i420 = Vec::new();
         let mut rgba = Vec::new();
         let mut keyframes = 0;
         for i in 0..20u64 {
-            let frame = pattern.render(i * 33);
-            convert::bgra_to_i420(&frame, w, h, w as usize * 4, &mut i420);
-            let Some(out) = enc.encode(&i420, i == 10, i * 33).unwrap() else { continue };
+            let Some(out) = enc.encode(&pattern.i420(i * 33), i == 10, i * 33).unwrap() else { continue };
             keyframes += out.keyframe as u32;
             if i == 0 || i == 10 {
                 assert!(out.keyframe, "frame {i} should be a keyframe");
@@ -468,6 +465,22 @@ mod tests {
         assert!(mean < 12.0, "mean error {mean}");
     }
 
+    /// Noise in 8x8 squares that changes with every frame, so an encoder always wants more bits.
+    pub(super) fn noise(w: usize, h: usize, seed: &mut u32) -> Vec<u8> {
+        let mut i420 = vec![128u8; w * h * 3 / 2];
+        for y in 0..h {
+            if y % 8 == 0 {
+                for square in i420[y * w..][..w].chunks_mut(8) {
+                    *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    square.fill(96 + (*seed >> 26) as u8);
+                }
+            } else {
+                i420.copy_within((y - 1) * w..y * w, y * w);
+            }
+        }
+        i420
+    }
+
     #[test]
     fn the_bitrate_changes_while_running_without_a_keyframe() {
         let (w, h, fps) = (640u32, 360u32, 30u32);
@@ -475,24 +488,12 @@ mod tests {
         assert!(enc.set_bitrate(1_000_000).is_err(), "nothing to change before the first frame");
         assert_eq!(enc.bitrate(), 2_000_000);
         let mut dec = Decoder::new().unwrap();
-        // Coarse noise that changes every frame, so the encoder always wants more than it has.
         let mut seed = 1u32;
         let (mut frame, mut encoded) = (0u64, 0u32);
         let mut second = |enc: &mut Encoder| {
             let mut bytes = 0;
             for _ in 0..fps {
-                let mut i420 = vec![128u8; (w * h * 3 / 2) as usize];
-                for y in 0..h as usize {
-                    for x in (0..w as usize).step_by(8) {
-                        if y % 8 == 0 {
-                            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                            i420[y * w as usize + x..][..8].fill(96 + (seed >> 26) as u8);
-                        } else {
-                            let at = y * w as usize + x;
-                            i420.copy_within(at - w as usize..at - w as usize + 8, at);
-                        }
-                    }
-                }
+                let i420 = noise(w as usize, h as usize, &mut seed);
                 if let Some(out) = enc.encode(&i420, false, frame * 1000 / u64::from(fps)).unwrap() {
                     // Only the first and the safety net's.
                     assert_eq!(out.keyframe, encoded.is_multiple_of(fps * 10), "frame {frame}, {encoded} encoded");
@@ -525,39 +526,15 @@ mod tests {
         let mut enc = Encoder::new(w, h, 30, 100_000).unwrap();
         let mut early = Decoder::new().unwrap();
         let mut late = Decoder::new().unwrap();
-        let mut i420 = Vec::new();
         for i in 0..12u64 {
-            convert::bgra_to_i420(&pattern.render(i * 33), w, h, w as usize * 4, &mut i420);
             if i == 4 {
                 enc.set_bitrate(20_000_000).unwrap();
             }
-            let Some(out) = enc.encode(&i420, i == 8, i * 33).unwrap() else { continue };
+            let Some(out) = enc.encode(&pattern.i420(i * 33), i == 8, i * 33).unwrap() else { continue };
             assert_eq!(early.decode(&out.data, None).unwrap(), Some((w, h)), "frame {i}");
             if i >= 8 {
                 assert_eq!(late.decode(&out.data, None).unwrap(), Some((w, h)), "frame {i}, joined late");
             }
-        }
-    }
-
-    #[test]
-    fn a_new_decoder_starts_at_a_keyframe() {
-        let (w, h) = (160u32, 96u32);
-        let mut pattern = TestPattern::new(w, h);
-        let mut enc = Encoder::new(w, h, 30, 500_000).unwrap();
-        let mut i420 = Vec::new();
-        let mut frames = Vec::new();
-        for i in 0..6u64 {
-            convert::bgra_to_i420(&pattern.render(i * 33), w, h, w as usize * 4, &mut i420);
-            if let Some(out) = enc.encode(&i420, i == 4, i * 33).unwrap() {
-                frames.push(out);
-            }
-        }
-        // Joining late: start from the forced keyframe and everything decodes.
-        let start = frames.iter().rposition(|f| f.keyframe).unwrap();
-        assert!(start > 0);
-        let mut dec = Decoder::new().unwrap();
-        for f in &frames[start..] {
-            assert_eq!(dec.decode(&f.data, None).unwrap(), Some((w, h)));
         }
     }
 

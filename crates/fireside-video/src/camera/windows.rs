@@ -36,10 +36,6 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// `MF_SOURCE_READER_FIRST_VIDEO_STREAM` as the `u32` the reader's methods take.
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
-pub fn supported() -> bool {
-    true
-}
-
 fn attributes(size: u32) -> windows::core::Result<IMFAttributes> {
     let mut attrs = None;
     unsafe { MFCreateAttributes(&mut attrs, size)? };

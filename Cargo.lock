@@ -1345,7 +1345,6 @@ dependencies = [
 name = "fireside-audio"
 version = "0.3.0-rc.1"
 dependencies = [
- "anyhow",
  "cpal",
  "deep-filter-rt",
  "fireside-proto",

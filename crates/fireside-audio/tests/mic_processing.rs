@@ -78,7 +78,7 @@ fn listen(
     on: (bool, NoiseSuppression),
     heard: &mut Heard,
 ) {
-    let mut to_48k = Resampler::new(room.mic.rate, RATE as u32);
+    let mut to_48k = Resampler::with_channels(room.mic.rate, RATE as u32, 1);
     let mut echo_to_48k = to_48k.clone();
     let Heard { mic, echo, out } = heard;
     room.run(seconds, near, |samples, echoes| {
@@ -560,10 +560,6 @@ fn loudest(said: &[f32]) -> usize {
     (60..said.len() / FRAME_SAMPLES - 1).max_by(|a, b| loud(a).total_cmp(&loud(b))).unwrap() * FRAME_SAMPLES
 }
 
-fn peak(samples: &[f32]) -> f64 {
-    samples.iter().fold(0.0f32, |most, s| most.max(s.abs())).into()
-}
-
 /// Feeds `audio` (at 48 kHz) to a microphone of another rate, in pieces of up to 10 ms, starting
 /// under `before` and going on under `after` from sample `change`, with everything let go of in
 /// between if `gap`. It's cleaned up this much, or not at all. Returns what's sent before it and after it.
@@ -637,7 +633,7 @@ fn nothing_from_before_is_sent() {
                     audio.resize(audio.len() + 25 * FRAME_SAMPLES, 0.0);
                     let (early, late) = across(microphone, &audio, change - from, before, gap, after);
                     assert!(gap || decode(&early).is_empty(), "sent before {what}");
-                    worst = worst.max(2.0 * db(peak(&decode(&late)).max(1e-6) / peak(&said)));
+                    worst = worst.max(2.0 * db(f64::from(peak(&decode(&late)).max(1e-6) / peak(&said))));
                     // And talking afterwards does go out.
                     audio.truncate(change - from);
                     audio.extend(&said[change - SECOND / 2..change]);
@@ -693,7 +689,7 @@ fn a_quiet_start_after_a_loud_end_is_heard_quietly() {
         // Their decoder finishes the last packet first.
         let starts = decode(&before).len() + 480;
         let heard = decode(&[before, after].concat());
-        worst = worst.max(2.0 * db(peak(&heard[starts..]) / peak(&quiet)));
+        worst = worst.max(2.0 * db(f64::from(peak(&heard[starts..]) / peak(&quiet))));
     }
     println!("at most {worst:.1} dB louder than it was said");
     assert!(worst < 4.0, "{worst:.1} dB louder than it was said");
@@ -790,7 +786,7 @@ fn switching_around_a_press_lets_nothing_through() {
                 let reach = enhancer.process(&mut audio, echo, noise) as i64;
                 // The part of it that's all from after the press.
                 let whole = (reach - block * blocks).clamp(0, blocks) as usize;
-                let left = 2.0 * db(peak(&audio[whole..]).max(1e-6) / peak(&said));
+                let left = 2.0 * db(f64::from(peak(&audio[whole..]).max(1e-6) / peak(&said)));
                 assert!(
                     left < -38.0,
                     "{what} {at} blocks after the press, {level:?}: {left:.0} dB left in block {block}"
@@ -880,7 +876,7 @@ fn a_new_microphone_starts_clean() {
     processor.push(48_000, 1, &said, &controls, &mut |o| sent.push(o));
     let before = sent.len();
     let mut slower = Vec::new();
-    Resampler::new(48_000, 44_100).process(&said, &mut slower);
+    Resampler::with_channels(48_000, 44_100, 1).process(&said, &mut slower);
     let stereo: Vec<f32> = slower.iter().flat_map(|&s| [s, s]).collect();
     // Standard, until strong has been loaded for this one.
     let (first, rest) = stereo.split_at(stereo.len() / 8 * 2);

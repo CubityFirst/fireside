@@ -90,11 +90,6 @@ impl Player {
         self.status.plays_av1.load(Ordering::Relaxed)
     }
 
-    /// Queues the next H.264 frame, in order.
-    pub fn push(&self, data: Vec<u8>, keyframe: bool, captured_us: u64) {
-        self.push_later(data, Codec::H264, keyframe, captured_us, Duration::ZERO);
-    }
-
     /// Queues the next frame, in order, to be decoded once `hold` has passed (the stream's sound
     /// takes that much longer).
     pub fn push_later(&self, data: Vec<u8>, codec: Codec, keyframe: bool, captured_us: u64, hold: Duration) {
@@ -253,7 +248,6 @@ mod tests {
 
     use super::*;
     use crate::codec::Encoder;
-    use crate::convert;
     use crate::synthetic::TestPattern;
 
     enum Seen {
@@ -279,14 +273,12 @@ mod tests {
         let (w, h) = (160u32, 96u32);
         let mut pattern = TestPattern::new(w, h);
         let mut enc = Encoder::new(w, h, 30, 500_000).unwrap();
-        let mut i420 = Vec::new();
         let (tx, rx) = std_mpsc::channel();
         let player = Player::new(Tap(tx));
         let start = Instant::now();
         let hold = Duration::from_millis(150);
         for i in 0..8u64 {
-            convert::bgra_to_i420(&pattern.render(i * 40), w, h, w as usize * 4, &mut i420);
-            let frame = enc.encode(&i420, i == 0, i * 40).unwrap().unwrap();
+            let frame = enc.encode(&pattern.i420(i * 40), i == 0, i * 40).unwrap().unwrap();
             player.push_later(frame.data, Codec::H264, frame.keyframe, i + 1, hold);
             std::thread::sleep(Duration::from_millis(30));
         }
@@ -301,8 +293,7 @@ mod tests {
     #[test]
     fn dropping_it_doesnt_wait_for_held_frames() {
         let mut enc = Encoder::new(64, 64, 30, 500_000).unwrap();
-        let mut i420 = Vec::new();
-        convert::bgra_to_i420(&TestPattern::new(64, 64).render(0), 64, 64, 64 * 4, &mut i420);
+        let i420 = TestPattern::new(64, 64).i420(0);
         let (tx, rx) = std_mpsc::channel();
         let player = Player::new(Tap(tx));
         for i in 0..8 {
@@ -322,11 +313,9 @@ mod tests {
         let (w, h) = (160u32, 96u32);
         let mut pattern = TestPattern::new(w, h);
         let mut enc = Encoder::new(w, h, 30, 500_000).unwrap();
-        let mut i420 = Vec::new();
         let mut frames = Vec::new();
         for i in 0..8u64 {
-            convert::bgra_to_i420(&pattern.render(i * 40), w, h, w as usize * 4, &mut i420);
-            if let Some(out) = enc.encode(&i420, i == 5, i * 40).unwrap() {
+            if let Some(out) = enc.encode(&pattern.i420(i * 40), i == 5, i * 40).unwrap() {
                 frames.push((out, i));
             }
         }
@@ -334,9 +323,9 @@ mod tests {
         let player = Player::new(Tap(tx));
         // A P-frame first is ignored; the keyframe and what follows play.
         let p = frames.iter().find(|(f, _)| !f.keyframe).unwrap();
-        player.push(p.0.data.clone(), false, 999);
+        player.push_later(p.0.data.clone(), Codec::H264, false, 999, Duration::ZERO);
         for (f, i) in &frames {
-            player.push(f.data.clone(), f.keyframe, *i);
+            player.push_later(f.data.clone(), Codec::H264, f.keyframe, *i, Duration::ZERO);
             std::thread::sleep(Duration::from_millis(5));
         }
         let mut seen = Vec::new();
@@ -344,7 +333,7 @@ mod tests {
             seen.push(rx.recv_timeout(Duration::from_secs(10)).expect("never showed the last frame"));
         }
         // Garbage makes it ask for a keyframe.
-        player.push(vec![0, 0, 0, 1, 0x41, 0xff, 0x00, 0x13, 0x37], false, 1000);
+        player.push_later(vec![0, 0, 0, 1, 0x41, 0xff, 0x00, 0x13, 0x37], Codec::H264, false, 1000, Duration::ZERO);
         drop(player);
         seen.extend(rx.try_iter());
         let shown: Vec<u64> =

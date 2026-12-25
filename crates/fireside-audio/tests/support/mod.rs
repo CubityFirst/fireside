@@ -108,7 +108,7 @@ pub fn speech(seed: u64, pitch: f32, seconds: f32) -> Vec<f32> {
         out.extend(std::iter::repeat_n(0.0, (noise.range(0.25, 0.6) * RATE as f32) as usize));
     }
     out.truncate(total);
-    let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    let peak = peak(&out);
     out.iter_mut().for_each(|s| *s *= 0.5 / peak);
     out
 }
@@ -159,6 +159,10 @@ pub fn typing(seed: u64, peak: f32, seconds: f32) -> Vec<f32> {
 pub fn set_rms(samples: &mut [f32], rms: f32) {
     let scale = rms / power(samples).sqrt() as f32;
     samples.iter_mut().for_each(|s| *s *= scale);
+}
+
+pub fn peak(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0, |peak, s| peak.max(s.abs()))
 }
 
 pub fn power(samples: &[f32]) -> f64 {

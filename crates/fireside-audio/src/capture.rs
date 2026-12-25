@@ -277,10 +277,6 @@ impl Processor {
         }
     }
 
-    pub fn set_codec(&mut self, settings: VoiceSettings) {
-        self.encoder.update(settings);
-    }
-
     /// Hands over an [`Enhancer`] made for a stream about to start, so that its callback doesn't
     /// have to make one.
     #[cfg(not(target_arch = "wasm32"))]
@@ -331,10 +327,6 @@ impl Processor {
         if let Some(recorder) = self.recorder.take() {
             out(Output::Recorded(recorder.finish()));
         }
-    }
-
-    pub fn is_transmitting(&self) -> bool {
-        self.in_burst
     }
 
     /// Feeds samples captured at `rate` under these `controls`: mono, or stereo interleaved when
@@ -491,9 +483,7 @@ impl Processor {
         controls: &Controls,
         out: &mut impl FnMut(Output),
     ) {
-        if controls.codec.clamped() != self.encoder.settings() {
-            self.encoder.update(controls.codec);
-        }
+        self.encoder.update(controls.codec);
         let level = level_db_interleaved(frame, channels);
         if controls.monitor {
             self.level_peak = self.level_peak.max(level);
@@ -505,9 +495,7 @@ impl Processor {
                 self.level_frames = 0;
             }
         }
-        if self.vad.threshold() != controls.threshold_db {
-            self.vad.set_threshold(controls.threshold_db);
-        }
+        self.vad.set_threshold(controls.threshold_db);
         let voice = self.vad.update(level);
         self.hear(frame, channels, controls, voice);
         if controls.monitor {
@@ -678,12 +666,12 @@ mod tests {
         let mut p = processor(VoiceSettings::default());
         let mut c = vad_on();
         collect(&mut p, SAMPLE_RATE, &tone(0.3, 3), &c);
-        assert!(p.is_transmitting());
+        assert!(p.in_burst);
         c.transmit = false;
         let out = collect(&mut p, SAMPLE_RATE, &tone(0.3, 1), &c);
         assert_eq!(datagrams(&out).len(), 1);
         assert_eq!(datagrams(&out)[0].1, 0);
-        assert!(!p.is_transmitting());
+        assert!(!p.in_burst);
     }
 
     #[test]
@@ -763,7 +751,7 @@ mod tests {
             })
             .collect();
         assert_eq!(packets.len(), 5);
-        assert!(packets.iter().all(|p| crate::codec::packet_channels(p) == Some(2)));
+        assert!(packets.iter().all(|p| crate::codec::tests::packet_channels(p) == Some(2)));
     }
 
     #[test]
@@ -783,11 +771,11 @@ mod tests {
     fn a_sound_on_one_side_opens_voice_activity() {
         let mut p = processor(VoiceSettings::default());
         p.push(SAMPLE_RATE, 2, &stereo(0.0, 0.3, 6), &vad_on(), &mut |_| {});
-        assert!(p.is_transmitting());
+        assert!(p.in_burst);
         let c = Controls { monitor: true, ..vad_on() };
         let mut out = Vec::new();
         p.push(SAMPLE_RATE, 2, &stereo(0.0, 0.3, 6), &c, &mut |o| out.push(o));
-        assert!(!p.is_transmitting(), "testing sends nothing");
+        assert!(!p.in_burst, "testing sends nothing");
         let levels: Vec<f32> =
             out.iter().filter_map(|o| if let Output::Level { db, .. } = o { Some(*db) } else { None }).collect();
         assert!(levels.iter().all(|&l| l > -20.0), "{levels:?}");

@@ -55,9 +55,6 @@ web-sys = { version = "0.3", features = [
     "Worklet",
 ] }
 
-[dev-dependencies]
-anyhow = { workspace = true }
-
 # The default communications output device (cpal only knows the console default), and the sound of
 # shared applications.
 [target.'cfg(windows)'.dependencies]

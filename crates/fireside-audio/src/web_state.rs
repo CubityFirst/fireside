@@ -207,13 +207,6 @@ pub enum Setup {
     Failed,
 }
 
-/// Who to tell that it couldn't be set up.
-#[derive(Debug, PartialEq)]
-pub struct Tell {
-    pub microphone: bool,
-    pub speakers: bool,
-}
-
 impl Setup {
     /// Whether to set it up now.
     pub fn start(&mut self) -> bool {
@@ -231,10 +224,8 @@ impl Setup {
         }
     }
 
-    /// Whoever wanted it is told, so that a microphone test doesn't wait for one that never comes.
-    pub fn fail(&mut self, wants_microphone: bool, wants_speakers: bool) -> Tell {
+    pub fn fail(&mut self) {
         *self = Self::Failed;
-        Tell { microphone: wants_microphone, speakers: wants_speakers }
     }
 }
 
@@ -602,21 +593,19 @@ mod tests {
     }
 
     #[test]
-    fn a_test_always_hears_that_audio_failed() {
+    fn setting_up_again_waits_for_a_reason() {
         let mut setup = Setup::default();
         assert!(setup.start());
         assert!(!setup.start(), "once is enough");
-        // In a call and muted: only the speakers. A test then has to hear it too.
-        assert_eq!(setup.fail(false, true), Tell { microphone: false, speakers: true });
+        setup.fail();
         assert!(!setup.start());
         setup.retry();
         assert!(setup.start());
-        assert_eq!(setup.fail(true, true), Tell { microphone: true, speakers: true });
+        setup.fail();
         // One that started while it was being set up.
         setup.retry();
         assert!(setup.start());
         setup.retry();
         assert_eq!(setup, Setup::Started, "still on its way");
-        assert_eq!(setup.fail(true, false), Tell { microphone: true, speakers: false });
     }
 }

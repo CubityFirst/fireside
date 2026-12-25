@@ -435,11 +435,6 @@ impl Drop for Audio {
     }
 }
 
-/// Devices in the browser: none, it picks them.
-pub fn list_devices() -> (Vec<AudioDevice>, Vec<AudioDevice>) {
-    (Vec::new(), Vec::new())
-}
-
 impl Inner {
     fn wants_output(&self) -> bool {
         self.playback || self.cue_ticks > 0 || self.mixer.message().is_some()
@@ -666,13 +661,14 @@ async fn open_context(me: Weak<RefCell<Inner>>) {
             guard.mic_changed(0);
         }
         Err(e) => {
+            // Whoever wants it is told, so that a microphone test doesn't wait for one that never comes.
             let (input, output) = (guard.controls.wants_input(), guard.wants_output());
-            let tell = guard.device.setup.fail(input, output);
+            guard.device.setup.fail();
             let message = format!("couldn't start audio: {e}");
-            if tell.speakers {
+            if output {
                 guard.error(message.clone());
             }
-            if tell.microphone {
+            if input {
                 guard.mic_error(message);
             }
         }
