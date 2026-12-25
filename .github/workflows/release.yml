@@ -197,7 +197,8 @@ jobs:
             URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$VERSION/$NAME.tar.gz"
             cd "$RUNNER_TEMP"
             if curl -fsSL --retry 3 --remote-name-all "$URL" "$URL.sha256sum"; then
-              sha256sum --check "$NAME.tar.gz.sha256sum"
+              # The checksum file names a folder of theirs, so only its hash is of use.
+              echo "$(cut -d' ' -f1 "$NAME.tar.gz.sha256sum")  $NAME.tar.gz" | sha256sum --check
               tar -xzf "$NAME.tar.gz"
               install "$NAME/wasm-bindgen" "$HOME/.cargo/bin/"
             else
