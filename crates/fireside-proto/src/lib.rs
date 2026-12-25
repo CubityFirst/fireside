@@ -1358,8 +1358,8 @@ pub enum ServerMsg {
     /// Sent once after the welcome by servers that offer GIF search (see [`gifs`]). Servers
     /// without it never send this.
     GifSearch(gifs::GifSearch),
-    /// Every live video stream on the server, after any started, stopped, changed or gained or
-    /// lost a viewer. Also sent right after [`ServerMsg::Welcome`].
+    /// Every live video stream on the server, after any started, stopped or changed, or one of yours
+    /// gained or lost a viewer. Also sent right after [`ServerMsg::Welcome`].
     VideoStreams(Vec<video::VideoStream>),
     /// Answer to [`ClientMsg::StartVideo`]: the stream is live with this (possibly clamped) size
     /// and frame rate. Keep frames within `limits`.
