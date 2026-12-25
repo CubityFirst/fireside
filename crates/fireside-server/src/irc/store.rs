@@ -1,17 +1,9 @@
 //! Database queries for the IRC gateway.
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use fireside_proto::{ChannelId, KnownUser, TextMessage};
+use fireside_proto::{ChannelId, TextMessage};
 use sha2::{Digest, Sha256};
 
-use crate::db::{Db, now, reply_from, reply_join};
-
-/// What an IRC login needs to know about an identity.
-pub struct Profile {
-    pub known: KnownUser,
-    pub ban_reason: Option<String>,
-}
+use crate::db::{Db, now, random_token, reply_from, reply_join};
 
 pub struct IrcPassword {
     pub id: i64,
@@ -30,9 +22,7 @@ impl Db {
     /// Makes a new IRC password for `uid` and returns its id and the password. Only a hash is
     /// stored, so this is the one chance to see it.
     pub async fn create_irc_password(&self, uid: &str, label: &str) -> anyhow::Result<(i64, String)> {
-        let mut raw = [0u8; 18];
-        getrandom::fill(&mut raw).map_err(|e| anyhow::anyhow!("random: {e}"))?;
-        let token = URL_SAFE_NO_PAD.encode(raw);
+        let token = random_token::<18>()?;
         let id = sqlx::query("INSERT INTO irc_passwords (uid, label, hash, created_at) VALUES (?, ?, ?, ?)")
             .bind(uid)
             .bind(label)
@@ -87,15 +77,6 @@ impl Db {
     pub async fn revoke_irc_password(&self, id: i64) -> anyhow::Result<bool> {
         let done = sqlx::query("DELETE FROM irc_passwords WHERE id = ?").bind(id).execute(&self.pool).await?;
         Ok(done.rows_affected() > 0)
-    }
-
-    /// The identity as this server last saw it from the Fireside app (whose security level IRC
-    /// logins are held to, as they can't prove one), and its ban, if any.
-    pub async fn irc_profile(&self, uid: &str) -> anyhow::Result<Option<Profile>> {
-        let Some(known) = self.known_user(uid).await? else { return Ok(None) };
-        let (ban_reason,): (Option<String>,) =
-            sqlx::query_as("SELECT ban_reason FROM users WHERE uid = ?").bind(uid).fetch_one(&self.pool).await?;
-        Ok(Some(Profile { known, ban_reason }))
     }
 
     /// Identities that have connected before, matched by exact UID or by nickname (ignoring

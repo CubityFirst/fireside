@@ -107,9 +107,8 @@ pub struct Handle {
 pub struct VoiceJoin {
     /// The joining session's new info, if it wasn't in that channel already.
     pub joined: Option<UserInfo>,
-    /// Other sessions of the same identity taken out of voice, with their queues so they can be
-    /// told why.
-    pub moved: Vec<(UserInfo, Sender)>,
+    /// Other sessions of the same identity, taken out of voice.
+    pub moved: Vec<UserInfo>,
 }
 
 /// The session `info` as `viewer` sees it, or `None` if they can't: their own identity's always
@@ -350,7 +349,7 @@ impl Hub {
         }
         VoiceJoin {
             joined: joined.map(|(_, after)| after),
-            moved: moved.into_iter().map(|(_, after, tx)| (after, tx)).collect(),
+            moved: moved.into_iter().map(|(_, after, _)| after).collect(),
         }
     }
 
@@ -438,14 +437,9 @@ impl Hub {
         sessions.values().filter(|s| s.info.uid == uid).map(|s| s.tx.clone()).collect()
     }
 
-    /// Sends a message to every session except `except`.
-    pub fn broadcast(&self, msg: &ServerMsg, except: Option<SessionId>) {
-        let sessions = self.sessions.lock().unwrap();
-        for (id, s) in sessions.iter() {
-            if Some(*id) != except {
-                let _ = s.tx.send(msg.clone());
-            }
-        }
+    /// Sends a message to every session.
+    pub fn broadcast(&self, msg: &ServerMsg) {
+        self.broadcast_if(msg, |_| true);
     }
 
     /// Sends a message to everyone in a voice channel.
@@ -469,13 +463,11 @@ impl Hub {
         }
     }
 
-    /// Sends a message to every session but `except` whose info passes `keep`, checked under
-    /// the lock (for what only some may see, like a channel's messages).
-    pub fn broadcast_if(&self, msg: &ServerMsg, except: Option<SessionId>, keep: impl Fn(&UserInfo) -> bool) {
-        for (id, s) in self.sessions.lock().unwrap().iter() {
-            if Some(*id) != except && keep(&s.info) {
-                let _ = s.tx.send(msg.clone());
-            }
+    /// Sends a message to every session whose info passes `keep`, checked under the lock (for what
+    /// only some may see, like a channel's messages).
+    pub fn broadcast_if(&self, msg: &ServerMsg, keep: impl Fn(&UserInfo) -> bool) {
+        for s in self.sessions.lock().unwrap().values().filter(|s| keep(&s.info)) {
+            let _ = s.tx.send(msg.clone());
         }
     }
 
@@ -791,7 +783,7 @@ mod tests {
         // The PC joins another channel: the phone leaves voice, Misty doesn't.
         let second = hub.join_voice_if(pc, 8, |_| true);
         assert_eq!(second.joined.unwrap().voice_channel, Some(8));
-        let moved: Vec<_> = second.moved.iter().map(|(u, _)| (u.session, u.voice_channel)).collect();
+        let moved: Vec<_> = second.moved.iter().map(|u| (u.session, u.voice_channel)).collect();
         assert_eq!(moved, [(phone, None)]);
         assert_eq!(hub.user(phone).unwrap().voice_channel, None);
         assert_eq!(hub.user(misty).unwrap().voice_channel, Some(7));

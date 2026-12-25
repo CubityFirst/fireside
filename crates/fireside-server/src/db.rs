@@ -33,9 +33,7 @@ pub enum Reacting {
     Full,
     NoMessage,
 }
-/// The group that privilege keys created on first run grant. Redeeming it gives the
-/// highest-ranked role with `ADMINISTRATOR`.
-pub const ADMIN_GROUP: &str = fireside_proto::ADMIN_GROUP;
+pub use fireside_proto::ADMIN_GROUP;
 
 type ChannelRow = (i64, String, String, i64, String, i64, String, Option<i64>, i64);
 /// Select it with [`ROLES_QUERY`].
@@ -83,6 +81,13 @@ macro_rules! reply_join {
     };
 }
 pub(crate) use reply_join;
+
+/// Selects [`MessageRow`]s, with the rest of the query after it.
+macro_rules! message_query {
+    ($rest:literal) => {
+        concat!("SELECT ", message_columns!(), " FROM ", reply_join!(), $rest)
+    };
+}
 
 /// The [`Reply`] for a message's [`ReplyColumns`].
 pub(crate) fn reply_from((to, uid, nickname, body): ReplyColumns) -> Option<Reply> {
@@ -135,7 +140,7 @@ fn message_from_row(channel: ChannelId, row: MessageRow) -> TextMessage {
     }
 }
 /// uid, nickname, avatar, first_seen, last_seen, banned, security_level, joined_via, join_key,
-/// join_group. Select it with [`MEMBER_COLUMNS`].
+/// join_group. Select it with `member_columns!`.
 type MemberRow = (String, String, Option<Vec<u8>>, i64, i64, bool, i64, Option<String>, Option<String>, Option<String>);
 
 /// The columns of a [`MemberRow`], to follow `SELECT`.
@@ -302,6 +307,13 @@ pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// `N` random bytes, as text that can go in a URL.
+pub(crate) fn random_token<const N: usize>() -> anyhow::Result<String> {
+    let mut raw = [0u8; N];
+    getrandom::fill(&mut raw).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+    Ok(URL_SAFE_NO_PAD.encode(raw))
+}
+
 /// Did the database cause `e`?
 pub fn failed(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| cause.is::<sqlx::Error>())
@@ -457,10 +469,6 @@ impl Db {
         }
         tx.commit().await?;
         Ok(true)
-    }
-
-    pub async fn channel_kind(&self, id: ChannelId) -> anyhow::Result<Option<ChannelKind>> {
-        Ok(self.channel(id).await?.map(|c| c.kind))
     }
 
     /// Adds a channel at the end of `category`. The caller checks the category exists.
@@ -745,16 +753,6 @@ impl Db {
     pub async fn set_entry_sound(&self, uid: &str, sound: Option<SoundId>) -> anyhow::Result<()> {
         sqlx::query("UPDATE users SET entry_sound = ? WHERE uid = ?")
             .bind(sound.map(i64::from))
-            .bind(uid)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    /// Remembers the security level an identity connected with, for [`Self::known_user`].
-    pub async fn set_security_level(&self, uid: &str, level: u8) -> anyhow::Result<()> {
-        sqlx::query("UPDATE users SET security_level = ? WHERE uid = ?")
-            .bind(i64::from(level))
             .bind(uid)
             .execute(&self.pool)
             .await?;
@@ -1206,9 +1204,7 @@ impl Db {
     }
 
     pub async fn create_privilege_key(&self, grp: &str) -> anyhow::Result<String> {
-        let mut raw = [0u8; 18];
-        getrandom::fill(&mut raw).map_err(|e| anyhow::anyhow!("random: {e}"))?;
-        let token = URL_SAFE_NO_PAD.encode(raw);
+        let token = random_token::<18>()?;
         sqlx::query("INSERT INTO privilege_keys (token, grp, created_at) VALUES (?, ?, ?)")
             .bind(&token)
             .bind(grp)
@@ -1385,8 +1381,7 @@ impl Db {
 
     /// Message `id`, if it's in `channel`.
     pub async fn message(&self, channel: ChannelId, id: MessageId) -> anyhow::Result<Option<TextMessage>> {
-        let sql =
-            concat!("SELECT ", message_columns!(), " FROM ", reply_join!(), " WHERE m.id = ? AND m.channel_id = ?");
+        let sql = message_query!(" WHERE m.id = ? AND m.channel_id = ?");
         let row: Option<MessageRow> = sqlx::query_as(sql).bind(id).bind(channel).fetch_optional(&self.pool).await?;
         let mut message = row.map(|row| message_from_row(channel, row));
         self.add_attachments(&mut message).await?;
@@ -1510,11 +1505,7 @@ impl Db {
 
     /// The messages pinned in `channel`, most recently pinned first.
     pub async fn pins(&self, channel: ChannelId) -> anyhow::Result<Vec<TextMessage>> {
-        let sql = concat!(
-            "SELECT ",
-            message_columns!(),
-            " FROM ",
-            reply_join!(),
+        let sql = message_query!(
             " WHERE m.channel_id = ? AND m.pinned_at IS NOT NULL ORDER BY m.pinned_at DESC, m.id DESC LIMIT ?"
         );
         let rows: Vec<MessageRow> =
@@ -1661,13 +1652,7 @@ impl Db {
 
     /// Up to [`HISTORY_LIMIT`] messages just before `before` in a channel, oldest first.
     pub async fn history_page(&self, channel: ChannelId, before: MessageId) -> anyhow::Result<Vec<TextMessage>> {
-        let sql = concat!(
-            "SELECT ",
-            message_columns!(),
-            " FROM ",
-            reply_join!(),
-            " WHERE m.channel_id = ? AND m.id < ? ORDER BY m.id DESC LIMIT ?"
-        );
+        let sql = message_query!(" WHERE m.channel_id = ? AND m.id < ? ORDER BY m.id DESC LIMIT ?");
         let mut rows: Vec<MessageRow> =
             sqlx::query_as(sql).bind(channel).bind(before).bind(HISTORY_LIMIT).fetch_all(&self.pool).await?;
         rows.reverse();
@@ -1687,13 +1672,7 @@ impl Db {
         let mut messages = self.history_page(channel, id.saturating_add(1)).await?;
         let extra = messages.len().saturating_sub(AROUND as usize + 1);
         messages.drain(..extra);
-        let sql = concat!(
-            "SELECT ",
-            message_columns!(),
-            " FROM ",
-            reply_join!(),
-            " WHERE m.channel_id = ? AND m.id > ? ORDER BY m.id LIMIT ?"
-        );
+        let sql = message_query!(" WHERE m.channel_id = ? AND m.id > ? ORDER BY m.id LIMIT ?");
         // One more than wanted, to tell whether there is one.
         let mut after: Vec<MessageRow> =
             sqlx::query_as(sql).bind(channel).bind(id).bind(AROUND + 1).fetch_all(&self.pool).await?;
@@ -2787,7 +2766,7 @@ mod tests {
             links: vec![link("site", "https://a.example"), link("", "https://b.example/x")],
         };
         db.set_profile("uid1", &profile).await.unwrap();
-        db.set_security_level("uid1", 17).await.unwrap();
+        db.upsert_user("uid1", &[0; 32], "ash", 17).await.unwrap();
         db.set_avatar("uid1", "ash", Some(&[7u8; 32])).await.unwrap();
         let known = db.known_user("uid1").await.unwrap().unwrap();
         assert_eq!(known.profile, profile);

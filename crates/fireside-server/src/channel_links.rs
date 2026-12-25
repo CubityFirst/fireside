@@ -51,19 +51,11 @@ pub fn for_older_client(msg: &mut ServerMsg, ctx: &Ctx, session: SessionId) {
 
 /// Everything in `msg` that people wrote in a channel.
 fn texts(msg: &mut ServerMsg) -> Vec<&mut String> {
-    let messages = match msg {
-        ServerMsg::Text(m) | ServerMsg::MessageEdited(m) | ServerMsg::PinChanged(m) => std::slice::from_mut(m),
-        ServerMsg::History { messages, .. }
-        | ServerMsg::HistoryBefore { messages, .. }
-        | ServerMsg::HistoryAround { messages, .. }
-        | ServerMsg::Pins { messages, .. }
-        | ServerMsg::SearchResults { messages, .. }
-        | ServerMsg::Mentions { messages, .. } => messages.as_mut_slice(),
-        ServerMsg::ScheduledTexts(texts) => return texts.iter_mut().map(|t| &mut t.body).collect(),
-        _ => return Vec::new(),
-    };
+    if let ServerMsg::ScheduledTexts(texts) = msg {
+        return texts.iter_mut().map(|t| &mut t.body).collect();
+    }
     let mut out = Vec::new();
-    for m in messages {
+    for m in crate::conn::messages_mut(msg) {
         out.push(&mut m.body);
         out.extend(m.reply.as_mut().and_then(|r| r.original.as_mut()).map(|o| &mut o.snippet));
     }

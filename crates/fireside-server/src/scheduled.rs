@@ -251,7 +251,7 @@ async fn post(ctx: &Ctx, uid: &str, s: ScheduledText) -> anyhow::Result<()> {
         return Ok(());
     };
     tracing::debug!(%uid, channel = s.channel, "posted scheduled message {}", s.id);
-    ctx.broadcast_in(s.channel, &ServerMsg::Text(message), None);
+    ctx.broadcast_in(s.channel, &ServerMsg::Text(message));
     Ok(())
 }
 

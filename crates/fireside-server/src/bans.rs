@@ -266,7 +266,7 @@ impl Ctx {
             None => ServerMsg::BanLifted { uid: uid.to_owned() },
         };
         let roles = self.roles();
-        self.hub.broadcast_if(&msg, None, |u| u.permissions(&roles).has(Permissions::BAN_MEMBERS));
+        self.hub.broadcast_if(&msg, |u| u.permissions(&roles).has(Permissions::BAN_MEMBERS));
         self.integrations.ban_changed(self, uid).await;
         Ok(())
     }
@@ -346,7 +346,7 @@ mod tests {
         pc.send(ClientMsg::JoinVoice { channel: lounge }).await;
         let request =
             ShareRequest { source: ShareSource::Screen, width: 1280, height: 720, fps: 30, sound: false, av1: false };
-        s.ctx.video.start_unlinked(&s.ctx, (pc.session(), 0), request);
+        s.ctx.video.start_unlinked(&s.ctx, (pc.session(), 0), request).unwrap();
         let live = |msgs: Vec<ServerMsg>| {
             msgs.into_iter()
                 .filter_map(|m| if let ServerMsg::VideoStreams(v) = m { Some(v.len()) } else { None })
@@ -400,7 +400,7 @@ mod tests {
             let mut ash = Device::connect(&s.ctx, "ash", false).await;
             for device in [&mut admin, &mut ash] {
                 device.send(ClientMsg::JoinVoice { channel: lounge }).await;
-                s.ctx.video.start_unlinked(&s.ctx, (device.session(), 0), SHARE);
+                s.ctx.video.start_unlinked(&s.ctx, (device.session(), 0), SHARE).unwrap();
             }
             s.ctx.video.watch_unlinked(&s.ctx, ash.session(), (admin.session(), 0)).unwrap();
             s.ctx.video.watch_unlinked(&s.ctx, admin.session(), (ash.session(), 0)).unwrap();
@@ -433,7 +433,7 @@ mod tests {
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         admin.send(ClientMsg::JoinVoice { channel: lounge }).await;
         let theirs = (admin.session(), 0);
-        s.ctx.video.start_unlinked(&s.ctx, theirs, SHARE);
+        s.ctx.video.start_unlinked(&s.ctx, theirs, SHARE).unwrap();
         for round in 0..150 {
             let mut ash = Device::connect(&s.ctx, "ash", false).await;
             ash.send(ClientMsg::JoinVoice { channel: lounge }).await;
@@ -442,7 +442,7 @@ mod tests {
                 let over = over.clone();
                 move || {
                     while !over.load(Relaxed) {
-                        let _ = ctx.video.try_start_unlinked(&ctx, (session, 0), SHARE);
+                        let _ = ctx.video.start_unlinked(&ctx, (session, 0), SHARE);
                         let _ = ctx.video.watch_unlinked(&ctx, session, theirs);
                     }
                 }

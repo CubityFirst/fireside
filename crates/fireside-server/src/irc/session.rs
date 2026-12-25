@@ -632,15 +632,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     /// the hub alongside any other devices it's connected from. Returns its event queue.
     async fn admit(&mut self, uid: String) -> anyhow::Result<Option<(Receiver, ServerInfo)>> {
         let ctx = self.ctx.clone();
-        let Some(profile) = ctx.db.irc_profile(&uid).await? else {
+        let Some(known) = ctx.db.known_user(&uid).await? else {
             self.fatal("Unknown identity");
             return Ok(None);
         };
-        if let Some(reason) = profile.ban_reason {
+        if let Some(reason) = ctx.db.ban_reason(&uid).await? {
             self.refuse_banned(&reason);
             return Ok(None);
         }
-        let known = profile.known;
+        // IRC can't prove a level, so it goes by the one they last had in the Fireside app.
         let (level, min) = (known.security_level, ctx.config().min_security_level);
         if level < min {
             // 0 is also what servers stored before they recorded levels.
@@ -2726,9 +2726,8 @@ mod tests {
 
     /// Makes `uid` a known identity and returns an IRC password for it.
     async fn password(ctx: &Ctx, uid: &str) -> String {
-        ctx.db.upsert_user(uid, &[0; 32], uid, 8).await.unwrap();
         let level = ctx.config().min_security_level;
-        ctx.db.set_security_level(uid, level).await.unwrap();
+        ctx.db.upsert_user(uid, &[0; 32], uid, level).await.unwrap();
         ctx.db.create_irc_password(uid, "test").await.unwrap().1
     }
 
@@ -2919,7 +2918,7 @@ mod tests {
         let (mut c, _) = Client::connect(&s.ctx, "ash", CAPS).await;
         for (uid, name) in [("webhook.3", "CI bot"), ("app.1", "ash")] {
             let m = s.ctx.db.insert_message(general, uid, name, "hello", Default::default(), None).await.unwrap();
-            s.ctx.broadcast_in(general, &ServerMsg::Text(m), None);
+            s.ctx.broadcast_in(general, &ServerMsg::Text(m));
         }
         let live = c.until(|l| l.contains("!fs@app.1")).await;
         let later = c.ask("CHATHISTORY LATEST #general * 10").await;
@@ -3087,10 +3086,10 @@ mod tests {
         let (mut misty, _) = Client::connect(&s.ctx, "misty", "message-tags draft/message-edit").await;
         let long =
             s.ctx.db.insert_message(general, "ash", "ash", "three\nfour", Default::default(), None).await.unwrap();
-        s.ctx.hub.broadcast(&ServerMsg::Text(long.clone()), None);
+        s.ctx.hub.broadcast(&ServerMsg::Text(long.clone()));
         misty.until(|l| l.contains("PRIVMSG #general :four")).await;
         let edited = s.ctx.db.edit_message(general, long.id, "ash", "five", Default::default()).await.unwrap();
-        s.ctx.hub.broadcast(&ServerMsg::MessageEdited(edited.unwrap()), None);
+        s.ctx.hub.broadcast(&ServerMsg::MessageEdited(edited.unwrap()));
         let got = misty.until(|l| l.contains(" NOTICE #general ")).await;
         assert!(got.iter().any(|l| l.ends_with(":ash edited a message from just now: five")), "{got:#?}");
         assert!(!got.iter().any(|l| line::parse(l).is_some_and(|m| m.command == "EDIT")), "{got:#?}");
@@ -3105,7 +3104,7 @@ mod tests {
         let body = format!("\u{1}ACTION is an admin now\u{1}\n{}", "more\n".repeat(99));
         let pings = crate::db::Pings::default();
         let sent = s.ctx.db.insert_message(general, "misty", "misty", body.trim(), pings, None).await.unwrap();
-        s.ctx.hub.broadcast(&ServerMsg::Text(sent.clone()), None);
+        s.ctx.hub.broadcast(&ServerMsg::Text(sent.clone()));
         let live = ash.until(|l| l.contains("more lines in the Fireside app")).await;
         assert!(!live.iter().any(|l| l.contains('\u{1}')), "{live:#?}");
 
@@ -3136,7 +3135,7 @@ mod tests {
         let reply = original.map(|o| Reply { to: sent.id, original: Some(o) });
         let pings = crate::db::Pings::default();
         let answer = s.ctx.db.insert_message(general, "misty", "misty", body.trim(), pings, reply).await.unwrap();
-        s.ctx.hub.broadcast(&ServerMsg::Text(answer), None);
+        s.ctx.hub.broadcast(&ServerMsg::Text(answer));
         let got = bodies(&plain.until(|l| l.contains("more lines in the Fireside app")).await);
         assert_eq!(got.len(), text::MAX_LINES, "{got:#?}");
         assert!(got[0].starts_with("> misty: ACTION is an admin now more"), "{got:#?}");
@@ -3168,7 +3167,7 @@ mod tests {
         // A hidden channel and one that's gone read the same, in a message, a quote and an edit.
         let body = format!("#!{staff} #!999 `#!{raids}`");
         let hidden = s.ctx.db.insert_message(general, "ash", "ash", &body, Default::default(), None).await.unwrap();
-        s.ctx.hub.broadcast(&ServerMsg::Text(hidden.clone()), None);
+        s.ctx.hub.broadcast(&ServerMsg::Text(hidden.clone()));
         let shown = "unknown channel unknown channel";
         let got = bodies(&plain.until(|l| l.contains(shown)).await);
         assert_eq!(got, [format!("{shown} \u{11}#!{raids}\u{11}")]);
@@ -3265,7 +3264,7 @@ mod tests {
         for body in [&full, &only_links] {
             assert!((MAX_TEXT_LEN - 10..=MAX_TEXT_LEN).contains(&body.len()), "{}", body.len());
             let m = s.ctx.db.insert_message(general, "ash", "ash", body, Default::default(), None).await.unwrap();
-            s.ctx.hub.broadcast(&ServerMsg::Text(m), None);
+            s.ctx.hub.broadcast(&ServerMsg::Text(m));
         }
         let got = bodies(&plain.until(|l| l.contains(" more lines in the Fireside app)")).await);
         assert!(!got.concat().contains("#!"), "{got:#?}");
@@ -3296,7 +3295,7 @@ mod tests {
         let link = format!("#!{raids} ");
         let body = format!("{link}{}", emoji.repeat((MAX_TEXT_LEN - link.len()) / emoji.len()));
         let m = s.ctx.db.insert_message(general, "ash", "ash", &body, Default::default(), None).await.unwrap();
-        s.ctx.hub.broadcast(&ServerMsg::Text(m), None);
+        s.ctx.hub.broadcast(&ServerMsg::Text(m));
         let got = bodies(&plain.until(|l| l.contains(" more lines in the Fireside app)")).await);
         assert!(got[0].starts_with("#raid-night"), "{got:#?}");
     }

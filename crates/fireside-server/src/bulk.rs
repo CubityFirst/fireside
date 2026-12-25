@@ -374,7 +374,7 @@ pub(crate) mod tests {
         let big = ServerMsg::Image { hash: [0; 32], bytes: vec![0; fireside_proto::MAX_IMAGE_BYTES] };
         let flood = async {
             while ash.conn.close_reason().is_none() {
-                s.ctx.hub.broadcast(&big, None);
+                s.ctx.hub.broadcast(&big);
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
