@@ -38,7 +38,7 @@ pub(crate) mod tests {
     }
 
     /// A one pixel PNG with `extra` bytes after the picture, so each is a file of its own.
-    fn picture(extra: usize) -> (ImageHash, Vec<u8>) {
+    pub(crate) fn picture(extra: usize) -> (ImageHash, Vec<u8>) {
         let png = "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489\
                    0000000d49444154789c6360f8cfc0f01f0005000180a5a4c1ef0000000049454e44ae426082";
         let mut bytes = hex::decode(png).unwrap();

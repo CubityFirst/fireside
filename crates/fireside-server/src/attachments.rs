@@ -739,19 +739,10 @@ mod tests {
     use fireside_proto::{AdminAction, ChannelKind, ClientMsg, DmRejectReason, SealedDm};
 
     use super::*;
-    use crate::conn::tests::{Device, Server, server};
+    use crate::conn::tests::{Device, Server, bytes, errors, general, server};
 
     fn id(n: u8) -> AttachmentId {
         AttachmentId([n; 16])
-    }
-
-    /// `len` bytes that aren't all the same.
-    fn bytes(len: usize) -> Vec<u8> {
-        (0..len).map(|i| (i * 7 + i / 251) as u8).collect()
-    }
-
-    async fn text_channel(s: &Server) -> ChannelId {
-        s.ctx.db.channels().await.unwrap().into_iter().find(|c| c.kind == ChannelKind::Text).unwrap().id
     }
 
     fn start(id: AttachmentId, target: UploadTarget, name: &str, size: u64) -> ClientMsg {
@@ -797,16 +788,6 @@ mod tests {
         })
     }
 
-    fn errors(d: &mut Device) -> Vec<String> {
-        d.received()
-            .into_iter()
-            .filter_map(|m| match m {
-                ServerMsg::Error { message } => Some(message),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Fetches a whole file, or `None` if the server won't give it.
     async fn download(d: &mut Device, id: AttachmentId) -> Option<Vec<u8>> {
         d.received();
@@ -850,7 +831,7 @@ mod tests {
     #[tokio::test]
     async fn files_go_up_with_a_message_and_come_back_down() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         let mut bo = Device::connect(&s.ctx, "bo", false).await;
         let (big, empty) = (bytes(CHUNK * 2 + 10), Vec::new());
@@ -895,7 +876,7 @@ mod tests {
     #[tokio::test]
     async fn only_who_can_see_the_channel_gets_its_files() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let mut bo = Device::connect(&s.ctx, "bo", false).await;
         upload(&mut admin, id(1), UploadTarget::Channel(channel), "a.png", b"secret").await;
@@ -926,7 +907,7 @@ mod tests {
     #[tokio::test]
     async fn losing_permission_midway_stops_the_upload_and_the_message() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let mut bo = Device::connect(&s.ctx, "bo", false).await;
         assert_eq!(upload(&mut bo, id(1), UploadTarget::Channel(channel), "a", b"done").await, done(id(1), 4));
@@ -936,7 +917,7 @@ mod tests {
         bo.send(ClientMsg::UploadChunk { id: id(2), data: b"late".to_vec() }).await;
         assert!(refusal(bo.received().pop().unwrap()).contains("permission"));
         bo.send(text(channel, "with a file", &[id(1)])).await;
-        assert_eq!(errors(&mut bo).len(), 1);
+        assert_eq!(errors(&bo.received()).len(), 1);
         assert!(s.ctx.db.history(channel).await.unwrap().is_empty());
         assert_eq!(on_disk(&s).len(), 1, "only the finished one is left, for the sweep");
     }
@@ -944,30 +925,30 @@ mod tests {
     #[tokio::test]
     async fn a_message_cant_take_files_that_arent_its_own() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         let mut bo = Device::connect(&s.ctx, "bo", false).await;
         upload(&mut ash, id(1), UploadTarget::Channel(channel), "a.png", b"mine").await;
         for ids in [&[id(1)][..], &[id(9)]] {
             bo.send(text(channel, "look", ids)).await;
-            assert_eq!(errors(&mut bo), [FILES_MISSING]);
+            assert_eq!(errors(&bo.received()), [FILES_MISSING]);
         }
         ash.received();
         // Twice in one message, or one of them missing: nothing is posted, and nothing is lost.
         for ids in [&[id(1), id(1)][..], &[id(1), id(9)]] {
             ash.send(text(channel, "look", ids)).await;
-            assert_eq!(errors(&mut ash), [FILES_MISSING]);
+            assert_eq!(errors(&ash.received()), [FILES_MISSING]);
         }
         let many: Vec<_> = (0..=MAX_PER_MESSAGE as u8).map(id).collect();
         ash.send(text(channel, "look", &many)).await;
-        assert_eq!(errors(&mut ash).len(), 1);
+        assert_eq!(errors(&ash.received()).len(), 1);
         assert!(s.ctx.db.history(channel).await.unwrap().is_empty());
 
         ash.send(text(channel, "look", &[id(1)])).await;
         assert_eq!(posted(&mut ash).unwrap().attachments.len(), 1);
         // Once sent it can't go on another message, or be uploaded or cancelled again.
         ash.send(text(channel, "again", &[id(1)])).await;
-        assert_eq!(errors(&mut ash), [FILES_MISSING]);
+        assert_eq!(errors(&ash.received()), [FILES_MISSING]);
         assert!(
             refusal(upload(&mut ash, id(1), UploadTarget::Channel(channel), "a.png", b"mine").await)
                 .contains("already")
@@ -983,7 +964,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_uploads_are_dropped() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         let size = (CHUNK + 5) as u64;
         // Too short, too long, and more than was announced.
@@ -1013,7 +994,7 @@ mod tests {
     #[tokio::test]
     async fn space_is_limited_per_file_member_and_server() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let set = |file, member, total| {
             s.ctx
                 .update_config(|c| {
@@ -1064,7 +1045,7 @@ mod tests {
     #[tokio::test]
     async fn one_connection_cant_open_uploads_without_end() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         for n in 0..MAX_OPEN as u8 {
             ash.send(start(id(n), UploadTarget::Channel(channel), "a", 9)).await;
@@ -1079,7 +1060,7 @@ mod tests {
     async fn a_file_goes_with_its_message_or_channel() {
         let s = server().await;
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         for n in 1..=3 {
             upload(&mut admin, id(n), UploadTarget::Channel(channel), "a", b"file").await;
         }
@@ -1115,7 +1096,7 @@ mod tests {
     #[tokio::test]
     async fn files_nobody_sent_expire_and_a_restart_clears_half_of_one() {
         let mut s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         for n in 1..=2 {
             upload(&mut ash, id(n), UploadTarget::Channel(channel), "a", b"file").await;
@@ -1167,7 +1148,7 @@ mod tests {
     #[tokio::test]
     async fn an_upload_that_finishes_while_room_is_counted_is_counted() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let store = &s.ctx.attachments;
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         let data = bytes(10_000);
@@ -1189,7 +1170,7 @@ mod tests {
     #[tokio::test]
     async fn an_interrupted_send_picks_up_where_it_left_off() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         upload(&mut ash, id(1), UploadTarget::Channel(channel), "a", b"file").await;
         ash.disconnect();
@@ -1261,7 +1242,7 @@ mod tests {
         let mut ash = Device::connect(&s.ctx, &ash_uid, false).await;
         let _bo = Device::connect(&s.ctx, &bo_uid, false).await;
         let _cy = Device::connect(&s.ctx, &cy_uid, false).await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         upload(&mut ash, id(1), UploadTarget::Dm(cy_uid.clone()), "", b"for cy").await;
         upload(&mut ash, id(2), UploadTarget::Channel(channel), "a", b"for everyone").await;
         for n in [1, 2, 3] {
@@ -1273,7 +1254,7 @@ mod tests {
         assert_eq!(rejected(&mut ash), Some(DmRejectReason::Invalid));
         // An encrypted file can't be posted in a channel.
         ash.send(text(channel, "", &[id(1)])).await;
-        assert_eq!(errors(&mut ash), [FILES_MISSING]);
+        assert_eq!(errors(&ash.received()), [FILES_MISSING]);
 
         // Nowhere to go: yourself, a stranger, or with direct messages off.
         for to in [ash_uid.clone(), person(), "nonsense".into()] {
@@ -1290,7 +1271,7 @@ mod tests {
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let mut ash = Device::connect(&s.ctx, &ash_uid, false).await;
         let mut bo = Device::connect(&s.ctx, &bo_uid, false).await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         upload(&mut ash, id(1), UploadTarget::Channel(channel), "a", b"posted").await;
         ash.send(text(channel, "", &[id(1)])).await;
         upload(&mut ash, id(2), UploadTarget::Dm(bo_uid.clone()), "", b"private").await;
@@ -1305,7 +1286,7 @@ mod tests {
     #[tokio::test]
     async fn searching_and_jumping_bring_files_only_to_those_who_can_see_them() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let mut bo = Device::connect(&s.ctx, "bo", false).await;
         for n in 1..=3 {
@@ -1350,7 +1331,7 @@ mod tests {
     #[tokio::test]
     async fn older_clients_see_and_edit_the_text() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         upload(&mut ash, id(1), UploadTarget::Channel(channel), "cat.png", b"meow").await;
         ash.send(text(channel, "look", &[id(1)])).await;
@@ -1382,6 +1363,6 @@ mod tests {
         let empty =
             ClientMsg::EditMessage { channel, message: plain, body: " ".into(), pings: vec![], role_pings: vec![] };
         ash.send(empty).await;
-        assert_eq!(errors(&mut ash).len(), 1);
+        assert_eq!(errors(&ash.received()).len(), 1);
     }
 }

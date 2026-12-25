@@ -111,62 +111,17 @@ mod tests {
     use fireside_proto::attachment::{AttachmentId, UploadTarget};
     use fireside_proto::scheduled::ScheduleFailure;
     use fireside_proto::{
-        AdminAction, ClientMsg, EVERYONE_ROLE, Permissions as P, RoleId, SearchQuery, TextMessage, VOICE_CHAT_SINCE,
+        AdminAction, ClientMsg, EVERYONE_ROLE, Permissions as P, SearchQuery, TextMessage, VOICE_CHAT_SINCE,
         VoiceSettings,
     };
 
     use super::*;
-    use crate::Ctx;
-    use crate::conn::tests::{Device, server};
+    use crate::conn::tests::{Device, ask, errors, named, overwrite, say as text, server, slow_mode};
 
     const VOICE: P = P::CONNECT_VOICE.union(P::SPEAK);
 
-    fn named(ctx: &Ctx, name: &str) -> ChannelId {
-        ctx.channels().iter().find(|c| c.name == name).unwrap().id
-    }
-
-    fn text(channel: ChannelId, body: &str) -> ClientMsg {
-        ClientMsg::SendText {
-            channel,
-            body: body.into(),
-            pings: Vec::new(),
-            role_pings: Vec::new(),
-            reply_to: None,
-            attachments: Vec::new(),
-        }
-    }
-
     fn edit(channel: ChannelId, message: i64, body: &str) -> ClientMsg {
         ClientMsg::EditMessage { channel, message, body: body.into(), pings: Vec::new(), role_pings: Vec::new() }
-    }
-
-    fn overwrite(channel: ChannelId, role: RoleId, allow: P, deny: P) -> ClientMsg {
-        let change = fireside_proto::CHANNEL_PERMISSIONS;
-        ClientMsg::Admin(AdminAction::SetChannelOverwrite { channel, role, change, allow, deny })
-    }
-
-    fn slow_mode(channel: ChannelId, slow_mode_secs: u32) -> ClientMsg {
-        ClientMsg::Admin(AdminAction::UpdateChannel {
-            channel,
-            name: "Lounge".into(),
-            voice: VoiceSettings::default(),
-            topic: String::new(),
-            slow_mode_secs,
-        })
-    }
-
-    async fn ask(d: &mut Device, msg: ClientMsg) -> Vec<ServerMsg> {
-        d.received();
-        d.send(msg).await;
-        d.received()
-    }
-
-    fn errors(msgs: &[ServerMsg]) -> Vec<&str> {
-        let errors = msgs.iter().filter_map(|m| match m {
-            ServerMsg::Error { message } => Some(message.as_str()),
-            _ => None,
-        });
-        errors.collect()
     }
 
     /// The new messages among `msgs`.
@@ -465,7 +420,7 @@ mod tests {
         let mut s = server().await;
         let lounge = named(&s.ctx, "Lounge");
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
-        admin.send(slow_mode(lounge, 30)).await;
+        admin.send(slow_mode(&s.ctx, lounge, 30)).await;
         s.restart().await;
         assert_eq!(s.ctx.channels().iter().find(|c| c.id == lounge).unwrap().slow_mode_secs, 30, "stored");
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
@@ -614,7 +569,7 @@ mod tests {
             let c = channels.iter().find(|c| c.id == id).unwrap();
             (c.name.clone(), c.topic.clone(), c.slow_mode_secs)
         };
-        admin.send(slow_mode(lounge, 30)).await;
+        admin.send(slow_mode(&s.ctx, lounge, 30)).await;
         assert_eq!(errors(&ask(&mut old, update(lounge, "Den", "", 0)).await), [""; 0]);
         assert_eq!(stored(lounge), ("Den".into(), String::new(), 30));
         // Nor does it need the permission to edit channels for what it doesn't mean to change.

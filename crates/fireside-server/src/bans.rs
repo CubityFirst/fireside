@@ -275,10 +275,10 @@ impl Ctx {
 #[cfg(test)]
 mod tests {
     use fireside_proto::video::{ShareRequest, ShareSource};
-    use fireside_proto::{AdminAction, ChannelId, ChannelKind, ClientMsg, RejectReason, SealedDm};
+    use fireside_proto::{AdminAction, ChannelKind, ClientMsg, RejectReason, SealedDm};
 
     use super::*;
-    use crate::conn::tests::{Device, Server, server};
+    use crate::conn::tests::{Device, Server, general, say, server};
 
     /// The Administrator role the first migration makes.
     const ADMIN_ROLE: RoleId = 1;
@@ -314,17 +314,6 @@ mod tests {
         device.received().into_iter().filter_map(error).collect()
     }
 
-    fn say(channel: ChannelId, body: &str) -> ClientMsg {
-        ClientMsg::SendText {
-            channel,
-            body: body.into(),
-            pings: Vec::new(),
-            role_pings: Vec::new(),
-            reply_to: None,
-            attachments: Vec::new(),
-        }
-    }
-
     fn removals(device: &mut Device) -> Vec<(String, bool)> {
         let removal = |m| if let ServerMsg::Kicked { reason, banned } = m { Some((reason, banned)) } else { None };
         device.received().into_iter().filter_map(removal).collect()
@@ -339,7 +328,7 @@ mod tests {
         let s = server().await;
         let lounge = s.ctx.db.create_channel("Lounge", ChannelKind::Voice, None).await.unwrap();
         s.ctx.channels_changed(None).await.unwrap();
-        let general = s.ctx.channels().iter().find(|c| c.kind == ChannelKind::Text).unwrap().id;
+        let general = general(&s.ctx);
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let mut pc = Device::connect(&s.ctx, "ash", false).await;
         let mut phone = Device::connect(&s.ctx, "ash", false).await;
@@ -360,7 +349,9 @@ mod tests {
         }
         // Gone at once, with their stream, though the connections take a moment to close.
         assert!(s.ctx.hub.sessions_of("ash").is_empty());
-        assert_eq!(live(admin.received()), Some(0), "the stream ended");
+        let told = admin.received();
+        assert!(!told.iter().any(|m| matches!(m, ServerMsg::Kicked { .. })), "{told:?}");
+        assert_eq!(live(told), Some(0), "the stream ended");
         // What's said now doesn't reach them, in a voice channel's chat either, and what they still
         // send does nothing and isn't answered.
         admin.send(say(lounge, "they've gone")).await;
@@ -514,7 +505,8 @@ mod tests {
 
         assert_eq!(refused(&mut ash, kick(&brock, "")).await, ["You need the Kick members permission to kick."]);
         assert_eq!(refused(&mut ash, ban("brock", "")).await, ["You need the Ban members permission to ban."]);
-        let myself = kick(&brock, "");
+        let mut phone = Device::with_roles(&s.ctx, "brock", &[mods]).await;
+        let myself = kick(&phone, "");
         assert_eq!(refused(&mut brock, myself).await, ["You can't kick yourself."]);
         assert_eq!(refused(&mut brock, ban("brock", "")).await, ["You can't ban yourself."]);
         for uid in ["other", "gone"] {
@@ -528,7 +520,9 @@ mod tests {
         s.ctx.hub.update_identity("ash", |u| u.roles.clear());
         s.ctx.hub.update_identity("brock", |u| u.roles.clear());
         assert_eq!(refused(&mut brock, ban("ash", "")).await, ["You need the Ban members permission to ban."]);
-        assert_eq!((removals(&mut ash), removals(&mut other)), (vec![], vec![]));
+        for device in [&mut ash, &mut other, &mut phone] {
+            assert_eq!(removals(device), []);
+        }
         assert!(s.ctx.db.bans(None, 10).await.unwrap().is_empty());
     }
 

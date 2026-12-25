@@ -260,7 +260,7 @@ mod tests {
     use fireside_proto::{ChannelKind, ClientMsg, EVERYONE_ROLE, Role};
 
     use super::*;
-    use crate::conn::tests::{Device, server};
+    use crate::conn::tests::{Device, errors, general, server, slow_mode, texts};
 
     fn schedule(channel: ChannelId, body: &str, send_at: i64) -> ClientMsg {
         ClientMsg::ScheduleText { channel, body: body.into(), pings: Vec::new(), role_pings: Vec::new(), send_at }
@@ -275,28 +275,6 @@ mod tests {
             .collect()
     }
 
-    fn texts(msgs: &[ServerMsg]) -> Vec<String> {
-        msgs.iter()
-            .filter_map(|m| match m {
-                ServerMsg::Text(t) => Some(t.body.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn errors(msgs: &[ServerMsg]) -> Vec<String> {
-        msgs.iter()
-            .filter_map(|m| match m {
-                ServerMsg::Error { message } => Some(message.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    async fn general(ctx: &Ctx) -> ChannelId {
-        ctx.db.channels().await.unwrap().iter().find(|c| c.kind == ChannelKind::Text).unwrap().id
-    }
-
     /// Moves every waiting message's time back so it's due now.
     async fn make_due(ctx: &Ctx) {
         sqlx::query("UPDATE scheduled_messages SET send_at = ?").bind(now()).execute(&ctx.db.pool).await.unwrap();
@@ -306,7 +284,7 @@ mod tests {
     async fn posts_when_due_and_every_device_hears_of_it() {
         let t = server().await;
         let ctx = &t.ctx;
-        let channel = general(ctx).await;
+        let channel = general(ctx);
         let mut phone = Device::connect(ctx, "alice", false).await;
         let mut laptop = Device::connect(ctx, "alice", false).await;
         let mut bob = Device::connect(ctx, "bob", false).await;
@@ -337,7 +315,7 @@ mod tests {
     async fn one_that_couldnt_be_stored_is_posted_later_and_once() {
         let t = server().await;
         let ctx = &t.ctx;
-        let channel = general(ctx).await;
+        let channel = general(ctx);
         let other = ctx.db.create_channel("other", ChannelKind::Text, None).await.unwrap();
         // Failing doesn't count as a post, which would hold the next try up.
         ctx.db.update_channel(channel, "general", Default::default(), "", 60).await.unwrap();
@@ -374,7 +352,7 @@ mod tests {
     async fn refuses_bad_requests() {
         let t = server().await;
         let ctx = &t.ctx;
-        let channel = general(ctx).await;
+        let channel = general(ctx);
         let mut alice = Device::connect(ctx, "alice", false).await;
         let soon = now() + 600;
         alice.send(schedule(channel, "   ", soon)).await;
@@ -397,7 +375,7 @@ mod tests {
     async fn cancelling_is_yours_alone() {
         let t = server().await;
         let ctx = &t.ctx;
-        let channel = general(ctx).await;
+        let channel = general(ctx);
         let mut alice = Device::connect(ctx, "alice", false).await;
         let mut bob = Device::connect(ctx, "bob", false).await;
         alice.send(schedule(channel, "hi", now() + 600)).await;
@@ -418,7 +396,7 @@ mod tests {
     async fn fails_visibly_when_it_cant_be_posted() {
         let t = server().await;
         let ctx = &t.ctx;
-        let channel = general(ctx).await;
+        let channel = general(ctx);
         let mut alice = Device::connect(ctx, "alice", false).await;
         let mut admin = Device::connect(ctx, "admin", true).await;
         let doomed = ctx.db.create_channel("doomed", ChannelKind::Text, None).await.unwrap();
@@ -466,7 +444,7 @@ mod tests {
     async fn goes_by_the_channels_permissions_when_posted() {
         let t = server().await;
         let ctx = &t.ctx;
-        let channel = general(ctx).await;
+        let channel = general(ctx);
         let mut alice = Device::connect(ctx, "alice", false).await;
         let mut admin = Device::connect(ctx, "admin", true).await;
         alice.send(schedule(channel, "read only now", now() + 600)).await;
@@ -497,19 +475,10 @@ mod tests {
     async fn waits_out_slow_mode() {
         let t = server().await;
         let ctx = &t.ctx;
-        let channel = general(ctx).await;
+        let channel = general(ctx);
         let mut alice = Device::connect(ctx, "alice", false).await;
         let mut admin = Device::connect(ctx, "admin", true).await;
-        let c = ctx.db.channel(channel).await.unwrap().unwrap();
-        admin
-            .send(ClientMsg::Admin(fireside_proto::AdminAction::UpdateChannel {
-                channel,
-                name: c.name,
-                voice: c.voice,
-                topic: c.topic,
-                slow_mode_secs: 60,
-            }))
-            .await;
+        admin.send(slow_mode(ctx, channel, 60)).await;
         alice
             .send(ClientMsg::SendText {
                 channel,
@@ -535,7 +504,7 @@ mod tests {
     async fn bans_and_prunes_drop_them() {
         let t = server().await;
         let ctx = &t.ctx;
-        let channel = general(ctx).await;
+        let channel = general(ctx);
         let mut alice = Device::connect(ctx, "alice", false).await;
         alice.send(schedule(channel, "hi", now() + 600)).await;
         ctx.db.ban("alice", "bye").await.unwrap();

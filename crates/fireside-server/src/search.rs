@@ -352,21 +352,11 @@ mod tests {
     use fireside_proto::{ChannelKind, ClientMsg, EVERYONE_ROLE, Overwrite, Permissions};
 
     use super::*;
-    use crate::conn::tests::{Device, Server, server};
+    use crate::conn::tests::{Device, Server, general, new_channel, server};
     use crate::db::Pings;
 
     async fn post(server: &Server, channel: ChannelId, uid: &str, body: &str) -> MessageId {
         server.ctx.db.insert_message(channel, uid, uid, body, Pings::default(), None).await.unwrap().id
-    }
-
-    async fn channel(server: &Server, name: &str) -> ChannelId {
-        let id = server.ctx.db.create_channel(name, ChannelKind::Text, None).await.unwrap();
-        server.ctx.channels_changed(None).await.unwrap();
-        id
-    }
-
-    fn general(server: &Server) -> ChannelId {
-        server.ctx.channels().iter().find(|c| c.name == "general").unwrap().id
     }
 
     fn text(text: &str) -> SearchQuery {
@@ -412,7 +402,7 @@ mod tests {
     #[tokio::test]
     async fn finds_words_phrases_and_starts_of_words_newest_first() {
         let server = server().await;
-        let here = general(&server);
+        let here = general(&server.ctx);
         for body in ["Raids on Friday night", "the night raid is off", "Café menu", "don't panic", "a bird"] {
             post(&server, here, "ash", body).await;
         }
@@ -439,8 +429,8 @@ mod tests {
     #[tokio::test]
     async fn filters_narrow_it_down() {
         let server = server().await;
-        let here = general(&server);
-        let other = channel(&server, "other").await;
+        let here = general(&server.ctx);
+        let other = new_channel(&server.ctx, "other", ChannelKind::Text).await;
         let first = post(&server, here, "ash", "potion one").await;
         let second = post(&server, here, "misty", "potion two").await;
         post(&server, other, "ash", "potion three").await;
@@ -474,8 +464,8 @@ mod tests {
     #[tokio::test]
     async fn pages_run_on_without_gaps_or_repeats() {
         let server = server().await;
-        let here = general(&server);
-        let other = channel(&server, "other").await;
+        let here = general(&server.ctx);
+        let other = new_channel(&server.ctx, "other", ChannelKind::Text).await;
         for n in 0..SEARCH_PAGE * 2 + 3 {
             post(&server, if n % 2 == 0 { here } else { other }, "ash", &format!("potion {n}")).await;
         }
@@ -505,8 +495,8 @@ mod tests {
     #[tokio::test]
     async fn the_index_follows_edits_deletes_and_deleted_channels() {
         let server = server().await;
-        let here = general(&server);
-        let other = channel(&server, "other").await;
+        let here = general(&server.ctx);
+        let other = new_channel(&server.ctx, "other", ChannelKind::Text).await;
         let db = &server.ctx.db;
         let mut ash = Device::connect(&server.ctx, "ash", false).await;
         let id = post(&server, here, "ash", "potion").await;
@@ -533,8 +523,8 @@ mod tests {
     async fn channels_you_cant_see_give_nothing_away() {
         let server = server().await;
         let ctx = &server.ctx;
-        let here = general(&server);
-        let staff = channel(&server, "staff").await;
+        let here = general(&server.ctx);
+        let staff = new_channel(&server.ctx, "staff", ChannelKind::Text).await;
         post(&server, here, "misty", "potion for all").await;
         let secret = post(&server, staff, "misty", "potion for staff").await;
         let mut ash = Device::connect(ctx, "ash", false).await;
@@ -568,8 +558,8 @@ mod tests {
     async fn a_message_opens_with_what_was_said_around_it() {
         use crate::db::AROUND;
         let server = server().await;
-        let here = general(&server);
-        let other = channel(&server, "other").await;
+        let here = general(&server.ctx);
+        let other = new_channel(&server.ctx, "other", ChannelKind::Text).await;
         let mut ids = Vec::new();
         for n in 0..AROUND * 3 {
             ids.push(post(&server, here, "ash", &format!("m{n}")).await);
@@ -603,7 +593,7 @@ mod tests {
     #[tokio::test]
     async fn a_search_that_runs_on_is_stopped_and_the_next_isnt() {
         let server = server().await;
-        let here = general(&server);
+        let here = general(&server.ctx);
         sqlx::query(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
              INSERT INTO messages (channel_id, author_uid, author_nickname, body, sent_at)
@@ -657,9 +647,9 @@ mod tests {
         let asked: Vec<&str> = ASKED.split('|').collect();
         let server = server().await;
         let db = &server.ctx.db;
-        let mut channels = vec![general(&server)];
+        let mut channels = vec![general(&server.ctx)];
         for name in ["b", "c", "d"] {
-            channels.push(channel(&server, name).await);
+            channels.push(new_channel(&server.ctx, name, ChannelKind::Text).await);
         }
         let people = ["ash", "misty", "brock"];
         let mut seed = [0; 8];
@@ -758,8 +748,8 @@ mod tests {
     #[tokio::test]
     async fn nothing_is_left_of_a_search_for_the_next() {
         let server = server().await;
-        let here = general(&server);
-        let staff = channel(&server, "staff").await;
+        let here = general(&server.ctx);
+        let staff = new_channel(&server.ctx, "staff", ChannelKind::Text).await;
         for n in 0..40 {
             post(&server, here, "ash", &format!("hello {n}")).await;
         }
@@ -805,12 +795,7 @@ mod tests {
     /// deleting one still takes its old words out.
     #[tokio::test]
     async fn messages_from_before_the_index_are_found() {
-        let guard = crate::test_db::TempDb::empty();
-        let options = SqliteConnectOptions::new().filename(guard.path()).create_if_missing(true);
-        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
-        let mut before = crate::migrations::all();
-        before.migrations = before.migrations.iter().filter(|m| m.version < 22).cloned().collect::<Vec<_>>().into();
-        before.run(&pool).await.unwrap();
+        let (pool, guard) = crate::test_db::TempDb::older(|version| version < 22).await;
         sqlx::query("INSERT INTO channels (id, name, kind) VALUES (1, 'a', 'text')").execute(&pool).await.unwrap();
         for i in 1..=3 {
             sqlx::query(

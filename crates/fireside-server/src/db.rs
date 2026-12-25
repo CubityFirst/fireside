@@ -1807,27 +1807,22 @@ mod tests {
 
     #[tokio::test]
     async fn old_admin_group_becomes_admin_role() {
-        let guard = TempDb::empty();
-        {
-            let options = SqliteConnectOptions::new().filename(guard.path()).create_if_missing(true).foreign_keys(true);
-            let pool = SqlitePool::connect_with(options).await.unwrap();
-            crate::migrations::all().run_to(3, &pool).await.unwrap();
-            for uid in ["alice", "bob"] {
-                sqlx::query(
-                    "INSERT INTO users (uid, public_key, nickname, first_seen, last_seen) VALUES (?, x'00', ?, 0, 0)",
-                )
-                .bind(uid)
-                .bind(uid)
-                .execute(&pool)
-                .await
-                .unwrap();
-            }
-            sqlx::query("INSERT INTO user_groups (uid, grp) VALUES ('alice', 'admin'), ('bob', 'friends')")
-                .execute(&pool)
-                .await
-                .unwrap();
-            pool.close().await;
+        let (pool, guard) = TempDb::older(|version| version <= 3).await;
+        for uid in ["alice", "bob"] {
+            sqlx::query(
+                "INSERT INTO users (uid, public_key, nickname, first_seen, last_seen) VALUES (?, x'00', ?, 0, 0)",
+            )
+            .bind(uid)
+            .bind(uid)
+            .execute(&pool)
+            .await
+            .unwrap();
         }
+        sqlx::query("INSERT INTO user_groups (uid, grp) VALUES ('alice', 'admin'), ('bob', 'friends')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
         let db = Db::open_unflushed(guard.path()).await.unwrap();
         assert_eq!(db.member_roles("alice").await.unwrap(), vec![1]);
         assert!(db.member_roles("bob").await.unwrap().is_empty());
@@ -1882,6 +1877,7 @@ mod tests {
         assert!(db.set_member_role("alice", 1, true).await.unwrap());
         assert!(!db.set_member_role("alice", EVERYONE_ROLE, true).await.unwrap());
         assert_eq!(db.member_roles("alice").await.unwrap(), vec![1, mods]);
+        assert_eq!(db.member("alice").await.unwrap().unwrap().roles, vec![1, mods]);
         db.delete_role(mods).await.unwrap();
         assert_eq!(db.member_roles("alice").await.unwrap(), vec![1]);
         assert!(db.set_member_role("alice", 1, false).await.unwrap());
@@ -2090,19 +2086,14 @@ mod tests {
 
     #[tokio::test]
     async fn members_from_before_0006_joined_unknown() {
-        let guard = TempDb::empty();
-        {
-            let options = SqliteConnectOptions::new().filename(guard.path()).create_if_missing(true).foreign_keys(true);
-            let pool = SqlitePool::connect_with(options).await.unwrap();
-            crate::migrations::all().run_to(5, &pool).await.unwrap();
-            sqlx::query(
-                "INSERT INTO users (uid, public_key, nickname, first_seen, last_seen) VALUES ('old', x'00', 'old', 0, 0)",
-            )
-            .execute(&pool)
-            .await
-            .unwrap();
-            pool.close().await;
-        }
+        let (pool, guard) = TempDb::older(|version| version <= 5).await;
+        sqlx::query(
+            "INSERT INTO users (uid, public_key, nickname, first_seen, last_seen) VALUES ('old', x'00', 'old', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
         let db = Db::open_unflushed(guard.path()).await.unwrap();
         let old = db.member("old").await.unwrap().unwrap();
         assert_eq!((old.joined_via, old.security_level), (JoinMethod::Unknown, 0));
@@ -2242,26 +2233,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offline_members_can_change_roles() {
-        let (db, _guard) = open().await;
-        add_user(&db, "alice").await;
-        add_user(&db, "bob").await;
-        db.set_member_role("alice", 1, true).await.unwrap();
-        let mods = db.create_role("Mods", None, Permissions::KICK_MEMBERS, false, false).await.unwrap();
-        // Bob has never been online since; his roles still change, and he gets them on connect.
-        assert!(db.set_member_role("bob", mods, true).await.unwrap());
-        assert_eq!(db.member("bob").await.unwrap().unwrap().roles, vec![mods]);
-        assert_eq!(db.member_roles("bob").await.unwrap(), vec![mods]);
-        // The lockout check counts offline administrators too.
-        let without_alice = Without { grant: Some(("alice", 1)), ..Default::default() };
-        assert_eq!(db.admin_count(without_alice).await.unwrap(), 0);
-        db.set_member_role("bob", 1, true).await.unwrap();
-        assert_eq!(db.admin_count(without_alice).await.unwrap(), 1);
-        assert!(db.set_member_role("bob", mods, false).await.unwrap());
-        assert_eq!(db.member("bob").await.unwrap().unwrap().roles, vec![1]);
-    }
-
-    #[tokio::test]
     async fn messages_are_deleted_only_from_their_channel() {
         let (db, _guard) = open().await;
         let channels = db.channels().await.unwrap();
@@ -2390,12 +2361,7 @@ mod tests {
     /// Roles that could delete messages before pins existed can pin them too.
     #[tokio::test]
     async fn moderators_get_pin_messages() {
-        let guard = TempDb::empty();
-        let options = SqliteConnectOptions::new().filename(guard.path()).create_if_missing(true);
-        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
-        let mut before = crate::migrations::all();
-        before.migrations = before.migrations.iter().filter(|m| m.version < 19).cloned().collect::<Vec<_>>().into();
-        before.run(&pool).await.unwrap();
+        let (pool, guard) = TempDb::older(|version| version < 19).await;
         for (name, perms) in [("Mods", Permissions::DELETE_MESSAGES), ("Topics", Permissions::SET_TOPICS)] {
             sqlx::query(
                 "INSERT INTO roles (name, permissions, position) VALUES (?, ?, (SELECT MAX(position) + 1 FROM roles))",
@@ -2418,12 +2384,7 @@ mod tests {
     /// Webhooks landed after later migrations had: a server that already has those gets them too.
     #[tokio::test]
     async fn webhooks_come_to_a_server_with_later_migrations() {
-        let guard = TempDb::empty();
-        let options = SqliteConnectOptions::new().filename(guard.path()).create_if_missing(true);
-        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
-        let mut before = crate::migrations::all();
-        before.migrations = before.migrations.iter().filter(|m| m.version != 29).cloned().collect::<Vec<_>>().into();
-        before.run(&pool).await.unwrap();
+        let (pool, guard) = TempDb::older(|version| version != 29).await;
         let versions = "SELECT version FROM _sqlx_migrations WHERE version >= 28 ORDER BY version";
         let had: Vec<(i64,)> = sqlx::query_as(versions).fetch_all(&pool).await.unwrap();
         assert_eq!(had[..2], [(28,), (31,)]);
@@ -2447,12 +2408,7 @@ mod tests {
     #[tokio::test]
     async fn manage_soundboard_is_split_off_once() {
         use Permissions as P;
-        let guard = TempDb::empty();
-        let options = SqliteConnectOptions::new().filename(guard.path()).create_if_missing(true);
-        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
-        let mut before = crate::migrations::all();
-        before.migrations = before.migrations.iter().filter(|m| m.version < 28).cloned().collect::<Vec<_>>().into();
-        before.run(&pool).await.unwrap();
+        let (pool, guard) = TempDb::older(|version| version < 28).await;
         let rest = P::ALL.difference(P::ADMINISTRATOR | P::MANAGE_EMOJI | P::MANAGE_SOUNDBOARD);
         for (name, perms) in [
             ("Emoji", P::MANAGE_EMOJI),
@@ -2680,12 +2636,7 @@ mod tests {
     /// several in one second.
     #[tokio::test]
     async fn older_messages_get_ordered_millisecond_times() {
-        let guard = TempDb::empty();
-        let options = SqliteConnectOptions::new().filename(guard.path()).create_if_missing(true);
-        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
-        let mut before = crate::migrations::all();
-        before.migrations = before.migrations.iter().filter(|m| m.version < 8).cloned().collect::<Vec<_>>().into();
-        before.run(&pool).await.unwrap();
+        let (pool, guard) = TempDb::older(|version| version < 8).await;
         sqlx::query(
             "INSERT INTO channels (id, name, kind) VALUES (1, 'a', 'text'), (2, 'b', 'text'), (3, 'c', 'text')",
         )

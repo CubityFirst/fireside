@@ -606,18 +606,8 @@ pub(crate) mod tests {
     use fireside_proto::{AdminAction, ChannelKind, ClientMsg, EVERYONE_ROLE, Permissions};
 
     use super::*;
-    use crate::conn::tests::{Device, Server, server};
+    use crate::conn::tests::{Device, Server, general, new_channel, server};
     use crate::db::Pings;
-
-    async fn channel(server: &Server, name: &str) -> ChannelId {
-        let id = server.ctx.db.create_channel(name, ChannelKind::Text, None).await.unwrap();
-        server.ctx.channels_changed(None).await.unwrap();
-        id
-    }
-
-    fn general(ctx: &Ctx) -> ChannelId {
-        ctx.channels().iter().find(|c| c.name == "general").unwrap().id
-    }
 
     /// Stores a message straight away, without anyone hearing of it.
     async fn post(ctx: &Ctx, channel: ChannelId, uid: &str, pings: Pings) -> MessageId {
@@ -739,7 +729,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_empty_channel_says_nothing_of_others() {
         let s = server().await;
-        let (here, staff) = (general(&s.ctx), channel(&s, "staff").await);
+        let (here, staff) = (general(&s.ctx), new_channel(&s.ctx, "staff", ChannelKind::Text).await);
         deny_view(&s.ctx, staff).await;
         post(&s.ctx, staff, "misty", Pings::default()).await;
         // Neither a newcomer nor someone who was away.
@@ -853,7 +843,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn pages_of_mentions_lead_only_to_what_you_can_see() {
         let s = server().await;
-        let (here, staff) = (general(&s.ctx), channel(&s, "staff").await);
+        let (here, staff) = (general(&s.ctx), new_channel(&s.ctx, "staff", ChannelKind::Text).await);
         deny_view(&s.ctx, staff).await;
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         let open = post(&s.ctx, here, "brock", to("ash")).await;
@@ -1125,7 +1115,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn marking_everything_read_takes_only_what_was_there() {
         let s = server().await;
-        let (here, there) = (general(&s.ctx), channel(&s, "raids").await);
+        let (here, there) = (general(&s.ctx), new_channel(&s.ctx, "raids", ChannelKind::Text).await);
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         let a = post(&s.ctx, here, "misty", Pings::default()).await;
         let b = post(&s.ctx, there, "misty", to("ash")).await;
@@ -1187,7 +1177,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn here_reaches_whoever_is_connected_and_can_see_it() {
         let s = server().await;
-        let (here, staff) = (general(&s.ctx), channel(&s, "staff").await);
+        let (here, staff) = (general(&s.ctx), new_channel(&s.ctx, "staff", ChannelKind::Text).await);
         deny_view(&s.ctx, staff).await;
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
@@ -1231,7 +1221,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn hidden_channels_give_nothing_away() {
         let s = server().await;
-        let (here, staff) = (general(&s.ctx), channel(&s, "staff").await);
+        let (here, staff) = (general(&s.ctx), new_channel(&s.ctx, "staff", ChannelKind::Text).await);
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         let mut phone = Device::connect(&s.ctx, "ash", false).await;
         let secret = post(&s.ctx, staff, "brock", to("ash")).await;
@@ -1296,7 +1286,7 @@ pub(crate) mod tests {
         let (_, first, unread, _) = of(&mut ash, here).await;
         assert_eq!((first, unread), (Some(id), 1));
         // Only in that channel.
-        let there = channel(&s, "raids").await;
+        let there = new_channel(&s.ctx, "raids", ChannelKind::Text).await;
         let other = post(&s.ctx, there, "misty", Pings::default()).await;
         let (ms,): (i64,) = sqlx::query_as("SELECT sent_ms FROM messages WHERE id = ?")
             .bind(other)
@@ -1324,7 +1314,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn newcomers_start_at_the_same_place_on_irc() {
         let s = server().await;
-        let (here, empty) = (general(&s.ctx), channel(&s, "empty").await);
+        let (here, empty) = (general(&s.ctx), new_channel(&s.ctx, "empty", ChannelKind::Text).await);
         let last = post(&s.ctx, here, "misty", Pings::default()).await;
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         assert_eq!(agreed(&s.ctx.db, "ash", here).await, last);
