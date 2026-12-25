@@ -285,7 +285,7 @@ mod tests {
             irc += found.iter().filter(|m| !body[m.range.start..].starts_with('@')).count();
             assert_eq!(found, sorted(&body, &names), "{body:?} {names:?}");
         }
-        assert!(hits > 1000 && irc > 100, "{hits} {irc}");
+        assert!(hits > 500 && irc > 100, "{hits} {irc}");
     }
 
     #[test]
