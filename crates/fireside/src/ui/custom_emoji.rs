@@ -6,9 +6,8 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use fireside_core::Command;
+use fireside_proto::AdminAction;
 use fireside_proto::emoji::{self as limits, CustomEmoji, EmojiId};
-use fireside_proto::{AdminAction, ImageHash};
 use rune::{El, InlineImage, SurfaceFit, TextEdit, Tx, col, el, row, text};
 
 use super::settings::card;
@@ -25,16 +24,12 @@ pub struct EmojiAdmin {
 
 /// The emoji of the server with bookmark id `server`.
 pub fn of(s: &State, server: u64) -> &[CustomEmoji] {
-    s.servers.iter().find(|x| x.bookmark.id == server).map_or(&[], |x| list(x))
+    s.servers.iter().find(|x| x.bookmark.id == server).map_or(&[], |x| x.emoji())
 }
 
 /// The emoji of the server on screen.
 pub fn current(s: &State) -> &[CustomEmoji] {
-    s.current().map_or(&[], list)
-}
-
-fn list(server: &crate::state::Server) -> &[CustomEmoji] {
-    server.info.as_ref().map_or(&[], |i| i.emoji.as_slice())
+    s.current().map_or(&[], |x| x.emoji())
 }
 
 /// The emoji called `name` (lowercase).
@@ -118,24 +113,12 @@ fn name_from_file(stem: &str, taken: &[CustomEmoji]) -> String {
 
 impl State {
     pub fn pick_custom_emoji(&mut self, tx: &mut Tx) {
-        let mut options = rune::FileDialogOptions::new().filter("Images", &["png", "jpg", "jpeg", "webp", "gif"]);
-        options.title = "Choose an emoji image".into();
-        self.pick_file(tx, options, |s, picked| {
-            let stem = picked.as_ref().map(|p| p.stem.clone()).unwrap_or_default();
-            // Emoji are drawn at most a few lines tall, so 128 px is plenty even on HiDPI.
-            let Some((hash, bytes)) = s.check_picked_image(picked, limits::MAX_EMOJI_BYTES, 128) else { return };
+        // Emoji are drawn at most a few lines tall, so 128 px is plenty even on HiDPI.
+        let most = (limits::MAX_EMOJI_BYTES, 128);
+        self.pick_server_image(tx, "Choose an emoji image", most, |s, image, stem| {
             let name = name_from_file(&stem, current(s));
-            s.add_custom_emoji(name, hash, bytes);
+            s.admin(AdminAction::AddEmoji { name, image });
         });
-    }
-
-    fn add_custom_emoji(&mut self, name: String, hash: ImageHash, bytes: Vec<u8>) {
-        if let Some(cache) = &self.image_cache {
-            self.images.load(cache, hash, bytes.as_slice());
-        }
-        // Cached so the client can answer the server's request for the bytes.
-        self.command(Command::StoreImage(bytes));
-        self.admin(AdminAction::AddEmoji { name, image: hash });
     }
 
     pub fn start_emoji_rename(&mut self, name: &str, tx: &mut Tx) {

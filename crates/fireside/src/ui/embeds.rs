@@ -11,9 +11,10 @@ use std::sync::Arc;
 use fireside_core::link_images::{ImageLink, image_links};
 use fireside_core::{Command, ServerEvent};
 use fireside_proto::ServerMsg;
-use rune::{El, Icon, ImageCache, ImageLimits, SurfaceFit, Tx, col, el, icon, row, text};
+use rune::{El, ImageCache, ImageLimits, SurfaceFit, Tx, col, el, icon, row, text};
 
 use super::widgets;
+use crate::icons;
 use crate::state::State;
 use crate::theme::{self, Palette};
 
@@ -40,12 +41,6 @@ pub(crate) const DECODE_SCALE: f32 = 2.0;
 pub(crate) fn decode(cache: &ImageCache, bytes: impl Into<Arc<[u8]>>) -> rune::Image {
     cache.load_resized_with_limits(bytes, [MAX_W, MAX_H], DECODE_SCALE, SurfaceFit::Fit, DECODE_LIMITS)
 }
-
-static IMAGE: Icon = Icon {
-    name: "fireside-image",
-    view: 24.0,
-    body: r#"<path fill="currentColor" d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/>"#,
-};
 
 /// Where one linked image is.
 pub enum LinkImage {
@@ -283,7 +278,7 @@ fn bar(key: String, glyph_color: rune::Color, p: &Palette) -> El {
         .center_y()
         .radius(RADIUS)
         .fill(p.surface)
-        .child(icon(&IMAGE, 18.0).color(glyph_color))
+        .child(icon(&icons::IMAGE, 18.0).color(glyph_color))
 }
 
 /// Not loaded because "Show images from links" is off. Clicking loads this one image.

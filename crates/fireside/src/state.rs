@@ -2864,7 +2864,7 @@ impl State {
     pub fn pick_server_icon(&mut self, tx: &mut Tx) {
         let Some(asked) = self.server_form.as_ref().map(|f| f.server) else { return };
         let limits = (fireside_proto::MAX_IMAGE_BYTES, ICON_SIDE);
-        self.pick_server_image(tx, "Choose a server icon", limits, move |s, hash| {
+        self.pick_server_image(tx, "Choose a server icon", limits, move |s, hash, _| {
             // Another server's settings may be open by now.
             if let Some(form) = s.server_form.as_mut().filter(|f| f.server == asked) {
                 form.icon = Some(hash);
@@ -2873,21 +2873,23 @@ impl State {
     }
 
     /// Asks for a picture the server will keep, shrunk if it has to be to at most `max_bytes` and
-    /// `max_side` pixels, and hands `then` its hash once it's ready to be uploaded.
+    /// `max_side` pixels, and hands `then` its hash, and its file's name without the extension,
+    /// once it's ready to be uploaded.
     pub(crate) fn pick_server_image(
         &mut self,
         tx: &mut Tx,
         title: &str,
         (max_bytes, max_side): (usize, u32),
-        then: impl FnOnce(&mut State, ImageHash) + Send + 'static,
+        then: impl FnOnce(&mut State, ImageHash, String) + Send + 'static,
     ) {
         self.pick_file(tx, image_dialog(title), move |s, picked| {
+            let stem = picked.as_ref().map(|p| p.stem.clone()).unwrap_or_default();
             let Some((hash, bytes)) = s.check_picked_image(picked, max_bytes, max_side) else { return };
             if let Some(cache) = &s.image_cache {
                 s.images.load(cache, hash, bytes.as_slice());
             }
             s.command(Command::StoreImage(bytes));
-            then(s, hash);
+            then(s, hash, stem);
         });
     }
 

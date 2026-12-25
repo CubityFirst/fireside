@@ -231,11 +231,9 @@ fn header(s: &State, server: &Server, hierarchy: &Hierarchy, role: &Role, form: 
         let i = ranked.iter().position(|r| r.id == id);
         let above = i.and_then(|i| i.checked_sub(1)).and_then(|i| ranked.get(i));
         let below = i.and_then(|i| ranked.get(i + 1));
-        // Strictly below your top role, both where it is and where it goes (the server's rule),
-        // so nobody can lift a role of theirs above someone of equal rank.
-        let movable = role.position < hierarchy.top;
-        let below = below.filter(|_| movable);
-        let up_ok = movable && above.is_some_and(|r| r.position < hierarchy.top);
+        // Where it goes must be strictly below your top role (the server's rule), so nobody can
+        // lift a role of theirs above someone of equal rank.
+        let up_ok = above.is_some_and(|r| r.position < hierarchy.top);
         let up = icon_button("roles/move-up", &icons::CHEVRON_DOWN, "Move up", p.muted, p).disabled(!up_ok);
         let up = if up_ok { up.on_press(move |s: &mut State| s.move_role(id, true)) } else { up.dim(0.35) };
         let down =
@@ -249,6 +247,26 @@ fn header(s: &State, server: &Server, hierarchy: &Hierarchy, role: &Role, form: 
     card(p).child(head)
 }
 
+fn option_switch(key: &str, title: &str, about: String, on: bool, p: &Palette) -> El {
+    row()
+        .key(key.to_owned())
+        .role("switch")
+        .label(title.to_owned())
+        .checked(on)
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(2.0)
+                .child(text(title.to_owned()).font(theme::BODY).color(p.text).wrap())
+                .child(text(about).font(theme::LABEL).color(p.faint).wrap_anywhere()),
+        )
+        .child(switch(on, p))
+}
+
 fn display(s: &State, server: &Server, form: &RoleEditor, editable: bool, p: &Palette) -> El {
     let mut name = input(&form.name, "roles/name", "Role name", "Role name", p);
     name = if editable { name.on_edit(|s: &mut State| &mut s.role_mut().name) } else { name.disabled(true) };
@@ -257,55 +275,16 @@ fn display(s: &State, server: &Server, form: &RoleEditor, editable: bool, p: &Pa
 
     let colour = colour(server, form, editable, p);
 
-    let hoist = row()
-        .key("roles/hoist")
-        .role("switch")
-        .label("Display separately in the member list")
-        .checked(form.hoist)
-        .w_full()
-        .gap(12.0)
-        .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .gap(2.0)
-                .child(text("Display separately in the member list").font(theme::BODY).color(p.text).wrap())
-                .child(
-                    text("Members with this role get their own section, under the role's name.")
-                        .font(theme::LABEL)
-                        .color(p.faint)
-                        .wrap(),
-                ),
-        )
-        .child(switch(form.hoist, p));
+    let title = "Display separately in the member list";
+    let about = "Members with this role get their own section, under the role's name.";
+    let hoist = option_switch("roles/hoist", title, about.into(), form.hoist, p);
     let hoist = if editable { hoist.on_press(|s: &mut State| s.toggle_role_hoist()) } else { hoist.disabled(true) };
 
-    let mention = row()
-        .key("roles/mentionable")
-        .role("switch")
-        .label("Allow anyone to @mention this role")
-        .checked(form.mentionable)
-        .w_full()
-        .gap(12.0)
-        .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .gap(2.0)
-                .child(text("Allow anyone to @mention this role").font(theme::BODY).color(p.text).wrap())
-                .child(
-                    text(format!(
-                        "@{} pings everyone with the role. People who can mention @everyone can always ping it.",
-                        form.name.text.trim()
-                    ))
-                    .font(theme::LABEL)
-                    .color(p.faint)
-                    .wrap_anywhere(),
-                ),
-        )
-        .child(switch(form.mentionable, p));
+    let about = format!(
+        "@{} pings everyone with the role. People who can mention @everyone can always ping it.",
+        form.name.text.trim()
+    );
+    let mention = option_switch("roles/mentionable", "Allow anyone to @mention this role", about, form.mentionable, p);
     let mention =
         if editable { mention.on_press(|s: &mut State| s.toggle_role_mentionable()) } else { mention.disabled(true) };
 

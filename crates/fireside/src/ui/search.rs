@@ -3,7 +3,7 @@
 
 use fireside_proto::TextMessage;
 use fireside_proto::attachment::{self, MAX_PER_MESSAGE};
-use rune::{Align, Color, El, ScrollSpec, Span, Tx, col, el, icon, rich, row, spacer, text};
+use rune::{Align, Color, El, Icon, ScrollSpec, Span, Tx, col, el, icon, rich, row, spacer, text};
 
 use super::widgets::{Kind, button as push_button, dropdown, icon_button, input, separator, user_picture};
 use super::{integrations, names};
@@ -15,7 +15,7 @@ use crate::theme::{self, Palette};
 use crate::voice_chat;
 
 pub const WIDTH: f32 = 340.0;
-const PAD: f32 = 12.0;
+pub const PAD: f32 = 12.0;
 
 /// The magnifier at the right of the channel header, lit while the panel is open. `None` on a
 /// server that can't be searched.
@@ -29,6 +29,22 @@ pub fn button(s: &State, server: &Server, p: &Palette) -> Option<El> {
 }
 
 pub fn panel(s: &State, server: &Server, p: &Palette) -> El {
+    let list = panel_list("search/results", results(s, server, p));
+    side_panel("search", "Search", server, State::close_search, form(s, server, p), list, p)
+        .role("search")
+        .label("Search messages")
+}
+
+/// A panel beside the chat: `top` and, under it, a [`panel_list`].
+pub fn side_panel(
+    key: &str,
+    title: &str,
+    server: &Server,
+    close: fn(&mut State),
+    top: El,
+    list: El,
+    p: &Palette,
+) -> El {
     let header = row()
         .h(48.0)
         .w_full()
@@ -36,39 +52,56 @@ pub fn panel(s: &State, server: &Server, p: &Palette) -> El {
         .pr(8.0)
         .gap(8.0)
         .center_y()
-        .child(text("Search").font(theme::TITLE).color(p.text).single_line())
+        .child(text(title.to_owned()).font(theme::TITLE).color(p.text).single_line())
         .child(
             text(server.bookmark.name.clone()).font(theme::LABEL).color(p.faint).single_line().truncate_fade().shrink(),
         )
         .child(spacer())
         .child(
-            icon_button("search/close", &icons::CLOSE, "Close search", p.muted, p)
-                .on_press(|s: &mut State, _: &mut Tx| s.close_search()),
+            icon_button(&format!("{key}/close"), &icons::CLOSE, &format!("Close {key}"), p.muted, p).on_press(close),
         );
     col()
-        .key("search")
-        .role("search")
-        .label("Search messages")
+        .key(key.to_owned())
         .w(WIDTH)
         .h_full()
         .fill(p.sidebar)
-        .on_escape(|s: &mut State, _: &mut Tx| s.close_search())
+        .on_escape(move |s: &mut State, _: &mut Tx| close(s))
         .child(header)
         .child(separator(p))
-        .child(form(s, server, p))
+        .child(top)
         .child(separator(p))
-        .child(
-            col()
-                .key("search/results")
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .scroll(ScrollSpec::default())
-                .scroll_edge_fade(12.0)
-                .padding(PAD)
-                .gap(8.0)
-                .children(results(s, server, p)),
-        )
+        .child(list)
+}
+
+pub fn panel_list(key: &str, rows: Vec<El>) -> El {
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(12.0)
+        .padding(PAD)
+        .gap(8.0)
+        .children(rows)
+}
+
+/// What an empty [`panel_list`] has instead.
+pub fn nothing_here(key: &str, glyph: &'static Icon, title: &str, about: &str, p: &Palette) -> El {
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .pt(24.0)
+        .gap(6.0)
+        .items_center()
+        .child(icon(glyph, 32.0).color(p.faint))
+        .child(text(title.to_owned()).font(theme::TITLE).color(p.text))
+        .child(note(about, p.faint).align(Align::Center))
+}
+
+pub fn show_more(key: &str, loading: bool, more: fn(&mut State), p: &Palette) -> El {
+    let label = if loading { "Loading\u{2026}" } else { "Show more" };
+    push_button(key, label, Kind::Secondary, p).w_full().on_press(more)
 }
 
 /// What to look for, and the filters.
@@ -211,28 +244,14 @@ fn results(s: &State, server: &Server, p: &Palette) -> Vec<El> {
         return out;
     };
     if results.found.is_empty() && results.next.is_none() {
-        out.push(
-            col()
-                .key("search/none")
-                .w_full()
-                .pt(24.0)
-                .gap(6.0)
-                .items_center()
-                .child(icon(&icons::SEARCH, 32.0).color(p.faint))
-                .child(text("Nothing found").font(theme::TITLE).color(p.text))
-                .child(note("Try fewer words, or fewer filters.", p.faint).align(Align::Center)),
-        );
+        let about = "Try fewer words, or fewer filters.";
+        out.push(nothing_here("search/none", &icons::SEARCH, "Nothing found", about, p));
         return out;
     }
     let now = schedule::now();
     out.extend(results.found.iter().map(|f| card(s, server, f, "search/result", None, &now, p)));
     if results.next.is_some() {
-        let label = if ui.loading_more() { "Loading\u{2026}" } else { "Show more" };
-        out.push(
-            push_button("search/more", label, Kind::Secondary, p)
-                .w_full()
-                .on_press(|s: &mut State, _: &mut Tx| s.search_more()),
-        );
+        out.push(show_more("search/more", ui.loading_more(), State::search_more, p));
     }
     out
 }

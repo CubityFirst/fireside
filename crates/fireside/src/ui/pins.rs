@@ -4,7 +4,7 @@
 use fireside_proto::{MAX_PINS, TextMessage};
 use rune::{Align, Color, El, ScrollSpec, Side, Tx, col, el, icon, row, spacer, text};
 
-use super::widgets::{self, Kind, icon_button, user_picture};
+use super::widgets::{self, Kind, icon_button, scrim, user_picture};
 use super::{attachments, emoji, integrations, markdown, names};
 use crate::attach::Item;
 use crate::icons;
@@ -91,11 +91,7 @@ pub fn panel(s: &State, server: &Server, room: f32, p: &Palette) -> Vec<El> {
         .child(heading)
         .child(body)
         .anchored(BUTTON, Side::Bottom, Align::End, 8.0);
-    let scrim = el()
-        .key("chat/pins/scrim")
-        .size(8000.0, 8000.0)
-        .anchored_backdrop(BUTTON)
-        .on_press(|s: &mut State, _: &mut Tx| s.close_pins());
+    let scrim = scrim("chat/pins/scrim", BUTTON).on_press(|s: &mut State, _: &mut Tx| s.close_pins());
     vec![scrim, panel]
 }
 

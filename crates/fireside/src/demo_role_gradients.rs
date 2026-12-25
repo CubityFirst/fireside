@@ -9,8 +9,8 @@ use crate::{ADMIN, MEMBER, MODERATOR, demo_members, demo_roles, role_icon_none, 
 
 pub const PINK: u32 = 0xFF5FA2;
 pub const CYAN: u32 = 0x35D0E8;
-const GOLD: u32 = 0xFFC83D;
-const VIOLET: u32 = 0x9B6BFF;
+pub const GOLD: u32 = 0xFFC83D;
+pub const VIOLET: u32 = 0x9B6BFF;
 
 /// Everyone in [`names`] who isn't in the plain demo by that name, by who they are there.
 pub const LONG: &str = "Wintersong of the Northern Reach";

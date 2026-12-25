@@ -148,7 +148,7 @@ pub(crate) fn outside_code(text: &str, mut replace: impl FnMut(&str, &str) -> Op
 
 /// Where a run of exactly `n` backticks starts after `from` (content between them can't be
 /// empty).
-fn find_ticks(s: &str, from: usize, n: usize) -> Option<usize> {
+pub fn find_ticks(s: &str, from: usize, n: usize) -> Option<usize> {
     let b = s.as_bytes();
     let mut j = from;
     while j < b.len() {

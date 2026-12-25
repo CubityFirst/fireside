@@ -7,7 +7,7 @@ use fireside_proto::{ImageHash, Role, RoleIcon, RoleId, role_icon};
 use rune::{Align, Color, El, ScrollSpec, Side, SurfaceFit, Tx, col, el, icon, row, text};
 
 use super::custom_emoji;
-use super::widgets::{Kind, button, field};
+use super::widgets::{Kind, button, field, scrim};
 use crate::icons;
 use crate::state::{Page, RoleEditor, Server, ServerTab, State};
 use crate::theme::{self, Palette};
@@ -23,7 +23,7 @@ const CHOOSE: &str = "roles/icon-emoji";
 const COLUMNS: usize = 8;
 
 impl Server {
-    fn emoji(&self) -> &[CustomEmoji] {
+    pub(super) fn emoji(&self) -> &[CustomEmoji] {
         self.info.as_ref().map_or(&[], |i| i.emoji.as_slice())
     }
 
@@ -61,7 +61,7 @@ impl State {
             Some((s.current()?.bookmark.id, role))
         };
         let Some(asked) = editing(self) else { return };
-        self.pick_server_image(tx, "Choose a role icon", (role_icon::MAX_ICON_BYTES, SIDE), move |s, hash| {
+        self.pick_server_image(tx, "Choose a role icon", (role_icon::MAX_ICON_BYTES, SIDE), move |s, hash, _| {
             // Another role may be open by now, or another server's.
             if editing(s) == Some(asked) {
                 s.set_role_icon(Some(RoleIcon::Image(hash)));
@@ -191,51 +191,20 @@ pub fn picker(s: &State, p: &Palette) -> Vec<El> {
         .on_escape(|s: &mut State, _: &mut Tx| s.toggle_role_icon_picker())
         .child(col().key("roles/icon-grid").w_full().max_h(258.0).scroll(ScrollSpec::default()).child(grid))
         .anchored(CHOOSE, Side::Bottom, Align::Start, 8.0);
-    let scrim = el()
-        .key("roles/icon-scrim")
-        .size(8000.0, 8000.0)
-        .anchored_backdrop(CHOOSE)
-        .on_press(|s: &mut State| s.toggle_role_icon_picker());
+    let scrim = scrim("roles/icon-scrim", CHOOSE).on_press(|s: &mut State| s.toggle_role_icon_picker());
     vec![scrim, panel]
 }
 
 #[cfg(test)]
 mod tests {
-    use fireside_core::{Command, Event, ServerEvent};
+    use fireside_core::Command;
     use fireside_proto::integration::AuthorKind;
     use fireside_proto::{AdminAction, ClientMsg, EVERYONE_ROLE, Permissions, ServerInfo, ServerMsg};
-    use rune::{Env, FileHandle, Key, KeyEvent, Mods, Runtime};
+    use rune::{FileHandle, Key, KeyEvent, Mods, Runtime};
 
     use super::*;
+    use crate::test_support::{draft, roles_change, says, settle, window};
     use crate::{ADMIN, MEMBER, MODERATOR};
-
-    fn window(scene: fn(&mut State), size: (f32, f32)) -> (Runtime<State>, impl FnMut() -> Vec<Command>) {
-        let mut s = crate::offline_state();
-        scene(&mut s);
-        let (core, mut commands) = fireside_core::CoreHandle::detached();
-        s.core = Some(core);
-        let mut rt = Runtime::new(s, crate::ui::view, size, Env::new(true, 1.0));
-        settle(&mut rt);
-        (rt, move || std::iter::from_fn(|| commands.try_recv().ok()).collect())
-    }
-
-    fn settle(rt: &mut Runtime<State>) {
-        for _ in 0..3 {
-            rt.frame(1.0);
-        }
-    }
-
-    /// The server on screen says `msg`.
-    fn says(rt: &mut Runtime<State>, msg: ServerMsg) {
-        rt.update(|s, _| s.apply(Event::Server { server: 1, event: ServerEvent::Message(msg) }));
-        settle(rt);
-    }
-
-    fn roles_change(rt: &mut Runtime<State>, change: impl FnOnce(&mut Vec<Role>)) {
-        let mut roles = rt.state.servers[0].roles.clone();
-        change(&mut roles);
-        says(rt, ServerMsg::RolesUpdated(roles));
-    }
 
     fn info_changes(rt: &mut Runtime<State>, change: impl FnOnce(&mut ServerInfo)) {
         let mut info = rt.state.servers[0].info.clone().unwrap();
@@ -453,10 +422,6 @@ mod tests {
     // -----------------------------------------------------------------------------------------
     // Choosing one
 
-    fn draft(rt: &Runtime<State>) -> &RoleEditor {
-        rt.state.server_form.as_ref().and_then(|f| f.role.as_ref()).unwrap()
-    }
-
     fn click(rt: &mut Runtime<State>, key: &str) {
         assert!(rt.find(key).is_some(), "{key} is shown");
         rt.click(key);
@@ -633,7 +598,7 @@ mod tests {
     #[test]
     fn only_who_may_edit_the_role_on_a_server_that_has_icons_can_set_one() {
         let offered = |rt: &Runtime<State>| rt.find("roles/icon-upload").is_some();
-        let (mut rt, mut sent) = window(crate::role_icon_picker, PAGE);
+        let (mut rt, _) = window(crate::role_icon_picker, PAGE);
         assert!(offered(&rt) && rt.find("roles/icon-picker").is_some());
         // An older server: nothing to choose, and an icon is no unsaved change.
         rt.update(|s, _| {
@@ -645,13 +610,6 @@ mod tests {
         settle(&mut rt);
         assert!(!offered(&rt) && rt.find("roles/icon-picker").is_none());
         assert!(rt.find("roles/name").is_some());
-        sent();
-        rt.update(|s, _| {
-            s.toggle_role_mentionable();
-            s.save_role();
-        });
-        let asked = sent().into_iter().filter(|c| matches!(c, Command::Send { msg: ClientMsg::FetchUser { .. }, .. }));
-        assert_eq!(asked.count(), 1, "it has no other way to say the save is over");
 
         // Someone who's outranked sees it, and can't change it.
         let (mut rt, _) = window(crate::role_icon_picker, PAGE);

@@ -3,9 +3,11 @@
 //! members, and a channel's permission overrides (see [`super::channel_perms`]).
 
 use fireside_proto::{ChannelKind, MAX_TOPIC_CHARS, Permissions, VoiceSettings, slow_mode};
-use rune::{Color, El, TextEdit, Tx, col, el, row, spacer, text};
+use rune::{El, TextEdit, Tx, col, row, spacer, text};
 
-use super::widgets::{Kind, button, dropdown, field, input, segment, segments, toggle, user_picture};
+use super::widgets::{
+    Kind, button, dialog, dropdown, field, input, over_everything, segment, segments, toggle, user_picture,
+};
 use super::{integrations, names};
 use crate::channel_admin::DialogKind;
 use crate::state::{PruneOptions, State};
@@ -48,20 +50,11 @@ pub fn overlay(s: &State, window_h: f32, p: &Palette) -> Option<El> {
         DialogKind::NewChannel(_) => ("Create channel".to_owned(), "Create", false),
         DialogKind::NewCategory => ("Create category".to_owned(), "Create", false),
         DialogKind::RenameCategory(_) => ("Rename category".to_owned(), "Save", false),
-        DialogKind::DeleteChannel(_) => {
-            let name = channel.map_or(String::new(), |c| c.name.clone());
-            (format!("Delete {}?", name), "Delete channel", true)
-        }
-        DialogKind::DeleteRole(_) => {
-            let name = role.map_or(String::new(), |r| r.name.clone());
-            (format!("Delete the {name} role?"), "Delete role", true)
-        }
+        DialogKind::DeleteChannel(_) => (format!("Delete {}?", channel?.name), "Delete channel", true),
+        DialogKind::DeleteRole(_) => (format!("Delete the {} role?", role?.name), "Delete role", true),
         DialogKind::DeleteMessage(..) => ("Delete message?".to_owned(), "Delete", true),
         DialogKind::Prune => ("Prune members".to_owned(), prune_action.as_str(), true),
-        DialogKind::ChannelPermissions(_) => {
-            let name = channel.map_or(String::new(), voice_chat::name);
-            (format!("Permissions for {name}"), "Done", false)
-        }
+        DialogKind::ChannelPermissions(_) => (format!("Permissions for {}", voice_chat::name(channel?)), "Done", false),
         DialogKind::TransferOwnership => ("Transfer ownership?".to_owned(), "Transfer ownership", true),
     };
 
@@ -208,31 +201,12 @@ pub fn overlay(s: &State, window_h: f32, p: &Palette) -> Option<El> {
     }
     buttons = buttons.child(submit);
 
-    let card = col()
-        .key("channel-dialog")
-        .role("dialog")
-        .label(title.clone())
-        .modal_tx(true, |s: &mut State, tx: &mut Tx| {
-            tx.instant();
-            s.close_channel_dialog()
-        })
-        .w(if done_only { 640.0 } else { 460.0 })
-        .padding(22.0)
-        .gap(20.0)
-        .radius(12.0)
-        .fill(p.surface)
-        .border(1.0, p.separator)
-        .shadow(8.0, 28.0, Color::BLACK.alpha(0.35))
+    let width = if done_only { 640.0 } else { 460.0 };
+    let card = dialog("channel-dialog", &title, width, State::close_channel_dialog, p)
         .child(text(title).font(theme::HEADING).color(p.text))
         .child(body)
         .child(buttons);
-    Some(
-        el().key("channel-dialog/scrim")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(Color::BLACK.alpha(0.5))
-            .center()
-            .child(card),
-    )
+    Some(over_everything("channel-dialog", card))
 }
 
 /// Days unseen offered for pruning.
@@ -256,7 +230,6 @@ fn prune_fields(o: PruneOptions, count: Option<u32>, p: &Palette) -> El {
         Some(n) => (format!("{n} {} would be removed.", if n == 1 { "member" } else { "members" }), p.text),
         None => ("Counting…".to_owned(), p.faint),
     };
-    let unseen = if o.days == 1 { "1 day".to_owned() } else { format!("{} days", o.days) };
     col()
         .w_full()
         .gap(16.0)
@@ -275,7 +248,8 @@ fn prune_fields(o: PruneOptions, count: Option<u32>, p: &Palette) -> El {
                 .child(text(count_text).font(theme::TITLE).color(color))
                 .child(
                     text(format!(
-                        "Offline for over {unseen}{}.",
+                        "Offline for over {} days{}.",
+                        o.days,
                         if o.include_roles { ", roles or not" } else { ", with no roles" }
                     ))
                     .font(theme::LABEL)

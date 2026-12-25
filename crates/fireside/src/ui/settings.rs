@@ -6,8 +6,8 @@ use fireside_core::store::VoiceMode;
 use rune::{Color, Drag, El, LineCap, Phase, ScrollSpec, Shape, Tx, col, el, icon, row, spacer, text};
 
 use super::widgets::{
-    self, Kind, about, button, dropdown, field, input, picture, segment, segments, si, slider, step_button, stepper,
-    toggle,
+    self, Kind, about, button, dropdown, field, hint, input, picture, segment, segments, si, slider, step_button,
+    stepper, toggle,
 };
 use crate::icons;
 use crate::keybinds::{Action, key_label};
@@ -186,26 +186,20 @@ fn profile(s: &State, p: &Palette) -> El {
             nickname,
             p,
         ))
-        .child(
-            text("Pictures can be PNG, JPEG, WebP or GIF, up to 512 KB. Servers keep a copy so others can see it.")
-                .font(theme::LABEL)
-                .color(p.faint)
-                .w_full()
-                .wrap(),
-        );
+        .child(hint(
+            "Pictures can be PNG, JPEG, WebP or GIF, up to 512 KB. Servers keep a copy so others can see it.",
+            p,
+        ));
     let mentions = card(p)
         .child(text("Mentions and notifications").font(theme::TITLE).color(p.text))
-        .child(
-            text(format!(
+        .child(hint(
+            format!(
                 "People ping you with @{0} anywhere in a message, or {0}: at the start of one. In the message box, \
                  type @ to pick someone, or press Tab to finish a name.",
                 s.me.nickname
-            ))
-            .font(theme::LABEL)
-            .color(p.faint)
-            .w_full()
-            .wrap(),
-        )
+            ),
+            p,
+        ))
         .child(
             toggle("mentions/sound", "Play a sound for mentions and other notifications", s.settings.mention_sound, p)
                 .on_press(|s: &mut State| {
@@ -225,16 +219,11 @@ fn profile(s: &State, p: &Palette) -> El {
                 s.set_mention_flash(on)
             }),
         )
-        .child(
-            text(
-                "Mentions notify you unless you pick otherwise. To change that for a server or a channel, or mute \
+        .child(hint(
+            "Mentions notify you unless you pick otherwise. To change that for a server or a channel, or mute \
                  it for a while, right-click it, or open Notifications in the server's settings.",
-            )
-            .font(theme::LABEL)
-            .color(p.faint)
-            .w_full()
-            .wrap(),
-        );
+            p,
+        ));
     col().w_full().gap(16.0).child(profile).child(mentions)
 }
 
@@ -538,31 +527,31 @@ fn voice(s: &State, window_width: f32, p: &Palette) -> El {
     col().w_full().gap(16.0).child(c).children(fireside_core::video::HARDWARE_VIDEO.then(|| video(s, p)))
 }
 
+fn toggle_with_hint(toggle: El, what: &str, p: &Palette) -> El {
+    col().w_full().child(toggle).child(hint(what, p))
+}
+
 /// What the graphics card does for video.
 fn video(s: &State, p: &Palette) -> El {
-    let switch = |toggle: El, hint: &'static str| {
-        col().w_full().child(toggle).child(text(hint).font(theme::LABEL).color(p.faint).w_full().wrap())
-    };
-    let encoding = switch(
+    let encoding = toggle_with_hint(
         toggle("video/hardware-encoding", "Hardware video encoding", s.settings.hardware_encoding, p)
             .on_press(|s: &mut State| s.toggle_hardware_encoding()),
         "Your graphics card encodes the screens and cameras you share, if it can. That looks better and leaves \
          the processor free. Turn it off if people see your video garbled.",
+        p,
     );
-    let decoding = switch(
+    let decoding = toggle_with_hint(
         toggle("video/hardware-decoding", "Hardware video decoding", s.settings.hardware_decoding, p)
             .on_press(|s: &mut State| s.toggle_hardware_decoding()),
         "Your graphics card decodes the larger videos you watch, if it can. Turn it off if other people's video looks \
          garbled to you.",
+        p,
     );
     card(p).child(col().w_full().gap(10.0).child(encoding).child(decoding))
 }
 
 /// Noise suppression and echo cancellation.
 fn cleanup(s: &State, p: &Palette) -> El {
-    let switch = |toggle: El, hint: &str| {
-        col().w_full().child(toggle).child(text(hint.to_owned()).font(theme::LABEL).color(p.faint).w_full().wrap())
-    };
     let (noise, echo) = if cfg!(target_arch = "wasm32") {
         (
             "Your browser takes out background noise. Turn it off for music.",
@@ -577,17 +566,19 @@ fn cleanup(s: &State, p: &Palette) -> El {
     col()
         .w_full()
         .gap(10.0)
-        .child(switch(
+        .child(toggle_with_hint(
             toggle("voice/noise-suppression", "Noise suppression", s.settings.noise_suppression, p)
                 .on_press(|s: &mut State| s.toggle_noise_suppression()),
             noise,
+            p,
         ))
         // Browsers only have on and off.
         .children((s.settings.noise_suppression && cfg!(not(target_arch = "wasm32"))).then(|| suppression_level(s, p)))
-        .child(switch(
+        .child(toggle_with_hint(
             toggle("voice/echo-cancellation", "Echo cancellation", s.settings.echo_cancellation, p)
                 .on_press(|s: &mut State| s.toggle_echo_cancellation()),
             echo,
+            p,
         ))
 }
 
@@ -603,7 +594,7 @@ fn suppression_level(s: &State, p: &Palette) -> El {
         ],
         p,
     );
-    let hint = "Standard suits steady noise, such as a fan, and is light on the computer. Strong takes out more, such as \
+    let levels_hint = "Standard suits steady noise, such as a fan, and is light on the computer. Strong takes out more, such as \
                 keyboards, but uses more of the processor and holds your voice back a little longer.";
     let stopped = s.strong_stopped.map(|why| {
         row()
@@ -621,7 +612,7 @@ fn suppression_level(s: &State, p: &Palette) -> El {
         .gap(6.0)
         // In a row, so it keeps its size.
         .child(row().w_full().child(levels))
-        .child(text(hint).font(theme::LABEL).color(p.faint).w_full().wrap())
+        .child(hint(levels_hint, p))
         .children(stopped)
 }
 
@@ -680,7 +671,7 @@ fn keybinds(s: &State, p: &Palette) -> El {
         }
         c = c.child(keybind_row(s, action, p));
     }
-    col().w_full().gap(12.0).child(text(KEYBINDS_HELP).font(theme::LABEL).color(p.faint).w_full().wrap()).child(c)
+    col().w_full().gap(12.0).child(hint(KEYBINDS_HELP, p)).child(c)
 }
 
 fn keybind_row(s: &State, action: Action, p: &Palette) -> El {
@@ -715,14 +706,14 @@ fn keybind_row(s: &State, action: Action, p: &Palette) -> El {
                 .on_press(move |s: &mut State| s.clear_keybind(action)),
         );
     }
-    let mut hint = action.hint().to_owned();
+    let mut what = action.hint().to_owned();
     if action == Action::PushToTalk && s.settings.voice_mode != VoiceMode::PushToTalk {
-        hint.push_str(" You're using voice activity right now.");
+        what.push_str(" You're using voice activity right now.");
     }
     let note = match s.keybind_errors.get(&action) {
         Some(error) => text(error.clone()).font(theme::LABEL).color(p.danger).w_full().wrap(),
         None if recording => text("Press the keys to use. Esc cancels.").font(theme::LABEL).color(p.faint),
-        None => text(hint).font(theme::LABEL).color(p.faint).w_full().wrap(),
+        None => hint(what, p),
     };
     col().w_full().gap(8.0).child(
         row()
@@ -857,13 +848,10 @@ fn mic_test(s: &State, window_width: f32, p: &Palette) -> El {
             toggle("voice/test-hear", "Hear yourself", test.hear, p)
                 .on_press(|s: &mut State| s.toggle_hear_microphone()),
         )
-        .child(
-            text("Plays it on your speakers a moment later. Use headphones, or your microphone may pick itself up and howl.")
-                .font(theme::LABEL)
-                .color(p.faint)
-                .w_full()
-                .wrap(),
-        );
+        .child(hint(
+            "Plays it on your speakers a moment later. Use headphones, or your microphone may pick itself up and howl.",
+            p,
+        ));
     field(
         "Microphone test",
         Some("You're muted on every server while this runs, and nothing is sent."),
@@ -937,11 +925,7 @@ fn updates(s: &State, p: &Palette) -> El {
                 }),
         )
         .child(
-            text("Releases come from github.com/CubityFirst/fireside and are checked against their published SHA-256 before installing.")
-                .font(theme::LABEL)
-                .color(p.faint)
-                .w_full()
-                .wrap(),
+            hint("Releases come from github.com/CubityFirst/fireside and are checked against their published SHA-256 before installing.", p),
         )
         .child(spacer())
 }

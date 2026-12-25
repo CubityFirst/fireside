@@ -74,7 +74,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     s.attach.begin_view();
     let p = palette();
     cx.caption_color(p.muted);
-    // A stream watched full screen takes the whole window.
     let insets = cx.chrome_insets();
     // A browser's first visit asks for a name before anything else.
     if let Some(w) = &s.welcome {
@@ -85,6 +84,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(titlebar(s, insets.leading, insets.trailing, &p))
             .child(welcome::page(w, &p).grow(1.0).shrink());
     }
+    // A stream watched full screen takes the whole window.
     if let Some(stage) = call::theater(s, cx.window_size().0, insets.trailing, &p) {
         return stage;
     }
@@ -122,44 +122,24 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     // The page gets what the error bar leaves, so its bottom stays on screen.
     body = body.child(col().w_full().grow(1.0).shrink().child(page));
-    let mut root = col()
+    col()
         .w_full()
         .h_full()
         .fill(p.bg)
         .child(titlebar(s, insets.leading, insets.trailing, &p))
-        .child(row().w_full().grow(1.0).shrink().child(rail(s, &p)).child(body));
-    if let Some(card) = profile_card::overlay(s, &p) {
-        root = root.child(card);
-    }
-    root = root.children(role_icon::picker(s, &p));
-    if let Some(dialog) = channel_dialog::overlay(s, cx.window_size().1, &p) {
-        root = root.child(dialog);
-    }
-    if let Some(dialog) = bans::overlay(s, &p) {
-        root = root.child(dialog);
-    }
-    if let Some(dialog) = leave_dialog::overlay(s, &p) {
-        root = root.child(dialog);
-    }
-    if let Some(dialog) = recovery::overlay(s, &p) {
-        root = root.child(dialog);
-    }
-    if let Some(dialog) = cropper::overlay(s, &p) {
-        root = root.child(dialog);
-    }
-    if let Some(picture) = attachments::viewer(s, cx.window_size(), &p) {
-        root = root.child(picture);
-    }
-    if let Some(picker) = screen_share::picker(s, cx.window_size(), &p) {
-        root = root.child(picker);
-    }
-    if let Some(picker) = call::camera_picker(s, &p) {
-        root = root.child(picker);
-    }
-    if let Some(dialog) = soundboard::overlay(s, &p) {
-        root = root.child(dialog);
-    }
-    root.on_window_focus(|s: &mut State, focused, _: &mut Tx| s.window_focus(focused))
+        .child(row().w_full().grow(1.0).shrink().child(rail(s, &p)).child(body))
+        .children(profile_card::overlay(s, &p))
+        .children(role_icon::picker(s, &p))
+        .children(channel_dialog::overlay(s, cx.window_size().1, &p))
+        .children(bans::overlay(s, &p))
+        .children(leave_dialog::overlay(s, &p))
+        .children(recovery::overlay(s, &p))
+        .children(cropper::overlay(s, &p))
+        .children(attachments::viewer(s, cx.window_size(), &p))
+        .children(screen_share::picker(s, cx.window_size(), &p))
+        .children(call::camera_picker(s, &p))
+        .children(soundboard::overlay(s, &p))
+        .on_window_focus(|s: &mut State, focused, _: &mut Tx| s.window_focus(focused))
 }
 
 /// Rebuilds the view when the highlight on a message you jumped to runs out.

@@ -2,17 +2,16 @@
 //! and in the chat, the line where unread messages begin and the bar that leads there.
 
 use fireside_proto::TextMessage;
-use rune::{Align, Color, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Tx, el, row, spacer, text};
 
-use super::search::{WIDTH, card, note};
-use super::widgets::{Kind, button as push_button, icon_button, ping_badge, separator};
+use super::search::{PAD, card, note, nothing_here, panel_list, show_more, side_panel};
+use super::widgets::{Kind, button as push_button, icon_button, ping_badge};
 use crate::icons;
 use crate::reads::Line;
 use crate::schedule;
 use crate::state::{Server, State};
 use crate::theme::{self, Palette};
 
-const PAD: f32 = 12.0;
 /// With fewer unread messages than this, all loaded, the line is likely on screen already.
 const FAR: usize = 8;
 
@@ -35,22 +34,6 @@ pub fn button(s: &State, server: &Server, p: &Palette) -> Option<El> {
 }
 
 pub fn panel(s: &State, server: &Server, p: &Palette) -> El {
-    let header = row()
-        .h(48.0)
-        .w_full()
-        .pl(PAD)
-        .pr(8.0)
-        .gap(8.0)
-        .center_y()
-        .child(text("Mentions").font(theme::TITLE).color(p.text).single_line())
-        .child(
-            text(server.bookmark.name.clone()).font(theme::LABEL).color(p.faint).single_line().truncate_fade().shrink(),
-        )
-        .child(spacer())
-        .child(
-            icon_button("mentions/close", &icons::CLOSE, "Close mentions", p.muted, p)
-                .on_press(|s: &mut State, _: &mut Tx| s.close_mentions()),
-        );
     let tab = |key: &str, label: &str, unread_only: bool| {
         let on = s.mentions.unread_only == unread_only;
         push_button(key, label, if on { Kind::Secondary } else { Kind::Ghost }, p)
@@ -79,30 +62,8 @@ pub fn panel(s: &State, server: &Server, p: &Palette) -> El {
                 }),
         );
     }
-    col()
-        .key("mentions")
-        .role("region")
-        .label("Mentions")
-        .w(WIDTH)
-        .h_full()
-        .fill(p.sidebar)
-        .on_escape(|s: &mut State, _: &mut Tx| s.close_mentions())
-        .child(header)
-        .child(separator(p))
-        .child(filters)
-        .child(separator(p))
-        .child(
-            col()
-                .key("mentions/list")
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .scroll(ScrollSpec::default())
-                .scroll_edge_fade(12.0)
-                .padding(PAD)
-                .gap(8.0)
-                .children(list(s, server, p)),
-        )
+    let list = panel_list("mentions/list", list(s, server, p));
+    side_panel("mentions", "Mentions", server, State::close_mentions, filters, list, p).role("region").label("Mentions")
 }
 
 fn list(s: &State, server: &Server, p: &Palette) -> Vec<El> {
@@ -114,17 +75,7 @@ fn list(s: &State, server: &Server, p: &Palette) -> Vec<El> {
         } else {
             ("No mentions yet", "Messages that mention you, or a role you have, show up here.")
         };
-        return vec![
-            col()
-                .key("mentions/none")
-                .w_full()
-                .pt(24.0)
-                .gap(6.0)
-                .items_center()
-                .child(icon(&icons::AT, 32.0).color(p.faint))
-                .child(text(title).font(theme::TITLE).color(p.text))
-                .child(note(about, p.faint).align(Align::Center)),
-        ];
+        return vec![nothing_here("mentions/none", &icons::AT, title, about, p)];
     }
     let now = schedule::now();
     let mut out: Vec<El> = found
@@ -136,12 +87,7 @@ fn list(s: &State, server: &Server, p: &Palette) -> Vec<El> {
         })
         .collect();
     if ui.next.is_some() {
-        let label = if ui.loading_more() { "Loading\u{2026}" } else { "Show more" };
-        out.push(
-            push_button("mentions/more", label, Kind::Secondary, p)
-                .w_full()
-                .on_press(|s: &mut State, _: &mut Tx| s.more_mentions()),
-        );
+        out.push(show_more("mentions/more", ui.loading_more(), State::more_mentions, p));
     }
     out
 }
@@ -229,6 +175,7 @@ mod tests {
     use rune::{Env, Runtime};
 
     use super::*;
+    use crate::ui::search::WIDTH;
 
     #[test]
     fn the_line_goes_above_the_first_unread_message_only_when_thats_known() {

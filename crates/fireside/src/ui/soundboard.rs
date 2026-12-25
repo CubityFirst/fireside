@@ -10,7 +10,7 @@ use fireside_proto::{AdminAction, ChannelId, ClientMsg, Permissions};
 use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
 
 use super::settings::card;
-use super::widgets::{Kind, button, icon_button, input};
+use super::widgets::{Kind, button, icon_button, input, panel, panel_header, panel_over_everything};
 use crate::icons;
 use crate::state::{Server, State};
 use crate::theme::{self, Palette};
@@ -168,22 +168,8 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
     let entry = server.me().and_then(|u| u.entry_sound).filter(|id| list.iter().any(|x| x.id == *id));
     let blocked = cant_play(s, server);
 
-    let header = row()
-        .w_full()
-        .gap(12.0)
-        .center_y()
-        .child(
-            col().grow(1.0).shrink().gap(2.0).child(text("Soundboard").font(theme::HEADING).color(p.text)).child(
-                text(format!("Everyone in {} hears what you play.", channel.name))
-                    .font(theme::LABEL)
-                    .color(p.muted)
-                    .truncate_fade(),
-            ),
-        )
-        .child(
-            icon_button("soundboard/close", &icons::CLOSE, "Close", p.muted, p)
-                .on_press(|s: &mut State| s.close_soundboard()),
-        );
+    let subtitle = text(format!("Everyone in {} hears what you play.", channel.name)).truncate_fade();
+    let header = panel_header("soundboard", "Soundboard", subtitle, State::close_soundboard, p);
 
     let mut grid = el().w_full().auto_fill_columns(MIN_TILE_W).gap(8.0);
     for sound in list {
@@ -208,36 +194,14 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
         }
         None => "Star a sound to play it instead of the chime when you join voice here.".to_owned(),
     };
-    let mut dialog = col()
-        .key("soundboard")
-        .role("dialog")
-        .label("Soundboard")
-        .modal(true, |s: &mut State| s.close_soundboard())
-        .w(DIALOG_W)
-        .max_w_full()
-        .max_h_full()
-        .padding(24.0)
-        .gap(16.0)
-        .radius(14.0)
-        .fill(p.sidebar)
-        .border(1.0, p.separator)
-        .shadow(8.0, 28.0, Color::BLACK.alpha(0.4))
-        .child(header);
+    let mut dialog =
+        panel("soundboard", "Soundboard", DIALOG_W, State::close_soundboard, p).max_w_full().max_h_full().child(header);
     if let Some(why) = blocked {
         dialog = dialog.child(text(why).font(theme::LABEL).color(p.warn).w_full().wrap());
     }
     let footer = text(entry_words).key("soundboard/footer").font(theme::LABEL).color(p.faint).w_full().wrap_anywhere();
     dialog = dialog.child(body).child(footer);
-    Some(
-        el().key("soundboard/backdrop")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .padding(16.0)
-            .center()
-            .fill(Color::BLACK.alpha(0.55))
-            .child(dialog),
-    )
+    Some(panel_over_everything("soundboard", dialog).padding(16.0))
 }
 
 /// One sound in the dialog: press to play it, star it to make it your entry sound.

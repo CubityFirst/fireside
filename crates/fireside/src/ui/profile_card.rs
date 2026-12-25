@@ -4,20 +4,14 @@ use fireside_proto::{ImageHash, NameColor, Permissions, Presence, Role, RoleId, 
 use rune::{Align, Color, Drag, El, Icon, Phase, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 
 use super::names;
-use super::widgets::{self, Kind, button, toggle};
+use super::widgets::{self, Kind, button, slider_track, toggle};
 use crate::bans::Action;
 use crate::icons;
 use crate::profile::{Lookup, OfflineAuthor, ago, short_uid};
-use crate::state::{Server, State};
+use crate::state::{Server, State, unix_now};
 use crate::theme::{self, Palette};
 
 pub const CARD_WIDTH: f32 = 300.0;
-
-static LINK: Icon = Icon {
-    name: "fireside-link",
-    view: 24.0,
-    body: r#"<path fill="currentColor" d="M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z"/>"#,
-};
 
 static COPY: Icon = Icon {
     name: "fireside-copy",
@@ -110,10 +104,6 @@ impl<'a> CardData<'a> {
             Some(Lookup::Pending) | None => Self { status: Some("Offline · looking them up…".into()), ..base },
         }
     }
-}
-
-fn unix_now() -> i64 {
-    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 /// The open card, mounted at the window root so nothing clips it.
@@ -363,13 +353,9 @@ pub fn card_body(s: &State, data: &CardData, copied: bool, p: &Palette) -> El {
                     .radius(6.0)
                     .fill(p.surface)
                     .hover_fill(p.raised)
-                    .child(icon(&LINK, 18.0).color(p.accent))
+                    .child(icon(&icons::LINK, 18.0).color(p.accent))
                     .child(lines)
-                    .on_press(move |_: &mut State, tx: &mut Tx| {
-                        if fireside_proto::profile::link_host(&url).is_some() {
-                            widgets::open_url(tx, &url);
-                        }
-                    }),
+                    .on_press(move |_: &mut State, tx: &mut Tx| widgets::open_url(tx, &url)),
             );
         }
         content = content.child(list);
@@ -482,13 +468,6 @@ fn moderate_button(what: Action, uid: &str, p: &Palette) -> El {
 /// Playback volume for one person, 0 to 200%.
 fn volume_slider(uid: String, volume: f32, p: &Palette) -> El {
     let fraction = (volume / 2.0).clamp(0.0, 1.0);
-    let track = row()
-        .w_full()
-        .h(4.0)
-        .center_y()
-        .child(el().grow(fraction).h(4.0).radius(2.0).fill(p.accent))
-        .child(el().size(14.0, 14.0).radius(7.0).fill(p.text))
-        .child(el().grow(1.0 - fraction).h(4.0).radius(2.0).fill(p.raised));
     col()
         .w_full()
         .gap(2.0)
@@ -509,7 +488,7 @@ fn volume_slider(uid: String, volume: f32, p: &Palette) -> El {
                 .w_full()
                 .h(24.0)
                 .center_y()
-                .child(track)
+                .child(slider_track(fraction, p))
                 .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| {
                     s.drag_local_volume(&uid, 2.0 * (d.x / d.w.max(1.0)).clamp(0.0, 1.0), d.phase == Phase::Up);
                 }),

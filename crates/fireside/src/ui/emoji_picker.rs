@@ -11,8 +11,9 @@ use rune::{
     row, text,
 };
 
+use super::custom_emoji;
 use super::emoji::{self, Choice, GROUPS};
-use super::{custom_emoji, widgets};
+use super::widgets::{self, compose_button, scrim};
 use crate::state::State;
 use crate::theme::{self, Palette};
 
@@ -427,18 +428,8 @@ fn glyph(s: &State, choice: &Choice, size: f32, p: &Palette) -> El {
 /// The smiley button at the composer's right end.
 pub fn button(s: &State, enabled: bool, p: &Palette) -> El {
     let open = s.chat.picker.as_ref().is_some_and(|p| p.react.is_none());
-    let b = el()
-        .key(BUTTON)
-        .role("button")
-        .label("Emoji")
-        .help("Emoji")
-        .size(34.0, 34.0)
-        .center()
-        .radius(8.0)
-        .fill(if open { p.selected } else { rune::Color::TRANSPARENT })
-        .hover_fill(p.hover)
-        .layer_opacity(if enabled { 1.0 } else { 0.4 })
-        .child(text("🙂").font(TextStyle::new(20.0, 400.0)));
+    let smiley = text("🙂").font(TextStyle::new(20.0, 400.0));
+    let b = compose_button(BUTTON, "Emoji", 34.0, open, enabled, smiley, p);
     if enabled { b.on_press(|s: &mut State, tx: &mut Tx| s.toggle_emoji_picker(tx)) } else { b }
 }
 
@@ -618,11 +609,7 @@ pub fn picker(s: &State, p: &Palette, max_h: f32) -> Vec<El> {
         .child(el().w_full().h(1.0).mt(6.0).fill(p.separator))
         .child(col().key("emoji-picker/grid").w_full().grow(1.0).shrink().scroll(ScrollSpec::default()).child(grid))
         .anchored(anchor.clone(), Side::Top, Align::End, 8.0);
-    let scrim = el()
-        .key("emoji-picker/scrim")
-        .size(8000.0, 8000.0)
-        .anchored_backdrop(anchor)
-        .on_press(|s: &mut State, tx: &mut Tx| s.close_emoji_picker(tx));
+    let scrim = scrim("emoji-picker/scrim", anchor).on_press(|s: &mut State, tx: &mut Tx| s.close_emoji_picker(tx));
     vec![scrim, panel]
 }
 

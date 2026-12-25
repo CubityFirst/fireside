@@ -1,5 +1,5 @@
-//! Colours and type for the client. Neutral greys with no colour cast, one accent. Keep every
-//! colour here so the branding pass is a one-file change.
+//! Colours and type for the client. Neutral greys with no colour cast, one accent. Colours
+//! more than one page uses belong here.
 
 use rune::tok::type_;
 use rune::{Color, TextStyle, oklch, oklcha};

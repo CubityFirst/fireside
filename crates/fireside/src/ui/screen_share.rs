@@ -3,10 +3,12 @@
 
 use fireside_core::video::{CaptureSource, FRAME_RATES, Resolution, ShareSound, SourceId};
 use fireside_proto::video::ShareSource;
-use rune::{Color, El, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text};
+use rune::{Color, El, Icon, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text};
 
 use super::live::bitrate;
-use super::widgets::{Kind, button, icon_button, segment, segments, toggle, wide_button};
+use super::widgets::{
+    Kind, button, icon_button, panel, panel_header, panel_over_everything, segment, segments, toggle, wide_button,
+};
 use crate::icons;
 use crate::screen_share::{MyShare, Picker};
 use crate::state::State;
@@ -82,25 +84,10 @@ pub fn sharing_row(s: &State, p: &Palette) -> Option<El> {
         }
         None => ("Starting…".to_owned(), share.name.clone(), format!("Sharing {}", share.name)),
     };
-    let status = row()
-        .key("me/sharing")
-        .w_full()
-        .px(6.0)
-        .gap(8.0)
-        .center_y()
-        .help(detail)
-        .child(icon(&icons::SCREEN_SHARE, 18.0).color(p.live))
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .child(text(title).font(theme::LABEL).color(p.live).truncate_fade())
-                .child(text(summary).font(theme::LABEL).color(p.faint).truncate_fade()),
-        )
-        .child(
-            icon_button("me/stop-share", &icons::STOP_SCREEN_SHARE, "Stop sharing", p.danger, p)
-                .on_press(|s: &mut State| s.stop_share()),
-        );
+    let stop = icon_button("me/stop-share", &icons::STOP_SCREEN_SHARE, "Stop sharing", p.danger, p)
+        .on_press(|s: &mut State| s.stop_share());
+    let words = two_lines(title, summary, p);
+    let status = panel_status("me/sharing", detail, &icons::SCREEN_SHARE, p.live, words, stop);
     let picture = (!s.call_visible()).then(|| {
         let frame = el().key("me/share-preview").w_full().h(PANEL_PREVIEW_H).radius(8.0).clip_rounded(8.0);
         if share.has_picture() {
@@ -110,6 +97,28 @@ pub fn sharing_row(s: &State, p: &Palette) -> Option<El> {
         }
     });
     Some(col().w_full().gap(6.0).children(picture).child(status).children(sound_row(s, share, p)))
+}
+
+/// A line of the voice panel about something of yours that's on: an icon, `words`, and a button.
+pub fn panel_status(key: &str, help: String, glyph: &'static Icon, color: Color, words: El, button: El) -> El {
+    row()
+        .key(key.to_owned())
+        .w_full()
+        .px(6.0)
+        .gap(8.0)
+        .center_y()
+        .help(help)
+        .child(icon(glyph, 18.0).color(color))
+        .child(words)
+        .child(button)
+}
+
+pub fn two_lines(title: String, summary: String, p: &Palette) -> El {
+    col()
+        .grow(1.0)
+        .shrink()
+        .child(text(title).font(theme::LABEL).color(p.live).truncate_fade())
+        .child(text(summary).font(theme::LABEL).color(p.faint).truncate_fade())
 }
 
 /// Your share's sound, for as long as it was asked for: what's happening with it, and a button
@@ -152,21 +161,8 @@ fn sound_row(s: &State, share: &MyShare, p: &Palette) -> Option<El> {
     }
     let off = if failed { "Dismiss" } else { "Stop sharing its sound" };
     let glyph = if failed { &icons::CLOSE } else { &icons::SPEAKER_OFF };
-    Some(
-        row()
-            .key("me/share-sound")
-            .w_full()
-            .px(6.0)
-            .gap(8.0)
-            .center_y()
-            .help(help)
-            .child(icon(&icons::SPEAKER, 18.0).color(color))
-            .child(said)
-            .child(
-                icon_button("me/stop-share-sound", glyph, off, p.muted, p)
-                    .on_press(|s: &mut State| s.stop_share_sound()),
-            ),
-    )
+    let off = icon_button("me/stop-share-sound", glyph, off, p.muted, p).on_press(|s: &mut State| s.stop_share_sound());
+    Some(panel_status("me/share-sound", help, &icons::SPEAKER, color, said, off))
 }
 
 /// Your share's latest picture, whole, in `frame`.
@@ -187,22 +183,7 @@ pub fn picker(s: &State, window: (f32, f32), p: &Palette) -> Option<El> {
         Some(c) => format!("Everyone in {} can watch.", c.name),
         None => "Join a voice channel first.".to_owned(),
     };
-    let header = row()
-        .w_full()
-        .gap(12.0)
-        .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .gap(2.0)
-                .child(text("Share your screen").font(theme::HEADING).color(p.text))
-                .child(text(subtitle).font(theme::LABEL).color(p.muted)),
-        )
-        .child(
-            icon_button("picker/close", &icons::CLOSE, "Close", p.muted, p)
-                .on_press(|s: &mut State| s.close_share_picker()),
-        );
+    let header = panel_header("picker", "Share your screen", text(subtitle), State::close_share_picker, p);
 
     // Leave room for the header, options and buttons in small windows.
     let list_h = (window.1 - 400.0).clamp(150.0, 400.0);
@@ -248,14 +229,10 @@ pub fn picker(s: &State, window: (f32, f32), p: &Palette) -> Option<El> {
             seg
         })
         .collect();
-    let option = |title: &str, control: El| {
-        col().gap(6.0).child(text(title.to_uppercase()).font(theme::SECTION).color(p.muted)).child(control)
-    };
-    let options = row()
-        .w_full()
-        .gap(24.0)
-        .child(option("Frame rate", segments(fps_options, p)))
-        .child(option("Resolution", segments(resolution_options, p)));
+    let options = row().w_full().gap(24.0).children([
+        option("Frame rate", segments(fps_options, p), p),
+        option("Resolution", segments(resolution_options, p), p),
+    ]);
 
     let sound = sound_option(s, picker, p);
 
@@ -288,32 +265,19 @@ pub fn picker(s: &State, window: (f32, f32), p: &Palette) -> Option<El> {
         .child(button("picker/cancel", "Cancel", Kind::Ghost, p).on_press(|s: &mut State| s.close_share_picker()))
         .child(go);
 
-    let dialog = col()
-        .key("picker")
-        .role("dialog")
-        .label("Share your screen")
-        .modal(true, |s: &mut State| s.close_share_picker())
-        .w(TILE_W * TILES_PER_ROW as f32 + 8.0 * (TILES_PER_ROW as f32 - 1.0) + 2.0 * 12.0 + 2.0 * 24.0)
-        .padding(24.0)
-        .gap(16.0)
-        .radius(14.0)
-        .fill(p.sidebar)
-        .border(1.0, p.separator)
-        .shadow(8.0, 28.0, Color::BLACK.alpha(0.4))
+    let width = TILE_W * TILES_PER_ROW as f32 + 8.0 * (TILES_PER_ROW as f32 - 1.0) + 2.0 * 12.0 + 2.0 * 24.0;
+    let dialog = panel("picker", "Share your screen", width, State::close_share_picker, p)
         .child(header)
         .child(list)
         .child(options)
         .child(sound)
         .child(footer);
-    Some(
-        el().key("picker/backdrop")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .center()
-            .fill(Color::BLACK.alpha(0.55))
-            .child(dialog),
-    )
+    Some(panel_over_everything("picker", dialog))
+}
+
+/// A group of choices in a picker, under its title.
+pub fn option(title: &str, control: El, p: &Palette) -> El {
+    col().gap(6.0).child(text(title.to_uppercase()).font(theme::SECTION).color(p.muted)).child(control)
 }
 
 /// Whether to send the window's sound: a switch where that's possible, or why it isn't.
@@ -352,8 +316,7 @@ fn sources(picker: &Picker, p: &Palette) -> El {
         }
         body = body.child(text(title.to_uppercase()).font(theme::SECTION).color(p.faint).pt(4.0));
         for chunk in group.chunks(TILES_PER_ROW) {
-            body =
-                body.child(row().gap(8.0).children(chunk.iter().map(|src| tile(picker, src, p)).collect::<Vec<_>>()));
+            body = body.child(row().gap(8.0).children(chunk.iter().map(|src| tile(picker, src, p))));
         }
     }
     if list.is_empty() {

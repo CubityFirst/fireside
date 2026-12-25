@@ -5,7 +5,7 @@
 //! Framing is kept apart from the viewport's pixel size: pan is measured in crop radii (1 = one
 //! radius) and zoom is a multiplier on the smallest scale that still fills the cutout.
 //!
-//! Apply renders the cutout's square at up to [`OUTPUT`] pixels and encodes it with
+//! Save renders the cutout's square at up to [`OUTPUT`] pixels and encodes it with
 //! [`crate::picture::encode`]. If nothing was moved, the file goes up as picked instead, since
 //! pictures are drawn centred and cropped to a circle anyway: that keeps animated GIFs moving,
 //! which a crop can't.
@@ -19,7 +19,7 @@ use rune::image::{ImageLimits, probe_raster, raster_rgba_contain};
 use rune::{Color, Cursor, Drag, El, Key, KeyEvent, MagnifyEvent, Phase, Pixels, Tx, WheelEvent};
 use rune::{col, el, row, spacer, text};
 
-use super::widgets::{Kind, button, icon_button};
+use super::widgets::{DIALOG_PADDING, Kind, button, dialog, icon_button, over_everything, slider_track};
 use crate::icons;
 use crate::state::State;
 use crate::theme::{self, Palette};
@@ -31,7 +31,6 @@ const ZOOM_STEP: f32 = 1.25;
 const KEY_ZOOM_STEP: f32 = 1.1;
 /// The dialog matches the channel dialog's width and padding; the viewport fills it.
 const DIALOG_W: f32 = 460.0;
-const DIALOG_PADDING: f32 = 22.0;
 /// The viewport, in points.
 const VIEW_W: f32 = DIALOG_W - 2.0 * DIALOG_PADDING;
 const VIEW_H: f32 = 300.0;
@@ -66,7 +65,7 @@ pub struct Cropper {
     pub pan: [f32; 2],
     /// Quarter turns clockwise.
     pub turns: i32,
-    /// Why Apply failed, shown in the dialog.
+    /// Why Save failed, shown in the dialog.
     error: Option<String>,
 }
 
@@ -264,10 +263,6 @@ impl State {
             Err(why) => cropper.error = Some(format!("Couldn't save the picture: {why}.")),
         }
     }
-
-    fn crop_mut(&mut self) -> Option<&mut Cropper> {
-        self.cropper.as_mut()
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -297,7 +292,7 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
     }
 
     let mut reset = button("cropper/reset", "Reset", Kind::Ghost, p).help("Reset (0)").on_press(|s: &mut State| {
-        if let Some(c) = s.crop_mut() {
+        if let Some(c) = s.cropper.as_mut() {
             c.reset();
         }
     });
@@ -313,31 +308,11 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
         .child(button("cropper/cancel", "Cancel", Kind::Ghost, p).on_press(|s: &mut State| s.cropper = None))
         .child(button("cropper/apply", "Save", Kind::Primary, p).on_press(|s: &mut State| s.apply_crop()));
 
-    let card = col()
-        .key("cropper")
-        .role("dialog")
-        .label(title)
-        .modal_tx(true, |s: &mut State, tx: &mut Tx| {
-            tx.instant();
-            s.cropper = None
-        })
-        .w(DIALOG_W)
-        .padding(DIALOG_PADDING)
-        .gap(20.0)
-        .radius(12.0)
-        .fill(p.surface)
-        .border(1.0, p.separator)
-        .shadow(8.0, 28.0, Color::BLACK.alpha(0.35))
+    let card = dialog("cropper", title, DIALOG_W, |s| s.cropper = None, p)
         .child(text(title).font(theme::HEADING).color(p.text))
         .child(body)
         .child(buttons);
-    Some(
-        el().key("cropper/scrim")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(Color::BLACK.alpha(0.5))
-            .center()
-            .child(card),
-    )
+    Some(over_everything("cropper", card))
 }
 
 fn viewport(c: &Cropper, p: &Palette) -> El {
@@ -377,7 +352,7 @@ fn viewport(c: &Cropper, p: &Palette) -> El {
         .child(ring(RADIUS - 2.0, 4.0, Color::BLACK.alpha(0.35)))
         .child(ring(RADIUS - 0.75, 1.5, Color::WHITE.alpha(0.9)))
         .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| {
-            let Some(c) = s.crop_mut() else { return };
+            let Some(c) = s.cropper.as_mut() else { return };
             if d.phase == Phase::Down {
                 d.data_xy = c.pan;
                 return;
@@ -385,7 +360,7 @@ fn viewport(c: &Cropper, p: &Palette) -> El {
             c.pan = c.clamp([d.data_xy[0] + d.dx / RADIUS, d.data_xy[1] + d.dy / RADIUS], c.zoom);
         })
         .on_wheel(|s: &mut State, e: WheelEvent, _: &mut Tx| {
-            let Some(c) = s.crop_mut() else { return false };
+            let Some(c) = s.cropper.as_mut() else { return false };
             let factor = match e.ticks {
                 Some(ticks) => 1.2f32.powf(ticks),
                 None => (e.dy * 0.005).exp(),
@@ -394,12 +369,12 @@ fn viewport(c: &Cropper, p: &Palette) -> El {
             true
         })
         .on_magnify(|s: &mut State, e: MagnifyEvent, _: &mut Tx| {
-            let Some(c) = s.crop_mut() else { return false };
+            let Some(c) = s.cropper.as_mut() else { return false };
             c.zoom_at(1.0 + e.delta, e.x, e.y);
             true
         })
         .on_key(|s: &mut State, e: &KeyEvent, _: &mut Tx| {
-            let Some(c) = s.crop_mut() else { return false };
+            let Some(c) = s.cropper.as_mut() else { return false };
             if e.mods.cmd || e.mods.alt || e.mods.ctrl {
                 return false;
             }
@@ -427,13 +402,6 @@ fn viewport(c: &Cropper, p: &Palette) -> El {
 /// buttons.
 fn controls(c: &Cropper, p: &Palette) -> El {
     let fraction = (c.zoom - 1.0) / (MAX_ZOOM - 1.0);
-    let track = row()
-        .w_full()
-        .h(4.0)
-        .center_y()
-        .child(el().grow(fraction).h(4.0).radius(2.0).fill(p.accent))
-        .child(el().size(14.0, 14.0).radius(7.0).fill(p.text))
-        .child(el().grow(1.0 - fraction).h(4.0).radius(2.0).fill(p.raised));
     let slider = row()
         .key("cropper/zoom")
         .role("slider")
@@ -443,14 +411,14 @@ fn controls(c: &Cropper, p: &Palette) -> El {
         .h(32.0)
         .px(4.0)
         .center_y()
-        .child(track)
+        .child(slider_track(fraction, p))
         .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| {
-            let Some(c) = s.crop_mut() else { return };
+            let Some(c) = s.cropper.as_mut() else { return };
             c.zoom_to(1.0 + (MAX_ZOOM - 1.0) * (d.x / d.w.max(1.0)).clamp(0.0, 1.0), 0.0, 0.0);
         });
     let zoom_button = |key: &str, glyph: &'static rune::Icon, help: &str, enabled: bool, factor: f32| {
         let b = icon_button(key, glyph, help, p.muted, p).on_press(move |s: &mut State| {
-            if let Some(c) = s.crop_mut() {
+            if let Some(c) = s.cropper.as_mut() {
                 c.zoom_to(c.zoom * factor, 0.0, 0.0);
             }
         });
@@ -465,7 +433,7 @@ fn controls(c: &Cropper, p: &Palette) -> El {
         .child(zoom_button("cropper/zoom-in", &icons::ZOOM_IN, "Zoom in", c.zoom < MAX_ZOOM, ZOOM_STEP))
         .child(icon_button("cropper/rotate", &icons::ROTATE_RIGHT, "Rotate (R)", p.muted, p).ml(8.0).on_press(
             |s: &mut State| {
-                if let Some(c) = s.crop_mut() {
+                if let Some(c) = s.cropper.as_mut() {
                     c.rotate(true);
                 }
             },
@@ -560,7 +528,7 @@ mod tests {
         assert!((c.pan[0] + 0.5).abs() < 1e-5 && c.pan[1] == 0.0, "{:?}", c.pan);
     }
 
-    /// Drives the dialog the way a person would: drag, wheel, keys, then Apply.
+    /// Drives the dialog the way a person would: drag, wheel, keys, then Save.
     #[test]
     fn the_dialog_moves_zooms_and_applies() {
         use rune::{Env, Mods, Runtime};
@@ -606,7 +574,7 @@ mod tests {
 
         rt.click("cropper/apply");
         rt.frame(0.0);
-        assert!(rt.state.cropper.is_none(), "Apply closes the dialog");
+        assert!(rt.state.cropper.is_none(), "Save closes the dialog");
         assert!(rt.state.error.is_none());
     }
 

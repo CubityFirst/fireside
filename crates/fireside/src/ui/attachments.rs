@@ -1,13 +1,13 @@
 //! Files in the chat: the tray over the message box with the ones waiting to be sent, messages
 //! on their way out, and the pictures and files on messages. State is in `attach.rs`.
 
-use fireside_core::files::{FileKey, Source};
+use fireside_core::files::FileKey;
 use fireside_proto::attachment::size_label;
 use rune::{Color, El, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 
 use super::embeds::{MAX_W, fit};
 use super::voice_messages;
-use super::widgets::{Kind, button, icon_button};
+use super::widgets::{Kind, button, compose_button, dimmed, icon_button};
 use crate::attach::{AUTO_LOAD_BYTES, Draft, Item, Outgoing, Shown, Spot, Stage};
 use crate::icons;
 use crate::state::State;
@@ -34,17 +34,8 @@ pub fn attach_button(s: &State, spot: &Spot, enabled: bool, p: &Palette) -> Opti
         Ok(max) => format!("Attach files (up to {} each)", size_label(max)),
         Err(why) => why.to_owned(),
     };
-    let b = el()
-        .key("attach/button")
-        .role("button")
-        .label("Attach files")
-        .help(help)
-        .size(34.0, 34.0)
-        .center()
-        .radius(8.0)
-        .hover_fill(p.hover)
-        .layer_opacity(if on { 1.0 } else { 0.4 })
-        .child(icon(&icons::ATTACH, 21.0).color(p.muted));
+    let clip = icon(&icons::ATTACH, 21.0).color(p.muted);
+    let b = compose_button("attach/button", "Attach files", 34.0, false, on, clip, p).help(help);
     Some(if on { b.on_press(|s: &mut State, tx: &mut Tx| s.pick_attachments(tx)) } else { b })
 }
 
@@ -249,13 +240,7 @@ pub fn drop_hint(s: &State, spot: &Spot, name: &str, p: &Palette) -> Option<El> 
         .child(icon(&icons::ATTACH, 32.0).color(p.accent))
         .child(text(title).font(theme::HEADING).color(p.text).single_line())
         .child(text(hint).font(theme::LABEL).color(p.muted).single_line());
-    Some(
-        el().key("attach/drop")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(Color::BLACK.alpha(0.45))
-            .center()
-            .child(card),
-    )
+    Some(dimmed("attach/drop", 0.45, card))
 }
 
 /// The files on a message, or `None` if it has none. `key` is the message's row.
@@ -405,17 +390,13 @@ pub fn viewer(s: &State, (window_w, window_h): (f32, f32), p: &Palette) -> Optio
         },
     };
     let item = Item { source: v.source.clone(), name: v.name.clone(), media_type: String::new() };
-    let size = match &item.source {
-        Source::Channel { size, .. } => *size,
-        Source::Dm { file, .. } => file.size,
-    };
     let bar = row()
         .w_full()
         .min_w(320.0)
         .gap(8.0)
         .center_y()
         .child(text(v.name.clone()).font(theme::TITLE).color(p.text).shrink().truncate_fade())
-        .child(text(size_label(size)).font(theme::LABEL).color(p.muted).single_line())
+        .child(text(size_label(v.source.size())).font(theme::LABEL).color(p.muted).single_line())
         .child(spacer())
         .child(
             icon_button("viewer/save", &icons::DOWNLOAD, "Save", p.text, p)
@@ -438,13 +419,7 @@ pub fn viewer(s: &State, (window_w, window_h): (f32, f32), p: &Palette) -> Optio
         .items_center()
         .child(bar)
         .child(body);
-    Some(
-        el().key("viewer/scrim")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(Color::BLACK.alpha(0.8))
-            .center()
-            .child(card),
-    )
+    Some(dimmed("viewer/scrim", 0.8, card))
 }
 
 #[cfg(test)]

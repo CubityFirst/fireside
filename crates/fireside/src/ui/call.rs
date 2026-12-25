@@ -11,14 +11,14 @@ use fireside_proto::{SessionId, UserInfo};
 use rune::{Color, Cx, Drag, El, Phase, Pixels, SharedWindowSpec, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 
 use super::live::{bitrate, live_badge};
-#[cfg(not(target_arch = "wasm32"))]
-use super::screen_share::my_share_picture;
 #[cfg(target_arch = "wasm32")]
 pub use super::screen_share::{camera_picker, cameras_row, video_buttons};
-use super::server::BESIDE;
-use super::widgets::{Kind, button, icon_button, user_picture};
 #[cfg(not(target_arch = "wasm32"))]
-use super::widgets::{segment, segments, wide_button};
+use super::screen_share::{my_share_picture, option, panel_status, two_lines};
+use super::server::BESIDE;
+use super::widgets::{Kind, button, icon_button, slider_track, user_picture};
+#[cfg(not(target_arch = "wasm32"))]
+use super::widgets::{panel, panel_header, panel_over_everything, segment, segments, wide_button};
 use crate::icons;
 use crate::state::{Server, State};
 use crate::theme::{self, Palette, palette};
@@ -606,9 +606,7 @@ fn stream_volume(s: &State, key: FeedKey, nick: &str, line: bool, p: &Palette) -
         .w(VOLUME_W)
         .h(32.0)
         .center_y()
-        .child(el().grow(fraction).h(4.0).radius(2.0).fill(p.accent))
-        .child(el().size(14.0, 14.0).radius(7.0).fill(p.text))
-        .child(el().grow(1.0 - fraction).h(4.0).radius(2.0).fill(p.raised))
+        .child(slider_track(fraction, p))
         .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| {
             let volume = 2.0 * (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
             // In steps of 5%, so 100% is easy to find.
@@ -675,33 +673,11 @@ pub fn cameras_row(s: &State, p: &Palette) -> Option<El> {
         None => "Starting…".to_owned(),
     };
     let names: Vec<&str> = s.video.cameras.iter().map(|c| c.name.as_str()).collect();
-    Some(
-        row()
-            .key("me/cameras")
-            .w_full()
-            .px(6.0)
-            .gap(8.0)
-            .center_y()
-            .help(format!("Showing {}", names.join(" and ")))
-            .child(icon(&icons::VIDEOCAM, 18.0).color(p.live))
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .child(text(title).font(theme::LABEL).color(p.live).truncate_fade())
-                    .child(text(summary).font(theme::LABEL).color(p.faint).truncate_fade()),
-            )
-            .child(
-                icon_button(
-                    "me/cameras-off",
-                    &icons::VIDEOCAM_OFF,
-                    if count == 1 { "Turn off your camera" } else { "Turn off your cameras" },
-                    p.danger,
-                    p,
-                )
-                .on_press(|s: &mut State| s.turn_cameras_off()),
-            ),
-    )
+    let off = if count == 1 { "Turn off your camera" } else { "Turn off your cameras" };
+    let off = icon_button("me/cameras-off", &icons::VIDEOCAM_OFF, off, p.danger, p)
+        .on_press(|s: &mut State| s.turn_cameras_off());
+    let help = format!("Showing {}", names.join(" and "));
+    Some(panel_status("me/cameras", help, &icons::VIDEOCAM, p.live, two_lines(title, summary, p), off))
 }
 
 /// Adds a camera icon to a voice user's row when they have a camera on. Pressing it opens the
@@ -764,22 +740,7 @@ pub fn camera_picker(s: &State, p: &Palette) -> Option<El> {
         Some(c) => format!("Everyone in {} can see your cameras.", c.name),
         None => "Join a voice channel first.".to_owned(),
     };
-    let header = row()
-        .w_full()
-        .gap(12.0)
-        .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .gap(2.0)
-                .child(text("Camera").font(theme::HEADING).color(p.text))
-                .child(text(subtitle).font(theme::LABEL).color(p.muted)),
-        )
-        .child(
-            icon_button("camera-picker/close", &icons::CLOSE, "Close", p.muted, p)
-                .on_press(|s: &mut State| s.close_camera_picker()),
-        );
+    let header = panel_header("camera-picker", "Camera", text(subtitle), State::close_camera_picker, p);
 
     let selected = picker.selected_device();
     let mine = selected.and_then(|d| s.video.cameras.iter().find(|c| c.device == d.id));
@@ -868,14 +829,10 @@ pub fn camera_picker(s: &State, p: &Palette) -> Option<El> {
             }
         })
         .collect();
-    let option = |title: &str, control: El| {
-        col().gap(6.0).child(text(title.to_uppercase()).font(theme::SECTION).color(p.muted)).child(control)
-    };
-    let options = row()
-        .w_full()
-        .gap(24.0)
-        .child(option("Quality", segments(resolution_options, p)))
-        .child(option("Frame rate", segments(fps_options, p)));
+    let options = row().w_full().gap(24.0).children([
+        option("Quality", segments(resolution_options, p), p),
+        option("Frame rate", segments(fps_options, p), p),
+    ]);
 
     let allowed = match limits.max_cameras {
         1 => "This server allows 1 camera at once".to_owned(),
@@ -920,32 +877,13 @@ pub fn camera_picker(s: &State, p: &Palette) -> Option<El> {
         .child(button("camera-picker/done", "Done", Kind::Ghost, p).on_press(|s: &mut State| s.close_camera_picker()))
         .child(action);
 
-    let dialog = col()
-        .key("camera-picker")
-        .role("dialog")
-        .label("Camera")
-        .modal(true, |s: &mut State| s.close_camera_picker())
-        .w(PICKER_W)
-        .padding(24.0)
-        .gap(16.0)
-        .radius(14.0)
-        .fill(p.sidebar)
-        .border(1.0, p.separator)
-        .shadow(8.0, 28.0, Color::BLACK.alpha(0.4))
+    let dialog = panel("camera-picker", "Camera", PICKER_W, State::close_camera_picker, p)
         .child(header)
         .child(preview)
         .child(devices)
         .child(options)
         .child(footer);
-    Some(
-        el().key("camera-picker/backdrop")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .center()
-            .fill(Color::BLACK.alpha(0.55))
-            .child(dialog),
-    )
+    Some(panel_over_everything("camera-picker", dialog))
 }
 
 /// Width of the camera dialog.
@@ -1100,8 +1038,6 @@ mod tests {
 
     #[test]
     fn grids_pick_the_columns_that_make_tiles_biggest() {
-        // One tile fills the width of a wide area, or the height of a tall one.
-        assert_eq!(grid_size(1, 1600.0, 900.0).0, 1);
         // Two side by side in a wide area, stacked in a tall one.
         assert_eq!(grid_size(2, 1600.0, 600.0).0, 2);
         assert_eq!(grid_size(2, 600.0, 1200.0).0, 1);

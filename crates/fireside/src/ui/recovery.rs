@@ -1,9 +1,9 @@
 //! The recovery code: shown when it's made, and asked for on a new device. See [`crate::recovery`]
 //! for what the buttons do.
 
-use rune::{Color, El, Tx, col, edit_access_opt, el, icon, row, spacer, text};
+use rune::{El, Tx, col, edit_access_opt, el, icon, row, spacer, text};
 
-use super::widgets::{Kind, button, date, field, input, picture};
+use super::widgets::{self, Kind, button, date, field, input, over_everything, picture};
 use crate::icons;
 use crate::recovery::Dialog;
 use crate::state::{Server, State};
@@ -216,29 +216,12 @@ fn alert(what: &str, p: &Palette) -> El {
 }
 
 fn dialog(title: &str, body: Vec<El>, buttons: El, p: &Palette) -> El {
-    let card = col()
-        .key("recovery")
-        .role("dialog")
-        .label(title.to_owned())
-        .modal_tx(true, |s: &mut State, tx: &mut Tx| {
-            tx.instant();
-            s.close_recovery()
-        })
-        .w(460.0)
-        .padding(22.0)
+    let card = widgets::dialog("recovery", title, 460.0, State::close_recovery, p)
         .gap(16.0)
-        .radius(12.0)
-        .fill(p.surface)
-        .border(1.0, p.separator)
-        .shadow(8.0, 28.0, Color::BLACK.alpha(0.35))
         .child(text(title.to_owned()).font(theme::HEADING).color(p.text).w_full().wrap_anywhere())
         .children(body)
         .child(buttons.pt(4.0));
-    el().key("recovery/scrim")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::BLACK.alpha(0.5))
-        .center()
-        .child(card)
+    over_everything("recovery", card)
 }
 
 /// How recovering the identity in use stands on a server you're signed in to, in its settings.

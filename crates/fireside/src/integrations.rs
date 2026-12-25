@@ -449,7 +449,7 @@ impl State {
     pub fn pick_integration_avatar(&mut self, tx: &mut Tx) {
         let Some(asked) = self.integrations.form.as_ref().map(|f| (f.server, f.what)) else { return };
         let limits = (fireside_proto::MAX_IMAGE_BYTES, crate::state::ICON_SIDE);
-        self.pick_server_image(tx, "Choose a picture", limits, move |s, hash| {
+        self.pick_server_image(tx, "Choose a picture", limits, move |s, hash, _| {
             // Another form may be open by now.
             if let Some(form) = s.integrations.form_for(asked) {
                 form.avatar = Some(hash);

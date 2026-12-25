@@ -3,10 +3,10 @@
 //! no markup, links or pings.
 
 use fireside_proto::bans::{self, Ban, MAX_REASON_CHARS};
-use rune::{Color, El, Tx, auto_grow, col, el, icon, row, spacer, text, text_input};
+use rune::{El, Tx, auto_grow, col, el, icon, row, spacer, text};
 
 use super::settings::card;
-use super::widgets::{Kind, button, date, field, input, picture};
+use super::widgets::{Kind, button, date, dialog, field, growing_input, input, over_everything, picture};
 use crate::bans::{Action, Moderation, REASON, Removed};
 use crate::icons;
 use crate::state::{Server, ServerForm, State, unix_now};
@@ -50,31 +50,11 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
         .child(spacer())
         .child(button("moderation/cancel", "Cancel", Kind::Ghost, p).on_press(|s: &mut State| s.moderation = None))
         .child(confirm);
-    let card = col()
-        .key("moderation")
-        .role("dialog")
-        .label(title.clone())
-        .modal_tx(true, |s: &mut State, tx: &mut Tx| {
-            tx.instant();
-            s.moderation = None
-        })
-        .w(440.0)
-        .padding(22.0)
-        .gap(20.0)
-        .radius(12.0)
-        .fill(p.surface)
-        .border(1.0, p.separator)
-        .shadow(8.0, 28.0, Color::BLACK.alpha(0.35))
+    let card = dialog("moderation", &title, 440.0, |s| s.moderation = None, p)
         .child(text(title).font(theme::HEADING).color(p.text).w_full().wrap())
         .child(body)
         .child(buttons);
-    Some(
-        el().key("moderation/scrim")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(Color::BLACK.alpha(0.5))
-            .center()
-            .child(card),
-    )
+    Some(over_everything("moderation", card))
 }
 
 fn consequences(d: &Moderation, server: &Server) -> String {
@@ -108,15 +88,7 @@ fn reason_field(s: &State, what: Action, p: &Palette) -> El {
     };
     // Room for a couple of lines, as they'll read it. Line breaks are sent as spaces.
     let edit = auto_grow(
-        text_input(&s.moderation_reason, theme::BODY)
-            .key(REASON)
-            .label("Reason")
-            .placeholder("What happened?", p.faint)
-            .color(p.text)
-            .w_full()
-            .padding(10.0)
-            .radius(8.0)
-            .fill(p.chrome)
+        growing_input(&s.moderation_reason, REASON, "Reason", "What happened?", p)
             .max_len(MAX_REASON_CHARS + 100)
             .on_edit(|s: &mut State| &mut s.moderation_reason),
         1,
