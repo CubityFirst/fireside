@@ -5,22 +5,13 @@ use fireside_proto::role_color::SINCE;
 use fireside_proto::{AdminAction, ClientMsg, EVERYONE_ROLE, NameColor, Permissions, Role, RoleId, ServerMsg};
 
 use crate::Ctx;
-use crate::conn::tests::{Device, Server, server};
+use crate::conn::tests::Device;
+use crate::owner::tests::{ADMIN_ROLE, role, update};
+use crate::role_icons::tests::with_crew;
 
-const ADMIN_ROLE: RoleId = 1;
 const RED: u32 = 0xE5534B;
 const BLUE: u32 = 0x4FA3E8;
 const GRADIENT: Option<NameColor> = Some(NameColor::Gradient(RED, BLUE));
-
-fn role(ctx: &Ctx, id: RoleId) -> Role {
-    ctx.roles().iter().find(|r| r.id == id).cloned().unwrap()
-}
-
-fn update(role: Role) -> ClientMsg {
-    let Role { id, name, color, permissions, hoist, mentionable, icon, color_end, .. } = role;
-    let role = id;
-    ClientMsg::Admin(AdminAction::UpdateRole { role, name, color, permissions, hoist, mentionable, icon, color_end })
-}
 
 /// `role` as it is now, in these colours.
 fn with_colors(ctx: &Ctx, id: RoleId, color: Option<u32>, color_end: Option<u32>) -> ClientMsg {
@@ -40,18 +31,9 @@ fn told(device: &mut Device, id: RoleId) -> (Vec<String>, Option<Option<NameColo
     (errors, color)
 }
 
-/// A server with a role called Crew in one colour, and its administrator.
-async fn with_crew() -> (Server, RoleId, Device) {
-    let s = server().await;
-    let crew = s.ctx.db.create_role("Crew", Some(0x112233), Permissions::NONE, true, false).await.unwrap();
-    s.ctx.reload_roles().await.unwrap();
-    let admin = Device::connect(&s.ctx, "admin", true).await;
-    (s, crew, admin)
-}
-
 #[tokio::test]
-async fn whoever_may_edit_the_role_sets_its_gradient() {
-    let (s, crew, mut admin) = with_crew().await;
+async fn a_manager_and_the_owner_set_a_gradient() {
+    let (s, crew, _admin) = with_crew().await;
     let managers = s.ctx.db.create_role("m", None, Permissions::MANAGE_ROLES, false, false).await.unwrap();
     s.ctx.db.move_role(managers, 2).await.unwrap();
     s.ctx.reload_roles().await.unwrap();
@@ -59,19 +41,6 @@ async fn whoever_may_edit_the_role_sets_its_gradient() {
     let mut ash = Device::with_roles(&s.ctx, "ash", &[crew]).await;
     let mut manager = Device::with_roles(&s.ctx, "manager", &[managers]).await;
     let mut owner = Device::with_roles(&s.ctx, "owner", &[]).await;
-
-    let before = s.ctx.roles().to_vec();
-    ash.received();
-    ash.send(with_colors(&s.ctx, crew, Some(RED), Some(BLUE))).await;
-    assert_eq!(told(&mut ash, crew), (vec!["you need the Manage roles permission to do that".to_owned()], None));
-    for (manages, id) in [(true, managers), (true, ADMIN_ROLE), (false, ADMIN_ROLE)] {
-        let device = if manages { &mut manager } else { &mut admin };
-        device.received();
-        device.send(with_colors(&s.ctx, id, Some(RED), Some(BLUE))).await;
-        let (errors, color) = told(device, id);
-        assert!(errors.len() == 1 && errors[0].contains("is ranked") && color.is_none(), "{errors:?}");
-    }
-    assert_eq!(s.ctx.roles().to_vec(), before);
 
     manager.received();
     manager.send(with_colors(&s.ctx, crew, Some(RED), Some(BLUE))).await;

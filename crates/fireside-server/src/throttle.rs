@@ -39,6 +39,18 @@ pub enum Costly {
 const KINDS: usize = 9;
 
 impl Costly {
+    const ALL: [Self; KINDS] = [
+        Self::History,
+        Self::Image,
+        Self::User,
+        Self::Members,
+        Self::Scheduled,
+        Self::Search,
+        Self::File,
+        Self::Reads,
+        Self::SignIn,
+    ];
+
     /// The kind of `msg`, if it's paced.
     pub fn of(msg: &ClientMsg) -> Option<Self> {
         Some(match msg {
@@ -96,6 +108,40 @@ impl Costly {
     }
 }
 
+/// A token bucket for what's refused once it runs out, unlike a [`Costly`] request, which waits.
+pub struct Bucket {
+    tokens: f64,
+    last: Instant,
+    burst: f64,
+    per_sec: f64,
+}
+
+impl Bucket {
+    pub fn full(burst: f64, per_sec: f64, now: Instant) -> Self {
+        Self { tokens: burst, last: now, burst, per_sec }
+    }
+
+    fn level(&self, now: Instant) -> f64 {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        (self.tokens + elapsed * self.per_sec).min(self.burst)
+    }
+
+    pub fn is_full(&self, now: Instant) -> bool {
+        self.level(now) >= self.burst
+    }
+
+    /// Takes a token, or says how many seconds until one is there.
+    pub fn take(&mut self, now: Instant) -> Result<(), f64> {
+        self.tokens = self.level(now);
+        self.last = now;
+        if self.tokens < 1.0 {
+            return Err((1.0 - self.tokens) / self.per_sec);
+        }
+        self.tokens -= 1.0;
+        Ok(())
+    }
+}
+
 /// One connection's allowances, a token bucket for each [`Costly`] kind.
 pub struct Throttle {
     /// What's left of each kind's allowance. Below zero is requests still waiting their turn.
@@ -105,22 +151,7 @@ pub struct Throttle {
 
 impl Throttle {
     pub fn new(now: Instant) -> Self {
-        let kinds = [
-            Costly::History,
-            Costly::Image,
-            Costly::User,
-            Costly::Members,
-            Costly::Scheduled,
-            Costly::Search,
-            Costly::File,
-            Costly::Reads,
-            Costly::SignIn,
-        ];
-        let mut tokens = [0.0; KINDS];
-        for kind in kinds {
-            tokens[kind as usize] = kind.allowance().0;
-        }
-        Self { tokens, last: [now; KINDS] }
+        Self { tokens: Costly::ALL.map(|kind| kind.allowance().0), last: [now; KINDS] }
     }
 
     /// Counts a request of `kind` at `now` and returns how long it has to wait for its turn:
@@ -141,21 +172,9 @@ mod tests {
 
     use super::*;
 
-    const ALL: [Costly; KINDS] = [
-        Costly::History,
-        Costly::Image,
-        Costly::User,
-        Costly::Members,
-        Costly::Scheduled,
-        Costly::Search,
-        Costly::File,
-        Costly::Reads,
-        Costly::SignIn,
-    ];
-
     #[test]
     fn every_kind_has_its_own_slot() {
-        for (i, kind) in ALL.into_iter().enumerate() {
+        for (i, kind) in Costly::ALL.into_iter().enumerate() {
             assert_eq!(kind as usize, i);
         }
     }
@@ -187,7 +206,7 @@ mod tests {
 
     #[test]
     fn a_flood_waits_its_turn() {
-        for kind in ALL {
+        for kind in Costly::ALL {
             let (burst, per_sec) = kind.allowance();
             let start = Instant::now();
             let mut throttle = Throttle::new(start);

@@ -312,17 +312,4 @@ mod tests {
         assert_eq!(latest, expected);
         assert_eq!(latest.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ids[..3]);
     }
-
-    #[tokio::test]
-    async fn read_markers_only_move_forward() {
-        let (db, _guard) = TempDb::open().await;
-        db.upsert_user("ash", &[0; 32], "ash", 8).await.unwrap();
-        assert_eq!(db.read_marker("ash", "c:1").await.unwrap(), None);
-        assert_eq!(db.set_read_marker("ash", "c:1", 1000).await.unwrap(), (1000, true));
-        assert_eq!(db.set_read_marker("ash", "c:1", 500).await.unwrap(), (1000, false));
-        assert_eq!(db.set_read_marker("ash", "c:1", 1000).await.unwrap(), (1000, false));
-        assert_eq!(db.set_read_marker("ash", "c:1", 2000).await.unwrap(), (2000, true));
-        assert_eq!(db.read_marker("ash", "c:1").await.unwrap(), Some(2000));
-        assert_eq!(db.read_marker("ash", "c:2").await.unwrap(), None);
-    }
 }

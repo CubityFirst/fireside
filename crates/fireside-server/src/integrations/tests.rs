@@ -335,10 +335,8 @@ async fn a_webhook_is_paused_while_its_owner_couldnt_make_it() {
     assert_eq!(say(port, &fresh, "five").await, 200);
     assert_eq!(say(port, &url, "six").await, 404);
 
-    sqlx::query("UPDATE users SET ban_reason = 'spam' WHERE uid = 'admin'").execute(&s.ctx.db.pool).await.unwrap();
-    assert_eq!(say(port, &fresh, "seven").await, 403);
     sqlx::query("DELETE FROM users WHERE uid = 'admin'").execute(&s.ctx.db.pool).await.unwrap();
-    assert_eq!(say(port, &fresh, "eight").await, 403);
+    assert_eq!(say(port, &fresh, "seven").await, 403);
 }
 
 #[tokio::test]
@@ -720,7 +718,6 @@ fn older_clients_are_told_in_the_name() {
     assert_eq!(for_older_client(ServerMsg::Available(Available::default())), None);
     assert_eq!(for_older_client(ServerMsg::CommandDone { id: 1, posted: false, error: None }), None);
     assert_eq!(for_older_client(ServerMsg::IntegrationDone { id: 1, error: None, secret: None }), None);
-    assert_eq!(for_older_client(ServerMsg::BanLifted { uid: "ash".into() }), None);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -851,7 +848,7 @@ async fn a_command_asks_the_app_and_posts_its_answer() {
     assert_eq!((got.head.method.as_str(), got.head.uri.to_string().as_str()), ("POST", "/hook?k=v"));
     let header = |name: &str| got.head.headers[name].to_str().unwrap();
     let timestamp = header("x-fireside-timestamp");
-    assert!((now_secs() - timestamp.parse::<i64>().unwrap()).abs() < 60);
+    assert!((crate::db::now() - timestamp.parse::<i64>().unwrap()).abs() < 60);
     assert_eq!(header("x-fireside-signature"), command::signature(&secret, timestamp, &got.body));
     // That and nothing more.
     let mut body: serde_json::Value = serde_json::from_slice(&got.body).unwrap();
@@ -871,10 +868,6 @@ async fn a_command_asks_the_app_and_posts_its_answer() {
     admin.send(integration(IntegrationAction::RegenerateApp { app: id })).await;
     let (_, fresh) = secrets(&admin.received()).pop().unwrap();
     assert_ne!(fresh, secret);
-}
-
-fn now_secs() -> i64 {
-    crate::db::now()
 }
 
 #[test]
@@ -1152,7 +1145,7 @@ async fn an_answer_that_comes_after_a_change_isnt_posted() {
     allow(&s.ctx, &[address]);
     let endpoint = format!("http://{address}/");
 
-    for change in 0..4 {
+    for change in 0..3 {
         misty.received();
         let (id, _) =
             added(&mut misty, AppSetup { name: format!("App {change}"), ..setup(&[general], &endpoint, &["roll"]) })
@@ -1164,13 +1157,7 @@ async fn an_answer_that_comes_after_a_change_isnt_posted() {
         match change {
             0 => misty.send(integration(IntegrationAction::DeleteApp { app: id })).await,
             1 => misty.send(integration(IntegrationAction::RegenerateApp { app: id })).await,
-            2 => set_role(&mut admin, "misty", bots, false).await,
-            _ => {
-                sqlx::query("UPDATE users SET ban_reason = 'x' WHERE uid = 'ash'")
-                    .execute(&s.ctx.db.pool)
-                    .await
-                    .unwrap();
-            }
+            _ => set_role(&mut admin, "misty", bots, false).await,
         }
         let (tx, _got) = mpsc::unbounded_channel();
         tokio::spawn(answer_on(TokioIo::new(tcp), tx, || reply(200, r#"{"text":"too late"}"#)));

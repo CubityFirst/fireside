@@ -27,6 +27,7 @@ use sqlx::SqliteExecutor;
 use crate::Ctx;
 use crate::db::{Db, now};
 use crate::outbox::Sender;
+use crate::throttle::Bucket;
 
 /// Messages an identity can send in a burst.
 const BURST: f64 = 20.0;
@@ -66,31 +67,6 @@ impl Settings {
     }
 }
 
-/// One identity's token bucket for sending DMs.
-struct Bucket {
-    tokens: f64,
-    last: Instant,
-}
-
-impl Bucket {
-    /// Tokens it holds at `now`.
-    fn level(&self, now: Instant) -> f64 {
-        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
-        (self.tokens + elapsed * REFILL_PER_SEC).min(BURST)
-    }
-
-    fn take(&mut self, now: Instant) -> bool {
-        self.tokens = self.level(now);
-        self.last = now;
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-
 /// The DM rate limit: one bucket per identity. Every session of an identity draws on the same
 /// one, and it stays when they disconnect, so neither a second device nor a reconnect gets a
 /// fresh burst.
@@ -112,14 +88,11 @@ impl Limiters {
         // A bucket that has refilled says the same as no bucket, so those go. Sweeping only
         // once the map has doubled keeps this cheap however many identities send.
         if buckets.by_uid.len() >= buckets.sweep_at.max(SWEEP_AT) {
-            buckets.by_uid.retain(|_, b| b.level(now) < BURST);
+            buckets.by_uid.retain(|_, b| !b.is_full(now));
             buckets.sweep_at = buckets.by_uid.len() * 2;
         }
-        if let Some(bucket) = buckets.by_uid.get_mut(uid) {
-            return bucket.take(now);
-        }
-        buckets.by_uid.insert(uid.to_owned(), Bucket { tokens: BURST - 1.0, last: now });
-        true
+        let bucket = buckets.by_uid.entry(uid.to_owned()).or_insert_with(|| Bucket::full(BURST, REFILL_PER_SEC, now));
+        bucket.take(now).is_ok()
     }
 }
 
@@ -146,7 +119,7 @@ fn dm_from_row((id, from_uid, from_public_key, format, nonce, ciphertext, stored
 }
 
 /// When `uid` first connected here (Unix seconds), if they have and aren't banned.
-async fn member_since(db: impl SqliteExecutor<'_>, uid: &str) -> anyhow::Result<Option<i64>> {
+pub(crate) async fn member_since(db: impl SqliteExecutor<'_>, uid: &str) -> anyhow::Result<Option<i64>> {
     let row: Option<(i64,)> = sqlx::query_as("SELECT first_seen FROM users WHERE uid = ? AND ban_reason IS NULL")
         .bind(uid)
         .fetch_optional(db)
@@ -205,17 +178,6 @@ impl Db {
         let row: Option<(Vec<u8>,)> =
             sqlx::query_as("SELECT public_key FROM users WHERE uid = ?").bind(uid).fetch_optional(&self.pool).await?;
         Ok(row.and_then(|(key,)| key.try_into().ok()))
-    }
-
-    /// Stores a DM and returns its id.
-    pub async fn store_dm(
-        &self,
-        sender: &str,
-        recipient: &str,
-        sealed: &SealedDm,
-        stored_at: i64,
-    ) -> anyhow::Result<i64> {
-        store(&self.pool, sender, recipient, sealed, stored_at).await
     }
 
     /// Everything waiting for `recipient`, oldest first, with each sender's key.
@@ -479,8 +441,8 @@ mod tests {
         let bob = user(&t.db, "bob").await;
         let day = 86_400;
         let t0 = now();
-        t.db.store_dm(&alice.0, &bob.0, &sealed(1), t0 - 31 * day).await.unwrap();
-        t.db.store_dm(&alice.0, &bob.0, &sealed(2), t0 - 29 * day).await.unwrap();
+        store(&t.db.pool, &alice.0, &bob.0, &sealed(1), t0 - 31 * day).await.unwrap();
+        store(&t.db.pool, &alice.0, &bob.0, &sealed(2), t0 - 29 * day).await.unwrap();
         assert_eq!(t.db.purge_dms(t0 - 30 * day).await.unwrap(), 1);
         let left = t.db.pending_dms(&bob.0).await.unwrap();
         assert_eq!(left.len(), 1);
@@ -730,7 +692,7 @@ mod tests {
         let mut device = Device::connect(&s.ctx, &bob, false).await;
         let extra = 5;
         for i in 0..DM_BATCH + MAX_DM_ACKS + extra {
-            db.store_dm(&alice, &bob, &sealed(i as u8), now()).await.unwrap();
+            store(&db.pool, &alice, &bob, &sealed(i as u8), now()).await.unwrap();
         }
         let ids: Vec<i64> = db.pending_dms(&bob).await.unwrap().iter().map(|d| d.id).collect();
         assert_eq!(ids.len(), DM_BATCH + MAX_DM_ACKS + extra);

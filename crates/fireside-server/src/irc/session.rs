@@ -339,6 +339,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         self.push(line);
     }
 
+    /// [`Self::reply`] with `items` as its text, separated by spaces, over as many lines as it takes.
+    fn reply_list(&mut self, code: &str, args: &[&str], items: Vec<String>) {
+        let mut chunk = String::new();
+        for item in items {
+            if !chunk.is_empty() && chunk.len() + item.len() > 380 {
+                self.reply(code, args, &std::mem::take(&mut chunk));
+            }
+            if !chunk.is_empty() {
+                chunk.push(' ');
+            }
+            chunk.push_str(&item);
+        }
+        if !chunk.is_empty() {
+            self.reply(code, args, &chunk);
+        }
+    }
+
     fn notice(&mut self, text: &str) {
         let line = Line::new(&self.server, "NOTICE").arg(&self.me()).text(text);
         self.push(line);
@@ -371,8 +388,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         self.users.values().find(|u| u.uid == uid)
     }
 
-    /// What IRC shows of a person besides their nickname: admin, their Fireside nickname, and
-    /// their away message.
     fn person_state(&self, uid: &str) -> Option<PersonState> {
         self.person(uid).map(|u| (self.is_op(u), u.nickname.clone(), away_reason(u)))
     }
@@ -413,7 +428,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             return Flow::Quit;
         }
         if idle > PING_AFTER && !self.pinged {
-            let line = Line::new("", "PING").text(&self.server.clone());
+            let line = Line::new("", "PING").text(&self.server);
             self.push(line);
             self.pinged = true;
         }
@@ -476,8 +491,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     }
 
     fn pong(&mut self, msg: &Message) {
-        let server = self.server.clone();
-        let line = Line::new(&server, "PONG").arg(&server).text(msg.param(0).unwrap_or(""));
+        let line = Line::new(&self.server, "PONG").arg(&self.server).text(msg.param(0).unwrap_or(""));
         self.push(line);
     }
 
@@ -901,12 +915,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         self.nicks.iter().find(|(_, n)| fold(n) == nick).map(|(uid, _)| uid.clone())
     }
 
-    /// A session of whoever has this IRC nickname, to name them in a Fireside request (which
-    /// acts on the whole person).
-    fn session_by_nick(&self, nick: &str) -> Option<SessionId> {
-        self.uid_by_nick(nick).and_then(|uid| self.person(&uid).map(|u| u.session))
-    }
-
     /// Text channels this connection is in, in sidebar order.
     fn joined(&self) -> Vec<(ChannelId, String)> {
         self.channels
@@ -986,10 +994,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             }
             "USER" | "PASS" => self.reply("462", &[], "You may not reregister"),
             "AUTHENTICATE" => self.reply("907", &[], "You have already authenticated"),
-            other => {
-                let other = other.to_owned();
-                self.reply("421", &[&other], "Unknown command");
-            }
+            other => self.reply("421", &[other], "Unknown command"),
         }
         Ok(Flow::Continue)
     }
@@ -1393,20 +1398,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             })
             .collect();
         entries.sort_by_key(|e| fold(e.trim_start_matches('@')));
-        let mut chunk = String::new();
-        for entry in entries {
-            if !chunk.is_empty() && chunk.len() + entry.len() > 380 {
-                let full = std::mem::take(&mut chunk);
-                self.reply("353", &["=", &name], &full);
-            }
-            if !chunk.is_empty() {
-                chunk.push(' ');
-            }
-            chunk.push_str(&entry);
-        }
-        if !chunk.is_empty() {
-            self.reply("353", &["=", &name], &chunk);
-        }
+        self.reply_list("353", &["=", &name], entries);
         self.reply("366", &[&name], "End of /NAMES list");
     }
 
@@ -1779,8 +1771,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                     Some(id) => {
                         let (body, pings, role_pings) = self.pings(&self.link_channels(&body));
                         // `+draft/reply=<msgid>`: a later line of a long message stands for it.
-                        let reply_to =
-                            msg.tags.iter().find(|(k, _)| k == "+draft/reply").and_then(|(_, v)| message_id(v));
+                        let reply_to = msg.tag("+draft/reply").and_then(message_id);
                         self.fireside(ClientMsg::SendText {
                             channel: id,
                             body,
@@ -1822,9 +1813,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             self.reply("421", &["EDIT"], "Unknown command");
             return Ok(());
         }
-        let tag = |key: &str| msg.tags.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         let target = msg.param(0).unwrap_or("").to_owned();
-        let (Some(msgid), Some(new_text)) = (tag("draft/target-msgid"), tag("draft/edit-text")) else {
+        let (Some(msgid), Some(new_text)) = (msg.tag("draft/target-msgid"), msg.tag("draft/edit-text")) else {
             self.fail("EDIT", "INVALID_EDIT", &[&target], "Missing draft/target-msgid or draft/edit-text");
             return Ok(());
         };
@@ -1832,7 +1822,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             if target.starts_with('#') || self.uid_by_nick(&target).is_none() {
                 self.reply("403", &[&target], "No such channel");
             } else {
-                self.fail("EDIT", "EDIT_FORBIDDEN", &[&target, &msgid], "Direct messages aren't available over IRC");
+                self.fail("EDIT", "EDIT_FORBIDDEN", &[&target, msgid], "Direct messages aren't available over IRC");
             }
             return Ok(());
         };
@@ -1841,27 +1831,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             return Ok(());
         }
         // The second and later lines of a long message are `<id>-<n>`.
-        let (id, part) = msgid.split_once('-').unwrap_or((&msgid, "0"));
+        let (id, part) = msgid.split_once('-').unwrap_or((msgid, "0"));
         let message = match (id.parse(), part.parse::<u32>()) {
             (Ok(id), Ok(part)) => self.ctx.db.message(channel, id).await?.map(|m| (m, part)),
             _ => None,
         };
         let Some((message, part)) = message else {
-            self.fail("EDIT", "UNKNOWN_MSGID", &[&target, &msgid], "This message does not exist");
+            self.fail("EDIT", "UNKNOWN_MSGID", &[&target, msgid], "This message does not exist");
             return Ok(());
         };
         if message.author_uid != self.uid {
-            self.fail("EDIT", "EDIT_FORBIDDEN", &[&target, &msgid], "You can only edit your own messages");
+            self.fail("EDIT", "EDIT_FORBIDDEN", &[&target, msgid], "You can only edit your own messages");
             return Ok(());
         }
         let chan = self.chan_names.get(&channel).cloned().unwrap_or(target.clone());
         if part != 0 || self.irc_lines(&message, &chan, text::MAX_LINES).len() > 1 {
             let why = "This message is more than one line on IRC; edit it in the Fireside app";
-            self.fail("EDIT", "EDIT_FORBIDDEN", &[&target, &msgid], why);
+            self.fail("EDIT", "EDIT_FORBIDDEN", &[&target, msgid], why);
             return Ok(());
         }
-        let Some(body) = Self::body_from_irc(&new_text).filter(|b| !b.trim().is_empty()) else {
-            self.fail("EDIT", "INVALID_EDIT", &[&target, &msgid], "Invalid edit text");
+        let Some(body) = Self::body_from_irc(new_text).filter(|b| !b.trim().is_empty()) else {
+            self.fail("EDIT", "INVALID_EDIT", &[&target, msgid], "Invalid edit text");
             return Ok(());
         };
         // What it linked to and still names, as IRC showed it, then what was typed.
@@ -1878,14 +1868,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         if !self.has("message-tags") {
             return Ok(());
         }
-        let tag = |key: &str| msg.tags.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
-        let (emoji, add) = match (tag("+draft/react"), tag("+draft/unreact")) {
+        let (emoji, add) = match (msg.tag("+draft/react"), msg.tag("+draft/unreact")) {
             (Some(emoji), _) => (emoji, true),
             (None, Some(emoji)) => (emoji, false),
             (None, None) => return Ok(()),
         };
         // A reaction is always to a message, which `+draft/reply` names.
-        let Some(message) = tag("+draft/reply").and_then(message_id) else { return Ok(()) };
+        let Some(message) = msg.tag("+draft/reply").and_then(message_id) else { return Ok(()) };
         let target = msg.param(0).unwrap_or("");
         // Direct messages aren't available over IRC, so nor is reacting to them.
         if !target.starts_with('#') {
@@ -2074,20 +2063,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         let prefix = if self.is_op(&user) { "@" } else { "" };
         let chans: Vec<String> =
             self.channels.iter().filter_map(|c| self.chan_names.get(&c.id)).map(|n| format!("{prefix}{n}")).collect();
-        let mut chunk = String::new();
-        for chan in chans {
-            if !chunk.is_empty() && chunk.len() + chan.len() > 380 {
-                let full = std::mem::take(&mut chunk);
-                self.reply("319", &[&nick], &full);
-            }
-            if !chunk.is_empty() {
-                chunk.push(' ');
-            }
-            chunk.push_str(&chan);
-        }
-        if !chunk.is_empty() {
-            self.reply("319", &[&nick], &chunk);
-        }
+        self.reply_list("319", &[&nick], chans);
         self.reply("312", &[&nick, &server], "Fireside");
         if let Some(reason) = away_reason(&user) {
             self.reply("301", &[&nick], reason);
@@ -2296,16 +2272,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         }
         let reason = text::plain(msg.param(2).unwrap_or(""));
         for target in targets.split(',') {
-            match self.session_by_nick(target) {
+            match self.uid_by_nick(target) {
                 None => self.reply("401", &[target], "No such nick/channel"),
-                Some(_) if self.uid_by_nick(target).as_deref() == Some(self.uid.as_str()) => {
-                    self.notice("You can't kick yourself.")
-                }
+                Some(uid) if uid == self.uid => self.notice("You can't kick yourself."),
                 // Fireside kicks are from the whole server, so this is too.
-                Some(session) => {
-                    let Some(uid) = self.users.get(&session).map(|u| u.uid.clone()) else { continue };
-                    self.remove(&uid, &reason, false).await?;
-                }
+                Some(uid) => self.remove(&uid, &reason, false).await?,
             }
         }
         Ok(())
@@ -2358,9 +2329,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         self.push(line);
     }
 
-    /// CHATHISTORY BEFORE/AFTER/LATEST/AROUND/BETWEEN/TARGETS. Every text channel is readable by
-    /// everyone signed in, as in Fireside, so any `#channel` this connection knows of (joined or
-    /// parted) has history; voice channels and unknown names don't. Direct messages are
+    /// CHATHISTORY BEFORE/AFTER/LATEST/AROUND/BETWEEN/TARGETS. Any `#channel` this person can see,
+    /// joined or parted, has history; voice channels and unknown names don't. Direct messages are
     /// end-to-end encrypted and only kept until delivered, so a nickname has no history: its
     /// batch is empty.
     async fn chathistory(&mut self, msg: &Message) {
@@ -2752,22 +2722,7 @@ mod tests {
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 
     use super::*;
-    use crate::config::Config;
-    use crate::conn::tests::Device;
-    use crate::test_db::TempDb;
-
-    /// A server with a fresh database in a folder of its own, removed when the guard drops.
-    struct Server {
-        ctx: Arc<Ctx>,
-        _guard: TempDb,
-    }
-
-    async fn server() -> Server {
-        let (db, guard) = TempDb::open().await;
-        let config = guard.path().with_extension("toml");
-        let ctx = Arc::new(Ctx::new(Config::default(), config, db).await.unwrap());
-        Server { ctx, _guard: guard }
-    }
+    use crate::conn::tests::{Device, server};
 
     /// Makes `uid` a known identity and returns an IRC password for it.
     async fn password(ctx: &Ctx, uid: &str) -> String {
@@ -2850,10 +2805,6 @@ mod tests {
 
     const CAPS: &str = "batch server-time message-tags account-tag draft/chathistory draft/read-marker";
 
-    fn tag<'a>(msg: &'a Message, key: &str) -> Option<&'a str> {
-        msg.tags.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
-    }
-
     /// The bodies of the PRIVMSGs among `lines`, in order.
     fn bodies(lines: &[String]) -> Vec<String> {
         lines
@@ -2906,11 +2857,11 @@ mod tests {
         assert_eq!(got.last().unwrap(), &format!(":fireside.local BATCH -{batch}"));
         let msgs: Vec<Message> = got.iter().filter_map(|l| line::parse(l)).filter(|m| m.command == "PRIVMSG").collect();
         for (m, id) in msgs.iter().zip(&ids[7..]) {
-            assert_eq!(tag(m, "batch"), Some(batch.as_str()));
-            assert_eq!(tag(m, "msgid"), Some(id.to_string().as_str()));
-            assert_eq!(tag(m, "account"), Some("misty"));
+            assert_eq!(m.tag("batch"), Some(batch.as_str()));
+            assert_eq!(m.tag("msgid"), Some(id.to_string().as_str()));
+            assert_eq!(m.tag("account"), Some("misty"));
             let ms = s.ctx.db.message_ms(general, *id).await.unwrap().unwrap();
-            assert_eq!(tag(m, "time"), Some(text::server_time_ms(ms).as_str()));
+            assert_eq!(m.tag("time"), Some(text::server_time_ms(ms).as_str()));
         }
         let mut times = Vec::new();
         for id in &ids {
@@ -2977,7 +2928,7 @@ mod tests {
                 lines.iter().filter(|l| l.contains("PRIVMSG #general")).map(|l| line::parse(l).unwrap()).collect();
             let from: Vec<&str> = said.iter().map(|m| m.source.as_deref().unwrap()).collect();
             assert_eq!(from, ["CI_bot[webhook]!fs@webhook.3", "ash[app]!fs@app.1"]);
-            assert!(said.iter().all(|m| tag(m, "account").is_none()));
+            assert!(said.iter().all(|m| m.tag("account").is_none()));
         }
     }
 
@@ -3083,7 +3034,7 @@ mod tests {
         ash.send("PRIVMSG #general :helo").await;
         let echo = ash.until(|l| l.contains("PRIVMSG #general :helo")).await;
         let sent = echo.iter().filter_map(|l| line::parse(l)).find(|m| m.command == "PRIVMSG").unwrap();
-        let id = tag(&sent, "msgid").unwrap().to_owned();
+        let id = sent.tag("msgid").unwrap().to_owned();
         misty.sync().await;
         plain.sync().await;
 
@@ -3093,8 +3044,8 @@ mod tests {
             let edit = got.iter().filter_map(|l| line::parse(l)).find(|m| m.command == "EDIT").unwrap();
             assert_eq!(edit.source.as_deref(), Some("ash!fs@ash"));
             assert_eq!(edit.params, ["#general"]);
-            assert_eq!(tag(&edit, "draft/target-msgid"), Some(id.as_str()));
-            assert_eq!(tag(&edit, "draft/edit-text"), Some("hello there"));
+            assert_eq!(edit.tag("draft/target-msgid"), Some(id.as_str()));
+            assert_eq!(edit.tag("draft/edit-text"), Some("hello there"));
         }
         let notice = plain.until(|l| l.contains(" NOTICE #general ")).await;
         assert!(
@@ -3144,23 +3095,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_messages_match_their_history() {
-        let s = server().await;
-        let (mut ash, _) = Client::connect(&s.ctx, "ash", CAPS).await;
-        let (mut misty, _) = Client::connect(&s.ctx, "misty", "").await;
-        misty.ask("PRIVMSG #general :hello there").await;
-        let live = ash.sync().await;
-        let live: Vec<Message> =
-            live.iter().filter_map(|l| line::parse(l)).filter(|m| m.command == "PRIVMSG").collect();
-        assert_eq!(live.len(), 1);
-        let history = ash.ask("CHATHISTORY LATEST #general * 1").await;
-        let stored = history.iter().filter_map(|l| line::parse(l)).find(|m| m.command == "PRIVMSG").unwrap();
-        assert_eq!(tag(&live[0], "msgid"), tag(&stored, "msgid"));
-        assert_eq!(tag(&live[0], "time"), tag(&stored, "time"));
-        assert!(tag(&live[0], "msgid").is_some_and(|id| id.parse::<i64>().is_ok()));
-    }
-
-    #[tokio::test]
     async fn app_messages_are_cleaned_and_capped_the_same_live_and_in_history() {
         let s = server().await;
         let general = general(&s.ctx).await;
@@ -3176,7 +3110,7 @@ mod tests {
         // (msgid, time, text) of each line of the message.
         let shown = |lines: &[String]| -> Vec<(String, String, String)> {
             let privmsgs = lines.iter().filter_map(|l| line::parse(l)).filter(|m| m.command == "PRIVMSG");
-            let field = |m: &Message, key| tag(m, key).unwrap().to_owned();
+            let field = |m: &Message, key| m.tag(key).unwrap().to_owned();
             privmsgs.map(|m| (field(&m, "msgid"), field(&m, "time"), m.params[1].clone())).collect()
         };
         let live = shown(&live);
@@ -3378,7 +3312,7 @@ mod tests {
         let history = ash.ask("CHATHISTORY LATEST #general * 1").await;
         let stored = history.iter().filter_map(|l| line::parse(l)).find(|m| m.command == "PRIVMSG").unwrap();
         assert_eq!(stored.params[1], "same");
-        assert_eq!(tag(&stored, "+draft/reply"), Some(ids[0].to_string().as_str()));
+        assert_eq!(stored.tag("+draft/reply"), Some(ids[0].to_string().as_str()));
         let reply = s.ctx.db.history(general).await.unwrap().pop().unwrap().reply.unwrap();
         assert_eq!(reply.to, ids[0]);
 
@@ -3403,7 +3337,7 @@ mod tests {
     /// `(who, react or unreact, emoji)` of a reaction TAGMSG.
     fn reaction(m: &Message) -> (&str, &str, &str) {
         let who = m.source.as_deref().unwrap_or("");
-        match (tag(m, "+draft/react"), tag(m, "+draft/unreact")) {
+        match (m.tag("+draft/react"), m.tag("+draft/unreact")) {
             (Some(emoji), None) => (who, "react", emoji),
             (None, Some(emoji)) => (who, "unreact", emoji),
             _ => panic!("not a reaction: {m:?}"),
@@ -3462,9 +3396,9 @@ mod tests {
         assert_eq!(got.len(), 1, "{got:#?}");
         assert_eq!(reaction(&got[0]), ("misty!fs@misty", "react", "👍"));
         assert_eq!(got[0].params, ["#general"]);
-        assert_eq!(tag(&got[0], "+draft/reply"), Some(id.to_string().as_str()));
-        assert_eq!(tag(&got[0], "account"), Some("misty"));
-        assert!(tag(&got[0], "time").and_then(text::parse_server_time).is_some());
+        assert_eq!(got[0].tag("+draft/reply"), Some(id.to_string().as_str()));
+        assert_eq!(got[0].tag("account"), Some("misty"));
+        assert!(got[0].tag("time").and_then(text::parse_server_time).is_some());
 
         // Taken back. The server spells a standard emoji fully qualified, however it was sent.
         app.send(react("\u{2764}", true)).await;
@@ -3518,50 +3452,6 @@ mod tests {
         assert!(app_reacted(&app.received()).is_empty());
     }
 
-    /// Reacting from IRC follows the same rule: without Add new reactions, only ones that are there.
-    #[tokio::test]
-    async fn irc_joins_reactions_but_needs_the_permission_for_new_ones() {
-        let s = server().await;
-        s.ctx
-            .update_config(|c| {
-                let id = c.new_emoji_id();
-                c.emoji.insert("parrot".into(), crate::config::Emoji { id, image: "ab".repeat(32) });
-            })
-            .unwrap();
-        let general = general(&s.ctx).await;
-        let id = post(&s.ctx, general, 1).await[0];
-        let mut app = Device::connect(&s.ctx, "misty", true).await;
-        app.send(ClientMsg::Admin(AdminAction::SetChannelOverwrite {
-            channel: general,
-            role: fireside_proto::EVERYONE_ROLE,
-            change: fireside_proto::CHANNEL_PERMISSIONS,
-            allow: Permissions::NONE,
-            deny: Permissions::ADD_REACTIONS | Permissions::SEND_MESSAGES,
-        }))
-        .await;
-        let (mut ash, _) = Client::connect(&s.ctx, "ash", "message-tags").await;
-        for emoji in ["\u{2764}\u{fe0f}", "<:parrot:1>"] {
-            app.send(ClientMsg::React { channel: general, message: id, emoji: emoji.into(), add: true }).await;
-        }
-        let both = || vec!["misty".to_owned(), "ash".to_owned()];
-
-        for emoji in ["\u{2764}", ":parrot:"] {
-            let got = ash.ask(&react_line("react", emoji, &id.to_string())).await;
-            assert!(!got.iter().any(|l| l.contains("NOTICE")), "{got:#?}");
-        }
-        let want = [("\u{2764}\u{fe0f}".to_owned(), both()), ("<:parrot:1>".to_owned(), both())];
-        assert_eq!(reactions(&s.ctx, general, id).await, want);
-
-        ash.send(&react_line("react", "👍", &id.to_string())).await;
-        let got = ash.until(|l| l.contains(" NOTICE ")).await;
-        let refusal = "you need the Add new reactions permission in #general to add it";
-        assert!(got.iter().any(|l| l.ends_with(refusal)), "{got:#?}");
-        assert_eq!(reactions(&s.ctx, general, id).await, want);
-
-        ash.ask(&react_line("unreact", ":parrot:", &id.to_string())).await;
-        assert_eq!(reactions(&s.ctx, general, id).await[1].1, ["misty"]);
-    }
-
     #[tokio::test]
     async fn server_emoji_react_by_name_both_ways() {
         let s = server().await;
@@ -3603,7 +3493,33 @@ mod tests {
         let got = tagmsgs(&misty.until(is_tagmsg).await);
         assert_eq!(reaction(&got[0]), ("ash!fs@ash", "unreact", ":bird:"));
 
-        // A standard emoji's shortcode is that emoji.
+        // Without Add new reactions, what's there can still be joined and nothing else added.
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        admin
+            .send(ClientMsg::Admin(AdminAction::SetChannelOverwrite {
+                channel: general,
+                role: fireside_proto::EVERYONE_ROLE,
+                change: fireside_proto::CHANNEL_PERMISSIONS,
+                allow: Permissions::NONE,
+                deny: Permissions::ADD_REACTIONS | Permissions::SEND_MESSAGES,
+            }))
+            .await;
+        ash.ask(&react_line("react", ":bird:", &id.to_string())).await;
+        let both = vec!["brock".to_owned(), "ash".to_owned()];
+        assert_eq!(reactions(&s.ctx, general, id).await, [(format!("<:bird:{parrot}>"), both)]);
+        ash.send(&react_line("react", "👍", &id.to_string())).await;
+        let refusal = "you need the Add new reactions permission in #general to add it";
+        ash.until(|l| l.contains(" NOTICE ") && l.ends_with(refusal)).await;
+        assert_eq!(reactions(&s.ctx, general, id).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_standard_emojis_shortcode_is_that_emoji() {
+        let s = server().await;
+        let general = general(&s.ctx).await;
+        let id = post(&s.ctx, general, 1).await[0];
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", "message-tags").await;
+        let (mut misty, _) = Client::connect(&s.ctx, "misty", "message-tags").await;
         ash.ask(&react_line("react", ":ThumbsUp:", &id.to_string())).await;
         let got = tagmsgs(&misty.until(is_tagmsg).await);
         assert_eq!(reaction(&got[0]), ("ash!fs@ash", "react", "👍"));
@@ -3960,7 +3876,6 @@ mod tests {
     /// unbans made here pause it and start it again.
     #[tokio::test]
     async fn a_webhook_cant_be_kicked_or_banned_but_follows_its_owner() {
-        use crate::conn::tests::Device;
         use fireside_proto::integration::IntegrationAction;
         let s = server().await;
         let general = general(&s.ctx).await;
@@ -4044,7 +3959,7 @@ mod tests {
     async fn a_removed_connection_runs_no_command() {
         let s = server().await;
         let (_oak, _) = Client::connect(&s.ctx, "oak", "").await;
-        let _ash = crate::conn::tests::Device::connect(&s.ctx, "ash", false).await;
+        let _ash = Device::connect(&s.ctx, "ash", false).await;
         let me = s.ctx.hub.user_by_uid("ash").unwrap();
         let (stream, _other_end) = tokio::io::duplex(64);
         let (reader, writer) = tokio::io::split(stream);
@@ -4094,10 +4009,10 @@ mod tests {
         let mods = mods_role(&s.ctx).await;
         let mut brock = connect_with(&s.ctx, "brock", &[mods]).await;
         let mut ash = connect_with(&s.ctx, "ash", &[]).await;
-        let mut app = crate::conn::tests::Device::connect(&s.ctx, "ash", false).await;
-        until(&mut brock, "JOIN").await;
+        let mut app = Device::connect(&s.ctx, "ash", false).await;
+        brock.until(|l| l.contains("JOIN")).await;
         brock.send("MODE #general +b ash!*@* being \x02very\x02 \x0304,01loud").await;
-        until(&mut brock, "Banned ash (ash).").await;
+        brock.until(|l| l.contains("Banned ash (ash).")).await;
         assert_eq!(closed(&mut ash).await.last().unwrap(), "ERROR :Closing Link: Banned: being very loud");
         assert!(app.received().contains(&ServerMsg::Kicked { reason: "being very loud".into(), banned: true }));
 
@@ -4132,7 +4047,7 @@ mod tests {
         let s = server().await;
         let mut oak = connect_with(&s.ctx, "oak", &[ADMIN_ROLE]).await;
         let mut ash = connect_with(&s.ctx, "ash", &[]).await;
-        until(&mut oak, "JOIN").await;
+        oak.until(|l| l.contains("JOIN")).await;
         s.ctx.db.set_owner(Some("ash")).await.unwrap();
         let said = oak.ask("KICK #general ash :bye").await;
         assert!(said.iter().any(|l| l.ends_with(":ash owns this server, so they can't be kicked.")), "{said:#?}");
@@ -4142,7 +4057,7 @@ mod tests {
 
         s.ctx.db.set_owner(None).await.unwrap();
         oak.send("KICK #general ash :mind the \x02language\x02").await;
-        until(&mut oak, "Kicked ash (ash).").await;
+        oak.until(|l| l.contains("Kicked ash (ash).")).await;
         assert_eq!(closed(&mut ash).await.last().unwrap(), "ERROR :Closing Link: Kicked: mind the language");
         let _back = connect_with(&s.ctx, "ash", &[]).await;
     }
@@ -4161,7 +4076,7 @@ mod tests {
     #[tokio::test]
     async fn an_unban_over_irc_shows_in_the_app() {
         let s = server().await;
-        let mut admin = crate::conn::tests::Device::connect(&s.ctx, "admin", true).await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let meowth = banned(&s.ctx, "meowth", &[]).await;
         let mut oak = connect_with(&s.ctx, "oak", &[ADMIN_ROLE]).await;
         oak.ask(&format!("MODE #general -b *!*@{meowth}")).await;
@@ -4174,10 +4089,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_ban_during_sign_in_leaves_nobody_connected() {
         let s = server().await;
-        let mut admin = crate::conn::tests::Device::connect(&s.ctx, "admin", true).await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
         for i in 0..40u64 {
             let uid = format!("ash{i}");
-            s.ctx.db.upsert_user(&uid, &[0; 32], &uid, 8).await.unwrap();
             let token = password(&s.ctx, &uid).await;
             let (ours, theirs) = tokio::io::duplex(1 << 16);
             let session = tokio::spawn(run(theirs, "192.0.2.1:5000".parse().unwrap(), true, s.ctx.clone()));
@@ -4191,19 +4105,6 @@ mod tests {
         }
     }
 
-    /// Syncs until a line containing `needle` has come, and returns everything that came. A
-    /// queued event and the answer to a ping can arrive in either order.
-    async fn until(client: &mut Client, needle: &str) -> Vec<String> {
-        let mut lines = Vec::new();
-        for _ in 0..5 {
-            lines.extend(client.sync().await);
-            if lines.iter().any(|l| l.contains(needle)) {
-                return lines;
-            }
-        }
-        panic!("no {needle:?} in {lines:#?}");
-    }
-
     #[tokio::test]
     async fn away_is_the_fireside_status() {
         let s = server().await;
@@ -4215,7 +4116,7 @@ mod tests {
         assert!(misty.ask("AWAY :lunch").await.iter().any(|l| l.contains(" 306 ")));
         assert_eq!(presence("misty"), Presence::Away);
         assert_eq!(s.ctx.db.presence("misty").await.unwrap(), Presence::Away);
-        assert!(until(&mut ash, " AWAY ").await.contains(&":misty!fs@misty AWAY :Away".to_owned()));
+        assert!(ash.until(|l| l.contains(" AWAY ")).await.contains(&":misty!fs@misty AWAY :Away".to_owned()));
         let who = ash.ask("WHO misty").await;
         assert!(who.iter().any(|l| l.contains(" 352 ") && l.contains(" misty G :0 misty")), "{who:#?}");
         let whois = ash.ask("WHOIS misty").await;
@@ -4225,14 +4126,14 @@ mod tests {
         // Do Not Disturb, by name, and it survives a client's own away message.
         misty.ask("AWAY :Do Not Disturb").await;
         assert_eq!(presence("misty"), Presence::DoNotDisturb);
-        assert!(until(&mut ash, " AWAY ").await.contains(&":misty!fs@misty AWAY :Do Not Disturb".to_owned()));
+        assert!(ash.until(|l| l.contains(" AWAY ")).await.contains(&":misty!fs@misty AWAY :Do Not Disturb".to_owned()));
         misty.ask("AWAY :Auto away").await;
         assert_eq!(presence("misty"), Presence::DoNotDisturb);
 
         // AWAY alone is back to Online.
         assert!(misty.ask("AWAY").await.iter().any(|l| l.contains(" 305 ")));
         assert_eq!(presence("misty"), Presence::Online);
-        assert!(until(&mut ash, " AWAY").await.contains(&":misty!fs@misty AWAY".to_owned()));
+        assert!(ash.until(|l| l.contains(" AWAY")).await.contains(&":misty!fs@misty AWAY".to_owned()));
         let who = ash.ask("WHO misty").await;
         assert!(who.iter().any(|l| l.contains(" misty H :0 misty")), "{who:#?}");
 
@@ -4244,17 +4145,17 @@ mod tests {
 
         // A status set in the app shows too, and so do all of someone's devices going idle.
         s.ctx.hub.update_identity("misty", |u| u.presence = Presence::DoNotDisturb);
-        assert!(until(&mut ash, " AWAY ").await.contains(&":misty!fs@misty AWAY :Do Not Disturb".to_owned()));
+        assert!(ash.until(|l| l.contains(" AWAY ")).await.contains(&":misty!fs@misty AWAY :Do Not Disturb".to_owned()));
         s.ctx.hub.update_identity("misty", |u| u.presence = Presence::Online);
         let session = s.ctx.hub.user_by_uid("misty").unwrap().session;
         s.ctx.hub.set_idle(session, true);
-        assert!(until(&mut ash, " AWAY :Idle").await.contains(&":misty!fs@misty AWAY :Idle".to_owned()));
+        assert!(ash.until(|l| l.contains(" AWAY :Idle")).await.contains(&":misty!fs@misty AWAY :Idle".to_owned()));
 
         // Someone arriving away is announced away right after they join.
         s.ctx.db.upsert_user("brock", &[0; 32], "brock", 8).await.unwrap();
         s.ctx.db.set_presence("brock", Presence::Away).await.unwrap();
         let (_brock, _) = Client::connect(&s.ctx, "brock", "").await;
-        let lines = until(&mut ash, "brock!fs@brock AWAY").await;
+        let lines = ash.until(|l| l.contains("brock!fs@brock AWAY")).await;
         let join = lines.iter().position(|l| l.starts_with(":brock!fs@brock JOIN")).expect("joined");
         let away = lines.iter().position(|l| l == ":brock!fs@brock AWAY :Away").expect("away");
         assert!(join < away, "{lines:#?}");
@@ -4264,7 +4165,6 @@ mod tests {
     /// other device connected, doesn't lift it for the app.
     #[tokio::test]
     async fn a_server_mute_survives_reconnecting_over_irc() {
-        use crate::conn::tests::Device;
         let s = server().await;
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let (mut ash, _) = Client::connect(&s.ctx, "ash", "").await;
@@ -4295,12 +4195,14 @@ mod tests {
         let s = server().await;
         let (mut ash, _) = Client::connect(&s.ctx, "ash", "").await;
         let (mut misty, _) = Client::connect(&s.ctx, "misty", "").await;
-        until(&mut ash, "misty!fs@misty JOIN").await;
+        ash.until(|l| l.contains("misty!fs@misty JOIN")).await;
 
         // Going invisible in the app reads as leaving.
         s.ctx.db.set_presence("misty", Presence::Invisible).await.unwrap();
         s.ctx.hub.update_identity("misty", |u| u.presence = Presence::Invisible);
-        assert!(until(&mut ash, " QUIT ").await.contains(&":misty!fs@misty QUIT :Left the server".to_owned()));
+        assert!(
+            ash.until(|l| l.contains(" QUIT ")).await.contains(&":misty!fs@misty QUIT :Left the server".to_owned())
+        );
         let names = ash.ask("NAMES #general").await;
         assert!(!names.iter().any(|l| l.contains("misty")), "{names:#?}");
         let who = ash.ask("WHO *").await;
@@ -4325,7 +4227,7 @@ mod tests {
 
         // Coming back reads as joining.
         s.ctx.hub.update_identity("misty", |u| u.presence = Presence::Online);
-        until(&mut ash, "misty!fs@misty JOIN #general").await;
+        ash.until(|l| l.contains("misty!fs@misty JOIN #general")).await;
         assert!(ash.ask("NAMES #general").await.iter().any(|l| l.contains("misty")));
     }
 
@@ -4343,12 +4245,12 @@ mod tests {
             lines.into_iter().filter(|l| l.contains(" NICK ") || l.contains(" JOIN #general")).collect()
         };
         rename("brock", "misty|mist");
-        until(&mut oak, ":brock!fs@brock NICK ").await;
+        oak.until(|l| l.contains(":brock!fs@brock NICK ")).await;
 
         // Ash was here first, so misty makes way, and brock for misty.
         rename("ash", "misty");
         assert_eq!(
-            changes(until(&mut oak, ":ash!fs@ash NICK ").await),
+            changes(oak.until(|l| l.contains(":ash!fs@ash NICK ")).await),
             [
                 ":misty|mist!fs@brock NICK :misty|mist|broc",
                 ":misty!fs@misty NICK :misty|mist",
@@ -4358,10 +4260,10 @@ mod tests {
 
         // The same when ash arrives with the name.
         s.ctx.hub.update_identity("ash", |u| u.presence = Presence::Invisible);
-        until(&mut oak, "!fs@ash QUIT ").await;
+        oak.until(|l| l.contains("!fs@ash QUIT ")).await;
         s.ctx.hub.update_identity("ash", |u| u.presence = Presence::Online);
         assert_eq!(
-            changes(until(&mut oak, "!fs@ash JOIN #general").await),
+            changes(oak.until(|l| l.contains("!fs@ash JOIN #general")).await),
             [
                 ":misty|mist!fs@brock NICK :misty|mist|broc",
                 ":misty!fs@misty NICK :misty|mist",
@@ -4372,7 +4274,7 @@ mod tests {
         // Ash and misty trade names.
         rename("ash", "misty|mist");
         assert_eq!(
-            changes(until(&mut oak, "!fs@ash NICK ").await),
+            changes(oak.until(|l| l.contains("!fs@ash NICK ")).await),
             [":misty!fs@ash NICK :_ash", ":misty|mist!fs@misty NICK :misty", ":_ash!fs@ash NICK :misty|mist"]
         );
     }

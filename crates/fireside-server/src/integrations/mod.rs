@@ -8,7 +8,7 @@
 //! One works for as long as its owner could still set it up: they're a member, not banned, with
 //! Manage webhooks and sight of its channels. That's looked up each time it's used, so nothing has
 //! to notice when it changes, and it works again if they get their access back. Someone else takes
-//! it over by giving it a new secret, so whoever answers for one is always who last saw its secret.
+//! over a webhook by giving it a new URL, and an app by saving it or giving it a new secret.
 //!
 //! A ban holds [`Integrations::hold`] while it's made, so nothing that was let through just before
 //! it is posted after it: not theirs, and not the answer to a command they ran.
@@ -529,12 +529,7 @@ pub fn for_older_client(mut msg: ServerMsg) -> Option<ServerMsg> {
         ServerMsg::Available(_)
         | ServerMsg::Integrations(_)
         | ServerMsg::IntegrationDone { .. }
-        | ServerMsg::CommandDone { .. }
-        // Newer still (see `crate::bans`).
-        | ServerMsg::Bans { .. }
-        | ServerMsg::BanAdded(_)
-        | ServerMsg::BanLifted { .. }
-        | ServerMsg::RoleUpdateDone { .. } => return None,
+        | ServerMsg::CommandDone { .. } => return None,
         ServerMsg::Text(m) | ServerMsg::MessageEdited(m) | ServerMsg::PinChanged(m) => std::slice::from_mut(m),
         ServerMsg::History { messages, .. }
         | ServerMsg::HistoryBefore { messages, .. }

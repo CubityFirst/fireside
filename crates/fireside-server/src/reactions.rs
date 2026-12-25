@@ -11,6 +11,8 @@ use std::time::Instant;
 use fireside_proto::reaction::{self, Key};
 use fireside_proto::{CustomEmoji, EmojiId};
 
+use crate::throttle::Bucket;
+
 /// Changes a session may make in a burst before it's slowed to [`REFILL_PER_SEC`].
 const BURST: f64 = 10.0;
 const REFILL_PER_SEC: f64 = 3.0;
@@ -24,52 +26,32 @@ pub fn key(emoji: &str, list: &[CustomEmoji], adding: bool) -> Option<(String, O
             Some(e) => Some((id.to_string(), Some(e.name.clone()))),
             None => (!adding).then(|| (id.to_string(), None)),
         },
-        Key::Standard(text) => {
-            let e = emojis::get(text)?;
-            // Never the same as a server emoji's key.
-            let text = e.as_str();
-            (!text.bytes().all(|b| b.is_ascii_digit())).then(|| (text.to_owned(), None))
-        }
+        Key::Standard(text) => Some((emojis::get(text)?.as_str().to_owned(), None)),
     }
 }
 
 /// How a stored reaction is sent to clients: a standard emoji as itself, one of the server's own
 /// as its token, named as it's called now if it still exists, else `name` (what it was called).
 pub fn emoji(key: &str, name: Option<&str>, list: &[CustomEmoji]) -> String {
-    let Some(id) = server_id(key) else { return key.to_owned() };
+    let Ok(id) = key.parse::<EmojiId>() else { return key.to_owned() };
     let name = list.iter().find(|e| e.id == id).map(|e| e.name.as_str()).or(name).unwrap_or("emoji");
     format!("<:{name}:{id}>")
 }
 
-fn server_id(key: &str) -> Option<EmojiId> {
-    if key.bytes().all(|b| b.is_ascii_digit()) { key.parse().ok() } else { None }
-}
-
 /// Per-session token bucket for reacting. Separate from the flood limit on messages, so clicking
 /// through reactions doesn't hold up what you're writing.
-pub struct Limiter {
-    tokens: f64,
-    last: Instant,
-}
+pub struct Limiter(Bucket);
 
 impl Default for Limiter {
     fn default() -> Self {
-        Self { tokens: BURST, last: Instant::now() }
+        Self(Bucket::full(BURST, REFILL_PER_SEC, Instant::now()))
     }
 }
 
 impl Limiter {
     /// Takes a token if there is one.
     pub fn take(&mut self, now: Instant) -> bool {
-        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
-        self.last = now;
-        self.tokens = (self.tokens + elapsed * REFILL_PER_SEC).min(BURST);
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
+        self.0.take(now).is_ok()
     }
 }
 

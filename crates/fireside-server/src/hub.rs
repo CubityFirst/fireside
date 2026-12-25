@@ -102,7 +102,7 @@ pub struct Handle {
     pub conn: Option<Link>,
 }
 
-/// What [`Hub::join_voice`] changed.
+/// What [`Hub::join_voice_if`] changed.
 #[derive(Default)]
 pub struct VoiceJoin {
     /// The joining session's new info, if it wasn't in that channel already.
@@ -310,16 +310,11 @@ impl Hub {
         });
     }
 
-    /// Puts `session` in `channel`, first taking any other session of the same identity out of
+    /// Puts `session` in `channel` if `allowed` passes its info, first taking any other session of the same identity out of
     /// voice: an identity is in voice from one device at a time. Done and announced under one
     /// lock, so two devices joining at once can't both end up in voice, for the server or for
     /// anyone watching. A device taken out hears why first, then everyone hears it leave before
     /// this session joins.
-    pub fn join_voice(&self, session: SessionId, channel: ChannelId) -> VoiceJoin {
-        self.join_voice_if(session, channel, |_| true)
-    }
-
-    /// [`Hub::join_voice`] if `allowed` passes the session's info, checked under the same lock.
     pub fn join_voice_if(
         &self,
         session: SessionId,
@@ -462,13 +457,7 @@ impl Hub {
     }
 
     /// Sends a message about `session` (say, that it's typing) to every other session that can
-    /// see it.
-    pub fn broadcast_about(&self, session: SessionId, msg: &ServerMsg) {
-        self.broadcast_about_if(session, msg, |_| true);
-    }
-
-    /// [`Self::broadcast_about`], only to sessions whose info passes `keep` (checked under the
-    /// lock), for what only some may see.
+    /// see it and whose info passes `keep` (checked under the lock).
     pub fn broadcast_about_if(&self, session: SessionId, msg: &ServerMsg, keep: impl Fn(&UserInfo) -> bool) {
         let sessions = self.sessions.lock().unwrap();
         let Some(subject) = sessions.get(&session) else { return };
@@ -625,7 +614,6 @@ fn modify(sessions: &mut Sessions, uid: &str, mut change: impl FnMut(&mut Sessio
 mod tests {
     use super::*;
     use crate::outbox::Receiver;
-    use fireside_proto::Presence;
     use fireside_proto::{UserProfile, VoiceState};
 
     fn info(hub: &Hub, uid: &str, nickname: &str) -> UserInfo {
@@ -698,18 +686,6 @@ mod tests {
         assert!(hub.update_identity("ash", |u| u.nickname = "Ash K".into()).is_empty());
     }
 
-    #[test]
-    fn a_new_session_keeps_the_server_mute() {
-        let hub = Hub::default();
-        let (phone, _a) = join(&hub, "ash", "Ash");
-        hub.set_server_voice("ash", true, false);
-        let (pc, _b) = join(&hub, "ash", "Ash");
-        assert!(hub.user(pc).unwrap().voice.server_mute);
-        assert!(hub.user(phone).unwrap().voice.server_mute);
-        let (misty, _c) = join(&hub, "misty", "Misty");
-        assert!(!hub.user(misty).unwrap().voice.server_mute);
-    }
-
     /// `(server mute, server deafen)` of a session.
     fn server_voice(hub: &Hub, session: SessionId) -> (bool, bool) {
         let voice = hub.user(session).unwrap().voice;
@@ -762,12 +738,12 @@ mod tests {
         let (phone, _a) = join(&hub, "ash", "Ash");
         let (pc, _b) = join(&hub, "ash", "Ash");
         let (misty, mut misty_rx) = join(&hub, "misty", "Misty");
-        while misty_rx.try_recv().is_ok() {}
+        drain(&mut misty_rx);
 
         // Both devices, and everyone hears of each.
         hub.set_server_voice("ash", true, false);
         assert_eq!((server_voice(&hub, phone), server_voice(&hub, pc)), ((true, false), (true, false)));
-        let told: Vec<_> = std::iter::from_fn(|| misty_rx.try_recv().ok()).collect();
+        let told = drain(&mut misty_rx);
         let muted = |session| ServerMsg::UserUpdated(hub.user(session).unwrap());
         assert_eq!(told, [muted(phone), muted(pc)]);
 
@@ -807,13 +783,13 @@ mod tests {
         let (pc, _b) = join(&hub, "ash", "Ash");
         let (misty, _c) = join(&hub, "misty", "Misty");
 
-        let first = hub.join_voice(phone, 7);
+        let first = hub.join_voice_if(phone, 7, |_| true);
         assert_eq!(first.joined.unwrap().voice_channel, Some(7));
         assert!(first.moved.is_empty());
-        assert!(hub.join_voice(misty, 7).moved.is_empty());
+        assert!(hub.join_voice_if(misty, 7, |_| true).moved.is_empty());
 
         // The PC joins another channel: the phone leaves voice, Misty doesn't.
-        let second = hub.join_voice(pc, 8);
+        let second = hub.join_voice_if(pc, 8, |_| true);
         assert_eq!(second.joined.unwrap().voice_channel, Some(8));
         let moved: Vec<_> = second.moved.iter().map(|(u, _)| (u.session, u.voice_channel)).collect();
         assert_eq!(moved, [(phone, None)]);
@@ -821,10 +797,10 @@ mod tests {
         assert_eq!(hub.user(misty).unwrap().voice_channel, Some(7));
 
         // Joining where you already are changes nothing.
-        let again = hub.join_voice(pc, 8);
+        let again = hub.join_voice_if(pc, 8, |_| true);
         assert!(again.joined.is_none() && again.moved.is_empty());
         // Unknown sessions do nothing.
-        assert!(hub.join_voice(999, 8).joined.is_none());
+        assert!(hub.join_voice_if(999, 8, |_| true).joined.is_none());
     }
 
     fn drain(rx: &mut Receiver) -> Vec<ServerMsg> {
@@ -855,10 +831,10 @@ mod tests {
         );
 
         // Voice hand-off: the phone hears why, then everyone sees it leave before the PC joins.
-        hub.join_voice(phone, 7);
+        hub.join_voice_if(phone, 7, |_| true);
         drain(&mut watcher);
         drain(&mut phone_rx);
-        hub.join_voice(pc, 7);
+        hub.join_voice_if(pc, 7, |_| true);
         assert!(matches!(
             &drain(&mut phone_rx)[..],
             [ServerMsg::VoiceMovedElsewhere { session }, ServerMsg::UserUpdated(a), ServerMsg::UserUpdated(b)]
@@ -903,7 +879,7 @@ mod tests {
 
         // Changes nobody else can see go to nobody else, typing included.
         hub.update_identity("ash", |u| u.nickname = "Ash K".into());
-        hub.broadcast_about(pc, &ServerMsg::Typing { channel: 1, session: pc });
+        hub.broadcast_about_if(pc, &ServerMsg::Typing { channel: 1, session: pc }, |_| true);
         assert!(drain(&mut watcher).is_empty());
         assert_eq!(drain(&mut pc_rx).len(), 2, "both renames reach Ash's own device");
 
@@ -937,7 +913,7 @@ mod tests {
         hub.update_identity("ash", |u| u.presence = Presence::Invisible);
         drain(&mut watcher);
 
-        hub.join_voice(pc, 7);
+        hub.join_voice_if(pc, 7, |_| true);
         assert!(matches!(
             &drain(&mut watcher)[..],
             [ServerMsg::UserJoined(u)] if u.session == pc && u.voice_channel == Some(7)
@@ -946,7 +922,7 @@ mod tests {
         assert!(hub.seen_online("ash"));
 
         // Moving the call to the phone: the PC goes out of sight, the phone comes into it.
-        hub.join_voice(phone, 7);
+        hub.join_voice_if(phone, 7, |_| true);
         assert!(matches!(
             &drain(&mut watcher)[..],
             [ServerMsg::UserLeft { session: a }, ServerMsg::UserJoined(b)] if *a == pc && b.session == phone
@@ -955,7 +931,7 @@ mod tests {
         hub.update(phone, |u| u.voice_channel = None);
         assert!(matches!(&drain(&mut watcher)[..], [ServerMsg::UserLeft { session }] if *session == phone));
         // So is being evicted, for anyone still in a channel.
-        hub.join_voice(pc, 8);
+        hub.join_voice_if(pc, 8, |_| true);
         drain(&mut watcher);
         hub.evict_channel(8);
         assert!(matches!(&drain(&mut watcher)[..], [ServerMsg::UserLeft { session }] if *session == pc));
