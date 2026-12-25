@@ -43,11 +43,6 @@ impl Original {
         let (snippet, images) = snippet(body);
         Self { author_uid: author_uid.to_owned(), author_nickname: author_nickname.to_owned(), snippet, images }
     }
-
-    /// The original was only images: previews say "Click to see attachment".
-    pub fn attachment_only(&self) -> bool {
-        self.snippet.is_empty() && self.images > 0
-    }
 }
 
 /// A message body as a reply preview: one line, image links taken out (and counted), cut to
@@ -125,9 +120,8 @@ mod tests {
     fn image_links_are_counted_not_quoted() {
         let gif = "https://static.klipy.com/ii/abc/12/34/Ab9.gif";
         assert_eq!(snippet(gif), (String::new(), 1));
-        assert!(Original::of("u", "n", gif).attachment_only());
         assert_eq!(snippet(&format!("look {gif} and ![x](https://a.example/b.PNG?s=1).")), ("look and".into(), 2));
-        assert!(!Original::of("u", "n", "https://example.com/page").attachment_only());
+        assert_eq!(snippet("https://example.com/page"), ("https://example.com/page".into(), 0));
     }
 
     #[test]

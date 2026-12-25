@@ -70,7 +70,6 @@ pub struct Rule {
     /// `@everyone` and `@here` count as ordinary messages, not as mentions of you.
     #[serde(deserialize_with = "if_known", skip_serializing_if = "Option::is_none")]
     pub ignore_mass: Option<bool>,
-    // Last, because TOML tables follow plain values.
     #[serde(deserialize_with = "if_known", skip_serializing_if = "Option::is_none")]
     pub temporary: Option<Temporary>,
 }

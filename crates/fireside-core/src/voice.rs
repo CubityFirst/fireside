@@ -21,6 +21,7 @@ use fireside_proto::{
 use crate::rt::Instant;
 use crate::sounds::Sounds;
 use crate::store::{self, ImageStore, LocalUser, VoiceMode};
+use crate::voice_messages::VoiceMessageEvent;
 use crate::{Event, ServerId, Sink};
 
 /// The transport's share of [`VoiceStats`].
@@ -123,18 +124,7 @@ pub struct AudioConfig {
 
 impl Default for AudioConfig {
     fn default() -> Self {
-        let settings = store::Settings::default();
-        Self {
-            mode: settings.voice_mode,
-            vad_threshold_db: settings.voice_activity_threshold,
-            input_device: None,
-            output_device: None,
-            input_volume: 1.0,
-            output_volume: 1.0,
-            echo_cancellation: settings.echo_cancellation,
-            noise_suppression: settings.noise_suppression_level(),
-            local_users: BTreeMap::new(),
-        }
+        Self::from_settings(&store::Settings::default())
     }
 }
 
@@ -393,10 +383,6 @@ impl Voice {
         let audio = Audio::start(
             settings,
             move |event| {
-                let event = match crate::voice_messages::event(event) {
-                    Ok(event) => return sink(event),
-                    Err(other) => other,
-                };
                 sink(match event {
                     AudioEvent::LocalSpeaking(on) => Event::LocalSpeaking(on),
                     AudioEvent::InputLevel { db, raw_db } => Event::InputLevel { db, raw_db },
@@ -404,11 +390,12 @@ impl Voice {
                     AudioEvent::Error(e) => Event::AudioError(e),
                     AudioEvent::MicError(e) => Event::MicError(e),
                     AudioEvent::StrongSuppressionStopped { too_slow } => Event::StrongSuppressionStopped { too_slow },
-                    // Told already.
-                    AudioEvent::Recording(_)
-                    | AudioEvent::Recorded(_)
-                    | AudioEvent::MessagePlaying { .. }
-                    | AudioEvent::MessageEnded { .. } => return,
+                    AudioEvent::Recording(progress) => Event::VoiceMessage(VoiceMessageEvent::Recording(progress)),
+                    AudioEvent::Recorded(recording) => Event::VoiceMessage(VoiceMessageEvent::Recorded(recording)),
+                    AudioEvent::MessagePlaying { run, ms } => {
+                        Event::VoiceMessage(VoiceMessageEvent::Playing { run, ms })
+                    }
+                    AudioEvent::MessageEnded { run, end } => Event::VoiceMessage(VoiceMessageEvent::Ended { run, end }),
                 })
             },
             {

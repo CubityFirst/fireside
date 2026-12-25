@@ -253,7 +253,6 @@ async fn serve_at(
         let deliver = move |msg| super::deliver(&shared, server, uid, msg, &out);
         AbortOnDrop(rt::spawn(super::bulk::receive(conn.clone(), deliver)))
     });
-    // Voice packets: played by the audio engine, and they drive the speaking indicators.
     let voice_rx = AbortOnDrop(rt::spawn(super::receive_voice(
         {
             let conn = conn.clone();

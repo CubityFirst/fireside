@@ -321,7 +321,7 @@ struct ServerVideo {
     session: SessionId,
     /// Control messages on this connection.
     control: mpsc::UnboundedSender<ClientMsg>,
-    /// What your streams share of `conn`.
+    /// What your streams share of this connection.
     uplink: Arc<Mutex<Uplink>>,
     limits: Option<Limits>,
     streams: Vec<VideoStream>,
@@ -917,13 +917,7 @@ impl Video {
                     let _ = s.control.send(ClientMsg::WatchVideo { session, stream, sound, av1 });
                 }
                 let failed = w.counters.decoder_failed.swap(false, Ordering::Relaxed);
-                let request = if failed {
-                    w.reorder.decoder_failed(now)
-                } else {
-                    let ready = w.reorder.tick(now);
-                    w.play(ready.frames);
-                    ready.request_keyframe
-                };
+                let request = if failed { w.reorder.decoder_failed(now) } else { w.reorder.tick(now) };
                 if request {
                     w.counters.keyframe_requests.fetch_add(1, Ordering::Relaxed);
                     let _ = s.control.send(ClientMsg::RequestKeyframe { session, stream });
@@ -1642,7 +1636,7 @@ mod tests {
         let ready = r.push(frame(11, false), t);
         assert_eq!(seqs(&ready), vec![11, 12, 13]);
         assert!(!ready.request_keyframe);
-        assert!(!r.tick(t + GAP_TIMEOUT * 2).request_keyframe, "no gap left, nothing to ask for");
+        assert!(!r.tick(t + GAP_TIMEOUT * 2), "no gap left, nothing to ask for");
     }
 
     #[test]
@@ -1651,11 +1645,11 @@ mod tests {
         let mut r = Reorder::new();
         r.push(frame(0, true), t);
         r.push(frame(2, false), t);
-        assert!(!r.tick(t + GAP_TIMEOUT / 2).request_keyframe);
-        assert!(r.tick(t + GAP_TIMEOUT).request_keyframe, "gap timed out without a keyframe request");
+        assert!(!r.tick(t + GAP_TIMEOUT / 2));
+        assert!(r.tick(t + GAP_TIMEOUT), "gap timed out without a keyframe request");
         // Asked once, then not again until the retry interval passes.
-        assert!(!r.tick(t + GAP_TIMEOUT + Duration::from_millis(10)).request_keyframe);
-        assert!(r.tick(t + GAP_TIMEOUT + KEYFRAME_RETRY).request_keyframe);
+        assert!(!r.tick(t + GAP_TIMEOUT + Duration::from_millis(10)));
+        assert!(r.tick(t + GAP_TIMEOUT + KEYFRAME_RETRY));
         // P-frames are useless now; the keyframe resumes playback.
         assert!(seqs(&r.push(frame(3, false), t + GAP_TIMEOUT)).is_empty());
         assert_eq!(seqs(&r.push(frame(9, true), t + GAP_TIMEOUT)), vec![9]);
@@ -1672,7 +1666,7 @@ mod tests {
         let ready = r.push(frame(40, true), t);
         assert_eq!(seqs(&ready), vec![40]);
         assert!(!ready.request_keyframe);
-        assert!(!r.tick(t + GAP_TIMEOUT * 3).request_keyframe);
+        assert!(!r.tick(t + GAP_TIMEOUT * 3));
     }
 
     #[test]
@@ -1693,13 +1687,13 @@ mod tests {
         assert!(seqs(&r.push(at(h264, 102, false, 1150), t)).is_empty());
         assert!(seqs(&r.push(at(h264, 102, true, 1150), t)).is_empty());
         assert_eq!(seqs(&r.push(at(av1, 7, false, 1400), t)), [7]);
-        assert!(!r.tick(t + GAP_TIMEOUT * 2).request_keyframe, "nothing is missing");
+        assert!(!r.tick(t + GAP_TIMEOUT * 2), "nothing is missing");
         // And back.
         assert_eq!(seqs(&r.push(at(h264, 103, true, 1500), t)), [103]);
         assert_eq!(seqs(&r.push(at(h264, 104, false, 1600), t)), [104]);
         // The keyframe to go on from got lost.
         assert!(seqs(&r.push(at(av1, 9, false, 1800), t)).is_empty());
-        assert!(r.tick(t + GAP_TIMEOUT * 2).request_keyframe);
+        assert!(r.tick(t + GAP_TIMEOUT * 2));
     }
 
     #[test]

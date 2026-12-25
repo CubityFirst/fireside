@@ -57,9 +57,6 @@ const MAX_RESPONSE: u64 = 1024 * 1024;
 pub const MAX_QUERY_CHARS: usize = 100;
 /// Largest blurred placeholder decoded from an answer.
 const MAX_PLACEHOLDER: usize = 16 * 1024;
-#[cfg(not(web))]
-/// The same generic agent as linked images: no version, platform or anything per-install.
-const USER_AGENT: &str = "Mozilla/5.0 (compatible; link preview)";
 
 /// One GIF file at one size.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,7 +271,7 @@ pub fn http_fetch() -> Fetch {
     Arc::new(|call| {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .tls_config(fireside_update::tls_config())
-            .user_agent(USER_AGENT)
+            .user_agent(crate::link_images::USER_AGENT)
             .accept("application/json")
             .max_redirects(0)
             .http_status_as_error(false)

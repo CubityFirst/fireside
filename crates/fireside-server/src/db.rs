@@ -2284,7 +2284,8 @@ mod tests {
 
         let history = db.history(general).await.unwrap();
         assert_eq!(history[2].reply, Some(reply));
-        assert!(history[3].reply.as_ref().unwrap().original.as_ref().unwrap().attachment_only());
+        let original = history[3].reply.as_ref().unwrap().original.as_ref().unwrap();
+        assert_eq!((original.snippet.as_str(), original.images), ("", 1));
         assert_eq!(history[0].reply, None);
 
         // Deleting the original leaves the reference without a preview.

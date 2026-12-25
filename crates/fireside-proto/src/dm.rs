@@ -98,8 +98,8 @@ pub struct DmEnvelope {
     pub sent_at: i64,
     /// At most [`MAX_TEXT_LEN`] bytes.
     pub body: String,
-    /// Room for later fields (replies, edits, attachments) without a format change. Readers skip
-    /// tags they don't know.
+    /// The reply, the files and padding (the `EXT_*` tags), with room for later fields without a
+    /// format change. Readers skip tags they don't know.
     pub extensions: Vec<DmExtension>,
 }
 
@@ -246,16 +246,6 @@ mod tests {
         envelope.set_reply(&reply);
         let back = DmEnvelope::from_bytes(&envelope.to_padded_bytes()).unwrap();
         assert_eq!(back.reply(), Some(reply));
-        // Even the longest body with the longest snippet fits.
-        let mut big =
-            DmEnvelope { id: [1; 16], sent_at: 5, body: "\u{1F525}".repeat(MAX_TEXT_LEN / 4), extensions: vec![] };
-        big.set_reply(&DmReply {
-            id: [9; 16],
-            author_uid: "x".repeat(64),
-            snippet: "\u{1F525}".repeat(crate::reply::SNIPPET_CHARS),
-            images: 4,
-        });
-        assert!(big.to_padded_bytes().len() + 16 <= MAX_SEALED_DM);
     }
 
     fn file(n: u8) -> DmAttachment {

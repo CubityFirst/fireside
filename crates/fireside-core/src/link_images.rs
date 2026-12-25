@@ -52,7 +52,7 @@ pub const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CONCURRENT: usize = 4;
 #[cfg(not(web))]
 /// Says what's asking without saying who: no version, platform or anything per-install.
-const USER_AGENT: &str = "Mozilla/5.0 (compatible; link preview)";
+pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (compatible; link preview)";
 /// Longest URL worth looking at.
 const MAX_URL_LEN: usize = 2048;
 

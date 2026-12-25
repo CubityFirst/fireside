@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use anyhow::bail;
 use fireside_proto::{
-    AdminAction, Category, Channel, ClientMsg, FrameError, MIN_PROTOCOL_VERSION, PRESENCE_VERSION, PROTOCOL_VERSION,
-    Role, ServerInfo, ServerMsg, SessionId, UserInfo, read_frame, stream_sound, voice, write_frame,
+    AdminAction, Category, Channel, ClientMsg, FrameError, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, Role, ServerInfo,
+    ServerMsg, SessionId, UserInfo, read_frame, stream_sound, voice, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
@@ -290,7 +290,7 @@ impl Welcome {
             write_frame(send, &ClientMsg::SetVoiceState { self_mute, self_deaf }).await?;
         }
         // Every session starts out active.
-        if version >= PRESENCE_VERSION && shared.idle.load(Ordering::Relaxed) {
+        if shared.idle.load(Ordering::Relaxed) {
             write_frame(send, &ClientMsg::SetIdle { idle: true }).await?;
         }
         for msg in fetches {
@@ -349,7 +349,7 @@ where
             let _ = ended_tx.send(reason);
         }
     }));
-    pump(send, bulk, version, rx, &mut internal_rx, ended).await
+    pump(send, bulk, rx, &mut internal_rx, ended).await
 }
 
 /// How long a closing connection waits for the server to have read everything it was sent. Less
@@ -433,7 +433,6 @@ impl Drop for AbortOnDrop {
 async fn pump<W: AsyncWrite + Unpin>(
     send: &mut W,
     bulk: Option<mpsc::UnboundedSender<ClientMsg>>,
-    version: u32,
     rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
     internal_rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
     ended: impl Future<Output = Result<String, oneshot::error::RecvError>>,
@@ -443,13 +442,12 @@ async fn pump<W: AsyncWrite + Unpin>(
         tokio::select! {
             Some(msg) = internal_rx.recv() => write_frame(send, &msg).await?,
             msg = rx.recv() => match msg {
-                Some(msg) if understood(&msg, version) => match &bulk {
+                Some(msg) => match &bulk {
                     Some(bulk) if matches!(msg, ClientMsg::Admin(AdminAction::AddSound { .. })) => {
                         let _ = bulk.send(msg);
                     }
                     _ => write_frame(send, &msg).await?,
                 },
-                Some(_) => {}
                 None => return Ok(End::Closed),
             },
             reason = &mut ended => {
@@ -457,12 +455,6 @@ async fn pump<W: AsyncWrite + Unpin>(
             }
         }
     }
-}
-
-/// Whether a server on protocol `version` knows `msg`. Statuses are sent to every server at once
-/// (idleness by the core itself), so they're left out here for servers too old for them.
-fn understood(msg: &ClientMsg, version: u32) -> bool {
-    !matches!(msg, ClientMsg::SetPresence { .. } | ClientMsg::SetIdle { .. }) || version >= PRESENCE_VERSION
 }
 
 /// Hands one server message to whatever needs it, and to the UI if it should see it.
@@ -579,7 +571,7 @@ mod tests {
     use std::sync::{Mutex, RwLock};
 
     use fireside_identity::Identity;
-    use fireside_proto::{Presence, RejectReason, RoleIcon};
+    use fireside_proto::{RejectReason, RoleIcon};
 
     use super::*;
     use crate::store::{ImageStore, Paths};
@@ -1082,16 +1074,6 @@ mod tests {
             tokio::task::yield_now().await;
         }
         wanted.close();
-    }
-
-    #[test]
-    fn servers_too_old_for_statuses_dont_get_them() {
-        let idle = ClientMsg::SetIdle { idle: true };
-        let away = ClientMsg::SetPresence { presence: Presence::Away };
-        let leave = ClientMsg::LeaveVoice;
-        assert!(!understood(&idle, PRESENCE_VERSION - 1) && !understood(&away, PRESENCE_VERSION - 1));
-        assert!(understood(&idle, PRESENCE_VERSION) && understood(&away, PRESENCE_VERSION));
-        assert!(understood(&leave, PRESENCE_VERSION - 1));
     }
 
     fn role_with(icon: RoleIcon) -> Role {
