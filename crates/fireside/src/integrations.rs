@@ -1576,7 +1576,7 @@ mod tests {
         update(&mut rt, |s| s.edit_integration(Editing::Webhook(Some(1)), &mut Tx::default()));
         sent();
         click(&mut rt, crate::ui::integrations::NAME);
-        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        crate::test_support::press(&mut rt, Key::Enter);
         assert!(matches!(change(sent()).1, IntegrationAction::UpdateWebhook { webhook: 1, .. }));
     }
 
