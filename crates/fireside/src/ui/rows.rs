@@ -208,6 +208,10 @@ impl Lists {
             None => (if list.from_bottom { end - UNSEEN } else { 0.0 }, UNSEEN),
         };
         let mut near = vec![(top - height, top + 2.0 * height)];
+        if let Some(at) = shown.at {
+            // It might not follow the bottom: another channel starts from where this one was.
+            near.push((at.top - at.height, at.top + 2.0 * at.height));
+        }
         let aim = shown.aim.as_ref().and_then(|aim| match aim {
             Aim::Key(aim) => (0..rows.len()).find(|&i| key(i) == *aim),
             Aim::Id(id) => rows.iter().position(|row| row.id == *id),
@@ -281,8 +285,10 @@ impl Lists {
     pub fn watch(&self, name: &'static str, view: El) -> El {
         let shown = self.get(name);
         if shown.borrow().view != self.views.get() {
-            // Nothing in it for now.
-            shown.borrow_mut().placed.clear();
+            // Nothing in it for now, though it's still there and scrolled to somewhere.
+            let mut shown = shown.borrow_mut();
+            shown.view = self.views.get();
+            shown.placed.clear();
         }
         let after = shown.clone();
         view.on_scroll_offset(move |at| {

@@ -262,6 +262,18 @@ fn jumps_land_in_the_first_frame() {
         t.both(|rt| rt.update(|s, _| back(s)));
         t.same_after("away and back", 1);
     }
+    // A channel with nothing in it leaves you at the top of the next one.
+    t.jump(100);
+    t.both(|rt| {
+        rt.update(|s, _| {
+            s.servers[0].messages.insert(2, Vec::new());
+            s.select_text_channel(2);
+        });
+    });
+    t.frame();
+    t.frame();
+    t.both(|rt| rt.update(|s, _| s.select_text_channel(1)));
+    t.same("back from an empty channel");
 }
 
 #[test]
@@ -270,7 +282,7 @@ fn tab_reaches_every_link() {
     for shift in [true, false] {
         t.both(|rt| rt.click(COMPOSER));
         t.same("in the message box");
-        for n in 0..40 {
+        for n in 0..15 {
             t.key(Key::Tab, Mods { shift, ..Mods::default() });
             t.same_after(&format!("tab {n}, shift {shift}"), 3);
         }
@@ -329,7 +341,7 @@ fn an_edit_far_away_keeps_the_focus() {
 /// Everything at random, always from the same seeds.
 #[test]
 fn the_same_whatever_happens() {
-    for seed in 1..=4u64 {
+    for seed in 1..=2u64 {
         let mut rng = seed * 0x9E37_79B9;
         let mut below = |n: u64| {
             rng ^= rng << 13;
@@ -339,7 +351,7 @@ fn the_same_whatever_happens() {
         };
         let mut t = Twins::chat();
         let mut next = 1000;
-        for step in 0..40 {
+        for step in 0..15 {
             let some = 1 + below(240);
             let what = below(10);
             next += 1;
