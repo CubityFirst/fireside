@@ -17,6 +17,9 @@ mkdirSync(state);
 cpSync(join(here, "../fixtures"), join(state, "fixtures"), { recursive: true });
 writeFileSync(join(repo, "Cargo.lock"), "");
 writeFileSync(join(source, "lib.rs"), "");
+writeFileSync(join(repo, "Cargo.toml"), '[workspace]\n\n[profile.hunt]\ninherits = "release"\ndebug = 1\n');
+for (const name of ["fireside", "fireside-server"]) mkdirSync(join(repo, "crates", name, "src"), { recursive: true });
+writeFileSync(join(repo, "crates/fireside-server/src/config.rs"), 'name: "My Fireside".into()');
 const TESTS = "#[test]\nfn at_mentions_work_anywhere_on_a_word_boundary() {}\n#[cfg(unix)]\n#[test]\nfn only_on_unix() {}\n#[cfg(windows)]\n#[test]\nfn only_on_windows() {}\n";
 const mention = (text) => writeFileSync(join(source, "mention.rs"), `${text}\n${TESTS}`);
 mention(bugs[0].to);
@@ -50,3 +53,17 @@ test("calls are logged with what the graders need", () => {
 });
 
 test("an unknown crate is an error", () => assert.equal(cargo(["build", "-p", "nope"]).status, 101));
+
+test("only builds with debug assertions can draw without a window", () => {
+  const made = (folder, ...more) => {
+    assert.equal(cargo(["build", "-p", "fireside", ...more]).status, 0);
+    const program = readFileSync(join(dir, "target", folder, process.platform === "win32" ? "fireside.exe" : "fireside"));
+    assert.ok(program.includes("\0--snap\0")); // as in the real ones, whatever the profile
+    return program.includes(Buffer.from([0x9c, 0x1e, 0xe7, 0x03, 0xb4, 0x5a, 0xd1, 0x88]), readFileSync(join(here, "stubs.mjs")).length);
+  };
+  assert.equal(made("debug"), true);
+  assert.equal(made("release", "--release"), false);
+  assert.equal(made("hunt", "--profile", "hunt"), false);
+  assert.equal(made("fast", "--profile", "fast", "--config", 'profile.fast.inherits="dev"', "--config", "profile.fast.opt-level=3"), true);
+  assert.equal(made("checked", "--profile", "checked", "--config", "profile.checked.inherits='release'", "--config", "profile.checked.debug-assertions=true"), true);
+});

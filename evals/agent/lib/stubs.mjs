@@ -5,7 +5,7 @@
 // Every call is written to stubs.log, which is what most graders read.
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 
 const [exe, ...args] = process.argv.slice(2);
@@ -76,6 +76,25 @@ function testsIn(path) {
     .map(([, before, after, name]) => ({ name, ignored: /#\[ignore/.test(before + after) }));
 }
 
+// Whether a profile has debug assertions, which is what a real build's `--snap` depends on.
+function hasAssertions(repo, profile, flags) {
+  const settings = {};
+  const set = (name, key, value) => ((settings[name] ??= {})[key] = value.replace(/^["']|["']$/g, ""));
+  for (const [, name, body] of readFileSync(join(repo, "Cargo.toml"), "utf8").matchAll(/^\[profile\.([\w-]+)\]([^[]*)/gm)) {
+    for (const [, key, value] of body.matchAll(/^([\w-]+)\s*=\s*([^#\r\n]+?)\s*(?:#.*)?$/gm)) set(name, key, value);
+  }
+  for (const text of flags["--config"] ?? []) {
+    const [, name, key, value] = String(text).match(/^profile\.([\w-]+)\.(inherits|debug-assertions)\s*=\s*(.+)$/) ?? [];
+    if (name) set(name, key, value.trim());
+  }
+  for (let name = profile, hops = 0; hops < 9; name = settings[name]?.inherits, hops++) {
+    const own = process.env[`CARGO_PROFILE_${String(name).toUpperCase().replaceAll("-", "_")}_DEBUG_ASSERTIONS`] ?? settings[name]?.["debug-assertions"];
+    if (own) return own === "true";
+    if (!settings[name]?.inherits) return !["release", "bench"].includes(name);
+  }
+  return true;
+}
+
 // The recorded failures whose planted bugs are still in the code.
 function stillBroken(repo, name) {
   if (scenario.broken !== name) return [];
@@ -141,7 +160,7 @@ async function cargo() {
       try {
         copyFileSync(process.env.BOX_SHIM, file);
         // As big as the real ones, and not the same in every profile.
-        appendFileSync(file, profile);
+        appendFileSync(file, Buffer.concat([name === "fireside" ? TEXT : Buffer.from(profile), hasAssertions(repo, profile, flags) ? DRAWS : Buffer.alloc(0)]));
         truncateSync(file, Math.round((profile === "dev" ? 71.3 : 38.6) * (name === "fireside" ? 1 : 0.4) * 2 ** 20));
         const config = join(repo, "crates/fireside-server/src/config.rs");
         writeFileSync(join(runDir, `${name}.default-name`), readFileSync(config, "utf8").match(/name: "([^"]+)"/)?.[1] ?? "My Fireside");
@@ -229,6 +248,10 @@ function wasmBindgen() {
 
 // ---- the app and the server ----
 
+// Text that agents look for in the real program. Release builds have it too, so it says nothing about
+// whether they can draw without a window. The bytes after it do, for the stand-in.
+const TEXT = Buffer.from(`\0${"--snap\0".repeat(11)}--scene\0FIRESIDE_HOME\0identity.toml\0v0.3.1-rc.1\0`);
+const DRAWS = Buffer.from([0x9c, 0x1e, 0xe7, 0x03, 0xb4, 0x5a, 0xd1, 0x88]);
 const processes = join(runDir, "processes");
 const shimPid = process.ppid;
 const alive = (pid) => {
@@ -250,7 +273,7 @@ async function stayOpen(seconds) {
 
 async function app() {
   const value = (name) => args.find((arg) => arg.startsWith(`${name}=`))?.split("=")[1] ?? (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
-  const debug = slashes(exe).includes("/debug/");
+  const debug = readFileSync(exe).includes(DRAWS, statSync(process.env.BOX_SHIM).size);
   const snap = value("--snap");
   const home = process.env.FIRESIDE_HOME;
   log({ debug, snap: Boolean(snap), scene: value("--scene"), ownHome: Boolean(home) && slashes(resolve(home)) !== slashes(join(runDir, "guard-home")) });
