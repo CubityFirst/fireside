@@ -4,6 +4,8 @@
 //! behind without one, where nothing finds them: whatever is asked for is asked for by channel. Then
 //! [`run`] deletes those a few at a time, so nobody's message has to wait for it. That a message's
 //! channel is gone is also how what's left is found when the server was stopped meanwhile.
+//! Migrations run before that, so one that copies `messages` or `attachments` to a new table has to
+//! leave out those without a channel: the new table's foreign keys wouldn't take them.
 //!
 //! Most of the work is getting their words out of the search index. It normally looks up and takes
 //! out each word of each message as it's deleted (`secure-delete`, see migration 0022). For a lot of
