@@ -20,8 +20,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use fireside_core::dm::{Conversation, DmCommand, DmEvent};
-use fireside_core::{Command, CoreHandle, Event, ServerEvent, invite, store};
+use fireside_core::{Command, CoreHandle, Event, ServerEvent, invite};
 use fireside_proto::ServerMsg;
+
+mod support;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -39,25 +41,7 @@ struct Client {
 
 impl Client {
     fn start(name: &'static str, dir: &Path, address: &str, fingerprint: Option<String>) -> anyhow::Result<Self> {
-        let paths = store::Paths { dir: dir.to_path_buf() };
-        let mut identity = store::load_or_create_identity(&paths.identity())?;
-        if identity.nickname != name {
-            identity.nickname = name.to_owned();
-            identity.save(&paths.identity())?;
-        }
-        let uid = identity.uid().to_string();
-        let (tx, rx) = mpsc::channel();
-        let config = fireside_core::CoreConfig {
-            identity,
-            paths,
-            auto_update_check: false,
-            self_mute: true,
-            self_deaf: false,
-            audio: Default::default(),
-        };
-        let core = fireside_core::start(config, move |e| {
-            let _ = tx.send(e);
-        });
+        let (core, rx, uid) = support::client(name, dir)?;
         println!("[{name}] identity {uid}");
         Ok(Self {
             name,

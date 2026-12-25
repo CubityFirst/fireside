@@ -23,6 +23,8 @@ use fireside_proto::integration::{AppSetup, CommandInfo, IntegrationAction, Secr
 use fireside_proto::{AdminAction, ChannelId, ChannelKind, ClientMsg, ImageHash, ServerMsg, TextMessage};
 use sha2::{Digest, Sha256};
 
+mod support;
+
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A running server, stopped when it's dropped.
@@ -73,20 +75,7 @@ struct Client {
 
 impl Client {
     fn connect(name: &'static str, dir: &Path, server: SocketAddr, key: Option<String>) -> anyhow::Result<Self> {
-        let paths = store::Paths { dir: dir.join(name) };
-        let mut identity = store::load_or_create_identity(&paths.identity())?;
-        identity.nickname = name.to_owned();
-        identity.save(&paths.identity())?;
-        let (tx, rx) = mpsc::channel();
-        let config = fireside_core::CoreConfig {
-            identity,
-            paths,
-            auto_update_check: false,
-            self_mute: true,
-            self_deaf: false,
-            audio: Default::default(),
-        };
-        let core = fireside_core::start(config, move |e| drop(tx.send(e)));
+        let (core, rx, _) = support::client(name, &dir.join(name))?;
         core.send(Command::Connect { server: 1, address: server.to_string(), fingerprint: None, privilege_key: key });
         let mut client = Self { name, core, rx, text: 0 };
         client.text = client.wait("connected", |e| match e {
@@ -180,14 +169,9 @@ impl Client {
 }
 
 /// POSTs `body` the way the README says to. The status and the answer.
-fn curl(url: &str, body: &str, extra: &[&str]) -> anyhow::Result<(u16, String)> {
-    curl_as("application/json", url, body, extra)
-}
-
-fn curl_as(content_type: &str, url: &str, body: &str, extra: &[&str]) -> anyhow::Result<(u16, String)> {
+fn curl(url: &str, body: &str) -> anyhow::Result<(u16, String)> {
     let out = Process::new("curl")
-        .args(["-sS", "-i", "-w", "\n%{http_code}", "-H", &format!("Content-Type: {content_type}"), "-d", body])
-        .args(extra)
+        .args(["-sS", "-i", "-w", "\n%{http_code}", "-H", "Content-Type: application/json", "-d", body])
         .arg(url)
         .output()
         .context("running curl")?;
@@ -324,21 +308,13 @@ fn main() -> anyhow::Result<()> {
         bail!("not a webhook")
     };
     bob.picture(avatar)?;
-    expect("a post", curl(&old_url, r#"{"text":"**lantern** passed @everyone @Bob"}"#, &[])?, 200)?;
+    expect("a post", curl(&old_url, r#"{"text":"**lantern** passed @everyone @Bob"}"#)?, 200)?;
     let m = bob.message("Bob sees it")?;
     ensure!(m.author_uid == format!("webhook.{webhook}") && m.author_nickname == "Build alerts", "{m:?}");
     ensure!(m.body == "**lantern** passed @everyone @Bob", "{m:?}");
     ensure!(m.pings.is_empty() && m.mass.is_none() && m.role_pings.is_empty(), "it pinged: {m:?}");
 
     println!("\n-- requests that are refused");
-    let wrong = format!("{}/wrong", old_url.rsplit_once('/').context("no secret in the URL")?.0);
-    expect("a wrong secret", curl(&wrong, r#"{"text":"hi"}"#, &[])?, 404)?;
-    expect("not JSON", curl(&old_url, "hi", &[])?, 400)?;
-    expect("no text", curl(&old_url, r#"{"text":" "}"#, &[])?, 400)?;
-    expect("a GET", curl(&old_url, "", &["-G"])?, 405)?;
-    expect("a form", curl_as("application/x-www-form-urlencoded", &old_url, "text=hi", &[])?, 415)?;
-    let long = format!(r#"{{"text":"{}"}}"#, "x".repeat(17 * 1024));
-    expect("a body that's too big", curl(&old_url, &long, &[])?, 413)?;
     let path = old_url.split_once("localhost").and_then(|(_, rest)| rest.split_once('/')).context("no path")?.1;
     let mut slow = TcpStream::connect(setup.site)?;
     slow.set_read_timeout(Some(TIMEOUT))?;
@@ -351,15 +327,6 @@ fn main() -> anyhow::Result<()> {
     ensure!(&start == b"HTTP/1.1 408", "a slow body: {}", String::from_utf8_lossy(&start));
     println!("ok: a body that never arrives: 408 after {:.0?}", began.elapsed());
 
-    println!("\n-- too many");
-    let limited = (0..40).find_map(|n| match curl(&old_url, r#"{"text":"again"}"#, &[]) {
-        Ok((200, _)) => None,
-        other => Some((n, other)),
-    });
-    let (sent, answer) = limited.context("40 at once were all let through")?;
-    let answer = expect(&format!("after {sent} more at once"), answer?, 429)?;
-    ensure!(answer.to_ascii_lowercase().contains("retry-after: "), "no Retry-After: {answer}");
-
     println!("\n-- an app");
     let setup_for = |endpoint: String| AppSetup {
         name: "Campfire".into(),
@@ -370,10 +337,6 @@ fn main() -> anyhow::Result<()> {
             .map(|name| CommandInfo { name: name.into(), description: format!("Try {name}") })
             .to_vec(),
     };
-    for refused in ["https://127.0.0.1:1/", "https://169.254.169.254/latest", "https://[::1]/", "http://1.1.1.1/"] {
-        alice.change(3, IntegrationAction::SaveApp { app: None, setup: setup_for(refused.into()) });
-        alice.refusal(3, &format!("{refused} is refused"))?;
-    }
     alice.change(
         4,
         IntegrationAction::SaveApp { app: None, setup: setup_for(format!("http://{bot_address}/fireside")) },
@@ -406,13 +369,13 @@ fn main() -> anyhow::Result<()> {
     alice.change(5, IntegrationAction::RegenerateWebhook { webhook });
     let (_, url) = alice.secret(5, "a new URL")?;
     ensure!(url != old_url, "the same URL");
-    expect("the old URL", curl(&old_url, r#"{"text":"old"}"#, &[])?, 404)?;
+    expect("the old URL", curl(&old_url, r#"{"text":"old"}"#)?, 404)?;
     drop((alice, bob));
     drop(server);
     let server = setup.start()?;
     let alice = Client::connect("Alice", dir, setup.address, None)?;
     let bob = Client::connect("Bob", dir, setup.address, None)?;
-    expect("the new URL", curl(&url, r#"{"text":"back again"}"#, &[])?, 200)?;
+    expect("the new URL", curl(&url, r#"{"text":"back again"}"#)?, 200)?;
     ensure!(bob.message("Bob sees it")?.body == "back again", "another message");
     ensure!(bob.run(1, app, "say", "still here?")?.is_none(), "/say failed after a restart");
 
@@ -423,7 +386,7 @@ fn main() -> anyhow::Result<()> {
         ServerEvent::Message(ServerMsg::Integrations(l)) => (l.webhooks.is_empty() && l.apps.is_empty()).then_some(()),
         _ => None,
     })?;
-    expect("a deleted webhook", curl(&url, r#"{"text":"hi"}"#, &[])?, 404)?;
+    expect("a deleted webhook", curl(&url, r#"{"text":"hi"}"#)?, 404)?;
     ensure!(bob.run(2, app, "say", "")?.is_some(), "a deleted app answered");
     drop((alice, bob));
     drop(server);

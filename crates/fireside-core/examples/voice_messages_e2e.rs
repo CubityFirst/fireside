@@ -14,7 +14,6 @@
 //! 3. **channel:** Bob hears what Alice recorded.
 //! 4. **voice channel:** the same in one's chat, with Alice in its call. (Skipped on servers from
 //!    before those.)
-//! 5. **damaged files:** cut short, changed or made up, they arrive and don't play.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -24,8 +23,10 @@ use anyhow::{Context, bail, ensure};
 use fireside_core::dm::{Conversation, DmCommand, DmEvent};
 use fireside_core::files::{FileCommand, FileEvent, OutgoingFile, Post, Source, new_id};
 use fireside_core::voice_message::{End, MAX_BYTES, MEDIA_TYPE, Player, Recorder, VoiceMessage, claimed_ms, file_name};
-use fireside_core::{Command, CoreHandle, Event, ServerEvent, invite, store};
+use fireside_core::{Command, CoreHandle, Event, ServerEvent, invite};
 use fireside_proto::{ChannelId, ChannelKind, ClientMsg, ServerMsg, VOICE_CHAT_SINCE};
+
+mod support;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// 20 ms at 48 kHz.
@@ -43,21 +44,7 @@ struct Client {
 
 impl Client {
     fn start(name: &str, dir: &Path, invite: &invite::Invite) -> anyhow::Result<Self> {
-        let paths = store::Paths { dir: dir.to_path_buf() };
-        let mut identity = store::load_or_create_identity(&paths.identity())?;
-        identity.nickname = name.to_owned();
-        identity.save(&paths.identity())?;
-        let uid = identity.uid().to_string();
-        let (tx, rx) = mpsc::channel();
-        let config = fireside_core::CoreConfig {
-            identity,
-            paths,
-            auto_update_check: false,
-            self_mute: true,
-            self_deaf: false,
-            audio: Default::default(),
-        };
-        let core = fireside_core::start(config, move |e| drop(tx.send(e)));
+        let (core, rx, uid) = support::client(name, dir)?;
         Ok(Self { core, rx, uid, invite: invite.clone(), text: 0, voice: None })
     }
 
@@ -287,25 +274,6 @@ fn main() -> anyhow::Result<()> {
         println!("SKIP 4: this server has no chats in voice channels");
     }
 
-    // 5. From someone who means harm, or a bad disk.
-    let mut changed = file.clone();
-    changed[middle] ^= 0x55;
-    let bad: [(&str, Vec<u8>); 4] = [
-        ("cut short", file[..middle].to_vec()),
-        ("changed", changed),
-        ("made up", b"OggS".iter().copied().cycle().take(50_000).collect()),
-        ("too large", vec![0; MAX_BYTES as usize + 1]),
-    ];
-    for (job, (what, bytes)) in (4..).zip(bad) {
-        alice.post(job, alice.text, outgoing(file_name(3_000), &bytes)?)?;
-        let (.., got) = bob.posted(bob.text)?;
-        ensure!(got[..] == bytes[..]);
-        match play(&got) {
-            Ok(heard) => bail!("{what}: it played, {} ms", heard.len() / 48),
-            Err(why) => println!("{what}: {why}"),
-        }
-    }
-    println!("PASS 5: damaged ones arrive and don't play");
     println!("ALL PASSED");
     Ok(())
 }

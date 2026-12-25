@@ -76,14 +76,14 @@ impl Client {
     }
 }
 
-/// The names of `uid`'s roles, of all of them.
+/// The names of the roles in `held`.
 fn named(roles: &[Role], held: &[i64]) -> Vec<String> {
     roles.iter().filter(|r| held.contains(&r.id)).map(|r| r.name.clone()).collect()
 }
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let link = args.next().context("usage: sign_in <invite> <scratch dir> [out]")?;
+    let link = args.next().context("usage: sign_in <invite> <scratch dir> [out | backup | restore <code>]")?;
     let paths = store::Paths { dir: PathBuf::from(args.next().context("a scratch directory is needed")?) };
     let (what, recovery) = (args.next().unwrap_or_default(), args.next());
     let out = what == "out";
@@ -123,11 +123,8 @@ fn main() -> anyhow::Result<()> {
                 asked = true;
                 c.core.send(Command::BeginSignIn { server: 1, url });
             }
-            ServerEvent::Rejected(RejectReason::IdentityFound { found, .. }) => {
-                uid = c.come_back(&found, recovery.as_deref(), &code)?;
-                online = false;
-            }
-            ServerEvent::Message(ServerMsg::IdentityFound { found }) => {
+            ServerEvent::Rejected(RejectReason::IdentityFound { found, .. })
+            | ServerEvent::Message(ServerMsg::IdentityFound { found }) => {
                 uid = c.come_back(&found, recovery.as_deref(), &code)?;
                 online = false;
             }

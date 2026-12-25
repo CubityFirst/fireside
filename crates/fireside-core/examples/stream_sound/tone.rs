@@ -32,7 +32,8 @@ pub const HUM_LEVEL: f32 = 0.001;
 /// How long each flash and beep lasts, from each whole second.
 pub const LENGTH_US: i64 = 200_000;
 
-/// Plays `level(time)`, given the time each sample is heard (microseconds of the wall clock).
+/// Plays `sample(heard, played)`: when each is heard, in microseconds of the wall clock, and the
+/// seconds played before it.
 pub fn play(device: usize, sample: impl Fn(i64, f64) -> f32 + Send + 'static) -> cpal::Stream {
     let host = cpal::default_host();
     let device = match device {

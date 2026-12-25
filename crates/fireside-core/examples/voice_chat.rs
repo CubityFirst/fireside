@@ -11,89 +11,21 @@
 //! restarts it halfway. Alice is the admin, Bob has a PC and a phone, and Carol is a member. With
 //! `OLD_SERVER=<fireside-server from before voice chats>` it also checks what that one refuses.
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as Process, Stdio};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, bail, ensure};
 use fireside_core::files::{FileCommand, FileEvent, OutgoingFile, Post, Source, new_id};
-use fireside_core::{Command, CoreHandle, Event, ServerEvent, store};
+use fireside_core::{Command, CoreHandle, Event, ServerEvent};
 use fireside_proto::search::SearchQuery;
 use fireside_proto::{
     AdminAction, AttachmentId, Channel, ChannelId, ChannelKind, ChannelRead, ClientMsg, EVERYONE_ROLE, MessageId,
     Permissions, RoleId, ServerMsg, SessionId, TextMessage, UserInfo, VOICE_CHAT_SINCE,
 };
 
-const TIMEOUT: Duration = Duration::from_secs(15);
-
-/// The server, stopped when dropped.
-struct Server {
-    exe: PathBuf,
-    data: PathBuf,
-    port: u16,
-    child: Option<Child>,
-}
-
-impl Server {
-    fn new(exe: PathBuf, dir: &Path, port: u16) -> anyhow::Result<Self> {
-        let data = dir.join("server");
-        std::fs::create_dir_all(&data)?;
-        let config = format!(
-            "name = \"Voice chat test\"\nbind = \"127.0.0.1:{port}\"\npublic_address = \"127.0.0.1:{port}\"\n\n[irc]\n\
-             enabled = true\ntls_bind = \"127.0.0.1:{}\"\nplain_bind = \"127.0.0.1:{}\"\n",
-            port + 2,
-            port + 1
-        );
-        std::fs::write(data.join("config.toml"), config)?;
-        Ok(Self { exe, data, port, child: None })
-    }
-
-    fn start(&mut self) -> anyhow::Result<()> {
-        let log = std::fs::File::options().create(true).append(true).open(self.data.join("server.log"))?;
-        let child = Process::new(&self.exe)
-            .arg("--data")
-            .arg(&self.data)
-            .stdout(log.try_clone()?)
-            .stderr(log)
-            .spawn()
-            .context("starting the server")?;
-        println!("[server] pid {} on port {}", child.id(), self.port);
-        self.child = Some(child);
-        // It listens for IRC last.
-        let deadline = Instant::now() + TIMEOUT;
-        while TcpStream::connect(("127.0.0.1", self.port + 1)).is_err() {
-            ensure!(Instant::now() < deadline, "the server didn't start");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(())
-    }
-
-    fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-
-    /// Runs one of the server's commands and returns the key or password it made.
-    fn secret(&self, args: &[&str]) -> anyhow::Result<String> {
-        let out = Process::new(&self.exe).arg("--data").arg(&self.data).args(args).stderr(Stdio::inherit()).output()?;
-        ensure!(out.status.success(), "{args:?} failed");
-        let text = String::from_utf8(out.stdout)?;
-        // A password is indented on a line of its own; a key ends the first line.
-        let line = text.lines().find(|l| l.starts_with("    ")).or(text.lines().next());
-        line.and_then(|l| l.split_whitespace().last()).map(str::to_owned).context("no key printed")
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
+mod support;
+use support::{Server, TIMEOUT, ok};
 
 struct Client {
     name: &'static str,
@@ -109,29 +41,7 @@ struct Client {
 
 impl Client {
     fn start(name: &'static str, nickname: &str, dir: &Path, port: u16) -> anyhow::Result<Self> {
-        let paths = store::Paths { dir: dir.to_path_buf() };
-        let mut identity = store::load_or_create_identity(&paths.identity())?;
-        identity.nickname = nickname.to_owned();
-        identity.save(&paths.identity())?;
-        let uid = identity.uid().to_string();
-        let (tx, rx) = mpsc::channel();
-        let nothing: Option<fireside_core::AudioDevice> = Some("no such device".into());
-        let config = fireside_core::CoreConfig {
-            identity,
-            paths,
-            auto_update_check: false,
-            self_mute: true,
-            self_deaf: true,
-            audio: fireside_core::AudioConfig {
-                input_device: nothing.clone(),
-                output_device: nothing,
-                output_volume: 0.0,
-                ..Default::default()
-            },
-        };
-        let core = fireside_core::start(config, move |e| {
-            let _ = tx.send(e);
-        });
+        let (core, rx, uid) = support::client(nickname, dir)?;
         Ok(Self { name, core, rx, uid, port, version: 0, session: 0, channels: Vec::new(), users: Vec::new() })
     }
 
@@ -328,47 +238,6 @@ impl Client {
     }
 }
 
-struct Irc {
-    writer: TcpStream,
-    reader: BufReader<TcpStream>,
-}
-
-impl Irc {
-    fn connect(port: u16, password: &str) -> anyhow::Result<Self> {
-        let stream = TcpStream::connect(("127.0.0.1", port))?;
-        stream.set_read_timeout(Some(TIMEOUT))?;
-        let mut irc = Self { writer: stream.try_clone()?, reader: BufReader::new(stream) };
-        for line in [
-            &format!("PASS {password}"),
-            "CAP REQ :server-time message-tags batch draft/chathistory draft/read-marker",
-            "CAP END",
-            "NICK bobirc",
-            "USER bob 0 * :bob",
-        ] {
-            irc.line(line)?;
-        }
-        Ok(irc)
-    }
-
-    fn line(&mut self, line: &str) -> anyhow::Result<()> {
-        self.writer.write_all(format!("{line}\r\n").as_bytes())?;
-        Ok(())
-    }
-
-    fn until(&mut self, wanted: &str) -> anyhow::Result<String> {
-        loop {
-            let mut line = String::new();
-            let read = self.reader.read_line(&mut line).with_context(|| format!("[irc] waiting for {wanted}"))?;
-            ensure!(read > 0, "[irc] closed waiting for {wanted}");
-            if line.contains(wanted) {
-                let line = line.trim_end().to_owned();
-                println!("[irc] << {line}");
-                return Ok(line);
-            }
-        }
-    }
-}
-
 fn text(channel: ChannelId, body: &str) -> ClientMsg {
     ClientMsg::SendText {
         channel,
@@ -390,14 +259,10 @@ fn overwrite(channel: ChannelId, role: RoleId, allow: Permissions, deny: Permiss
     }
 }
 
-fn ok(what: &str) {
-    println!("ok: {what}");
-}
-
 /// This version's client on a server from before voice chats: it still talks, and voice channels
 /// have nothing to say.
 fn on_an_old_server(exe: PathBuf, dir: &Path, port: u16) -> anyhow::Result<()> {
-    let mut server = Server::new(exe, dir, port)?;
+    let mut server = Server::new(&exe, dir, "Voice chat test", port)?;
     server.start()?;
     let mut bob = Client::start("new-on-old", "Bob", &dir.join("bob"), port)?;
     bob.connect(None)?;
@@ -422,8 +287,8 @@ fn main() -> anyhow::Result<()> {
     ensure!(!dir.exists(), "{} exists: name a new directory", dir.display());
     let port = std::env::var("PORT").ok().map_or(Ok(7941), |p| p.parse())?;
 
-    let mut server = Server::new(exe, &dir, port)?;
-    let key = server.secret(&["token"])?;
+    let mut server = Server::new(&exe, &dir, "Voice chat test", port)?;
+    let key = server.admin_key()?;
     server.start()?;
     let (pc_dir, phone_dir) = (dir.join("bob-pc"), dir.join("bob-phone"));
     std::fs::create_dir_all(&phone_dir)?;
@@ -569,8 +434,7 @@ fn main() -> anyhow::Result<()> {
     ok("losing View channel ends the call and hides messages, counts, search, links and files");
 
     // IRC signs in as Bob, who can see it.
-    let password = server.secret(&["irc", "password", &bob])?;
-    let mut irc = Irc::connect(port + 1, &password)?;
+    let mut irc = server.irc(&bob, "server-time message-tags batch draft/chathistory draft/read-marker")?;
     irc.until(" 366 ")?;
     irc.line("LIST")?;
     let mut listed = Vec::new();

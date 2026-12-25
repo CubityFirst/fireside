@@ -122,6 +122,23 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_update_keeps_its_icon_and_both_colours() {
+        let sent = ClientMsg::Admin(AdminAction::UpdateRole {
+            role: 3,
+            name: "r3".into(),
+            color: Some(1),
+            permissions: Permissions::NONE,
+            hoist: true,
+            mentionable: false,
+            icon: Some(RoleIcon::Emoji(9)),
+            color_end: Some(2),
+        });
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &sent).await.unwrap();
+        assert_eq!(read_frame::<_, ClientMsg>(&mut buf.as_slice()).await.unwrap(), sent);
+    }
+
     /// A peer from version 52 reads the first colour as the role's colour, and what it sends has no
     /// second.
     #[tokio::test]
