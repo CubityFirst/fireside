@@ -111,6 +111,59 @@ opt-level = 2
 # Full debug info for all of Rune overflows MSVC's PDB size limit (LNK1140).
 debug = false
 
+# These only run while compiling, and optimising them takes far longer than it saves. Cargo leaves them
+# unoptimised by default, as in release builds, but the "*" above covers them too. The costliest are here.
+[profile.dev.package.async-trait]
+opt-level = 0
+[profile.dev.package.bytemuck_derive]
+opt-level = 0
+[profile.dev.package.cc]
+opt-level = 0
+[profile.dev.package.clap_derive]
+opt-level = 0
+[profile.dev.package.darling_core]
+opt-level = 0
+[profile.dev.package.darling_macro]
+opt-level = 0
+[profile.dev.package.derive-new]
+opt-level = 0
+[profile.dev.package.derive_more-impl]
+opt-level = 0
+[profile.dev.package.displaydoc]
+opt-level = 0
+[profile.dev.package.futures-macro]
+opt-level = 0
+[profile.dev.package.minijinja]
+opt-level = 0
+[profile.dev.package.proc-macro2]
+opt-level = 0
+[profile.dev.package.prost-derive]
+opt-level = 0
+[profile.dev.package.quote]
+opt-level = 0
+[profile.dev.package.serde_derive]
+opt-level = 0
+[profile.dev.package.serde_with_macros]
+opt-level = 0
+[profile.dev.package.syn]
+opt-level = 0
+[profile.dev.package.synstructure]
+opt-level = 0
+[profile.dev.package.thiserror-impl]
+opt-level = 0
+[profile.dev.package.tokio-macros]
+opt-level = 0
+[profile.dev.package.tracing-attributes]
+opt-level = 0
+[profile.dev.package.yoke-derive]
+opt-level = 0
+[profile.dev.package.zerocopy-derive]
+opt-level = 0
+[profile.dev.package.zerofrom-derive]
+opt-level = 0
+[profile.dev.package.zerovec-derive]
+opt-level = 0
+
 [profile.dev.package.fireside-video]
 # Per-pixel scaling and colour conversion is far too slow unoptimised for live video.
 opt-level = 3
