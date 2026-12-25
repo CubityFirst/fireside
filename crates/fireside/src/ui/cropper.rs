@@ -77,9 +77,8 @@ impl Cropper {
             let [w, h] = info.upright_size.unwrap_or(info.encoded_size);
             [w.max(1), h.max(1)]
         })?;
-        let scale = (DECODE_SHORT_SIDE as f32 / sw.min(sh) as f32)
-            .min(DECODE_LONG_SIDE as f32 / sw.max(sh) as f32)
-            .min(1.0);
+        let scale =
+            (DECODE_SHORT_SIDE as f32 / sw.min(sh) as f32).min(DECODE_LONG_SIDE as f32 / sw.max(sh) as f32).min(1.0);
         let fit = |side: u32| ((side as f32 * scale).ceil() as u32).max(1);
         let (w, h, rgba) =
             raster_rgba_contain(&original, fit(sw), fit(sh), ImageLimits::default()).map_err(unreadable)?;
@@ -176,9 +175,8 @@ impl Cropper {
 
         let src = ImageRef::new(rw, rh, &rotated, PixelType::U8x4).expect("buffer matches its size");
         let mut dst = FirImage::new(out, out, PixelType::U8x4);
-        let options = ResizeOptions::new()
-            .resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom))
-            .crop(left, top, side, side);
+        let options =
+            ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom)).crop(left, top, side, side);
         Resizer::new().resize(&src, &mut dst, &options).expect("same pixel types");
         (out, dst.into_vec())
     }
@@ -465,15 +463,13 @@ fn controls(c: &Cropper, p: &Palette) -> El {
         .child(zoom_button("cropper/zoom-out", &icons::ZOOM_OUT, "Zoom out", c.zoom > 1.0, 1.0 / ZOOM_STEP))
         .child(slider)
         .child(zoom_button("cropper/zoom-in", &icons::ZOOM_IN, "Zoom in", c.zoom < MAX_ZOOM, ZOOM_STEP))
-        .child(
-            icon_button("cropper/rotate", &icons::ROTATE_RIGHT, "Rotate (R)", p.muted, p).ml(8.0).on_press(
-                |s: &mut State| {
-                    if let Some(c) = s.crop_mut() {
-                        c.rotate(true);
-                    }
-                },
-            ),
-        )
+        .child(icon_button("cropper/rotate", &icons::ROTATE_RIGHT, "Rotate (R)", p.muted, p).ml(8.0).on_press(
+            |s: &mut State| {
+                if let Some(c) = s.crop_mut() {
+                    c.rotate(true);
+                }
+            },
+        ))
 }
 
 #[cfg(test)]
