@@ -31,8 +31,8 @@ const BATCH: i64 = 100;
 const SECURE_BATCH: i64 = 10;
 /// Deleting a message's words takes about as long as rewriting the index for this many messages.
 const REWRITTEN: i64 = 300;
-/// Pages of the index written in one step.
-const PAGES: i64 = 100;
+/// Pages of the index written in one step. Tests have little to index, and are to see several steps.
+const PAGES: i64 = if cfg!(test) { 10 } else { 100 };
 /// How long to wait after something went wrong.
 const RETRY: Duration = Duration::from_secs(60);
 
