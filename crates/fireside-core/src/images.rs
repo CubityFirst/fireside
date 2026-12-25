@@ -187,7 +187,8 @@ impl Images {
         if let Err(e) = self.store.put(bytes) {
             tracing::warn!("caching image: {e:#}");
         }
-        self.send(hash, bytes);
+        // Another thread that wants it may have found it in the cache by now, and sent it.
+        self.announce(hash, bytes);
     }
 
     /// The server on `connection` doesn't have an image it was asked for.
