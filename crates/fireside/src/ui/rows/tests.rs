@@ -131,7 +131,7 @@ impl Twins {
     }
 
     fn key(&mut self, key: Key, mods: Mods) {
-        self.both(|rt| _ = rt.key(KeyEvent { key: key.clone(), mods }));
+        self.both(|rt| rt.key(KeyEvent { key: key.clone(), mods }));
     }
 
     fn jump(&mut self, to: i64) {
@@ -399,7 +399,7 @@ fn the_same_whatever_happens() {
 fn direct_messages() {
     let dm = |n: u8, body: &str| DmMessage {
         id: [n; 16],
-        outgoing: n % 3 == 0,
+        outgoing: n.is_multiple_of(3),
         sent_at: 1_790_000_000 + i64::from(n) * 45,
         body: body.into(),
         stored_on: vec![1],
