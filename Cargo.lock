@@ -1323,7 +1323,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "fireside"
-version = "0.3.1-rc.1"
+version = "0.3.1"
 dependencies = [
  "emojis",
  "fast_image_resize",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "fireside-audio"
-version = "0.3.1-rc.1"
+version = "0.3.1"
 dependencies = [
  "cpal",
  "deep-filter-rt",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "fireside-core"
-version = "0.3.1-rc.1"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1403,7 +1403,7 @@ dependencies = [
 
 [[package]]
 name = "fireside-deps"
-version = "0.3.1-rc.1"
+version = "0.3.1"
 dependencies = [
  "bytemuck",
  "byteorder",
@@ -1450,7 +1450,7 @@ dependencies = [
 
 [[package]]
 name = "fireside-identity"
-version = "0.3.1-rc.1"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
@@ -1467,7 +1467,7 @@ dependencies = [
 
 [[package]]
 name = "fireside-net"
-version = "0.3.1-rc.1"
+version = "0.3.1"
 dependencies = [
  "bytes",
  "quinn",
@@ -1479,7 +1479,7 @@ dependencies = [
 
 [[package]]
 name = "fireside-proto"
-version = "0.3.1-rc.1"
+version = "0.3.1"
 dependencies = [
  "ciborium",
  "postcard",
@@ -1492,7 +1492,7 @@ dependencies = [
 
 [[package]]
 name = "fireside-server"
-version = "0.3.1-rc.1"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1540,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "fireside-update"
-version = "0.3.1-rc.1"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "hex",
@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "fireside-video"
-version = "0.3.1-rc.1"
+version = "0.3.1"
 dependencies = [
  "fast_image_resize",
  "fireside-proto",
