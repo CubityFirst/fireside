@@ -259,19 +259,20 @@ pub(crate) mod tests {
         ash.say(text(channel, vec![])).await;
         ash.hear(|m| matches!(m, ServerMsg::Text(_)).then_some(())).await;
 
-        let mut got = Vec::new();
+        // The file's pieces in order, and the others, which don't wait for all of it.
+        let (mut got, mut others) = (Vec::new(), Vec::new());
         while got.len() < file.len() {
             match timeout(SOON, answers.next()).await.expect("the next piece").unwrap() {
                 ServerMsg::AttachmentChunk { offset, data, .. } => {
                     assert_eq!(offset, got.len() as u64);
                     got.extend(data);
                 }
-                other => panic!("{other:?}"),
+                other => others.push(other),
             }
         }
         assert_eq!(got, file);
-        assert_eq!(answers.next::<ServerMsg>().await.unwrap(), ServerMsg::ImageUnavailable { hash: [9; 32] });
-        assert_eq!(answers.next::<ServerMsg>().await.unwrap(), ServerMsg::SoundClip { hash: [9; 32], bytes: None });
+        let hash = [9; 32];
+        assert_eq!(others, [ServerMsg::ImageUnavailable { hash }, ServerMsg::SoundClip { hash, bytes: None }]);
     }
 
     #[tokio::test]
@@ -304,6 +305,50 @@ pub(crate) mod tests {
         assert!(had < pieces / 2, "{had} of {pieces} pieces still came");
         for _ in had + 1..pieces {
             assert_eq!(answers.next::<ServerMsg>().await.unwrap(), ServerMsg::AttachmentUnavailable { id });
+        }
+    }
+
+    #[tokio::test]
+    async fn on_one_stream_chat_passes_the_pictures_that_wait() {
+        let s = server().await;
+        let channel = text_channel(&s).await;
+        let mut pictures = Vec::new();
+        for n in 0..30 {
+            let picture = vec![n; fireside_proto::MAX_IMAGE_BYTES];
+            let hash = fireside_proto::image::hash(&picture);
+            s.ctx.db.put_image(&hash, &picture).await.unwrap();
+            pictures.push(hash);
+        }
+        let mut ash = Peer::join(&s, bulk::SINCE - 1).await;
+        for &hash in &pictures {
+            ash.say(ClientMsg::FetchImage { hash }).await;
+        }
+        // As much as goes in while Ash reads none of it.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // It holds up nobody else.
+        let mut bo = Peer::join(&s, bulk::SINCE - 1).await;
+        bo.say(ClientMsg::FetchImage { hash: pictures[29] }).await;
+        bo.hear(|m| matches!(m, ServerMsg::Image { .. }).then_some(())).await;
+        bo.say(text(channel, vec![])).await;
+        bo.hear(|m| matches!(m, ServerMsg::Text(_)).then_some(())).await;
+
+        // The message is behind only what Ash's own end took in, a megabyte or so, and the picture
+        // that didn't fit in it any more.
+        let mut before = 0;
+        ash.hear(|m| match m {
+            ServerMsg::Image { .. } => {
+                before += 1;
+                None
+            }
+            ServerMsg::Text(_) => Some(()),
+            _ => None,
+        })
+        .await;
+        assert!(before <= 4, "behind {before} pictures");
+        // All of them come.
+        for _ in before..pictures.len() {
+            ash.hear(|m| matches!(m, ServerMsg::Image { .. }).then_some(())).await;
         }
     }
 

@@ -1,10 +1,15 @@
 //! The connection under a session: a native QUIC connection, or a browser's WebTransport
 //! session riding on one.
 
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use fireside_net::VoiceLink;
+use fireside_proto::bulk::TARGET_DELAY;
+use tokio::io::AsyncWrite;
 
 #[derive(Clone)]
 pub struct Link {
@@ -94,6 +99,73 @@ impl Link {
     }
 }
 
+/// Most a connection holds of what's written to it: quinn's default.
+const SEND_WINDOW: u64 = 10_000_000;
+/// Least a [`Sparing`] writer lets it hold: two pieces, so there's always one to send.
+const MIN_WINDOW: u64 = 32 * 1024;
+/// A [`Sparing`] writer writes in pieces of at most this. quinn holds a whole piece until the last
+/// of it has arrived.
+const PIECE: usize = 16 * 1024;
+
+/// Writes to a stream of `link` only what the connection can use, for big things that share the
+/// stream with chat: what's written can't be overtaken any more.
+///
+/// A connection normally takes in megabytes ahead of what it sends, which is a minute of a slow
+/// link. This keeps it to what the link needs (see [`window`]). A write waits until the other end
+/// has more of what went before, and the limit is looked at again each time that happens.
+pub struct Sparing<'a, W> {
+    link: &'a Link,
+    send: &'a mut W,
+    window: u64,
+}
+
+impl<'a, W> Sparing<'a, W> {
+    pub fn new(link: &'a Link, send: &'a mut W) -> Self {
+        Self { link, send, window: SEND_WINDOW }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Sparing<'_, W> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let conn = &this.link.conn;
+        let window = window(conn);
+        if window != this.window {
+            this.window = window;
+            conn.set_send_window(window);
+        }
+        Pin::new(&mut *this.send).poll_write(cx, &buf[..buf.len().min(PIECE)])
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().send).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().send).poll_shutdown(cx)
+    }
+}
+
+impl<W> Drop for Sparing<'_, W> {
+    /// The window is the whole connection's: chat and video go in without waiting again.
+    fn drop(&mut self) {
+        self.link.conn.set_send_window(SEND_WINDOW);
+    }
+}
+
+/// What `conn` should hold for the link to stay busy, in bytes.
+fn window(conn: &quinn::Connection) -> u64 {
+    let path = conn.stats().path;
+    // Twice what can be on its way at once. After a loss, everything sent since is held until the
+    // lost packet has been sent again, a round trip later, and as much again has to be ready by
+    // then. Less once the round trip has grown, which means a queue is building up on the way:
+    // more would only make it longer.
+    let bare = conn.min_rtt() + TARGET_DELAY;
+    let grown = path.rtt.as_secs_f64() / bare.as_secs_f64();
+    let window = path.cwnd as f64 * (2.0 / grown).clamp(1.0, 2.0);
+    (window as u64).clamp(MIN_WINDOW, SEND_WINDOW)
+}
+
 /// What a WebTransport unidirectional stream starts with (draft-ietf-webtrans-http3 §4.2).
 fn uni_header(session_stream: u64) -> Vec<u8> {
     [varint(0x54), varint(session_stream)].concat()
@@ -113,7 +185,46 @@ fn varint(n: u64) -> Bytes {
 
 #[cfg(test)]
 mod tests {
-    use super::{uni_header, varint};
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+    use crate::bulk::tests::connection;
+
+    /// How much `send` takes in at once, before any of it can leave.
+    fn takes(send: &mut (impl AsyncWrite + Unpin), from: &[u8]) -> usize {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut taken = 0;
+        while taken < from.len()
+            && let Poll::Ready(more) = Pin::new(&mut *send).poll_write(&mut cx, &from[taken..])
+        {
+            taken += more.unwrap();
+        }
+        taken
+    }
+
+    #[tokio::test]
+    async fn a_sparing_writer_doesnt_fill_the_connection() {
+        let (ours, theirs, _endpoints) = connection().await;
+        let link = Link::quic(ours.clone());
+        let mut send = ours.open_uni().await.unwrap();
+        let data: Vec<u8> = (0..1_000_000u32).map(|n| (n / 7) as u8).collect();
+        let first = takes(&mut Sparing::new(&link, &mut send), &data);
+        assert!((MIN_WINDOW as usize..100_000).contains(&first), "took in {first}");
+        // Whoever writes after it isn't held back.
+        let second = takes(&mut send, &data[first..first + 200_000]);
+        assert_eq!(second, 200_000);
+
+        // It goes on as what went before arrives, and all of it comes.
+        let rest = data[first + second..].to_vec();
+        let writing = async {
+            Sparing::new(&link, &mut send).write_all(&rest).await.unwrap();
+            send.finish().unwrap();
+        };
+        let reading = async { theirs.accept_uni().await.unwrap().read_to_end(data.len()).await.unwrap() };
+        let both = async { tokio::join!(writing, reading).1 };
+        let got = tokio::time::timeout(std::time::Duration::from_secs(10), both).await.expect("all of it");
+        assert!(got == data);
+    }
 
     #[test]
     fn webtransport_streams_name_their_session() {

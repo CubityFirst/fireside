@@ -15,7 +15,8 @@
 //!   pieces and cancellation stay in order.
 //! - **Server to client**: the answers to [`crate::ClientMsg::FetchAttachment`],
 //!   [`crate::ClientMsg::FetchImage`] and [`crate::ClientMsg::FetchSound`], including those that
-//!   say there's nothing, in the order they were asked for.
+//!   say there's nothing. Those of one kind are in the order they were asked for, and files
+//!   mostly go before pictures, and those before sound clips.
 //!
 //! All else stays on the control stream, `UploadProgress` too. Nothing orders one stream against
 //! the other, so what depends on a file waits for word of it: a message names a file only once

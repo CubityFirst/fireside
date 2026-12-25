@@ -5,6 +5,10 @@
 //! as the IRC gateway cuts off a client past its SendQ. Without the bound anyone signed in could
 //! ask for history or images in a loop, never read the answers, and have the server hold them
 //! all.
+//!
+//! Pictures and pieces of files for a client that gets everything on one stream have a place of
+//! their own beside the queue, for one at a time. It goes when nothing else is waiting, so chat
+//! passes all but the one being written.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -45,20 +49,23 @@ struct Shared {
 #[derive(Clone)]
 pub struct Sender {
     tx: mpsc::UnboundedSender<(ServerMsg, usize)>,
+    aside: mpsc::Sender<Box<ServerMsg>>,
     shared: Arc<Shared>,
 }
 
 /// The receiving half, for the session's writer.
 pub struct Receiver {
     rx: mpsc::UnboundedReceiver<(ServerMsg, usize)>,
+    aside: mpsc::Receiver<Box<ServerMsg>>,
     shared: Arc<Shared>,
 }
 
 pub fn channel() -> (Sender, Receiver) {
     let (tx, rx) = mpsc::unbounded_channel();
+    let (aside, from_aside) = mpsc::channel(1);
     let shared =
         Arc::new(Shared { queued: AtomicUsize::new(0), overflowed: AtomicBool::new(false), changed: Notify::new() });
-    (Sender { tx, shared: shared.clone() }, Receiver { rx, shared })
+    (Sender { tx, aside, shared: shared.clone() }, Receiver { rx, aside: from_aside, shared })
 }
 
 impl Sender {
@@ -92,6 +99,12 @@ impl Sender {
             return Err(Refused);
         }
         self.tx.send((msg, 0)).map_err(|_| Refused)
+    }
+
+    /// Waits for the place beside the queue, for an answer that everything in the queue goes ahead
+    /// of. `None` once the receiver is gone.
+    pub async fn place_aside(&self) -> Option<mpsc::Permit<'_, Box<ServerMsg>>> {
+        self.aside.reserve().await.ok()
     }
 
     /// True once a message didn't fit.
@@ -139,9 +152,15 @@ impl Sender {
 impl Receiver {
     /// The next message, or `None` once every sender is gone. Safe to drop midway.
     pub async fn recv(&mut self) -> Option<ServerMsg> {
-        let (msg, cost) = self.rx.recv().await?;
-        self.took(cost);
-        Some(msg)
+        tokio::select! {
+            biased;
+            next = self.rx.recv() => {
+                let (msg, cost) = next?;
+                self.took(cost);
+                Some(msg)
+            }
+            Some(answer) = self.aside.recv() => Some(*answer),
+        }
     }
 
     #[cfg(test)]
@@ -160,7 +179,7 @@ impl Receiver {
 
     /// How many messages are waiting.
     pub fn len(&self) -> usize {
-        self.rx.len()
+        self.rx.len() + self.aside.len()
     }
 
     /// True once a message didn't fit: the session is to be disconnected.
@@ -173,6 +192,7 @@ impl Drop for Receiver {
     fn drop(&mut self) {
         // Nothing will drain the queue now: let go of whoever is waiting for that.
         self.rx.close();
+        self.aside.close();
         self.shared.changed.notify_waiters();
     }
 }
@@ -272,6 +292,34 @@ mod tests {
         // What does count still has the whole bound to itself.
         assert!(fill(&tx) >= MAX_QUEUED_BYTES / MAX_IMAGE_BYTES - 1);
         drop(rx);
+    }
+
+    #[tokio::test]
+    async fn one_answer_waits_beside_the_queue_and_everything_else_passes_it() {
+        let (tx, mut rx) = channel();
+        tx.place_aside().await.unwrap().send(Box::new(image()));
+        // It isn't what a client that doesn't read is cut off for.
+        assert_eq!((tx.queued_bytes(), rx.len()), (0, 1));
+        // There's no place for a second until it's gone.
+        let second = tokio::spawn({
+            let tx = tx.clone();
+            async move { tx.place_aside().await.map(drop) }
+        });
+        tokio::task::yield_now().await;
+        assert!(!second.is_finished());
+        for _ in 0..3 {
+            tx.send(note()).unwrap();
+        }
+        for _ in 0..3 {
+            assert_eq!(rx.recv().await, Some(note()));
+        }
+        assert!(!second.is_finished());
+        assert_eq!(rx.recv().await, Some(image()));
+        tokio::time::timeout(Duration::from_secs(5), second).await.expect("woken").unwrap().unwrap();
+        // Nobody waits for a place that will never be free.
+        tx.place_aside().await.unwrap().send(Box::new(image()));
+        drop(rx);
+        assert!(tx.place_aside().await.is_none());
     }
 
     #[tokio::test]
