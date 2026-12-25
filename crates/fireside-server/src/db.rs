@@ -340,6 +340,8 @@ impl Db {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(if flushed { SqliteSynchronous::Full } else { SqliteSynchronous::Off })
+            // Overwrites what's deleted, or its words and text would stay in unused parts of the file.
+            .pragma("secure_delete", "ON")
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new().max_connections(4).connect_with(options.clone()).await?;
         crate::migrations::all().run(&pool).await?;

@@ -61,7 +61,7 @@ impl Db {
                 .fetch_one(&self.pool)
                 .await?;
         // On a connection of its own, as without foreign keys nothing goes along by itself.
-        let options = self.pool.connect_options().as_ref().clone().pragma("secure_delete", "ON");
+        let options = self.pool.connect_options().as_ref().clone();
         let mut conn = options.foreign_keys(messages <= FEW).connect().await?;
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         for table in BELONGINGS {
@@ -74,10 +74,10 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
-    /// A connection for [`step`]. What it deletes is overwritten in the file too. It doesn't wait for
-    /// the disk, which would hold everyone up: a power cut can only undo steps, and they're done again.
+    /// A connection for [`step`]. It doesn't wait for the disk, which would hold everyone up: a power
+    /// cut can only undo steps, and they're done again.
     async fn cleaner(&self) -> anyhow::Result<SqliteConnection> {
-        let options = self.pool.connect_options().as_ref().clone().pragma("secure_delete", "ON");
+        let options = self.pool.connect_options().as_ref().clone();
         Ok(options.synchronous(SqliteSynchronous::Normal).connect().await?)
     }
 }
@@ -272,12 +272,13 @@ mod tests {
         sqlx::query(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
              INSERT INTO messages (channel_id, author_uid, author_nickname, body, sent_at, sent_ms, pings)
-             SELECT ?2, 'misty', 'misty', ?3 || ' ' || hex(randomblob(4)) || ' ' || hex(randomblob(4)), 1, i, 'ash'
+             SELECT ?2, 'misty', 'misty', ?3 || ' ' || hex(randomblob(4)) || ' ' || hex(randomblob(4)), ?4, i, 'ash'
              FROM n",
         )
         .bind(count)
         .bind(channel)
         .bind(word)
+        .bind(crate::db::now())
         .execute(&db.pool)
         .await
         .unwrap();
