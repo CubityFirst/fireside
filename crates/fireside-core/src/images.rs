@@ -104,6 +104,12 @@ impl Images {
         Ok(hash)
     }
 
+    /// The bytes this browser saved for `hash` on an earlier visit, if any and intact.
+    #[cfg(web)]
+    pub async fn saved(&self, hash: &ImageHash) -> Option<Vec<u8>> {
+        self.store.saved(hash).await
+    }
+
     /// Cached bytes, for answering a server's `NeedImage`.
     pub fn bytes(&self, hash: &ImageHash) -> Option<Vec<u8>> {
         self.store.get(hash)

@@ -37,7 +37,7 @@ directories = { workspace = true }
 ureq = { workspace = true }
 fireside-update = { workspace = true }
 
-# The browser build: WebTransport instead of QUIC, localStorage instead of files.
+# The browser build: WebTransport instead of QUIC, localStorage and IndexedDB instead of files.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4"
@@ -52,6 +52,15 @@ web-sys = { version = "0.3", features = [
     "WritableStream",
     "WritableStreamDefaultWriter",
     "ReadableStreamReadResult",
+    "DomException",
+    "DomStringList",
+    "IdbDatabase",
+    "IdbFactory",
+    "IdbObjectStore",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
 ] }
 
 # Idle detection: time since the last keyboard or mouse input anywhere on the system.

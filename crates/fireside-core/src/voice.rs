@@ -594,6 +594,12 @@ impl Voice {
         sounds.iter().filter_map(|s| self.sounds.want(s.clip)).collect()
     }
 
+    /// See [`Sounds::saved`].
+    #[cfg(web)]
+    pub async fn saved_sound(&self, clip: &ImageHash) -> Option<Vec<u8>> {
+        self.sounds.saved(clip).await
+    }
+
     /// A server answered [`ClientMsg::FetchSound`]: plays the sound if someone played it while
     /// it was on its way.
     pub fn sound_received(&self, clip: ImageHash, bytes: Option<&[u8]>) {

@@ -48,6 +48,12 @@ impl Sounds {
         (!cached).then_some(ClientMsg::FetchSound { hash: clip })
     }
 
+    /// The bytes this browser saved for `clip` on an earlier visit, if any and intact.
+    #[cfg(web)]
+    pub async fn saved(&self, clip: &ImageHash) -> Option<Vec<u8>> {
+        self.store.saved(clip).await
+    }
+
     /// The clip, to play now, if this client has it. Otherwise it plays when it arrives, if
     /// that's soon.
     pub fn pcm_or_wait(&self, clip: ImageHash, from: Option<Source>) -> Option<Pcm> {

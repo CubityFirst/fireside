@@ -3,7 +3,7 @@
 //!
 //! It also builds for browsers (`wasm32-unknown-unknown`), where it runs on the page's event
 //! loop, connects over WebTransport (see `conn::web`) and keeps its files in `localStorage` (see
-//! [`fs`]). Voice, screen sharing, GIF search, linked images and updates aren't in the browser
+//! [`fs`]) and its pictures in IndexedDB (see `saved`). Voice, screen sharing, GIF search, linked images and updates aren't in the browser
 //! build yet: screen sharing's commands and events don't exist there, and the rest do nothing.
 //!
 //! The UI talks to it through [`CoreHandle`] (commands in) and an event sink closure (events
@@ -26,6 +26,8 @@ pub mod link_images;
 pub mod message_link;
 pub mod notifications;
 mod rt;
+#[cfg(web)]
+mod saved;
 pub mod sign_in;
 mod sounds;
 pub mod store;
