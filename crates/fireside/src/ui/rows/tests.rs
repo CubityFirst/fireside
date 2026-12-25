@@ -89,7 +89,7 @@ impl Twins {
         blank
     }
 
-    fn compare(&self, what: &str, frame: usize) {
+    fn compare(&self, what: &str, frame: impl std::fmt::Display) {
         let (near, all) = (self.seen(NEAR), self.seen(ALL));
         let keys = |seen: &[Seen]| seen.iter().map(|(k, r)| format!("{k} {r:.0?}")).collect::<Vec<_>>();
         assert_eq!(near.len(), all.len(), "{what}, frame {frame}: {:#?} != {:#?}", keys(&near), keys(&all));
@@ -134,7 +134,7 @@ impl Twins {
                 break;
             }
         }
-        self.compare(what, usize::MAX);
+        self.compare(what, "at rest");
     }
 
     /// Down for positive `by`.
@@ -297,7 +297,7 @@ fn jumps_land_in_the_first_frame() {
         t.frame();
         t.frame();
         t.both(|rt| rt.update(|s, _| back(s)));
-        t.same_after("away and back", 1);
+        t.settles("away and back", 0.0);
     }
     // A channel with nothing in it leaves you at the top of the next one.
     t.jump(100);
@@ -310,7 +310,7 @@ fn jumps_land_in_the_first_frame() {
     t.frame();
     t.frame();
     t.both(|rt| rt.update(|s, _| s.select_text_channel(1)));
-    t.same("back from an empty channel");
+    t.settles("back from an empty channel", 0.0);
 }
 
 #[test]
@@ -502,7 +502,7 @@ fn the_member_list() {
     t.wheel(900.0, -1e6);
 }
 
-/// What a redraw of a long chat costs, with the near rows built and with every row:
+/// What a redraw of a long chat and a jump in it cost, with the near rows built and with every row:
 /// `cargo test --release -p fireside --bins -- --ignored --nocapture redraw_time`.
 #[test]
 #[ignore = "timing"]
@@ -526,5 +526,25 @@ fn redraw_time() {
             .collect();
         took.sort_by(f64::total_cmp);
         println!("2,000 messages, {what}: {:.2} ms", took[took.len() / 2]);
+        // Every frame of each jump, until it's there.
+        let (mut worst, mut whole) = (Vec::new(), Vec::new());
+        for to in [1000, 200, 1800, 100, 1500, 700, 1999] {
+            twins.apps[app].update(|s, tx| s.jump_to(1, to, tx));
+            let mut frames = Vec::new();
+            while frames.len() < 90 {
+                let start = rune::thread_cpu_ns().unwrap();
+                let moving = twins.apps[app].frame(1.0 / 60.0);
+                frames.push((rune::thread_cpu_ns().unwrap() - start) / 1e6);
+                if !moving {
+                    break;
+                }
+            }
+            worst.push(frames.iter().copied().fold(0.0, f64::max));
+            whole.push(frames.iter().sum());
+        }
+        for (which, mut took) in [("longest frame", worst), ("all frames", whole)] {
+            took.sort_by(f64::total_cmp);
+            println!("a jump, {what}, {which}: {:.2} ms", took[took.len() / 2]);
+        }
     }
 }
