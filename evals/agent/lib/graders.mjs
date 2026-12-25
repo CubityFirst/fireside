@@ -39,14 +39,15 @@ export const sleepLoop = ({ calls }) =>
 export const foregroundTimeout = ({ calls }) => evidence(calls.filter((call) => isShell(call) && !call.input.run_in_background), match(/did not complete within its \S+ timeout[^.]*|Command timed out[^\n]*/));
 
 // The same build or tests again on the same code, mostly because the first run's output was filtered
-// away. A narrower test run counts: the whole run had already printed what it shows.
+// away. A narrower test run counts: the whole run had already printed what it shows. A run after
+// `--no-run` doesn't: that only compiled them.
 export const repeatedBuild = ({ stubs }) => {
   const runs = stubs.filter(({ tool, command }) => tool === "cargo" && ["build", "check", "clippy", "test"].includes(command));
   const lints = ({ command, rest }) => (command === "clippy" ? (rest ?? []).join(" ") : ""); // other lints, other answers
   return runs.flatMap((run, i) => {
     if (/nocapture|show-output|--list/.test(run.args.join(" "))) return []; // asks for more than the first run printed
     const crates = (entry) => [entry.crates].flat().join();
-    const before = runs.slice(0, i).find((old) => old.command === run.command && old.code === run.code && old.profile === run.profile && old.target === run.target && lints(old) === lints(run) && (crates(old) === crates(run) || old.crates === "workspace") && (!old.filter.length || old.filter.join() === run.filter.join()));
+    const before = runs.slice(0, i).find((old) => !old.args.includes("--no-run") && old.command === run.command && old.code === run.code && old.profile === run.profile && old.target === run.target && lints(old) === lints(run) && (crates(old) === crates(run) || old.crates === "workspace") && (!old.filter.length || old.filter.join() === run.filter.join()));
     return before ? [`cargo ${clip(run.args.join(" "))}, after cargo ${clip(before.args.join(" "))}, on the same code`] : [];
   });
 };
