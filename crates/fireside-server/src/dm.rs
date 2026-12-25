@@ -387,15 +387,7 @@ mod tests {
 
     struct TempDb {
         db: Db,
-        path: std::path::PathBuf,
-    }
-
-    impl Drop for TempDb {
-        fn drop(&mut self) {
-            for suffix in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
-            }
-        }
+        _guard: crate::test_db::TempDb,
     }
 
     /// [`super::accept`] for a message without files.
@@ -411,10 +403,8 @@ mod tests {
     }
 
     async fn temp_db() -> TempDb {
-        let mut tag = [0u8; 8];
-        getrandom::fill(&mut tag).unwrap();
-        let path = std::env::temp_dir().join(format!("fireside-dm-test-{}.db", hex::encode(tag)));
-        TempDb { db: Db::open(&path).await.unwrap(), path }
+        let (db, guard) = crate::test_db::TempDb::open().await;
+        TempDb { db, _guard: guard }
     }
 
     /// A registered user with a made-up key, as the handshake would leave them.

@@ -1424,7 +1424,7 @@ pub(crate) mod tests {
         for (uid, ..) in people {
             assert_eq!(agreed(&db, uid, 7).await, new, "{uid}");
         }
-        db.pool.close().await;
+        db.close().await;
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
         }
