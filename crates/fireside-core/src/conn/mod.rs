@@ -130,7 +130,7 @@ pub fn spawn(params: Params, shared: Arc<Shared>) -> Handle {
 /// core has closed it or the identity was switched. The identity stays locked meanwhile, so the
 /// UI hears of a switch after anything reported here.
 fn report(shared: &Shared, uid: fireside_identity::Uid, stage: &Stage, server: ServerId, event: ServerEvent) -> bool {
-    report_after(shared, uid, stage, server, event, || {})
+    report_after(shared, uid, stage, server, event, |_| {})
 }
 
 /// [`report`], doing `first` just before the UI hears, if it does.
@@ -140,12 +140,12 @@ fn report_after(
     stage: &Stage,
     server: ServerId,
     event: ServerEvent,
-    first: impl FnOnce(),
+    first: impl FnOnce(&fireside_identity::Identity),
 ) -> bool {
     let identity = shared.identity.read().unwrap();
     let current = identity.uid() == uid && !stage.closed.load(Ordering::Relaxed);
     if current {
-        first();
+        first(&identity);
         (shared.sink)(Event::Server { server, event });
     }
     current
@@ -269,9 +269,13 @@ impl Welcome {
         let event = ServerEvent::Connected { version, session, info, roles, channels, users, categories };
         let conn = crate::voice::link_id(&link);
         let (info, users, roles, channels) = &welcomed;
-        // Ready for files by the time the UI hears, as it may ask for some at once.
-        let files = || shared.files.connected(server, conn, version, info, internal_tx.clone(), uploads.clone());
-        anyhow::ensure!(report_after(shared, uid, stage, server, event, files), "closed while signing in");
+        // Ready for files and direct messages by the time the UI hears, as it may ask for some at once.
+        // The latter sends what's queued for people here.
+        let ready = |identity: &fireside_identity::Identity| {
+            shared.files.connected(server, conn, version, info, internal_tx.clone(), uploads.clone());
+            shared.dms.connected(server, conn, info, users, internal_tx.clone(), identity);
+        };
+        anyhow::ensure!(report_after(shared, uid, stage, server, event, ready), "closed while signing in");
         want_all(shared, pictures, &internal_tx);
         // Unregisters from files and direct messages, also if the rest of this fails.
         let links = LinkGuard { shared: shared.clone(), server, conn };
@@ -292,11 +296,6 @@ impl Welcome {
         for msg in fetches {
             write_frame(send, &msg).await?;
         }
-        // Direct messages: send what's queued for people here, and stop when this connection ends.
-        let identity = shared.identity.read().unwrap();
-        anyhow::ensure!(identity.uid() == uid, "switched identities");
-        // It may have been closed during those writes.
-        stage.if_wanted(|| shared.dms.connected(server, conn, info, users, internal_tx.clone(), &identity));
         Ok(((voice, links), (Out { control: internal_tx, bulk: uploads }, internal_rx)))
     }
 }
@@ -972,6 +971,64 @@ mod tests {
         assert!(matches!(said, Ok(ClientMsg::SetVoiceState { .. })));
         drop(started);
         assert_eq!(queue.try_recv(), Err(mpsc::error::TryRecvError::Empty), "it was taken off");
+    }
+
+    /// What the UI sent since it heard of the connection still has to go out.
+    #[tokio::test]
+    async fn an_identity_switch_as_it_signs_in_loses_nothing() {
+        let (shared, _events) = core("switch-signing-in");
+        let uid = shared.identity.read().unwrap().uid();
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &welcome(Vec::new())).await.unwrap();
+        let stage = Stage::default();
+        let Ok(Reply::Welcomed(welcomed)) = read_reply(&mut &wire[..], &shared, 1, uid, &stage).await else {
+            panic!("not welcomed")
+        };
+        let (link, _endpoints) = crate::voice::tests::link().await;
+        // Too little room for the voice state it starts with, so it waits for that to be read.
+        let (mut send, mut far) = tokio::io::duplex(1);
+        let mut starting = Box::pin(welcomed.start(&mut send, &shared, 1, link, uid, &stage, None));
+        assert!(rt::timeout(Duration::from_millis(50), &mut starting).await.is_err(), "it's still writing");
+        *shared.identity.write().unwrap() = Identity::generate("beta").unwrap();
+        stage.closed.store(true, Ordering::Relaxed);
+        let (started, _) = tokio::join!(starting, read_frame::<_, ClientMsg>(&mut far));
+        assert!(started.is_ok(), "it stopped before sending what was queued");
+    }
+
+    /// The UI may open a conversation as soon as it hears.
+    #[tokio::test]
+    async fn conversations_open_as_soon_as_the_ui_hears() {
+        use crate::dm::{DmCommand, DmEvent, Dms};
+        let (shared, _) = core("ready-messages");
+        let mut shared = Arc::into_inner(shared).unwrap();
+        let me = shared.identity.get_mut().unwrap().clone();
+        let friend = Identity::generate("friend").unwrap();
+        let friend_uid = friend.uid().to_string();
+        let (tx, told) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        shared.dms = Dms::load(
+            shared.paths.dms(me.uid()),
+            Arc::new(move |event| {
+                if let Event::Dm(DmEvent::Opened(_) | DmEvent::Problem { .. }) = event {
+                    let _ = tx.lock().unwrap().send(event);
+                }
+            }),
+        );
+        let core = Arc::new(std::sync::OnceLock::<std::sync::Weak<Shared>>::new());
+        let (ui, uid) = (core.clone(), friend_uid.clone());
+        shared.sink = Arc::new(move |event| {
+            if let Event::Server { event: ServerEvent::Connected { .. }, .. } = event {
+                let core = ui.get().unwrap().upgrade().unwrap();
+                core.dms.command(DmCommand::Open { server: 1, uid: uid.clone() }, &me);
+            }
+        });
+        let mut user = pictured(&shared, 1, 0, 1).remove(0);
+        (user.uid, user.public_key) = (friend_uid.clone(), friend.public_key());
+        let shared = Arc::new(shared);
+        core.set(Arc::downgrade(&shared)).unwrap();
+        assert!(sign_in(&shared, welcome(vec![user]), |_, _| {}).await);
+        let told = told.try_recv();
+        assert!(matches!(&told, Ok(Event::Dm(DmEvent::Opened(uid))) if *uid == friend_uid), "{told:?}");
     }
 
     /// The server may keep the rest of the connection open, and then nothing else ends it.
