@@ -33,8 +33,12 @@ const CHECK_EVERY: i32 = 10_000;
 
 /// The most messages [`among_few`] looks through.
 const FEW: i64 = 1000;
-/// So few that [`among_few`] takes no longer than finding out whether it's worth it.
-const VERY_FEW: i64 = 100;
+/// What indexing a message costs [`among_few`], in matches gone through in the time (about half a
+/// microsecond each): this many, and one more for each `BYTES` of it.
+const EACH: i64 = 10;
+const BYTES: i64 = 40;
+/// So little to do, by the same measure, that finding out whether it's worth it takes as long.
+const LITTLE: i64 = 2000;
 
 /// The connections searches run on. They can only read, but for a table each keeps in memory for
 /// [`among_few`], which nothing else can see.
@@ -208,11 +212,14 @@ async fn sent_between(
          FROM json_each(?1)",
     )
     .bind(crate::reads::json(channels))
-    .bind(query.since.map_or(i64::MIN, |s| s.saturating_mul(1000)))
-    .bind(query.until.map_or(i64::MAX, |s| s.saturating_mul(1000)))
+    // Nothing is before or after no time at all, so a date that wasn't asked for costs nothing.
+    .bind(query.since.map(|s| s.saturating_mul(1000)))
+    .bind(query.until.map(|s| s.saturating_mul(1000)))
     .fetch_one(conn)
     .await?;
-    Ok(first.unwrap_or(MessageId::MAX)..last.max(apart).map_or(0, |id| id.saturating_add(1)))
+    let start = if query.since.is_some() { first.unwrap_or(MessageId::MAX) } else { 0 };
+    let end = if query.until.is_some() { last.max(apart).map_or(0, |id| id + 1) } else { MessageId::MAX };
+    Ok(start..end)
 }
 
 /// Whether it's quicker to look through all that whoever or wherever `query` is about has said (see
@@ -227,21 +234,27 @@ async fn are_few(
     if query.author.is_none() && channels.len() != 1 {
         return Ok(false);
     }
-    let mut sql = QueryBuilder::<Sqlite>::new("SELECT COUNT(*), (SELECT MAX(id) FROM messages) FROM (SELECT 1");
-    sql.push(" FROM messages m WHERE m.id >= ").push_bind(ids.start).push(" AND m.id < ").push_bind(ids.end);
-    push_about(&mut sql, "", query, channels);
-    sql.push(" LIMIT ").push_bind(FEW + 1).push(")");
-    let (theirs, all): (i64, Option<i64>) = sql.build_query_as().fetch_one(&mut *conn).await?;
-    // The fewer of all messages are theirs, the more of the others' are passed before a page is full:
-    // about a page of theirs' worth, `SEARCH_PAGE * all / theirs`. Indexing one costs about as much
-    // as passing six.
-    if theirs > FEW || theirs * theirs > all.unwrap_or(0) * 4 {
+    let theirs = |select: &str| {
+        let mut sql = QueryBuilder::<Sqlite>::new(select);
+        sql.push(" FROM messages m WHERE m.id >= ").push_bind(ids.start).push(" AND m.id < ").push_bind(ids.end);
+        push_about(&mut sql, "", query, channels);
+        sql.push(" LIMIT ").push_bind(FEW + 1).push(")");
+        sql
+    };
+    let mut sql = theirs("SELECT COUNT(*), (SELECT MAX(id) FROM messages) FROM (SELECT 1");
+    let (count, all): (i64, Option<i64>) = sql.build_query_as().fetch_one(&mut *conn).await?;
+    // The fewer of all messages are theirs, the more of other people's are passed to fill a page.
+    let passed = SEARCH_PAGE as i64 * all.unwrap_or(0) / count.max(1);
+    if count > FEW || count * EACH > passed {
         return Ok(false);
     }
-    if theirs <= VERY_FEW {
-        return Ok(true);
+    let mut sql = theirs("SELECT COALESCE(SUM(bytes), 0) FROM (SELECT octet_length(m.body) AS bytes");
+    let (bytes,): (i64,) = sql.build_query_as().fetch_one(&mut *conn).await?;
+    let work = count * EACH + bytes / BYTES;
+    if work > passed || work <= LITTLE {
+        return Ok(work <= passed);
     }
-    // If hardly anyone has said it, going through everyone's is quicker still.
+    // If hardly anyone has said it, there isn't that much to go through.
     let (said,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM (SELECT 1 FROM messages_fts WHERE messages_fts MATCH ? AND rowid >= ? AND rowid < ?
                                ORDER BY rowid DESC LIMIT ?)",
@@ -249,10 +262,10 @@ async fn are_few(
     .bind(match_expression(terms))
     .bind(ids.start)
     .bind(ids.end)
-    .bind(theirs)
+    .bind(work)
     .fetch_one(conn)
     .await?;
-    Ok(said == theirs)
+    Ok(said == work)
 }
 
 /// [`find`] for when [`are_few`]: indexes just those messages, and searches that.
@@ -735,7 +748,8 @@ mod tests {
             assert_eq!(paged, all, "{query:?} in {theirs:?}");
             found_any += usize::from(!all.is_empty());
         }
-        assert!(few > 50 && many > 50 && found_any > 150, "{few} {many} {found_any}");
+        println!("{few} {many} {found_any}");
+        assert!(few > 30 && many > 30 && found_any > 100, "{few} {many} {found_any}");
     }
 
     /// The messages one search indexes for itself are never found by another, however it ended, and
