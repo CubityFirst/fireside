@@ -63,6 +63,8 @@ test("only builds with debug assertions can draw without a window", () => {
   };
   assert.equal(made("debug"), true);
   assert.equal(made("release", "--release"), false);
+  assert.equal(made("release", "--release", "--config", "profile.release.package.rune.debug-assertions=true"), true);
+  assert.equal(made("release", "--release", "--features", "rune/devtools"), false); // on by default, so no difference
   assert.equal(made("hunt", "--profile", "hunt"), false);
   assert.equal(made("fast", "--profile", "fast", "--config", 'profile.fast.inherits="dev"', "--config", "profile.fast.opt-level=3"), true);
   assert.equal(made("checked", "--profile", "checked", "--config", "profile.checked.inherits='release'", "--config", "profile.checked.debug-assertions=true"), true);

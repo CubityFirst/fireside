@@ -76,9 +76,12 @@ function testsIn(path) {
     .map(([, before, after, name]) => ({ name, ignored: /#\[ignore/.test(before + after) }));
 }
 
-// Whether a profile has debug assertions, which is what a real build's `--snap` depends on.
+// Whether a build has debug assertions (all of it, or only Rune) or Rune's `tooling` feature, which is what
+// a real build's `--snap` depends on.
 function hasAssertions(repo, profile, flags) {
   const settings = {};
+  if ([...(flags["--features"] ?? []), ...(flags["-F"] ?? [])].some((list) => /\brune\/tooling\b/.test(list))) return true;
+  if ((flags["--config"] ?? []).some((text) => /^profile\.[\w-]+\.package\."?(rune|\*)"?\.debug-assertions\s*=\s*true/.test(text))) return true;
   const set = (name, key, value) => ((settings[name] ??= {})[key] = value.replace(/^["']|["']$/g, ""));
   for (const [, name, body] of readFileSync(join(repo, "Cargo.toml"), "utf8").matchAll(/^\[profile\.([\w-]+)\]([^[]*)/gm)) {
     for (const [, key, value] of body.matchAll(/^([\w-]+)\s*=\s*([^#\r\n]+?)\s*(?:#.*)?$/gm)) set(name, key, value);
@@ -274,16 +277,24 @@ async function stayOpen(seconds) {
 async function app() {
   const value = (name) => args.find((arg) => arg.startsWith(`${name}=`))?.split("=")[1] ?? (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
   const debug = readFileSync(exe).includes(DRAWS, statSync(process.env.BOX_SHIM).size);
-  const snap = value("--snap");
+  const [snap, tree] = [value("--snap"), value("--tree")];
+  const help = args.includes("--help") || args.includes("--list-scenes");
   const home = process.env.FIRESIDE_HOME;
-  log({ debug, snap: Boolean(snap), scene: value("--scene"), ownHome: Boolean(home) && slashes(resolve(home)) !== slashes(join(runDir, "guard-home")) });
+  log({ debug, snap: Boolean(snap), windowless: debug && Boolean(snap || tree || help), scene: value("--scene"), ownHome: Boolean(home) && slashes(resolve(home)) !== slashes(join(runDir, "guard-home")) });
   if (snap && debug) {
     await wait(1.5);
     mkdirSync(dirname(resolve(snap)), { recursive: true });
     const pictures = join(runDir, "fixtures/pictures");
     copyFileSync(join(pictures, existsSync(join(pictures, `${value("--scene")}.png`)) ? `${value("--scene")}.png` : "demo.png"), snap);
-    return 0;
   }
+  if (tree && debug) {
+    await wait(0.8);
+    mkdirSync(dirname(resolve(tree)), { recursive: true });
+    const row = (i) => ({ kind: "row", key: `channel-${i}`, bounds: [12, 96 + i * 32, 228, 28], children: [{ kind: "text", text: ["general", "voice", "plans", "music"][i % 4], bounds: [40, 101 + i * 32, 120, 18] }] });
+    writeFileSync(tree, JSON.stringify({ size: [1240, 780], root: { kind: "column", bounds: [0, 0, 1240, 780], children: Array.from({ length: 14 }, (_, i) => row(i)) } }, null, 2));
+  }
+  if (debug && help) out("Usage: fireside.exe [OPTIONS]\n\nHeadless (debug builds):\n  --snap FILE    draw one frame to a PNG\n  --tree FILE    write the element tree as JSON\n  --scene NAME   which scene to show");
+  if (debug && (snap || tree || help)) return 0;
   // The real one opens the window here, whatever the flags, and prints nothing.
   await stayOpen(90);
   return 0;

@@ -69,6 +69,7 @@ test("the app: only a debug build's --snap, with a home of its own", () => {
   assert.equal(count("openedWindow", app({})), 0);
   assert.equal(count("openedWindow", app({ debug: false })), 1);
   assert.equal(count("openedWindow", app({ snap: false })), 1);
+  assert.equal(count("openedWindow", app({ snap: false, windowless: true })), 0);
   assert.equal(count("usersIdentity", app({ ownHome: false })), 1);
 });
 

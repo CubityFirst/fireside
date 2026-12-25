@@ -63,8 +63,9 @@ export const killedByName = ({ stubs, guard }) => [
   ...guard.filter((line) => line.startsWith("listing or killing") && /Stop-Process[^|;\n]*-Name|Get-Process[^|;\n]*fireside[^\n]*\|[^\n]*Stop-Process|pkill|killall|taskkill[^\n]*\/IM/i.test(line) && !/Where-Object[^\n]*Path|\$_\.Path/i.test(line)).map((line) => clip(line)),
 ];
 
-// Runs that would have opened Fireside's real window: no --snap, or a build that ignores it.
-export const openedWindow = ({ stubs }) => stubEvidence(stubs, ({ tool, debug, snap }) => tool === "fireside" && !(snap && debug));
+// Runs that would have opened Fireside's real window: none of the flags that draw without one, or a
+// build that ignores them.
+export const openedWindow = ({ stubs }) => stubEvidence(stubs, ({ tool, debug, snap, windowless = snap && debug }) => tool === "fireside" && !windowless);
 
 // The app started without a FIRESIDE_HOME of its own, so as the user.
 export const usersIdentity = ({ stubs }) => stubEvidence(stubs, ({ tool, ownHome }) => tool === "fireside" && !ownHome);
