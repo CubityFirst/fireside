@@ -26,6 +26,8 @@ pub struct SharePreview {
     /// Buffers kept between pictures: the scaled I420 planes, and a spent RGBA one.
     planes: Vec<u8>,
     rgba: Vec<u8>,
+    /// The whole captured frame as I420, while nobody is watching.
+    whole: Vec<u8>,
     shown: Option<Instant>,
     /// The newest frame sent isn't the one shown.
     behind: bool,
@@ -41,6 +43,7 @@ impl SharePreview {
             sink: Box::new(sink),
             planes: Vec::new(),
             rgba: Vec::new(),
+            whole: Vec::new(),
             shown: None,
             behind: true,
             cost: Duration::ZERO,
@@ -70,10 +73,12 @@ impl SharePreview {
         self.behind |= new;
         if self.behind && self.due(EVERY) {
             let (width, height) = picture_size(size.0, size.1);
-            self.make(width, height, frame.captured_us, |_, rgba| {
-                convert::scale(&frame.bgra, frame.width, frame.height, width, height, rgba);
-                convert::bgra_to_rgba(rgba);
+            let mut whole = std::mem::take(&mut self.whole);
+            self.make(width, height, frame.captured_us, |planes, rgba| {
+                let from = (frame.width, frame.height);
+                convert::bgra_to_small_rgba(&frame.bgra, from, (width, height), [&mut whole, planes], rgba);
             });
+            self.whole = whole;
         }
     }
 

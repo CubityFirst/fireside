@@ -151,6 +151,28 @@ pub fn i420_to_small_rgba(
         .expect("planes sized above");
 }
 
+/// Converts captured BGRA of any size to an opaque RGBA picture of `dw` x `dh`, which must be even.
+/// By way of I420 if that makes it smaller, which has 1.5 bytes a pixel to scale instead of 4.
+/// `whole` and `planes` are kept between calls.
+pub fn bgra_to_small_rgba(
+    src: &[u8],
+    (w, h): (u32, u32),
+    (dw, dh): (u32, u32),
+    [whole, planes]: [&mut Vec<u8>; 2],
+    out: &mut Vec<u8>,
+) {
+    // I420 has no odd sizes, but windows do: their last row or column is left out.
+    let even = (w & !1, h & !1);
+    if (w, h) != (dw, dh) && dw <= even.0 && dh <= even.1 {
+        bgra_to_i420(src, even.0, even.1, w as usize * 4, whole);
+        i420_to_small_rgba(whole, even, (dw, dh), planes, out);
+    } else {
+        // As it is, or a thin strip that's made larger.
+        scale(src, w, h, dw, dh, out);
+        bgra_to_rgba(out);
+    }
+}
+
 /// Swaps BGRA to RGBA in place and makes it opaque.
 pub fn bgra_to_rgba(pixels: &mut [u8]) {
     for px in pixels.as_chunks_mut::<4>().0 {
@@ -180,6 +202,39 @@ mod tests {
         let mut out = Vec::new();
         scale(&src, 8, 2, 4, 1, &mut out);
         assert!(out.iter().all(|&v| v.abs_diff(128) <= 1), "{out:?}");
+    }
+
+    #[test]
+    fn small_pictures_by_way_of_i420_look_the_same() {
+        // Waves in each colour, so anything moved, tinted or read from the wrong place shows. As steep
+        // in every small picture: I420 has half the detail in colour, which blurs steeper ones.
+        let wave = |at: u32| (at % 256).min(255 - at % 256) as u8;
+        for (w, h) in [
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+            (1440, 2560),
+            (1281, 721),
+            (641, 361),
+            (640, 360),
+            (1001, 9),
+            (3, 2),
+        ] {
+            let to = fireside_proto::video::fit_within(w, h, 640, 360);
+            let px = |x, y| {
+                let (x, y) = (2 * x * to.0 / w, 2 * y * to.1 / h);
+                [wave(x), wave(y + 40), wave(x + y + 90), 0]
+            };
+            let src: Vec<u8> = (0..w * h).flat_map(|i| px(i % w, i / w)).collect();
+            let (mut want, mut whole, mut planes, mut out) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            scale(&src, w, h, to.0, to.1, &mut want);
+            bgra_to_rgba(&mut want);
+            bgra_to_small_rgba(&src, (w, h), to, [&mut whole, &mut planes], &mut out);
+            assert_eq!(out.len(), want.len());
+            let off = out.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            // Mostly the row and column left out of odd sizes, and rounding.
+            assert!(off <= 10, "{w}x{h}: {off} off");
+        }
     }
 
     #[test]
