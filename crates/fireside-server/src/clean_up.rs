@@ -118,6 +118,17 @@ async fn step(ctx: &Ctx, conn: &mut SqliteConnection) -> anyhow::Result<bool> {
         }
         return Ok(state != 0);
     };
+    // Rewriting the index takes as long for a few messages as for many. If it has to be anyway, though,
+    // the rest may as well go the quick way.
+    let (rewrite,): (bool,) = sqlx::query_as(
+        "SELECT ?1 <> 0 OR EXISTS (SELECT 1 FROM messages WHERE channel_id = ?2
+                                   LIMIT 1 OFFSET (SELECT MAX(id) / ?3 FROM messages))",
+    )
+    .bind(state)
+    .bind(channel)
+    .bind(REWRITTEN)
+    .fetch_one(&mut *conn)
+    .await?;
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
     let files = sqlx::query(
         "DELETE FROM attachments WHERE rowid IN (SELECT rowid FROM attachments WHERE channel_id = ? LIMIT ?)",
@@ -131,16 +142,6 @@ async fn step(ctx: &Ctx, conn: &mut SqliteConnection) -> anyhow::Result<bool> {
         ctx.attachments.sweep_soon();
         return Ok(true);
     }
-    // Rewriting the index takes as long for a few messages as for many. If it has to be anyway, though,
-    // the rest may as well go the quick way.
-    let (rewrite,): (bool,) = sqlx::query_as(
-        "SELECT ?1 <> 0 OR (SELECT COUNT(*) FROM messages WHERE channel_id = ?2) * ?3 > (SELECT MAX(id) FROM messages)",
-    )
-    .bind(state)
-    .bind(channel)
-    .bind(REWRITTEN)
-    .fetch_one(&mut *tx)
-    .await?;
     if rewrite {
         secure_delete(&mut tx, false).await?;
     }
