@@ -561,7 +561,7 @@ mod tests {
     use crate::store::{ImageStore, Paths};
 
     /// The core's state for a new identity, and what it tells the UI about servers.
-    fn core(name: &str) -> (Arc<Shared>, std::sync::mpsc::Receiver<ServerEvent>) {
+    pub(super) fn core(name: &str) -> (Arc<Shared>, std::sync::mpsc::Receiver<ServerEvent>) {
         let paths = Paths { dir: std::env::temp_dir().join(format!("fireside-test-{name}-{}", std::process::id())) };
         let identity = Identity::generate("alpha").unwrap();
         let (tx, events) = std::sync::mpsc::channel();
@@ -613,7 +613,7 @@ mod tests {
     }
 
     /// Lets you in, as session 1.
-    fn welcome(users: Vec<UserInfo>) -> ServerMsg {
+    pub(super) fn welcome(users: Vec<UserInfo>) -> ServerMsg {
         let server = ServerInfo {
             name: "Test".into(),
             motd: String::new(),

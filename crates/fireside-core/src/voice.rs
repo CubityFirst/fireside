@@ -836,6 +836,17 @@ pub(crate) mod tests {
 
     /// A connection on this machine, and the server's end of it.
     pub(crate) async fn link_and_far_end() -> (Link, quinn::Connection, [quinn::Endpoint; 2]) {
+        let (server, _) = server();
+        let client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (config, _) = crate::tls::client_config(None).unwrap();
+        let connecting = client.connect_with(config, server.local_addr().unwrap(), "test").unwrap();
+        let accepting = async { server.accept().await.unwrap().await.unwrap() };
+        let (link, far) = tokio::join!(connecting, accepting);
+        (Link::new(link.unwrap()), far, [server, client])
+    }
+
+    /// A server on this machine, and the fingerprint of its certificate.
+    pub(crate) fn server() -> (quinn::Endpoint, String) {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let made = rcgen::generate_simple_self_signed(vec!["test".to_owned()]).unwrap();
@@ -848,14 +859,9 @@ pub(crate) mod tests {
             .unwrap();
         tls.alpn_protocols = vec![fireside_proto::ALPN.to_vec()];
         let tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
-        let here = "127.0.0.1:0".parse().unwrap();
-        let server = quinn::Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(tls)), here).unwrap();
-        let client = quinn::Endpoint::client(here).unwrap();
-        let (config, _) = crate::tls::client_config(None).unwrap();
-        let connecting = client.connect_with(config, server.local_addr().unwrap(), "test").unwrap();
-        let accepting = async { server.accept().await.unwrap().await.unwrap() };
-        let (link, far) = tokio::join!(connecting, accepting);
-        (Link::new(link.unwrap()), far, [server, client])
+        let config = quinn::ServerConfig::with_crypto(Arc::new(tls));
+        let server = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        (server, hex::encode(<sha2::Sha256 as sha2::Digest>::digest(made.cert.der())))
     }
 
     /// Someone in a voice channel, free to speak. No device is opened: there are none by these
