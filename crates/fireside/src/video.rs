@@ -8,7 +8,8 @@
 //! - **Cameras** in your voice channel, while the call view is showing.
 //! - **The stream in focus**, a screen share or a camera you clicked, in the call view or full
 //!   screen. Focusing a stream in another channel joins that channel first; the server only sends
-//!   video to people in the channel.
+//!   video to people in the channel. Your own can be in focus too: its pictures come straight from
+//!   this device, sharper while they're large.
 //! - **Popped-out streams**, each in a window of its own, as many as you like. A window closes
 //!   when its stream ends or you leave its channel.
 
@@ -182,6 +183,14 @@ impl VideoState {
     }
 }
 
+/// One of your own streams, from this device: shown as it's sent, never received back.
+pub struct MyStream<'a> {
+    pub camera: bool,
+    /// The camera, screen or window it shows.
+    pub name: &'a str,
+    pub pixels: &'a Pixels,
+}
+
 /// "screen", "window" or "camera".
 pub fn noun(source: ShareSource) -> &'static str {
     match source {
@@ -226,20 +235,24 @@ impl State {
     pub fn focus_stream(&mut self, session: SessionId, stream: StreamId) {
         let Some(server) = self.current() else { return };
         let id = server.bookmark.id;
-        let Some(channel) = self.video.stream(id, session, stream).map(|st| st.channel) else { return };
         let key = (id, session, stream);
+        // From this device's own state: it may not be on the server's list yet.
+        let mine = self.my_stream(key).is_some();
+        let my_channel = server.my_voice_channel();
+        let channel = self.video.stream(id, session, stream).map(|st| st.channel);
+        let Some(channel) = (if mine { my_channel } else { channel }) else { return };
         if let Some(popout) = self.video.popouts.iter().find(|w| w.key == key) {
             if let Some(window) = &popout.window {
                 window.focus();
             }
             return;
         }
-        let mine = server.user(session).is_some_and(|u| server.is_me(u));
-        // Another device's streams: joining to watch would end its call (and its streams).
-        if mine && server.session != Some(session) {
+        // Another device's streams: joining to watch would end its call (and its streams). Or one of
+        // yours that just ended.
+        if !mine && server.user(session).is_some_and(|u| server.is_me(u)) {
             return;
         }
-        if server.my_voice_channel() != Some(channel) {
+        if my_channel != Some(channel) {
             let allowed = server.can_in(channel, fireside_proto::Permissions::CONNECT_VOICE);
             self.toggle_voice(channel);
             // Refused (toggle_voice said why): the call would wait for a stream that never comes.
@@ -268,6 +281,47 @@ impl State {
             self.video.call_open = None;
         }
         self.video.theater = false;
+    }
+
+    /// Back to everyone in the call, all the same size. Unlike [`State::unfocus`] the call view stays,
+    /// even if focusing the stream opened it.
+    pub fn show_everyone(&mut self) {
+        self.video.focus = None;
+        self.video.theater = false;
+    }
+
+    /// Your own camera or share behind `key`, while it's on. A browser sends neither.
+    pub fn my_stream(&self, _key: FeedKey) -> Option<MyStream<'_>> {
+        #[cfg(target_arch = "wasm32")]
+        return None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (id, session, stream) = _key;
+            let server = self.servers.iter().find(|s| s.bookmark.id == id)?;
+            if server.session != Some(session) {
+                return None;
+            }
+            let share = self.video.sharing.as_ref().filter(|sh| (sh.server, sh.stream) == (id, stream));
+            let camera = || self.video.cameras.iter().find(|c| (c.server, c.stream) == (id, stream));
+            share
+                .map(|sh| MyStream { camera: false, name: &sh.name, pixels: &sh.preview })
+                .or_else(|| camera().map(|c| MyStream { camera: true, name: &c.name, pixels: &c.self_view }))
+        }
+    }
+
+    /// Your own stream is made sharper while it's shown large.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn size_my_streams(&self) {
+        let focus = self.video.focus.as_ref().filter(|_| self.call_visible()).map(|f| f.key);
+        let large = |server, stream| {
+            focus.is_some_and(|key| (key.0, key.2) == (server, stream) && self.my_stream(key).is_some())
+        };
+        for camera in &self.video.cameras {
+            camera.large.set(large(camera.server, camera.stream));
+        }
+        if let Some(share) = &self.video.sharing {
+            share.large.set(large(share.server, share.stream));
+        }
     }
 
     /// Moves a stream out of the main area, if it's there, for a window of its own: returns the
@@ -322,6 +376,8 @@ impl State {
     pub fn sync_feeds(&mut self) {
         self.check_focus();
         self.check_popouts();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.size_my_streams();
         // Back in sight, as when full screen ends.
         let shown = self.chat_visible();
         if shown && !std::mem::replace(&mut self.video.chat_shown, shown) {
@@ -405,6 +461,9 @@ impl State {
     /// Whether you're in the channel of a stream: `None` if it ended, or you left after having
     /// `arrived` there.
     fn at_stream(&self, (server, session, stream): FeedKey, arrived: bool) -> Option<bool> {
+        if self.my_stream((server, session, stream)).is_some() {
+            return Some(true);
+        }
         let channel = self.video.stream(server, session, stream)?.channel;
         let here = self.servers.iter().find(|s| s.bookmark.id == server).and_then(|s| s.my_voice_channel());
         let there = here == Some(channel);

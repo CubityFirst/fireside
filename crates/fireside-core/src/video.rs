@@ -41,8 +41,8 @@ use fireside_video::{
 use tokio::sync::mpsc;
 
 pub use fireside_video::{
-    CAMERA_FRAME_RATES, CameraDevice, CameraId, CaptureSource, FRAME_RATES, HARDWARE_VIDEO, Resolution, ShareStats,
-    SourceId, Thumbnail, set_hardware_decoding, set_hardware_encoding,
+    CAMERA_FRAME_RATES, CameraDevice, CameraId, CaptureSource, FRAME_RATES, HARDWARE_VIDEO, Large, Resolution,
+    ShareStats, SourceId, Thumbnail, set_hardware_decoding, set_hardware_encoding,
 };
 
 pub use fireside_audio::stream_sound::SoundStats;
@@ -121,6 +121,13 @@ pub enum ShareSound {
     },
     /// You asked for it, but there is none, and why.
     Failed(String),
+}
+
+/// Where copies of one of your own streams go, and how sharp they need to be.
+#[derive(Debug, Clone)]
+pub struct SelfView {
+    pub output: VideoOutput,
+    pub large: Large,
 }
 
 /// One start of one of your streams, picked by whoever sends [`Command::StartVideo`]. Stream ids
@@ -578,7 +585,7 @@ impl Video {
         target: VideoTarget,
         fps: u32,
         resolution: Resolution,
-        preview: Option<VideoOutput>,
+        preview: Option<SelfView>,
         sound: bool,
     ) -> Result<(), String> {
         if called_off(&self.wanted.lock().unwrap(), stream, run) {
@@ -639,11 +646,11 @@ impl Video {
                 Sharer::test_pattern(stream, *width, *height, config, uploader, on_event)
             }
         };
-        if let Some(output) = preview {
+        if let Some(SelfView { output, large }) = preview {
             if kind.is_camera() {
-                sharer.set_preview(Some(Preview::new(true, move |p| (output.0)(p))));
+                sharer.set_preview(Some(Preview::new(true, move |p| (output.0)(p)).sized_by(large)));
             } else {
-                sharer.set_share_preview(Some(SharePreview::new(move |p| (output.0)(p))));
+                sharer.set_share_preview(Some(SharePreview::new(move |p| (output.0)(p)).sized_by(large)));
             }
         }
         // Registered before asking, so the server's answer always finds it.

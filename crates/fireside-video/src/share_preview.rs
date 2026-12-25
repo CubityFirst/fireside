@@ -11,9 +11,8 @@ use std::time::{Duration, Instant};
 use crate::capture::CapturedFrame;
 use crate::convert;
 use crate::player::Picture;
+use crate::preview::{Large, picture_box};
 
-/// Pictures fit in this box: plenty for a call tile, cheap to make.
-const PREVIEW_BOX: (u32, u32) = (640, 360);
 /// Shortest time between pictures: about 15 a second. A little under the interval, so jitter doesn't
 /// skip frames of a 15 fps share.
 const EVERY: Duration = Duration::from_millis(60);
@@ -31,6 +30,9 @@ pub struct SharePreview {
     shown: Option<Instant>,
     /// The newest frame sent isn't the one shown.
     behind: bool,
+    large: Large,
+    /// Whether the last picture was made to be shown large.
+    was_large: bool,
     /// How long the last picture took to make.
     cost: Duration,
 }
@@ -46,8 +48,15 @@ impl SharePreview {
             whole: Vec::new(),
             shown: None,
             behind: true,
+            large: Large::default(),
+            was_large: false,
             cost: Duration::ZERO,
         }
+    }
+
+    /// Makes its pictures sharper while `large` says so.
+    pub fn sized_by(self, large: Large) -> Self {
+        Self { large, ..self }
     }
 
     /// A frame (`w` x `h`, as given to the encoder) was sent, which took `busy` of the
@@ -62,7 +71,7 @@ impl SharePreview {
 
     /// There's nothing to send right now: shows the last frame sent, if it was skipped.
     pub(crate) fn idle(&mut self, i420: &[u8], (w, h): (u32, u32), at: u64) {
-        if self.behind && self.due(EVERY) {
+        if self.out_of_date() && self.due(EVERY) {
             self.show(i420, w, h, at);
         }
     }
@@ -71,8 +80,8 @@ impl SharePreview {
     /// be sent at. `new` unless it's the one from last time.
     pub(crate) fn unsent(&mut self, frame: &CapturedFrame, size: (u32, u32), new: bool) {
         self.behind |= new;
-        if self.behind && self.due(EVERY) {
-            let (width, height) = picture_size(size.0, size.1);
+        if self.out_of_date() && self.due(EVERY) {
+            let (width, height) = self.size_for(size);
             let mut whole = std::mem::take(&mut self.whole);
             self.make(width, height, frame.captured_us, |planes, rgba| {
                 let from = (frame.width, frame.height);
@@ -82,12 +91,23 @@ impl SharePreview {
         }
     }
 
+    /// Whether the last picture is of an older frame, or was made for another size on screen.
+    fn out_of_date(&self) -> bool {
+        self.behind || self.was_large != self.large.get()
+    }
+
+    /// How big to make the next picture, of a frame this size.
+    fn size_for(&mut self, frame: (u32, u32)) -> (u32, u32) {
+        self.was_large = self.large.get();
+        picture_size(frame, picture_box(self.was_large))
+    }
+
     fn due(&self, every: Duration) -> bool {
         self.shown.is_none_or(|t| t.elapsed() >= every)
     }
 
     fn show(&mut self, i420: &[u8], w: u32, h: u32, captured_us: u64) {
-        let (width, height) = picture_size(w, h);
+        let (width, height) = self.size_for((w, h));
         self.make(width, height, captured_us, |planes, rgba| {
             convert::i420_to_small_rgba(i420, (w, h), (width, height), planes, rgba);
         });
@@ -105,11 +125,11 @@ impl SharePreview {
     }
 }
 
-/// `w` x `h` scaled down to fit [`PREVIEW_BOX`], keeping its shape: even, but without the smallest
+/// `w` x `h` scaled down to fit in a box, keeping its shape: even, but without the smallest
 /// size `fireside_proto::video::fit_within` keeps to for encoders, which would fatten a thin strip.
-fn picture_size(w: u32, h: u32) -> (u32, u32) {
+fn picture_size((w, h): (u32, u32), (box_w, box_h): (u32, u32)) -> (u32, u32) {
     let (w, h) = (u64::from(w.max(1)), u64::from(h.max(1)));
-    let (box_w, box_h) = (u64::from(PREVIEW_BOX.0), u64::from(PREVIEW_BOX.1));
+    let (box_w, box_h) = (u64::from(box_w), u64::from(box_h));
     let (w, h) = if w <= box_w && h <= box_h {
         (w, h)
     } else if w * box_h >= h * box_w {
@@ -188,6 +208,24 @@ mod tests {
         std::thread::sleep(EVERY);
         preview.idle(&frame, (320, 180), 5);
         assert_eq!(rx.try_iter().map(|p| p.captured_us).collect::<Vec<_>>(), [5]);
+    }
+
+    #[test]
+    fn shown_large_a_still_screen_turns_sharp_at_once_and_small_again_after() {
+        let (preview, rx) = preview();
+        let large = Large::default();
+        let mut preview = preview.sized_by(large.clone());
+        let frame = halves(2560, 1440);
+        let mut still = |on: bool| {
+            large.set(on);
+            std::thread::sleep(EVERY);
+            preview.idle(&frame, (2560, 1440), 5);
+            rx.try_iter().map(|p| (p.width, p.height)).collect::<Vec<_>>()
+        };
+        assert_eq!(still(false), [(640, 360)]);
+        assert_eq!(still(true), [(1920, 1080)]);
+        assert_eq!(still(true), [], "it hasn't changed");
+        assert_eq!(still(false), [(640, 360)]);
     }
 
     #[test]

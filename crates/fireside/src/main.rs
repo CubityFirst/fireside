@@ -237,6 +237,8 @@ const SCENES: &[Scene] = &[
     ("watching-full", watching_full),
     ("call", call_grid),
     ("call-focus", call_focus),
+    ("call-focus-share", call_focus_share),
+    ("call-focus-camera", call_focus_camera),
     // `--window stream-1` (the screen) or `stream-2` (the camera) for the windows themselves.
     ("call-popouts", call_popouts),
     ("share-chat", share_chat),
@@ -3414,9 +3416,9 @@ fn gifs_sent(s: &mut State) {
 use {
     demo as share_picker, demo as watching, demo as watching_full, demo as call_grid, demo as call_focus,
     demo as call_popouts, demo as camera_picker, demo as share_chat, demo as share_call, demo as share_call_camera,
-    demo as watching_in_a_full_call, demo as share_picker_sound, demo as share_picker_screen, demo as share_sound,
-    demo as share_sound_waiting, demo as share_sound_failed, demo as share_sound_blocked, demo as watching_sound,
-    demo as watching_sound_muted,
+    demo as watching_in_a_full_call, demo as call_focus_share, demo as call_focus_camera, demo as share_picker_sound,
+    demo as share_picker_screen, demo as share_sound, demo as share_sound_waiting, demo as share_sound_failed,
+    demo as share_sound_blocked, demo as watching_sound, demo as watching_sound_muted,
 };
 
 /// The generated test picture at `w` x `h`, `t_ms` into its animation, scaled into a
@@ -3605,6 +3607,7 @@ fn watching(s: &mut State) {
         stream: 0,
         name: "fireside — Visual Studio Code".into(),
         preview: rune::Pixels::new(),
+        large: Default::default(),
         with_sound: false,
         status: None,
     });
@@ -3693,6 +3696,7 @@ fn call_grid(s: &mut State) {
         device: CameraId("camera-c920".into()),
         name: "HD Pro Webcam C920".into(),
         self_view,
+        large: Default::default(),
         status: None,
     });
     let stats = ShareStats { width: 1280, height: 720, fps: 30.0, bitrate: 1_610_000, ..Default::default() };
@@ -3713,6 +3717,25 @@ fn call_grid(s: &mut State) {
 fn call_focus(s: &mut State) {
     call_grid(s);
     s.focus_stream(3, 2);
+    s.sync_feeds();
+    fill_feeds(s);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Your own share large, with everyone's cameras in the strip below.
+fn call_focus_share(s: &mut State) {
+    call_grid(s);
+    share_screen(s, 1920, 1080);
+    s.focus_stream(1, 0);
+    s.sync_feeds();
+    fill_feeds(s);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Your own camera large.
+fn call_focus_camera(s: &mut State) {
+    call_grid(s);
+    s.focus_stream(1, 1);
     s.sync_feeds();
     fill_feeds(s);
 }
@@ -3754,6 +3777,7 @@ fn share_screen(s: &mut State, w: u32, h: u32) {
         stream: 0,
         name: "Screen 1".into(),
         preview,
+        large: Default::default(),
         with_sound: false,
         status: None,
     });
@@ -3804,6 +3828,7 @@ fn share_call_camera(s: &mut State) {
         device: fireside_core::video::CameraId("camera-c920".into()),
         name: "HD Pro Webcam C920".into(),
         self_view: rune::Pixels::from_rgba(w, h, rgba),
+        large: Default::default(),
         status: None,
     });
 }

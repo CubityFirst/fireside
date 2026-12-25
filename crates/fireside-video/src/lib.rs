@@ -27,7 +27,7 @@ pub use capture::{CaptureSource, SourceId, Thumbnail};
 pub use codec::{HARDWARE_VIDEO, offers_av1, set_hardware_decoding, set_hardware_encoding};
 use fireside_proto::video::{VideoLimits, fit_within};
 pub use player::{Picture, PictureSink, Player};
-pub use preview::{CameraPreview, Preview};
+pub use preview::{CameraPreview, Large, Preview};
 pub use share_preview::SharePreview;
 pub use sharer::{Av1Viewers, EncodedFrame, FrameSink, ShareConfig, ShareStats, Sharer, SharerEvent, camera_size};
 

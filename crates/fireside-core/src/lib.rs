@@ -282,7 +282,7 @@ pub enum Command {
     ListCameras,
     /// Sends a screen, window or camera in your voice channel on `server` as `stream`, replacing
     /// whatever that stream showed (and ending your streams on other servers). With `preview`,
-    /// small copies of the pictures go there too (mirrored, for cameras): your self-view. `run`
+    /// copies of the pictures go there too (mirrored, for cameras): your self-view. `run`
     /// comes back in everything said about it.
     #[cfg(not(web))]
     StartVideo {
@@ -292,7 +292,7 @@ pub enum Command {
         target: video::VideoTarget,
         fps: u32,
         resolution: video::Resolution,
-        preview: Option<video::VideoOutput>,
+        preview: Option<video::SelfView>,
         /// Send the shared application's sound too, to the people watching. Only for windows, and
         /// only where the server takes it; [`Event::Sharing`] says what became of it.
         sound: bool,

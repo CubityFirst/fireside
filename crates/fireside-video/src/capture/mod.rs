@@ -3,8 +3,8 @@
 //! - **Windows:** Windows.Graphics.Capture (through the `windows-capture` crate): the API OBS and
 //!   Discord use. Captures a monitor or a single window, including hardware-accelerated content,
 //!   and only delivers frames when something changed. Thumbnails for the picker come from GDI,
-//!   so opening the picker doesn't start a capture session (and its yellow border) on every
-//!   window.
+//!   so opening the picker doesn't start a capture session on every window. Windows 11 lets us
+//!   leave out the border it draws around what's captured; Windows 10 always draws it.
 //! - **macOS and Linux:** not supported yet. [`list_sources`] returns an error; everything else
 //!   (watching other people's shares) works.
 //!

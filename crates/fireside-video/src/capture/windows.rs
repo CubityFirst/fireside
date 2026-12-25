@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Foundation::TypedEventHandler;
+use windows::Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind};
+use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
 use windows::System::{DispatcherQueue, DispatcherQueueTimer};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D11::{
@@ -21,7 +23,7 @@ use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId, IsIconic};
 use windows::core::IInspectable;
-use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
+use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::d3d11::StagingTexture;
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
@@ -367,13 +369,58 @@ pub fn start(source: SourceId, max_fps: u32, slot: Arc<FrameSlot>) -> Result<Box
     } else {
         MinimumUpdateIntervalSettings::Default
     };
+    // Fireside says it's sharing in its own window. Should Windows refuse, a border beats no share.
+    let borderless = may_leave_out_border();
+    let control = match start_with(source, max_fps, &slot, interval, borderless) {
+        Err(e) if borderless => {
+            tracing::warn!("couldn't capture without a border: {e}");
+            start_with(source, max_fps, &slot, interval, false)
+        }
+        started => started,
+    }?;
+    Ok(Box::new(move || {
+        let _ = control.stop();
+        slot.close();
+    }))
+}
+
+/// Asks Windows whether we may capture without the border it draws around what's captured, which
+/// Windows 11 allows unless its privacy settings say otherwise. Refused, it would still take
+/// `WithoutBorder` and then draw the border anyway, so its answer is the only way to tell.
+fn may_leave_out_border() -> bool {
+    if !GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
+        return false;
+    }
+    // On a thread of its own, since the wait mustn't block one that has windows. If the answer takes
+    // too long, the share starts with a border.
+    let (tx, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let asked = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless);
+        let _ = tx.send(asked.and_then(|answer| answer.join()));
+    });
+    let answer = answer.recv_timeout(Duration::from_secs(2));
+    let allowed = matches!(answer, Ok(Ok(AppCapabilityAccessStatus::Allowed)));
+    if !allowed {
+        tracing::info!("Windows keeps the border around what's shared: {answer:?}");
+    }
+    allowed
+}
+
+fn start_with(
+    source: SourceId,
+    max_fps: u32,
+    slot: &Arc<FrameSlot>,
+    interval: MinimumUpdateIntervalSettings,
+    borderless: bool,
+) -> Result<CaptureControl<Handler, String>, String> {
+    let border = if borderless { DrawBorderSettings::WithoutBorder } else { DrawBorderSettings::Default };
     let flags = (slot.clone(), max_fps);
     macro_rules! settings {
         ($item:expr) => {
             Settings::new(
                 $item,
                 CursorCaptureSettings::WithCursor,
-                DrawBorderSettings::Default,
+                border,
                 SecondaryWindowSettings::Default,
                 interval,
                 DirtyRegionSettings::Default,
@@ -382,7 +429,7 @@ pub fn start(source: SourceId, max_fps: u32, slot: Arc<FrameSlot>) -> Result<Box
             )
         };
     }
-    let control = match source {
+    match source {
         SourceId::Monitor(handle) => {
             Handler::start_free_threaded(settings!(Monitor::from_raw_hmonitor(handle as *mut c_void)))
         }
@@ -394,9 +441,5 @@ pub fn start(source: SourceId, max_fps: u32, slot: Arc<FrameSlot>) -> Result<Box
             Handler::start_free_threaded(settings!(window))
         }
     }
-    .map_err(|e| format!("couldn't start capturing: {e}"))?;
-    Ok(Box::new(move || {
-        let _ = control.stop();
-        slot.close();
-    }))
+    .map_err(|e| format!("couldn't start capturing: {e}"))
 }

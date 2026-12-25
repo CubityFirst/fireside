@@ -44,7 +44,7 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use fireside_core::video::{Resolution, RunId, VideoOutput, VideoTarget};
+use fireside_core::video::{Large, Resolution, RunId, SelfView, VideoOutput, VideoTarget};
 use fireside_core::{Command, Event, ServerEvent, invite, store};
 use fireside_proto::{
     AdminAction, ChannelKind, ClientMsg, ProfileLink, ServerMsg, ServerUpdateState, UserProfile, VoiceSettings,
@@ -237,13 +237,14 @@ fn main() -> anyhow::Result<()> {
                 if let Some(target) = target.clone() {
                     let stream = fireside_proto::video::SCREEN_STREAM;
                     let seen = previews.clone();
-                    let preview = Some(VideoOutput(Arc::new(move |picture| {
+                    let output = VideoOutput(Arc::new(move |picture| {
                         let mut seen = seen.lock().unwrap();
                         seen.shown += 1;
                         seen.changed += u32::from(seen.last != picture.rgba);
                         seen.size = (picture.width, picture.height);
                         Some(std::mem::replace(&mut seen.last, picture.rgba))
-                    })));
+                    }));
+                    let preview = Some(SelfView { output, large: Large::default() });
                     let (run, sound) = (RunId::new(), std::env::var_os("PROBE_SOUND").is_some());
                     core.send(Command::StartVideo { run, server: 1, stream, target, fps, resolution, preview, sound });
                 }
