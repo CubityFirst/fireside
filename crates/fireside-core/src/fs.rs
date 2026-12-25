@@ -38,10 +38,50 @@ fn replace(path: &Path, bytes: &[u8], write: fn(&Path, &[u8]) -> io::Result<()>)
     rename(&tmp, path)
 }
 
+/// A file's length in bytes, or 0 if there's no such file.
+#[cfg(not(web))]
+pub fn len(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |meta| meta.len())
+}
+
 /// The paths of a directory's entries, files and directories alike. Empty if there's no such
 /// directory.
 pub fn entries(dir: &Path) -> Vec<PathBuf> {
     read_dir(dir).unwrap_or_default()
+}
+
+/// For tests: a disk that stops working partway, as in a crash or when it's full, or a slow one.
+/// Only for the thread that asks.
+#[cfg(all(test, not(web)))]
+pub(crate) mod faults {
+    use std::cell::Cell;
+    use std::io;
+    use std::time::Duration;
+
+    thread_local! {
+        /// How many more changes to files are begun. The last of them is left half done.
+        pub static WORKING: Cell<usize> = const { Cell::new(usize::MAX) };
+        /// What each change takes, and each megabyte it writes.
+        pub static SLOW: Cell<Option<(Duration, Duration)>> = const { Cell::new(None) };
+    }
+
+    pub fn step(bytes: usize, half: impl FnOnce()) -> io::Result<()> {
+        if let Some((each, megabyte)) = SLOW.get() {
+            std::thread::sleep(each + megabyte.mul_f64(bytes as f64 / 1e6));
+        }
+        match WORKING.get() {
+            usize::MAX => return Ok(()),
+            0 => {}
+            left => {
+                WORKING.set(left - 1);
+                if left > 1 {
+                    return Ok(());
+                }
+                half();
+            }
+        }
+        Err(io::Error::other("the disk is gone"))
+    }
 }
 
 #[cfg(not(web))]
@@ -64,6 +104,8 @@ mod native {
     /// [`write`], and waits for it to reach the disk.
     pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
         use std::io::Write;
+        #[cfg(test)]
+        super::faults::step(bytes.len(), || drop(std::fs::write(path, &bytes[..bytes.len() / 2])))?;
         let mut file = std::fs::File::create(path)?;
         file.write_all(bytes)?;
         file.sync_all()
@@ -73,6 +115,11 @@ mod native {
     /// disk. Returns its new length.
     pub fn append(path: &Path, bytes: &[u8]) -> io::Result<u64> {
         use std::io::Write;
+        #[cfg(test)]
+        super::faults::step(bytes.len(), || {
+            let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
+            drop(file.and_then(|mut file| file.write_all(&bytes[..bytes.len() / 2])));
+        })?;
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
         file.write_all(bytes)?;
         file.sync_data()?;
@@ -80,6 +127,8 @@ mod native {
     }
 
     pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        super::faults::step(0, || {})?;
         std::fs::rename(from, to)
     }
 
@@ -88,6 +137,8 @@ mod native {
     }
 
     pub fn remove_file(path: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        super::faults::step(0, || {})?;
         std::fs::remove_file(path)
     }
 

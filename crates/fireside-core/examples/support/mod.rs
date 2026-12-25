@@ -6,11 +6,15 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
 use fireside_core::{AudioConfig, AudioDevice, CoreConfig, CoreHandle, Event, store};
+
+mod whole;
+
+pub use whole::Whole;
 
 pub const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -151,11 +155,12 @@ pub fn config(nickname: &str, dir: &Path) -> anyhow::Result<(CoreConfig, String)
     Ok((CoreConfig { identity, paths, auto_update_check: false, self_mute: true, self_deaf: true, audio }, uid))
 }
 
-/// Starts a client with [`config`].
+/// Starts a client with [`config`]. It's told of whole conversations, however little changed.
 pub fn client(nickname: &str, dir: &Path) -> anyhow::Result<(CoreHandle, mpsc::Receiver<Event>, String)> {
     let (config, uid) = config(nickname, dir)?;
     let (tx, rx) = mpsc::channel();
-    Ok((fireside_core::start(config, move |e| drop(tx.send(e))), rx, uid))
+    let whole = Mutex::new(Whole::default());
+    Ok((fireside_core::start(config, move |e| drop(tx.send(whole.lock().unwrap().of(e)))), rx, uid))
 }
 
 pub fn ok(what: &str) {

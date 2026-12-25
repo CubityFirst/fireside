@@ -5,6 +5,7 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
+use fireside_core::dm::{Change, DmCommand, DmEvent};
 use fireside_core::store::{self, Paths};
 use fireside_core::{Command, CoreConfig, CoreHandle, Event, Identity, IdentitySummary, ServerEvent};
 use fireside_proto::{
@@ -75,6 +76,13 @@ impl Harness {
         })
     }
 
+    /// Makes an identity and switches to it.
+    fn added_and_used(&self, nickname: &str) {
+        self.core.send(Command::CreateIdentity { nickname: nickname.into() });
+        self.core.send(Command::SwitchIdentity { uid: self.added().uid });
+        self.wait(|e| matches!(e, Event::IdentitySwitched).then_some(()));
+    }
+
     fn error(&self) -> String {
         self.wait(|e| match e {
             Event::Error(e) => Some(e),
@@ -91,6 +99,45 @@ impl Drop for Harness {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.paths.dir);
     }
+}
+
+/// In a long conversation, what you send is written beside its file at first, where older versions
+/// don't look. Quitting puts it in the file, and so does switching to another identity.
+#[test]
+fn what_was_sent_is_in_the_conversations_file_after_quitting() {
+    let me = Identity::generate("ember").unwrap();
+    let friend = Identity::generate("friend").unwrap();
+    let mut h = Harness::start("quitting-dms", me.clone());
+    let uid = friend.uid();
+    let dir = h.paths.dms(me.uid());
+    let file = dir.join(format!("{}.toml", hex::encode(uid.as_bytes())));
+    let sent = file.with_extension("sent");
+    let key = hex::encode(friend.public_key());
+    let mut text = format!("uid = \"{uid}\"\npublic_key = \"{key}\"\nnickname = \"friend\"\n");
+    for n in 0..20 {
+        let body = "x".repeat(4000);
+        let id = hex::encode([n; 16]);
+        text += &format!("\n[[message]]\nid = \"{id}\"\noutgoing = false\nsent_at = 1\nbody = \"{body}\"\n");
+    }
+    // Written while another identity is in use, so that it's loaded with the switch back.
+    h.added_and_used("other");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&file, text).unwrap();
+    let send = |h: &Harness, body: &str| {
+        h.core.send(Command::SwitchIdentity { uid: me.uid().to_string() });
+        let (peer, body) = (uid.to_string(), body.to_owned());
+        h.core.send(Command::Dm(DmCommand::Send { peer, body, reply: None }));
+        h.wait(|e| matches!(e, Event::Dm(DmEvent::Changed { change: Change::Added { .. }, .. })).then_some(()));
+        assert!(sent.exists() && !std::fs::read_to_string(&file).unwrap().contains("answer"));
+    };
+    send(&h, "the first answer");
+    h.added_and_used("another");
+    assert!(!sent.exists() && std::fs::read_to_string(&file).unwrap().contains("the first answer"));
+    std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replace("the first answer", "first")).unwrap();
+    send(&h, "the second answer");
+    // Its only handle.
+    std::mem::replace(&mut h.core, CoreHandle::detached().0).finish();
+    assert!(!sent.exists() && std::fs::read_to_string(&file).unwrap().contains("the second answer"));
 }
 
 #[test]
