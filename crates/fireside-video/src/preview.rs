@@ -18,6 +18,8 @@ pub struct Preview {
     sink: Box<dyn FnMut(Picture) -> Option<Vec<u8>> + Send>,
     /// Flipped left to right, like a mirror, which is how people expect to see themselves.
     mirror: bool,
+    /// Buffers kept between pictures: scratch space, and a spent picture.
+    scratch: [Vec<u8>; 2],
     scaled: Vec<u8>,
 }
 
@@ -27,7 +29,7 @@ const PREVIEW_BOX: (u32, u32) = (640, 360);
 impl Preview {
     /// `sink` gets each picture and may hand back a spent buffer for reuse.
     pub fn new(mirror: bool, sink: impl FnMut(Picture) -> Option<Vec<u8>> + Send + 'static) -> Self {
-        Self { sink: Box::new(sink), mirror, scaled: Vec::new() }
+        Self { sink: Box::new(sink), mirror, scratch: Default::default(), scaled: Vec::new() }
     }
 
     /// Makes a picture from a captured BGRA frame (rows tightly packed).
@@ -37,8 +39,8 @@ impl Preview {
         }
         let (w, h) = fit_within(frame.width, frame.height, PREVIEW_BOX.0, PREVIEW_BOX.1);
         let mut rgba = std::mem::take(&mut self.scaled);
-        convert::scale(&frame.bgra, frame.width, frame.height, w, h, &mut rgba);
-        convert::bgra_to_rgba(&mut rgba);
+        let size = (frame.width, frame.height);
+        convert::bgra_to_small_rgba(&frame.bgra, size, (w, h), self.scratch.each_mut(), &mut rgba);
         if self.mirror {
             for row in rgba.chunks_exact_mut(w as usize * 4) {
                 row.as_chunks_mut::<4>().0.reverse();
@@ -125,8 +127,10 @@ mod tests {
         let p = rx.recv().unwrap();
         assert_eq!((p.width, p.height), (640, 360));
         // Mirrored: red is now on the left, as RGBA, and opaque.
-        assert_eq!(&p.rgba[..4], &[255, 0, 0, 255]);
+        let near = |px: &[u8], want: [u8; 4]| px.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 4);
+        assert!(near(&p.rgba[..4], [255, 0, 0, 255]), "{:?}", &p.rgba[..4]);
         let last = p.rgba.len() - 4;
-        assert_eq!(&p.rgba[last..], &[0, 0, 255, 255]);
+        assert!(near(&p.rgba[last..], [0, 0, 255, 255]), "{:?}", &p.rgba[last..]);
+        assert!(p.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
 }
