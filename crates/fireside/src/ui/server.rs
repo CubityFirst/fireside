@@ -1,6 +1,7 @@
 //! A server: channel sidebar | chat | member list.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
 use fireside_proto::perms::hoisted_role;
@@ -756,6 +757,8 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
     let mut messages = col().w_full().gap(12.0).px(8.0).pt(12.0).children(super::search::show_older(s, p));
     // Everyone a mention could name: whoever's online, you included.
     let nicknames: Vec<&str> = server.users.iter().map(|u| u.nickname.as_str()).collect();
+    // The first device of each person online, to look authors up in. Backwards, so the first stays.
+    let authors: HashMap<&str, &UserInfo> = server.users.iter().rev().map(|u| (u.uid.as_str(), u)).collect();
     let online = server.status == Status::Online && channel.is_some();
     let may_send = channel.is_some_and(|c| server.can_in(c.id, Permissions::SEND_MESSAGES));
     let now = crate::slow_mode::now_ms();
@@ -788,7 +791,7 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
                     (gutter, col().grow(1.0).shrink().gap(3.0))
                 } else {
                     // Show the live avatar when the author is online.
-                    let author = server.users.iter().find(|u| u.uid == m.author_uid);
+                    let author = authors.get(m.author_uid.as_str()).copied();
                     let mut pic = match author {
                         Some(u) => user_picture(s, u, 38.0, false, p),
                         None => integrations::author_picture(s, server, &m.author_uid, &m.author_nickname, 38.0, p),
