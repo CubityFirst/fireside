@@ -1,13 +1,15 @@
 //! App state and how core events and user actions change it. No drawing here.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fireside_core::files::Post;
+use fireside_core::notifications::{self, LoadError};
 use fireside_core::store::{self, Bookmark, LocalUser, Settings, VoiceMode};
 use fireside_core::{
-    Command, CoreHandle, Event, IdentitySummary, ImproveEvent, ServerEvent, UpdateEvent, VoiceStats, invite,
+    AudioDevice, Command, CoreHandle, Event, IdentitySummary, ImproveEvent, ServerEvent, UpdateEvent, VoiceStats,
+    invite,
 };
 use fireside_proto::mention;
 use fireside_proto::perms::{self, Hierarchy};
@@ -24,12 +26,13 @@ use rune::{
 #[cfg(not(target_arch = "wasm32"))]
 use rune::{GlobalShortcutEvent, ShortcutPhase};
 
-use crate::channel_admin::{ChannelDialog, Dragged, DropSlot};
+use crate::channel_admin::{ChannelDialog, DialogKind, Dragged, DropSlot};
 use crate::compose::{self, TabCycle, Target};
 use crate::identities::Identities;
 use crate::keybinds::{self, Action, key_label};
 use crate::mic_test::{MicTest, StrongStopped};
 use crate::pictures::Pictures;
+use crate::profile::Lookup;
 use crate::voice_chat;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,11 +90,13 @@ pub enum ServerTab {
 
 pub struct Server {
     pub bookmark: Bookmark,
-    /// Privilege key from the invite, redeemed on the next connect.
+    /// Privilege key from the invite, sent on every connect until one gets in: the server may turn
+    /// you away before it looks at the key.
     pub pending_key: Option<String>,
     pub status: Status,
     pub info: Option<ServerInfo>,
-    /// The server's protocol version, once connected (0 before). See [`Server::supports`].
+    /// The server's protocol version when last connected (0 before the first time), as what's
+    /// still on screen came from it. See [`Server::supports`].
     pub protocol: u32,
     /// This device's session.
     pub session: Option<SessionId>,
@@ -945,6 +950,9 @@ pub struct State {
     pub servers_path: Option<PathBuf>,
     pub settings: Settings,
     pub settings_path: Option<PathBuf>,
+    /// Which of those two files couldn't be read at startup. Another program may only have been
+    /// holding them, so they aren't saved over.
+    pub unread: Vec<PathBuf>,
     /// Latest self-update status; `None` until a check runs.
     pub update: Option<UpdateEvent>,
     pub image_cache: Option<ImageCache>,
@@ -956,8 +964,10 @@ pub struct State {
     pub label: Option<String>,
     /// The local user is transmitting.
     pub local_speaking: bool,
-    /// Last app-level error, shown as a dismissible bar.
+    /// Last app-level error, shown as a dismissible bar. See [`State::show_error`].
     pub error: Option<String>,
+    /// The core hasn't yet sent all it does at startup, which ends with the saved identities.
+    pub starting: bool,
     pub nick_input: TextEdit,
     pub server_form: Option<ServerForm>,
     /// The microphone test, while it's running.
@@ -990,7 +1000,7 @@ pub struct State {
     /// Saved identities and the Identity page's import, export and delete state.
     pub identities: Identities,
     /// Audio device names (inputs, outputs), once the engine has listed them.
-    pub audio_devices: Option<(Vec<String>, Vec<String>)>,
+    pub audio_devices: Option<(Vec<AudioDevice>, Vec<AudioDevice>)>,
     /// Latest voice connection numbers and their recent history, while the call stats page is
     /// open.
     pub call_stats: CallStats,
@@ -1247,6 +1257,7 @@ impl State {
             servers_path,
             settings,
             settings_path,
+            unread: Vec::new(),
             update: None,
             image_cache: None,
             cropper: None,
@@ -1255,6 +1266,7 @@ impl State {
             label: None,
             local_speaking: false,
             error: None,
+            starting: true,
             server_form: None,
             mic_test: None,
             mic_test_error: None,
@@ -1349,18 +1361,51 @@ impl State {
         image.error().is_none().then_some(image)
     }
 
-    fn save_bookmarks(&self) {
+    /// Your `what` couldn't be loaded from `path` at startup, so it's what it is on a first run. Says
+    /// so, and sees to it that the next save doesn't replace what's in the file.
+    pub fn couldnt_load(&mut self, what: &str, path: PathBuf, e: &LoadError) {
+        tracing::error!("loading {}: {e}", path.display());
+        let kept = matches!(e, LoadError::Damaged(_)) && notifications::set_aside(&path).is_ok();
+        let message = if kept {
+            format!("Couldn't load your {what}, because the file is damaged. It's kept beside the new one.")
+        } else {
+            self.unread.push(path);
+            format!("Couldn't load your {what}: {e}. Changes to it aren't saved until you restart Fireside.")
+        };
+        self.show_error(message);
+    }
+
+    /// Shows `message` in the error bar: after what's there during startup, when several things can
+    /// go wrong before you see any, and in its place from then on.
+    pub(crate) fn show_error(&mut self, message: String) {
+        self.error = Some(match self.error.take() {
+            Some(before) if self.starting => format!("{before} {message}"),
+            _ => message,
+        });
+    }
+
+    /// Whether `path` can be saved to, or why not.
+    fn may_save(&self, path: &Path) -> Result<(), String> {
+        if self.unread.iter().any(|unread| unread == path) {
+            return Err("it couldn't be read when Fireside started. Restart Fireside to try again.".into());
+        }
+        Ok(())
+    }
+
+    fn save_bookmarks(&mut self) {
         let Some(path) = &self.servers_path else { return };
         let bookmarks: Vec<Bookmark> = self.servers.iter().map(|s| s.bookmark.clone()).collect();
-        if let Err(e) = store::save_bookmarks(path, &bookmarks) {
-            tracing::error!("saving servers: {e:#}");
+        let save = || store::save_bookmarks(path, &bookmarks).map_err(|e| format!("{e:#}"));
+        if let Err(why) = self.may_save(path).and_then(|()| save()) {
+            self.show_error(format!("Couldn't save your server list: {why}"));
         }
     }
 
-    pub(crate) fn save_settings(&self) {
+    pub(crate) fn save_settings(&mut self) {
         let Some(path) = &self.settings_path else { return };
-        if let Err(e) = self.settings.save(path) {
-            tracing::error!("saving settings: {e:#}");
+        let save = || self.settings.save(path).map_err(|e| format!("{e:#}"));
+        if let Err(why) = self.may_save(path).and_then(|()| save()) {
+            self.show_error(format!("Couldn't save your settings: {why}"));
         }
     }
 
@@ -1461,6 +1506,9 @@ impl State {
                 notice: None,
                 lost_edits: None,
             });
+            // Another server can have a sound with the same id, or an emoji of the same name.
+            self.soundboard.renaming = None;
+            self.emoji_admin.renaming = None;
         }
         // They were about something on the tab before.
         let form = self.form_mut();
@@ -1515,10 +1563,12 @@ impl State {
             server: server.bookmark.id,
             address: server.bookmark.address.clone(),
             fingerprint: server.bookmark.fingerprint.clone(),
-            privilege_key: server.pending_key.take(),
+            privilege_key: server.pending_key.clone(),
         };
         let id = server.bookmark.id;
-        self.share_disconnected(id);
+        // What the last connection was asked won't be answered any more.
+        self.known_users.retain(|(server, _), found| *server != id || !matches!(found, Lookup::Pending));
+        self.streams_disconnected(id);
         // The core doesn't say that this ends the connection there was.
         self.attach.drop_originals(id);
         self.command(command);
@@ -1549,7 +1599,7 @@ impl State {
         let i = match self.servers.iter().position(|s| s.bookmark.address.eq_ignore_ascii_case(&invite.address)) {
             Some(i) => i,
             None => {
-                let id = self.servers.iter().map(|s| s.bookmark.id).max().unwrap_or(0) + 1;
+                let id = self.new_server_id();
                 let name = invite.address.rsplit_once(':').map_or(invite.address.as_str(), |(h, _)| h).to_owned();
                 self.servers.push(Server::new(Bookmark {
                     id,
@@ -1568,6 +1618,15 @@ impl State {
             self.selected = Some(i);
             self.page = Page::Server;
         }
+    }
+
+    /// An id for a server that's being added. Never a removed server's: direct messages remember
+    /// servers by id.
+    fn new_server_id(&mut self) -> u64 {
+        let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let highest = self.servers.iter().map(|s| s.bookmark.id).max().unwrap_or(0).max(self.last_server_id);
+        self.last_server_id = (highest + 1).max(now);
+        self.last_server_id
     }
 
     /// Handles the "add a server" form.
@@ -1589,11 +1648,7 @@ impl State {
             self.select(i);
             return;
         }
-        // Never reuse a removed server's id: direct messages remember servers by id.
-        let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        let highest = self.servers.iter().map(|s| s.bookmark.id).max().unwrap_or(0).max(self.last_server_id);
-        let id = (highest + 1).max(now);
-        self.last_server_id = id;
+        let id = self.new_server_id();
         let name = invite.address.rsplit_once(':').map_or(invite.address.as_str(), |(h, _)| h).to_owned();
         let mut server = Server::new(Bookmark { id, name, address: invite.address, fingerprint: invite.fingerprint });
         server.pending_key = invite.privilege_key;
@@ -1626,7 +1681,7 @@ impl State {
             self.profile_card = None;
         }
         // Now, not when the disconnect is reported: that's ignored once the server is gone.
-        self.end_share_on(id);
+        self.end_streams_on(id);
         self.servers.remove(i);
         self.forget_server_files(id);
         self.integrations.forget(id);
@@ -1706,8 +1761,9 @@ impl State {
         server.leave_for(channel);
         server.text_channel = Some(channel);
         server.reads.line.take_if(|l| l.channel != channel);
-        // A channel opens on its newest messages, whatever was last looked at there.
-        if server.detached.remove(&channel).is_some() {
+        // A channel opens on its newest messages, whatever was last looked at there. Offline, what's
+        // loaded is all there is.
+        if server.status == Status::Online && server.detached.remove(&channel).is_some() {
             server.messages.remove(&channel);
         }
         self.stop_editing();
@@ -2309,8 +2365,9 @@ impl State {
 
     /// Sets the voice activity threshold directly (dragging the line in the mic test).
     pub fn set_threshold(&mut self, db: f32) {
-        let db = db.clamp(MIC_FLOOR_DB, 0.0).round();
-        if db != self.settings.voice_activity_threshold {
+        // Adding 0 makes -0, which would show as "-0 dB", into 0.
+        let db = db.clamp(MIC_FLOOR_DB, 0.0).round() + 0.0;
+        if db.to_bits() != self.settings.voice_activity_threshold.to_bits() {
             self.settings.voice_activity_threshold = db;
             self.audio_settings_changed();
         }
@@ -2351,8 +2408,8 @@ impl State {
         self.command(Command::SetAudio {
             mode: self.settings.voice_mode,
             vad_threshold_db: self.settings.voice_activity_threshold,
-            input_device: self.settings.input_device.clone(),
-            output_device: self.settings.output_device.clone(),
+            input_device: self.settings.device(true),
+            output_device: self.settings.device(false),
         });
     }
 
@@ -2374,41 +2431,60 @@ impl State {
         self.save_settings();
     }
 
+    /// The microphones (`input`) or speakers there are, once listed.
+    fn devices(&self, input: bool) -> &[AudioDevice] {
+        match &self.audio_devices {
+            Some((inputs, outputs)) => {
+                if input {
+                    inputs
+                } else {
+                    outputs
+                }
+            }
+            None => &[],
+        }
+    }
+
+    /// The chosen microphone (`input`) or speakers, as the picker calls them.
+    pub fn chosen_device_label(&self, input: bool) -> String {
+        let Some(chosen) = self.settings.device(input) else { return default_device_label(input).to_owned() };
+        let devices = self.devices(input);
+        match chosen.find(devices.iter().cloned().zip(devices)) {
+            Some(device) => device_label(device, devices),
+            None => chosen.name,
+        }
+    }
+
     /// Opens the microphone (`input`) or speaker picker under its dropdown.
     pub fn device_menu(&mut self, input: bool, anchor: &str, tx: &mut Tx) {
         // Refresh for next time: headsets come and go.
         self.command(Command::ListAudioDevices);
-        let current = if input { &self.settings.input_device } else { &self.settings.output_device };
-        let names: Vec<String> = match &self.audio_devices {
-            Some((inputs, outputs)) => if input { inputs } else { outputs }.clone(),
-            None => Vec::new(),
-        };
+        let current = self.settings.device(input);
+        let devices = self.devices(input).to_vec();
+        let chosen = current.as_ref().and_then(|current| current.find(devices.iter().cloned().zip(0..)));
         let mut menu =
             PopupMenu::new().item(PopupItem::new("default", default_device_label(input)).checked(current.is_none()));
-        if !names.is_empty() {
+        if !devices.is_empty() {
             menu = menu.separator();
         }
-        for (i, name) in names.iter().enumerate() {
-            menu = menu.item(PopupItem::new(format!("{i}"), name.clone()).checked(current.as_deref() == Some(name)));
+        for (i, device) in devices.iter().enumerate() {
+            let label = device_label(device, &devices);
+            menu = menu.item(PopupItem::new(format!("{i}"), label).checked(chosen == Some(i)));
         }
         // A saved device that's unplugged right now stays listed, so it's clear what's chosen.
-        if let Some(missing) = current.as_ref().filter(|c| !names.contains(c)) {
-            menu = menu.item(PopupItem::new("missing", format!("{missing} (not connected)")).checked(true));
+        if let Some(missing) = current.filter(|_| chosen.is_none()) {
+            menu = menu.item(PopupItem::new("missing", format!("{} (not connected)", missing.name)).checked(true));
         }
         tx.popup_menu(menu, anchor.to_owned(), move |s: &mut State, pick, _| {
             let device = match pick {
                 Some("default") => None,
-                Some(i) => match i.parse::<usize>().ok().and_then(|i| names.get(i)) {
-                    Some(name) => Some(name.clone()),
+                Some(i) => match i.parse::<usize>().ok().and_then(|i| devices.get(i)) {
+                    Some(device) => Some(device.clone()),
                     None => return,
                 },
                 None => return,
             };
-            if input {
-                s.settings.input_device = device;
-            } else {
-                s.settings.output_device = device;
-            }
+            s.settings.set_device(input, device);
             s.save_settings();
             s.audio_settings_changed();
         });
@@ -2722,7 +2798,7 @@ impl State {
     }
 
     pub fn install_update(&mut self) {
-        if matches!(self.update, Some(UpdateEvent::Available { .. })) {
+        if matches!(self.update, Some(UpdateEvent::Available { .. } | UpdateEvent::InstallFailed(_))) {
             self.command(Command::InstallUpdate);
         }
     }
@@ -2799,9 +2875,11 @@ impl State {
     }
 
     pub fn pick_server_icon(&mut self, tx: &mut Tx) {
+        let Some(asked) = self.server_form.as_ref().map(|f| f.server) else { return };
         let limits = (fireside_proto::MAX_IMAGE_BYTES, ICON_SIDE);
-        self.pick_server_image(tx, "Choose a server icon", limits, |s, hash| {
-            if let Some(form) = &mut s.server_form {
+        self.pick_server_image(tx, "Choose a server icon", limits, move |s, hash| {
+            // Another server's settings may be open by now.
+            if let Some(form) = s.server_form.as_mut().filter(|f| f.server == asked) {
                 form.icon = Some(hash);
             }
         });
@@ -3036,7 +3114,7 @@ impl State {
     }
 
     /// The selected members you may still change, with their current roles.
-    fn selected_members(&self) -> Vec<(String, Vec<RoleId>)> {
+    pub fn selected_members(&self) -> Vec<(String, Vec<RoleId>)> {
         let (Some(server), Some(form)) = (self.current(), self.server_form.as_ref()) else { return Vec::new() };
         server
             .members
@@ -3135,10 +3213,11 @@ impl State {
         }
     }
 
-    /// A dry run for the dialog's current options. Its answer is matched up in order.
+    /// A dry run for the dialog's current options. Its answer is matched up in order. Offline it
+    /// waits for the connection, which asks for it.
     fn request_prune_count(&mut self) {
         let options = self.channel_dialog.prune;
-        let Some(server) = self.current_mut() else { return };
+        let Some(server) = self.current_mut().filter(|s| s.status == Status::Online) else { return };
         server.prune_queue.push_back(options);
         let PruneOptions { days, include_roles } = options;
         self.admin(AdminAction::PruneMembers { days, include_roles, dry_run: true });
@@ -3440,9 +3519,18 @@ impl State {
                     }
                 }
             }
-            Event::SavedIdentities(_) | Event::IdentitySwitched | Event::IdentityAdded(_) => {
-                self.apply_identities(event)
+            Event::ProfileRead { avatar, profile } => {
+                // A form filled in without it would replace it.
+                if !profile.is_empty() {
+                    self.profile_form = crate::profile::ProfileForm::new(&profile);
+                }
+                (self.me.avatar, self.me.profile) = (avatar, profile);
             }
+            Event::SavedIdentities(_)
+            | Event::IdentitySwitched
+            | Event::IdentityAdded(_)
+            | Event::IdentityRaised(_)
+            | Event::IdentityDeleted(_) => self.apply_identities(event),
             Event::Server { server, event } => {
                 let Some(index) = self.servers.iter().position(|s| s.bookmark.id == server) else { return };
                 // Both only come while you're signed in, so these are from a connection that's
@@ -3485,10 +3573,10 @@ impl State {
                     self.images.load(cache, hash, bytes);
                 }
             }
-            Event::Error(message) => self.error = Some(message),
+            Event::Error(message) => self.show_error(message),
             Event::AudioError(message) => {
                 if !self.playing_failed(&message) {
-                    self.error = Some(message);
+                    self.show_error(message);
                 }
             }
             Event::LocalSpeaking(speaking) => self.local_speaking = speaking,
@@ -3607,6 +3695,7 @@ impl State {
                         save = true;
                     }
                     s.status = Status::Online;
+                    s.pending_key = None;
                     s.removed = None;
                     s.bans = Default::default();
                     s.protocol = version;
@@ -3631,6 +3720,8 @@ impl State {
                     s.fix_text_channel();
                     s.notice = None;
                     s.server_update = None;
+                    s.prune_queue.clear();
+                    s.prune_count = None;
                     // Anything may have changed while you were away, if only by the server updating.
                     roles_changed = true;
                     answered = true;
@@ -3687,6 +3778,12 @@ impl State {
                         if s.bookmark.name != info.name {
                             s.bookmark.name = info.name.clone();
                             save = true;
+                        }
+                        // Saving the open form mustn't put back an icon that was just changed elsewhere.
+                        if let Some(form) = self.server_form.as_mut().filter(|f| f.server == s.bookmark.id)
+                            && s.info.as_ref().is_some_and(|old| old.icon == form.icon)
+                        {
+                            form.icon = info.icon;
                         }
                         s.info = Some(info);
                         s.number_old_emoji();
@@ -3816,6 +3913,10 @@ impl State {
                         if s.server_update == Some(None) {
                             s.server_update = None;
                         }
+                        // Nor is a dry run, once you may not prune any more.
+                        if !s.can(Permissions::PRUNE_MEMBERS) {
+                            s.prune_queue.clear();
+                        }
                         refused = Some(message);
                         answered = true;
                     }
@@ -3851,7 +3952,6 @@ impl State {
                         s.status = if reason == "disconnected" { Status::Offline } else { Status::Failed(reason) };
                     }
                     s.session = None;
-                    s.protocol = 0;
                     s.users.clear();
                     s.pins.clear();
                     s.scheduled.clear();
@@ -3916,6 +4016,9 @@ impl State {
             self.request_pins();
             // The channel on screen may have changed under you.
             self.mark_read();
+        }
+        if connected && self.selected == Some(index) && self.channel_dialog.open == Some((id, DialogKind::Prune)) {
+            self.request_prune_count();
         }
         // After the history: answers come in the order they're asked for, and this one can be long.
         if fetch_members {
@@ -4063,8 +4166,18 @@ fn image_dialog(title: &str) -> FileDialogOptions {
     options
 }
 
+/// A device's name, with its id if others in `devices` are called the same. On Linux most are: each
+/// is listed once for every way to open it.
+fn device_label(device: &AudioDevice, devices: &[AudioDevice]) -> String {
+    let same_name = devices.iter().filter(|d| d.name == device.name).count();
+    match &device.id {
+        Some(id) if same_name > 1 => format!("{} ({id})", device.name),
+        _ => device.name.clone(),
+    }
+}
+
 /// What `None` means for a device setting.
-pub fn default_device_label(input: bool) -> &'static str {
+fn default_device_label(input: bool) -> &'static str {
     match (input, cfg!(windows)) {
         (true, _) => "Default",
         (false, true) => "Default communications device",
@@ -4076,6 +4189,14 @@ pub fn default_device_label(input: bool) -> &'static str {
 mod tests {
     use super::*;
     use fireside_core::IdentitySummary;
+
+    #[test]
+    fn devices_with_the_same_name_show_their_ids() {
+        let device = |name: &str, id: &str| AudioDevice { name: name.into(), id: Some(id.into()) };
+        let devices = [device("HDMI", "hw:1"), device("Headset", "hw:0"), device("Headset", "plughw:0")];
+        let labels = devices.each_ref().map(|d| device_label(d, &devices));
+        assert_eq!(labels, ["HDMI", "Headset (hw:0)", "Headset (plughw:0)"]);
+    }
 
     #[test]
     fn a_browser_takes_websites_and_invites_but_not_message_links() {
@@ -4095,6 +4216,28 @@ mod tests {
             "fireside:/a.example/message/1/2",
         ] {
             assert!(parse_site(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn an_icon_picked_for_one_server_doesnt_land_on_another() {
+        let png = crate::sunset_png(40, 40);
+        for (then, lands) in [(0, true), (1, false)] {
+            let mut s = crate::offline_state();
+            crate::demo(&mut s);
+            s.open_server_settings(ServerTab::Overview);
+            let mut rt = rune::Runtime::new(s, crate::ui::view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+            rt.update(|s, tx| s.pick_server_icon(tx));
+            rt.update(|s, _| {
+                s.select(then);
+                s.open_server_settings(ServerTab::Overview);
+            });
+            rt.frame(0.0);
+            let file = rune::FileHandle::from_bytes("icon.png", png.clone());
+            rt.resolve_file_dialog_handles(Some(vec![file])).unwrap();
+            rt.frame(0.0);
+            let icon = rt.state.server_form.as_ref().unwrap().icon;
+            assert_eq!(icon == Some(fireside_proto::image::hash(&png)), lands);
         }
     }
 
@@ -4121,6 +4264,62 @@ mod tests {
         s.toggle_members();
         assert!(Settings::load(&path).unwrap().show_members);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_couldnt_be_loaded_isnt_saved_over() {
+        let dir = std::env::temp_dir().join(format!("fireside-unread-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (settings, servers) = (dir.join("settings.toml"), dir.join("servers.toml"));
+        let mut s = crate::offline_state();
+        s.settings_path = Some(settings.clone());
+        s.servers_path = Some(servers.clone());
+
+        // Another program was holding it.
+        std::fs::write(&settings, "mention_sound = false\n").unwrap();
+        s.couldnt_load("settings", settings.clone(), &LoadError::Unreadable("in use".into()));
+        s.toggle_members();
+        assert!(s.error.take().unwrap().contains("Couldn't save your settings"));
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "mention_sound = false\n");
+
+        // A damaged one makes way.
+        std::fs::write(&servers, "[[server").unwrap();
+        let damaged = store::load_bookmarks(&servers).unwrap_err();
+        s.couldnt_load("server list", servers.clone(), &damaged);
+        assert!(s.error.take().unwrap().contains("damaged"));
+        s.add_startup_invite("one.example:7710");
+        assert_eq!(s.error, None);
+        assert_eq!(store::load_bookmarks(&servers).unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(dir.join("servers.damaged-1")).unwrap(), "[[server");
+
+        // One that can't be written says so. This is where it would be written first.
+        std::fs::create_dir(dir.join("servers.tmp")).unwrap();
+        s.add_startup_invite("two.example:7710");
+        assert!(s.error.take().unwrap().contains("Couldn't save your server list"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn everything_that_went_wrong_at_startup_is_said() {
+        let mut s = crate::offline_state();
+        for message in ["One.", "Two."] {
+            s.apply(Event::Error(message.into()));
+        }
+        s.apply(Event::SavedIdentities(Vec::new()));
+        assert_eq!(s.error.as_deref(), Some("One. Two."));
+        s.apply(Event::Error("Three.".into()));
+        assert_eq!(s.error.as_deref(), Some("Three."));
+    }
+
+    #[test]
+    fn a_profile_read_late_takes_the_place_of_what_was_typed() {
+        let mut s = crate::offline_state();
+        let details = |bio: &str| fireside_proto::UserProfile { bio: bio.into(), ..Default::default() };
+        s.profile_form = crate::profile::ProfileForm::new(&details("typed"));
+        s.save_profile_details();
+        s.apply(Event::ProfileRead { avatar: None, profile: details("real") });
+        assert_eq!((s.profile_form.draft().unwrap(), s.me.profile), (details("real"), details("real")));
     }
 
     #[test]
@@ -4750,6 +4949,53 @@ mod tests {
         assert_eq!(s.prune_count(), None);
         s.apply(server_msg(ServerMsg::PruneResult { count: 1, dry_run: false }));
         assert_eq!(s.servers[0].members_notice.as_deref(), Some("Pruned 1 member."));
+    }
+
+    /// Dry runs the server never answers don't leave later counts under the wrong options.
+    #[test]
+    fn prune_counts_outlast_lost_and_refused_dry_runs() {
+        let mut s = online(vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE)], vec![user(1, &[])]);
+        let back = crate::reads::tests::signed_in(&s, fireside_proto::PROTOCOL_VERSION);
+        let server = |event| Event::Server { server: 1, event };
+        let count = |count| server(ServerEvent::Message(ServerMsg::PruneResult { count, dry_run: true }));
+        s.open_prune();
+        s.apply(server(ServerEvent::Disconnected { reason: "lost".into() }));
+        s.set_prune_options(PruneOptions { days: 90, include_roles: false });
+        assert!(s.servers[0].prune_queue.is_empty(), "nobody to answer it");
+        // Back online it's asked for by itself.
+        s.apply(server(back));
+        s.apply(count(4));
+        assert_eq!(s.prune_count(), Some(4));
+
+        s.set_prune_options(PruneOptions { days: 180, include_roles: false });
+        s.apply(server(ServerEvent::Message(ServerMsg::Error { message: "you can't prune members".into() })));
+        s.set_prune_options(PruneOptions { days: 365, include_roles: false });
+        s.apply(count(2));
+        assert_eq!(s.prune_count(), Some(2));
+    }
+
+    /// The server may turn you away before it looks at an invite's key, so it's sent until you're in.
+    #[test]
+    fn an_invites_key_is_kept_until_it_gets_you_in() {
+        let mut s = online(vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE)], vec![user(1, &[])]);
+        let back = crate::reads::tests::signed_in(&s, fireside_proto::PROTOCOL_VERSION);
+        let (core, mut rx) = fireside_core::CoreHandle::detached();
+        s.core = Some(core);
+        s.servers[0].pending_key = Some("tok".into());
+        let mut sent = |s: &mut State| {
+            s.connect(0);
+            std::iter::from_fn(|| rx.try_recv().ok()).find_map(|c| match c {
+                Command::Connect { privilege_key, .. } => Some(privilege_key),
+                _ => None,
+            })
+        };
+        let server = |event| Event::Server { server: 1, event };
+        assert_eq!(sent(&mut s), Some(Some("tok".into())));
+        s.apply(server(ServerEvent::Rejected(RejectReason::SecurityLevelTooLow { required: 9, have: 8 })));
+        s.apply(server(ServerEvent::Disconnected { reason: "rejected".into() }));
+        assert_eq!(sent(&mut s), Some(Some("tok".into())));
+        s.apply(server(back));
+        assert_eq!(sent(&mut s), Some(None));
     }
 
     #[test]

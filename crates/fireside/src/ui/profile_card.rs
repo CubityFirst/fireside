@@ -207,6 +207,7 @@ fn presence_picker(s: &State, p: &Palette) -> El {
             .key(format!("profile-card/presence-{}", presence.key()))
             .role("radio")
             .label(presence.label())
+            .checked(picked)
             .w_full()
             .min_h(34.0)
             .px(8.0)

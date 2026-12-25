@@ -187,18 +187,16 @@ fn closer(s: &str, delim: &str) -> Option<usize> {
     Some(i)
 }
 
-/// `[text](url)` at the start of `s`: the text, the URL and how many bytes it used.
+/// `[text](url)` at the start of `s`: the text, the URL and how many bytes it used. Only for web
+/// addresses, so code like `handlers[i](event)` stays as typed.
 fn link(s: &str) -> Option<(&str, &str, usize)> {
     let close = s.find("](")?;
     let text = &s[1..close];
     let url_start = close + 2;
     let url_len = s[url_start..].find(')')?;
     let url = &s[url_start..url_start + url_len];
-    (!text.is_empty() && !url.is_empty() && !url.contains(char::is_whitespace)).then_some((
-        text,
-        url,
-        url_start + url_len + 1,
-    ))
+    let web = url.starts_with("https://") || url.starts_with("http://");
+    (!text.is_empty() && web && !url.contains(char::is_whitespace)).then_some((text, url, url_start + url_len + 1))
 }
 
 /// IRC text as Fireside markdown: bold, italics, strikethrough and monospace become markdown,
@@ -246,10 +244,12 @@ pub fn from_irc(text: &str) -> String {
                 }
             }
             HEX_COLOR => {
-                skip_hex(&mut chars, 6);
-                if chars.peek() == Some(&',') {
-                    chars.next();
-                    skip_hex(&mut chars, 6);
+                if skip_hex_color(&mut chars) && chars.peek() == Some(&',') {
+                    let mut ahead = chars.clone();
+                    ahead.next();
+                    if skip_hex_color(&mut ahead) {
+                        chars = ahead;
+                    }
                 }
             }
             UNDERLINE | REVERSE => {}
@@ -277,13 +277,13 @@ fn skip_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, max: usize)
     }
 }
 
-fn skip_hex(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, max: usize) {
-    for _ in 0..max {
-        if !chars.peek().is_some_and(char::is_ascii_hexdigit) {
-            break;
-        }
-        chars.next();
+/// Skips a hex colour, which is always six digits. False, skipping nothing, if there isn't one.
+fn skip_hex_color(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    let found = chars.clone().take(6).filter(char::is_ascii_hexdigit).count() == 6;
+    if found {
+        chars.nth(5);
     }
+    found
 }
 
 /// The text of a CTCP ACTION (`/me waves`), if that's what this is.
@@ -411,6 +411,7 @@ mod tests {
             ["see the docs (https://x.y/z) or https://a.b"]
         );
         assert_eq!(to_irc("[https://a.b](https://a.b)"), ["https://a.b"]);
+        assert_eq!(to_irc("call handlers[i](event)"), ["call handlers[i](event)"]);
         assert_eq!(to_irc("snake_case_name stays, 2 * 3 * 4 too"), ["snake_case_name stays, 2 * 3 * 4 too"]);
         assert_eq!(to_irc("\\*not italic\\*"), ["*not italic*"]);
         assert_eq!(to_irc("one\n\n```rust\nlet x = 1;\n```\ntwo"), ["one", "let x = 1;", "two"]);
@@ -526,6 +527,8 @@ mod tests {
         assert_eq!(from_irc("\u{2}open"), "**open**");
         assert_eq!(from_irc("\u{2}a\u{1d}b\u{f}c"), "**a*b***c");
         assert_eq!(from_irc("\u{1f}under\u{1f}\u{4}ff0000hex"), "underhex");
+        assert_eq!(from_irc("\u{4}ff0000,00ff00red\u{4}, hello"), "red, hello");
+        assert_eq!(from_irc("\u{4}ff0000,face\u{4}face"), ",faceface");
     }
 
     #[test]

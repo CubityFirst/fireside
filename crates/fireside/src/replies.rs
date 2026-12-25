@@ -15,7 +15,7 @@ use fireside_proto::integration::author_kind;
 use fireside_proto::{ChannelId, ClientMsg, MessageId, Original, SEARCH_SINCE, ServerMsg, TextMessage};
 use rune::{Key, KeyEvent, Tx};
 
-use crate::state::{Page, Server, State};
+use crate::state::{Page, Server, State, Status};
 
 /// The protocol version servers store replies from. Older ones don't offer Reply.
 pub const SINCE: u32 = 17;
@@ -239,7 +239,8 @@ impl State {
 
     /// "Jump to latest", and what sending a message from further back does.
     pub fn show_latest(&mut self) {
-        let Some(server) = self.current_mut() else { return };
+        // Offline there's nothing to show in place of what's loaded.
+        let Some(server) = self.current_mut().filter(|s| s.status == Status::Online) else { return };
         let Some(channel) = server.text_channel else { return };
         if server.detached.remove(&channel).is_none() {
             return;
@@ -813,6 +814,21 @@ mod tests {
         sent();
         s.select_text_channel(1);
         assert_eq!(sent(), [ClientMsg::FetchHistory { channel: 1 }]);
+    }
+
+    #[test]
+    fn offline_older_messages_stay_as_nothing_can_replace_them() {
+        let (mut s, mut sent) = far(true);
+        jump(&mut s, 20);
+        around(&mut s, 20, 15..=25, false, false);
+        sent();
+        let lost = ServerEvent::Disconnected { reason: "lost".into() };
+        s.apply(fireside_core::Event::Server { server: 1, event: lost });
+        s.show_latest();
+        s.select_text_channel(1);
+        assert_eq!(ids(&s), (15..=25).collect::<Vec<_>>());
+        assert!(s.detached());
+        assert_eq!(sent(), []);
     }
 
     #[test]

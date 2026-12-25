@@ -5,9 +5,9 @@
 //! ```
 //!
 //! Uses `<scratch dir>/alice` and `<scratch dir>/bob` as the two clients' data directories. Alice
-//! sends three typing notices back to back in the first text channel, one in a voice channel,
-//! then a message. Bob should see exactly one typing notice from Alice (the rest are throttled,
-//! and voice channels are refused) before the message, and Alice none of her own.
+//! sends three typing notices back to back in the first text channel, one in a voice channel's chat
+//! (if there is one), then a message. Bob should see exactly one typing notice from Alice in each (the
+//! rest are throttled) before the message, and Alice none of her own.
 
 use std::path::Path;
 use std::sync::mpsc;
@@ -92,7 +92,7 @@ fn main() -> anyhow::Result<()> {
         send(ClientMsg::Typing { channel: text });
     }
     if let Some(voice) = voice {
-        std::thread::sleep(Duration::from_millis(1100)); // Past the throttle, so only the kind check refuses it.
+        std::thread::sleep(Duration::from_millis(1100)); // Past the throttle.
         send(ClientMsg::Typing { channel: voice });
     }
     send(ClientMsg::SendText {
@@ -112,9 +112,13 @@ fn main() -> anyhow::Result<()> {
     for m in &seen {
         println!("bob got {m:?}");
     }
-    let typing: Vec<_> = seen.iter().filter(|m| matches!(m, ServerMsg::Typing { .. })).collect();
-    if typing != [&ServerMsg::Typing { channel: text, session: alice_session }] {
-        bail!("bob should see exactly one typing notice from alice in #{text}, got {typing:?}");
+    let typing: Vec<_> = seen.iter().filter(|m| matches!(m, ServerMsg::Typing { .. })).cloned().collect();
+    let expected: Vec<_> = std::iter::once(text)
+        .chain(voice)
+        .map(|channel| ServerMsg::Typing { channel, session: alice_session })
+        .collect();
+    if typing != expected {
+        bail!("bob should see one typing notice from alice in each channel, {expected:?}, got {typing:?}");
     }
     if !matches!(seen.last(), Some(ServerMsg::Text(m)) if m.body == "typed it") {
         bail!("bob should get the message after the typing notice");
@@ -123,6 +127,6 @@ fn main() -> anyhow::Result<()> {
     if own.iter().any(|m| matches!(m, ServerMsg::Typing { .. })) {
         bail!("alice got her own typing notice");
     }
-    println!("ok: one typing notice, throttled repeats and the voice channel dropped, none echoed");
+    println!("ok: one typing notice per channel, throttled repeats dropped, none echoed");
     Ok(())
 }

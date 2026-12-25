@@ -187,6 +187,11 @@ impl Integrations {
         self.outcome.as_ref().filter(|o| (o.server, o.channel) == (server, channel))
     }
 
+    /// The form for `asked` (its server and what it's for), if that's still the one open.
+    fn form_for(&mut self, asked: (u64, Editing)) -> Option<&mut Form> {
+        self.form.as_mut().filter(|f| (f.server, f.what) == asked)
+    }
+
     /// Takes in what `server` has now. What you're editing may have gone from it.
     fn listed(&mut self, server: u64, listing: &Listing) {
         let before = self.listings.insert(server, listing.clone()).unwrap_or_default();
@@ -444,9 +449,11 @@ impl State {
     }
 
     pub fn pick_integration_avatar(&mut self, tx: &mut Tx) {
+        let Some(asked) = self.integrations.form.as_ref().map(|f| (f.server, f.what)) else { return };
         let limits = (fireside_proto::MAX_IMAGE_BYTES, crate::state::ICON_SIDE);
-        self.pick_server_image(tx, "Choose a picture", limits, |s, hash| {
-            if let Some(form) = &mut s.integrations.form {
+        self.pick_server_image(tx, "Choose a picture", limits, move |s, hash| {
+            // Another form may be open by now.
+            if let Some(form) = s.integrations.form_for(asked) {
                 form.avatar = Some(hash);
             }
         });
@@ -455,16 +462,19 @@ impl State {
     /// The menu of channels a new webhook can post in.
     pub fn webhook_channel_menu(&mut self, tx: &mut Tx) {
         let (Some(server), Some(form)) = (self.current(), &self.integrations.form) else { return };
+        let asked = (form.server, form.what);
         let mut menu = PopupMenu::new();
         for c in server.text_channels() {
             let picked = form.channels.contains(&c.id);
             menu = menu.item(PopupItem::new(c.id.to_string(), format!("#{}", c.name)).checked(picked));
         }
-        tx.popup_menu(menu, crate::ui::integrations::CHANNEL.to_owned(), |s: &mut State, pick, _| {
-            // It may have gone while the menu was open.
+        tx.popup_menu(menu, crate::ui::integrations::CHANNEL.to_owned(), move |s: &mut State, pick, _| {
+            // It may have gone while the menu was open, and so may the form.
             let there = |id: &ChannelId| s.current().is_some_and(|sv| sv.text_channels().iter().any(|c| c.id == *id));
-            if let Some(id) = pick.and_then(|p| p.parse().ok()).filter(there) {
-                s.integration_form().channels = vec![id];
+            if let Some(id) = pick.and_then(|p| p.parse().ok()).filter(there)
+                && let Some(form) = s.integrations.form_for(asked)
+            {
+                form.channels = vec![id];
             }
         });
     }
@@ -868,6 +878,44 @@ mod tests {
         s.edit_integration(what, &mut Tx::default());
         s.integration_form().name = TextEdit::new("Pager");
         s
+    }
+
+    fn shown(s: State) -> Runtime<State> {
+        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 2400.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn a_picture_picked_for_one_form_doesnt_land_on_another() {
+        let png = crate::sunset_png(40, 40);
+        let hash = fireside_proto::image::hash(&png);
+        let mine = Editing::Webhook(Some(1));
+        for (then, lands) in [(mine, true), (Editing::Webhook(Some(2)), false), (Editing::App(None), false)] {
+            let mut rt = shown(editing(mine));
+            rt.update(|s, tx| s.pick_integration_avatar(tx));
+            rt.update(|s, tx| s.edit_integration(then, tx));
+            rt.frame(0.1);
+            let file = rune::FileHandle::from_bytes("face.png", png.clone());
+            rt.resolve_file_dialog_handles(Some(vec![file])).unwrap();
+            rt.frame(0.2);
+            let form = rt.state.integrations.form.as_ref().unwrap();
+            assert_eq!(form.avatar == Some(hash), lands, "{then:?}");
+        }
+    }
+
+    #[test]
+    fn a_channel_picked_after_the_form_closed_opens_no_other() {
+        let mut rt = shown(editing(Editing::Webhook(None)));
+        rt.click(crate::ui::integrations::CHANNEL);
+        rt.resolve_popup(Some("7")).unwrap();
+        assert_eq!(rt.state.integrations.form.as_ref().unwrap().channels, [7]);
+        rt.frame(0.1);
+        rt.click(crate::ui::integrations::CHANNEL);
+        // The server's answer closes it.
+        rt.update(|s, _| s.integrations.form = None);
+        rt.resolve_popup(Some("1")).unwrap();
+        assert!(rt.state.integrations.form.is_none());
     }
 
     #[test]

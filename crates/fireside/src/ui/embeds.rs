@@ -144,11 +144,7 @@ impl State {
 
     pub fn set_show_link_images(&mut self, on: bool) {
         self.settings.show_link_images = on;
-        if let Some(path) = &self.settings_path
-            && let Err(e) = self.settings.save(path)
-        {
-            tracing::error!("saving settings: {e:#}");
-        }
+        self.save_settings();
         if !on {
             // Back to placeholders, except for images loaded by a click.
             let clicked = std::mem::take(&mut self.embeds.clicked);

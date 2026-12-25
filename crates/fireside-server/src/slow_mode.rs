@@ -178,6 +178,14 @@ impl SlowMode {
         *slot = (*slot).max(at);
     }
 
+    /// Forgets `uid`'s last post in `channel`, as it couldn't be stored. The next one looks up the
+    /// one before.
+    pub fn forget(&self, uid: &str, channel: ChannelId) {
+        if let Some(per_channel) = self.inner.lock().unwrap().last.get_mut(uid) {
+            per_channel.remove(&channel);
+        }
+    }
+
     #[cfg(test)]
     fn remembered(&self) -> (usize, usize) {
         let inner = self.inner.lock().unwrap();

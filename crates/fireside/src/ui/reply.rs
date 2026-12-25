@@ -171,6 +171,7 @@ fn bar(key: &str, name: &str, ping: Option<bool>, p: &Palette) -> El {
                 .key(format!("{key}/ping"))
                 .role("switch")
                 .label(format!("Ping {name}"))
+                .checked(on)
                 .help(help)
                 .h(26.0)
                 .px(6.0)

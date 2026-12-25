@@ -214,10 +214,12 @@ impl eframe::App for App {
                 self.select_when_listed = Some(key);
             }
         }
-        let (latest_busy, latest_error) = {
+        let (latest_busy, latest_error, anything) = {
             let m = lock(&self.model);
             let inst = m.inst.get(&self.latest_key);
-            (inst.and_then(|i| i.busy.clone()), inst.and_then(|i| i.error.clone()))
+            // Not only what's listed: servers and clients outlive a removed worktree.
+            let anything = m.inst.values().any(|i| i.pids().next().is_some());
+            (inst.and_then(|i| i.busy.clone()), inst.and_then(|i| i.error.clone()), anything)
         };
         if self.selected.as_ref().is_none_or(|k| !rows.iter().any(|r| &r.wt.key == k)) {
             self.selected = rows.first().map(|r| r.wt.key.clone());
@@ -231,8 +233,10 @@ impl eframe::App for App {
                 ui.heading("Fireside launcher");
                 ui.label(RichText::new(repo.display().to_string()).weak());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let anything = rows.iter().any(|r| r.server.is_some() || r.running_clients() > 0);
-                    if ui.add_enabled(anything, egui::Button::new("Stop everything")).clicked() {
+                    let stop = ui
+                        .add_enabled(anything, egui::Button::new("Stop everything"))
+                        .on_hover_text("Stop every dev server and client, also those of removed worktrees");
+                    if stop.clicked() {
                         stop_everything = true;
                     }
                     if ui.button("Refresh").clicked() {

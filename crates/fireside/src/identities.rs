@@ -2,16 +2,19 @@
 //! deleting. The core owns the identity files; exports read them straight from disk, since the
 //! UI never holds a secret key otherwise.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use fireside_core::store::{self, Paths};
 use fireside_core::{Command, Event, Identity, IdentitySummary, Uid};
 use rune::{FileDialogOptions, PopupItem, PopupMenu, TextEdit, Tx};
 
+use crate::recovery::Dialog;
 use crate::state::{Page, Server, State};
 
-/// How long a copied export key stays on the clipboard.
-pub const CLEAR_COPIED_KEY: Duration = Duration::from_secs(120);
+/// How long a copied export key or recovery code stays on the clipboard.
+#[cfg(not(target_arch = "wasm32"))]
+const CLEAR_COPIED_KEY: Duration = Duration::from_secs(120);
 /// Identity files are a few hundred bytes; anything much bigger is the wrong file.
 const MAX_IMPORT_BYTES: u64 = 64 * 1024;
 
@@ -29,6 +32,56 @@ pub struct Identities {
     pub confirm_delete: Option<String>,
     /// What just happened, shown under the list.
     pub notice: Option<String>,
+    /// The nickname of the identity whose export key was copied last, and how that went.
+    pub copied: Option<(String, CopiedSecret)>,
+}
+
+/// A secret that was copied, and what came of it.
+pub struct CopiedSecret {
+    #[cfg(not(target_arch = "wasm32"))]
+    copy: rune::SecretCopy,
+    #[cfg(target_arch = "wasm32")]
+    copy: std::rc::Rc<std::cell::OnceCell<Result<(), String>>>,
+    /// `Ok` while it's on the clipboard, or what went wrong. `None` before either is known, and
+    /// once it's gone from there. See [`State::settle_copies`].
+    pub outcome: Option<Result<(), String>>,
+}
+
+impl CopiedSecret {
+    /// Copies `secret`, which the clipboard forgets again after a couple of minutes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(secret: String, tx: &mut Tx) -> Self {
+        Self { copy: tx.copy_secret(secret, CLEAR_COPIED_KEY), outcome: None }
+    }
+
+    /// Copies `secret` like any other text: browsers have no other way, and it stays there.
+    #[cfg(target_arch = "wasm32")]
+    pub fn new(secret: String, tx: &mut Tx) -> Self {
+        let copy = std::rc::Rc::new(std::cell::OnceCell::new());
+        let result = copy.clone();
+        tx.copy_then(secret, move |_: &mut State, copied, _| {
+            let _ = result.set(copied.map_err(|e| e.to_string()));
+        });
+        Self { copy, outcome: None }
+    }
+
+    /// Looks at how it's going now, and says whether that's news.
+    fn settle(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let now = match self.copy.state() {
+            rune::SecretState::Holding => Some(Ok(())),
+            rune::SecretState::Failed(why) => Some(Err(why)),
+            _ => None,
+        };
+        #[cfg(target_arch = "wasm32")]
+        let now = self.copy.get().cloned();
+        let now = now.map(|copied| {
+            copied.map_err(|why| format!("Something went wrong with the clipboard: {}.", why.trim_end_matches('.')))
+        });
+        let news = now != self.outcome;
+        self.outcome = now;
+        news
+    }
 }
 
 impl Identities {
@@ -38,6 +91,7 @@ impl Identities {
         self.import_error = None;
         self.confirm_delete = None;
         self.notice = None;
+        self.copied = None;
     }
 
     pub fn saved(&self, uid: &str) -> Option<&IdentitySummary> {
@@ -49,6 +103,7 @@ impl State {
     pub fn apply_identities(&mut self, event: Event) {
         match event {
             Event::SavedIdentities(saved) => {
+                self.starting = false;
                 let ids = &mut self.identities;
                 if ids.confirm_delete.as_ref().is_some_and(|uid| !saved.iter().any(|i| &i.uid == uid)) {
                     ids.confirm_delete = None;
@@ -63,6 +118,16 @@ impl State {
                     "Saved {} (level {}). Press Use to switch to it.",
                     added.nickname, added.security_level
                 ));
+            }
+            Event::IdentityRaised(level) => {
+                let ids = &mut self.identities;
+                ids.import = None;
+                ids.import_error = None;
+                ids.notice = Some(format!("Raised the identity you're using to level {level}."));
+            }
+            Event::IdentityDeleted(uid) => {
+                let name = self.identities.saved(&uid).map(|i| i.nickname.clone());
+                self.identities.notice = name.map(|n| format!("Deleted {n}."));
             }
             Event::IdentitySwitched => {
                 // The core already sent the new identity; everything tied to the old one goes.
@@ -79,6 +144,8 @@ impl State {
                 self.close_pins();
                 self.who = None;
                 self.reset_files();
+                self.stop_editing();
+                self.slow_mode.identity_switched();
                 self.reset_voice_drafts();
                 self.reset_voice_messages();
                 self.close_mentions();
@@ -135,9 +202,8 @@ impl State {
     }
 
     pub fn delete_identity(&mut self, uid: &str) {
-        let name = self.identities.saved(uid).map(|i| i.nickname.clone());
         self.identities.confirm_delete = None;
-        self.identities.notice = name.map(|n| format!("Deleted {n}."));
+        self.identities.notice = None;
         self.command(Command::DeleteIdentity { uid: uid.to_owned() });
     }
 
@@ -168,6 +234,8 @@ impl State {
         options.title = "Import an identity".to_owned();
         options.add_to_recent = false;
         self.pick_file(tx, options, |s, picked| {
+            // The import may leave one of its own.
+            s.identities.notice = None;
             let outcome = match picked {
                 Ok(picked) if picked.bytes.len() as u64 > MAX_IMPORT_BYTES => {
                     Err("That file is too big to be a Fireside identity.".to_owned())
@@ -178,7 +246,6 @@ impl State {
                 },
                 Err(why) => Err(why),
             };
-            s.identities.notice = None;
             s.identities.import_error = outcome.err();
         });
     }
@@ -201,10 +268,6 @@ impl State {
         // A copy at a higher level just raises the one you have.
         self.command(Command::ImportIdentity { text: text.to_owned(), nickname: self.me.nickname.clone() });
         self.identities.import_error = None;
-        if uid == self.me.uid {
-            self.identities.import = None;
-            self.identities.notice = Some(format!("Raised the identity you're using to level {level}."));
-        }
         Ok(())
     }
 
@@ -223,15 +286,23 @@ impl State {
         });
     }
 
-    /// Copies the export string, which the clipboard forgets again after a couple of minutes.
+    /// Every frame: whether copying a secret went another way than was last shown.
+    pub fn settle_copies(&mut self) -> bool {
+        let key = self.identities.copied.as_mut().is_some_and(|(_, copied)| copied.settle());
+        let code = match &mut self.recovery.dialog {
+            Some(Dialog::Save { copied: Some(copied), .. }) => copied.settle(),
+            _ => false,
+        };
+        key || code
+    }
+
+    /// Copies the export string.
     pub fn copy_identity_export(&mut self, uid: &str, tx: &mut Tx) {
         match self.read_identity(uid) {
             Ok(identity) => {
-                let _ = tx.copy_secret(identity.export_string(), CLEAR_COPIED_KEY);
-                self.identities.notice = Some(format!(
-                    "Copied the export key for {}. Fireside clears it from the clipboard in two minutes.",
-                    identity.nickname
-                ));
+                let copied = CopiedSecret::new(identity.export_string(), tx);
+                self.identities.copied = Some((identity.nickname.clone(), copied));
+                self.identities.notice = None;
             }
             Err(why) => self.error = Some(why),
         }
@@ -273,4 +344,83 @@ fn file_stem(nickname: &str) -> String {
         nickname.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' }).collect();
     let stem = stem.trim();
     if stem.is_empty() { "identity".to_owned() } else { stem.to_owned() }
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, FileHandle, Runtime};
+
+    use super::*;
+
+    #[test]
+    fn importing_a_higher_level_of_your_identity_from_a_file_says_so() {
+        let identity = loop {
+            let identity = Identity::generate("ember").unwrap();
+            if identity.security_level() > 0 {
+                break identity;
+            }
+        };
+        let mut s = crate::offline_state();
+        s.me = IdentitySummary { security_level: 0, ..IdentitySummary::of(&identity, None) };
+        s.identities.notice = Some("Something from before".into());
+        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
+        rt.update(|s, tx| s.import_identity_file(tx));
+        rt.frame(0.0);
+        let file = FileHandle::from_bytes("ember.toml", identity.to_file_string().into_bytes());
+        rt.resolve_file_dialog_handles(Some(vec![file])).unwrap();
+        rt.frame(0.0);
+        assert_eq!(rt.state.identities.import_error, None);
+        assert_eq!(rt.state.identities.notice, None, "the core hasn't saved it yet");
+        let level = identity.security_level();
+        rt.state.apply(Event::IdentityRaised(level));
+        assert_eq!(rt.state.identities.notice, Some(format!("Raised the identity you're using to level {level}.")));
+    }
+
+    #[test]
+    fn a_copied_export_key_is_only_said_to_be_when_it_is() {
+        let identity = Identity::generate("ember").unwrap();
+        let paths = Paths { dir: std::env::temp_dir().join(format!("fireside-copy-{}", identity.uid())) };
+        store::save_identity(&identity, &paths.identity()).unwrap();
+        let mut s = crate::offline_state();
+        crate::identity_settings(&mut s);
+        s.identities.paths = Some(paths.clone());
+        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 2000.0), Env::new(true, 1.0));
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        let uid = identity.uid().to_string();
+        let mut copy = |fails: Option<&str>| {
+            clipboard.fail_writes(fails);
+            rt.update(|s, tx| s.copy_identity_export(&uid, tx));
+            rt.update(|s, _| assert!(s.settle_copies()));
+            rt.frame(0.0);
+            let shown = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("identities/copied"));
+            shown.and_then(|e| e.text).unwrap_or_default()
+        };
+        assert_eq!(copy(Some("it's busy")), "Something went wrong with the clipboard: it's busy.");
+        assert!(copy(None).starts_with("Copied the export key for ember."));
+        assert_eq!(clipboard.text().unwrap().as_str(), identity.export_string());
+        let _ = std::fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn deleting_an_identity_is_only_said_once_its_gone() {
+        let mut s = crate::offline_state();
+        let other = IdentitySummary::of(&Identity::generate("ember").unwrap(), None);
+        s.apply(Event::SavedIdentities(vec![other.clone()]));
+        s.delete_identity(&other.uid);
+        assert_eq!(s.identities.notice, None);
+        s.apply(Event::IdentityDeleted(other.uid));
+        assert_eq!(s.identities.notice.as_deref(), Some("Deleted ember."));
+    }
+
+    #[test]
+    fn an_edit_doesnt_outlast_the_identity_that_wrote_the_message() {
+        let mut s = crate::offline_state();
+        crate::members(&mut s);
+        s.edit.target = Some((1, 1, 1));
+        s.edit.field = TextEdit::new("unsaved");
+        s.apply(Event::IdentitySwitched);
+        assert_eq!(s.edit.target, None);
+        assert_eq!(s.edit.field.text, "");
+    }
 }

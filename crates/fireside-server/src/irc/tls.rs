@@ -51,24 +51,11 @@ fn self_signed(data: &Path, host: Option<String>) -> anyhow::Result<(PathBuf, Pa
     let host = host.unwrap_or_else(|| "localhost".to_owned());
     let generated = rcgen::generate_simple_self_signed(vec![host.clone()]).context("generating IRC certificate")?;
     std::fs::write(&cert_path, generated.cert.pem())?;
-    write_private(&key_path, generated.signing_key.serialize_pem().as_bytes())?;
+    crate::private::write(&key_path, generated.signing_key.serialize_pem().as_bytes())?;
     tracing::info!(
         "generated a self-signed IRC certificate for '{host}' in {}. IRC clients will need to trust its \
          fingerprint, or set irc.tls_cert and irc.tls_key to a real certificate",
         data.display()
     );
     Ok((cert_path, key_path))
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-        file.write_all(bytes)?;
-    }
-    #[cfg(not(unix))]
-    std::fs::write(path, bytes)?;
-    Ok(())
 }

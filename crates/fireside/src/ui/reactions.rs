@@ -60,7 +60,7 @@ pub fn under_message(s: &State, server: &Server, m: &TextMessage, active: bool, 
 /// back, and others joined if you may join them.
 fn chip(s: &State, server: &Server, m: &TextMessage, r: &Reaction, enabled: bool, p: &Palette) -> El {
     let (channel, id) = (m.channel, m.id);
-    let mine = server.reacted(r);
+    let mine = r.by(&s.me.uid);
     let tip = s.reactors(server, r);
     let (fill, border, count) =
         if mine { (p.mention, p.accent, p.mention_text) } else { (p.surface, Color::TRANSPARENT, p.muted) };
@@ -277,5 +277,26 @@ mod tests {
             rt.frame(0.0);
         }
         assert_eq!(reacts(&mut || rx.try_recv().ok()), [(1, "🔥".to_owned(), false)]);
+    }
+
+    /// Losing the connection leaves the chips under the messages, with nothing to press.
+    #[test]
+    fn chips_stay_while_offline() {
+        let mut s = crate::offline_state();
+        crate::reactions_chat(&mut s);
+        let (core, mut rx) = CoreHandle::detached();
+        s.core = Some(core);
+        let lost = fireside_core::ServerEvent::Disconnected { reason: "lost".into() };
+        s.apply(fireside_core::Event::Server { server: 1, event: lost });
+        s.hovered_message = Some(1);
+        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("msg-1/reaction-add").is_none());
+        for emoji in ["🔥", "👀"] {
+            assert!(rt.find(&chip_key(1, emoji)).is_some());
+            rt.click(&chip_key(1, emoji));
+            rt.frame(0.0);
+        }
+        assert_eq!(reacts(&mut || rx.try_recv().ok()), []);
     }
 }

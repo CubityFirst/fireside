@@ -45,7 +45,7 @@ impl Db {
         roles: &[RoleId],
         expires_at: i64,
     ) -> anyhow::Result<Outcome> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // Only a new identity is kept out by a ban on another of the account's. One that had the
         // account before isn't a way around the ban, and the ban list has its own entry for it:
         // banning somebody's spare identity mustn't shut out the one an administrator uses.
@@ -156,7 +156,7 @@ impl Db {
     /// Ends `uid`'s sign-in and takes back the roles it gave. Returns the ID token they signed in
     /// with, if they were signed in.
     pub async fn end_sign_in(&self, uid: &str) -> anyhow::Result<Option<String>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row: Option<(String,)> =
             sqlx::query_as("SELECT id_token FROM sign_ins WHERE uid = ? AND expires_at IS NOT NULL")
                 .bind(uid)
@@ -174,7 +174,7 @@ impl Db {
 
     /// Takes back any role `uid` has for being signed in that isn't in `roles`.
     pub async fn limit_sign_in_roles(&self, uid: &str, roles: &[RoleId]) -> anyhow::Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let changed = keep_only(&mut tx, uid, roles).await?;
         tx.commit().await?;
         Ok(changed)

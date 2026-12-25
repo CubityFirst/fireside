@@ -69,13 +69,43 @@ pub fn custom_at(s: &str, is_custom: impl Fn(&str) -> bool) -> Option<(usize, St
     (len > 0 && after[len..].starts_with(':') && is_custom(&name)).then_some((len + 2, name))
 }
 
+/// The emoji for the `:shortcode:` at the start of `s`, and its length in bytes.
+fn shortcode_at(s: &str) -> Option<(usize, &'static Emoji)> {
+    let after = s.strip_prefix(':')?;
+    let len = after.find(|c: char| !is_shortcode_char(c)).unwrap_or(after.len());
+    if !after[len..].starts_with(':') {
+        return None;
+    }
+    emojis::get_by_shortcode(&after[..len].to_ascii_lowercase()).map(|emoji| (len + 2, emoji))
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Whether the word goes on in `rest`, after a `:name:` that was in the middle of one: `3c:ab:12`,
+/// `fe80::ab:1` and `root:x:0:0` aren't emoji. More emoji don't count (`lol:skull::skull:`).
+fn word_goes_on(mut rest: &str, is_custom: impl Fn(&str) -> bool) -> bool {
+    while let Some(len) =
+        shortcode_at(rest).map(|(len, _)| len).or_else(|| custom_at(rest, &is_custom).map(|(len, _)| len))
+    {
+        rest = &rest[len..];
+    }
+    rest.starts_with(|c: char| is_word_char(c) || c == ':')
+}
+
 /// Replaces every known `:shortcode:` in `text` with its emoji, leaving unknown ones, the server's
-/// own (`is_custom`, which wins over a shortcode of the same name) and anything inside
-/// `inline code` or ``` code blocks ``` as typed.
+/// own (`is_custom`, which wins over a shortcode of the same name), ones inside a word or a link,
+/// escaped ones (`\:fire:`) and anything inside `inline code` or ``` code blocks ``` as typed.
 pub fn replace_shortcodes(text: &str, is_custom: impl Fn(&str) -> bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while !rest.is_empty() {
+    while let Some(first) = rest.chars().next() {
+        if first == '\\' && rest[1..].starts_with(|c: char| c.is_ascii_punctuation()) {
+            out.push_str(&rest[..2]);
+            rest = &rest[2..];
+            continue;
+        }
         // Copy code spans and blocks through untouched: a run of backticks to the next run of
         // exactly as many, as the renderer pairs them.
         if rest.starts_with('`') {
@@ -97,20 +127,32 @@ pub fn replace_shortcodes(text: &str, is_custom: impl Fn(&str) -> bool) -> Strin
             continue;
         }
         if let Some(after) = rest.strip_prefix(':') {
-            let name_len = after.find(|c: char| !is_shortcode_char(c)).unwrap_or(after.len());
-            if name_len > 0
-                && after[name_len..].starts_with(':')
-                && let Some(emoji) = emojis::get_by_shortcode(&after[..name_len].to_ascii_lowercase())
+            if after.starts_with("//")
+                && let Some(scheme) = ["https", "http", "fireside"].into_iter().find(|s| out.ends_with(*s))
+            {
+                // Up to the `>` if it's a `<https://…>`, or the end of the spoiler or bold it's in.
+                let link = &text[text.len() - rest.len() - scheme.len()..];
+                let link =
+                    &link[..[">", "||", "**"].iter().filter_map(|end| link.find(end)).min().unwrap_or(link.len())];
+                let len = super::markdown::url_len(link) - scheme.len();
+                out.push_str(&rest[..len]);
+                rest = &rest[len..];
+                continue;
+            }
+            let in_word = out.ends_with(|c: char| is_word_char(c) || c == ':');
+            if let Some((len, emoji)) = shortcode_at(rest)
+                && !(in_word && word_goes_on(&rest[len..], &is_custom))
             {
                 out.push_str(emoji.as_str());
-                rest = &after[name_len + 1..];
+                rest = &rest[len..];
                 continue;
             }
             out.push(':');
             rest = after;
             continue;
         }
-        let next = rest.find([':', '`']).filter(|&i| i > 0).unwrap_or(rest.len());
+        let start = first.len_utf8();
+        let next = rest[start..].find(['\\', ':', '`']).map_or(rest.len(), |i| start + i);
         out.push_str(&rest[..next]);
         rest = &rest[next..];
     }
@@ -136,8 +178,8 @@ pub fn shortcode_query(text: &str, caret: usize) -> Option<(usize, &str)> {
 /// The `:shortcode` that a `:` typed at `caret` would close: `(byte offset of its ':', name)`.
 ///
 /// Unlike [`shortcode_query`] it may follow another emoji (`:fire::fire:`), but not a letter,
-/// digit or `_` (`12:30:`), and not inside `code`, including code whose closing backticks
-/// aren't typed yet.
+/// digit or `_` (`12:30:`) or a backslash, and not inside `code`, including code whose closing
+/// backticks aren't typed yet.
 pub fn closing_shortcode(text: &str, caret: usize) -> Option<(usize, &str)> {
     let before = text.get(..caret)?;
     let start = before.rfind(|c: char| !is_shortcode_char(c)).map_or(0, |i| i + 1);
@@ -147,17 +189,28 @@ pub fn closing_shortcode(text: &str, caret: usize) -> Option<(usize, &str)> {
         return None;
     }
     let name = &before[start..];
-    let ok = !name.is_empty()
-        && !before[..colon].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-        && !in_code(text, colon);
+    // After a second `:` that doesn't close another emoji: `fe80::ab:12`.
+    let in_address = before[..colon].strip_suffix(':').is_some_and(|word| {
+        let at = word.rfind(|c: char| !is_shortcode_char(c)).map_or(0, |i| i + 1);
+        let closes = word[..at].strip_suffix(':').is_some_and(|b| !b.ends_with(is_word_char));
+        word.ends_with(is_word_char) && !closes
+    });
+    let ok = !name.is_empty() && !in_address && !before[..colon].ends_with(is_word_char) && !is_literal(text, colon);
     ok.then_some((colon, name))
 }
 
-/// Whether byte `at` of `text` is inside a code span or block (backticks paired as
-/// [`replace_shortcodes`] pairs them), or after an opening run that isn't closed.
-fn in_code(text: &str, at: usize) -> bool {
+/// Whether byte `at` of `text` is escaped with a backslash, inside a code span or block (backticks
+/// paired as [`replace_shortcodes`] pairs them), or after an opening run that isn't closed.
+fn is_literal(text: &str, at: usize) -> bool {
     let mut i = 0;
-    while let Some(tick) = text[i..at].find('`').map(|t| i + t) {
+    while let Some(tick) = text[i..at].find(['\\', '`']).map(|t| i + t) {
+        if text[tick..].starts_with('\\') {
+            i = tick + 1 + usize::from(text[tick + 1..].starts_with(|c: char| c.is_ascii_punctuation()));
+            if i > at {
+                return true;
+            }
+            continue;
+        }
         let ticks = text[tick..].len() - text[tick..].trim_start_matches('`').len();
         match super::markdown::find_ticks(&text[tick..], ticks, ticks) {
             Some(close) if tick + close < at => i = tick + close + ticks,
@@ -289,7 +342,42 @@ mod tests {
         assert_eq!(replace_shortcodes("this is :fire: :FIRE:", none), "this is 🔥 🔥");
         assert_eq!(replace_shortcodes(":+1::tada:", none), "👍🎉");
         assert_eq!(replace_shortcodes("at 12:30:45 :not_an_emoji_xyz: ::", none), "at 12:30:45 :not_an_emoji_xyz: ::");
-        assert_eq!(replace_shortcodes("a:fire:b", none), "a🔥b");
+        assert_eq!(replace_shortcodes("lol:fire: nice:fire::tada:", none), "lol🔥 nice🔥🎉");
+        assert_eq!(replace_shortcodes("a:tada::party_parrot:", party), "a🎉:party_parrot:");
+    }
+
+    #[test]
+    fn leaves_addresses_and_links_alone() {
+        for text in [
+            "2001:db8:100::1",
+            "2001:100::ab:5",
+            "[fe80::ab:12]",
+            "3c:ab:12:44:55:66",
+            "3C:AB:12:44:55:66",
+            "root:x:0:0:root",
+            "a:fire:b",
+            "https://example.com/a:100:b",
+            "https://example.com/:fire:/ <http://example.com/:fire:>",
+        ] {
+            assert_eq!(replace_shortcodes(text, none), text);
+        }
+        assert_eq!(replace_shortcodes("https://a.example :fire:", none), "https://a.example 🔥");
+        assert_eq!(replace_shortcodes("<https://a.example>:fire:", none), "<https://a.example>🔥");
+        assert_eq!(replace_shortcodes("||https://a.example/x||:fire:", none), "||https://a.example/x||🔥");
+        assert_eq!(replace_shortcodes("https://", none), "https://");
+        // Typed one character at a time.
+        assert_eq!(closing_shortcode("fe80::ab", 8), None);
+        assert_eq!(closing_shortcode("::fire", 6), Some((1, "fire")));
+    }
+
+    #[test]
+    fn a_backslash_keeps_a_shortcode() {
+        assert_eq!(replace_shortcodes(r"\:fire: :fire:", none), r"\:fire: 🔥");
+        assert_eq!(replace_shortcodes(r"\\:fire: \ é\ :fire:", none), r"\\🔥 \ é\ 🔥", "an escaped backslash");
+        assert_eq!(replace_shortcodes(r"\`:fire:`", none), r"\`🔥`", "no code starts there");
+        assert_eq!(closing_shortcode(r"\:fire", 6), None);
+        assert_eq!(closing_shortcode(r"\\:fire", 7), Some((2, "fire")));
+        assert_eq!(closing_shortcode(r"\` :fire", 8), Some((3, "fire")));
     }
 
     #[test]

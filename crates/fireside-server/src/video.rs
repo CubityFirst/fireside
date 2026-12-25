@@ -162,7 +162,7 @@ pub enum ShareError {
     NoVideoLink,
     #[error("you're already sharing your screen")]
     AlreadySharingScreen,
-    #[error("this server allows {0} cameras at once")]
+    #[error("this server allows {0} {cameras} at once", cameras = if *.0 == 1 { "camera" } else { "cameras" })]
     TooManyCameras(u8),
     #[error("this server doesn't allow cameras")]
     CamerasOff,
@@ -956,6 +956,8 @@ mod tests {
         assert_eq!(r.list().len(), 4);
         let off = Limits { max_cameras: 0, ..ALL };
         assert_eq!(r.start((3, 1), Some(10), camera(640, 480, 30), &off), Err(ShareError::CamerasOff));
+        assert_eq!(ShareError::TooManyCameras(1).to_string(), "this server allows 1 camera at once");
+        assert_eq!(ShareError::TooManyCameras(2).to_string(), "this server allows 2 cameras at once");
     }
 
     #[test]

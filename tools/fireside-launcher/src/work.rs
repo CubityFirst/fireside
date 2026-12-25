@@ -155,6 +155,13 @@ pub struct Inst {
     pub clients: BTreeMap<u32, Option<u32>>,
 }
 
+impl Inst {
+    /// The clients that are running, then the server.
+    pub fn pids(&self) -> impl Iterator<Item = u32> {
+        self.clients.values().flatten().copied().chain(self.server_pid)
+    }
+}
+
 pub struct Model {
     pub repo: PathBuf,
     /// Branch the "changes" view compares against.
@@ -314,6 +321,51 @@ pub fn refresh_git(model: &Shared) {
 // ---------------------------------------------------------------------------------------------
 // Process scan
 
+/// What runs from one instance directory.
+#[derive(Default)]
+struct Running {
+    server: Option<u32>,
+    clients: BTreeMap<u32, u32>,
+}
+
+/// The key, in lower case, of the instance that `exe` runs from, and whether it's the server.
+/// `None` for programs that aren't the launcher's. `worktrees` holds the instance directories.
+fn owner(worktrees: &Path, exe: &Path) -> Option<(String, bool)> {
+    let path = norm(exe);
+    let rest = path.strip_prefix(&norm(worktrees))?.strip_prefix('\\')?;
+    let (key, _) = rest.split_once('\\')?;
+    let file = exe.file_name()?.to_string_lossy().to_lowercase();
+    let server = file == exe_name(SERVER_EXE);
+    (server || file == exe_name(CLIENT_EXE)).then(|| (key.to_owned(), server))
+}
+
+/// Whether the worktree an instance was made for is gone. One that's still there but not listed
+/// belongs to another checkout, and to a launcher opened on that.
+fn abandoned(saved: &Saved) -> bool {
+    !saved.worktree.is_empty() && !Path::new(&saved.worktree).join(".git").exists()
+}
+
+/// Updates every instance with what a scan found, by lowercase key.
+fn note_running(m: &mut Model, mut running: HashMap<String, Running>) {
+    let mut keys: Vec<String> = m.worktrees.iter().map(|w| w.key.clone()).collect();
+    let unlisted: Vec<String> = m.inst.keys().filter(|k| !keys.contains(k)).cloned().collect();
+    keys.extend(unlisted);
+    // Left running by a worktree that has been removed since.
+    for key in running.keys() {
+        if !keys.iter().any(|k| k.to_lowercase() == *key) && abandoned(&load_saved(&m.dir(key))) {
+            keys.push(key.clone());
+        }
+    }
+    for key in keys {
+        let homes = client_homes(&m.dir(&key));
+        let found = running.remove(&key.to_lowercase()).unwrap_or_default();
+        let inst = m.inst_mut(&key);
+        inst.server_pid = found.server;
+        inst.clients = homes.into_iter().map(|n| (n, None)).collect();
+        inst.clients.extend(found.clients.into_iter().map(|(n, pid)| (n, Some(pid))));
+    }
+}
+
 /// Finds the dev servers and clients that are running, and the client homes on disk.
 pub struct Scanner {
     sys: Option<System>,
@@ -325,7 +377,7 @@ impl Scanner {
     }
 
     pub fn scan(&mut self, model: &Shared) {
-        let root = norm(&lock(model).root.join("worktrees"));
+        let worktrees = lock(model).root.join("worktrees");
         if self.sys.is_none() {
             match System::new() {
                 Ok(sys) => self.sys = Some(sys),
@@ -341,40 +393,23 @@ impl Scanner {
             true,
             ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet).with_environ(UpdateKind::OnlyIfNotSet),
         );
-        let mut servers: HashMap<String, u32> = HashMap::new();
-        let mut clients: HashMap<String, BTreeMap<u32, u32>> = HashMap::new();
+        let mut running: HashMap<String, Running> = HashMap::new();
         for (pid, proc) in sys.processes() {
-            let Some(exe) = proc.exe() else { continue };
-            let exe_n = norm(exe);
-            let Some(rest) = exe_n.strip_prefix(&root).and_then(|r| r.strip_prefix('\\')) else { continue };
-            let Some(key) = rest.split('\\').next() else { continue };
-            let file = exe.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if file == exe_name(SERVER_EXE) {
-                servers.insert(key.to_owned(), pid.as_u32());
-            } else if file == exe_name(CLIENT_EXE) {
+            let Some((key, server)) = proc.exe().and_then(|exe| owner(&worktrees, exe)) else { continue };
+            if server {
+                running.entry(key).or_default().server = Some(pid.as_u32());
+            } else {
                 let home = proc.environ().iter().find_map(|v| {
                     let v = v.to_string_lossy();
                     let (k, val) = v.split_once('=')?;
                     k.eq_ignore_ascii_case("FIRESIDE_HOME").then(|| val.to_owned())
                 });
                 if let Some(n) = home.as_deref().and_then(client_index) {
-                    clients.entry(key.to_owned()).or_default().insert(n, pid.as_u32());
+                    running.entry(key).or_default().clients.insert(n, pid.as_u32());
                 }
             }
         }
-
-        let mut m = lock(model);
-        let keys: Vec<String> = m.worktrees.iter().map(|w| w.key.clone()).collect();
-        for key in keys {
-            let homes = client_homes(&m.dir(&key));
-            let running = clients.remove(&key).unwrap_or_default();
-            let inst = m.inst_mut(&key);
-            inst.server_pid = servers.get(&key).copied();
-            inst.clients = homes.into_iter().map(|n| (n, running.get(&n).copied())).collect();
-            for (n, pid) in running {
-                inst.clients.insert(n, Some(pid));
-            }
-        }
+        note_running(&mut lock(model), running);
     }
 }
 
@@ -400,11 +435,20 @@ fn client_homes(dir: &Path) -> Vec<u32> {
     out
 }
 
-fn kill(pid: u32) {
+/// Stops `pid` if it still is a server or client of the instance `key`. The process seen there may
+/// have ended, and its pid gone to another program. (On Windows that can't happen between the check
+/// and the end: `sys` holds the process open, which keeps its pid taken.)
+fn kill(model: &Shared, key: &str, pid: u32) {
     let Ok(mut sys) = System::new() else { return };
+    let worktrees = lock(model).root.join("worktrees");
     let pid = Pid::from_u32(pid);
-    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
-    if let Some(p) = sys.process(pid) {
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+    );
+    let Some(p) = sys.process(pid) else { return };
+    if p.exe().and_then(|exe| owner(&worktrees, exe)).is_some_and(|(k, _)| k == key.to_lowercase()) {
         p.kill();
         p.wait();
     }
@@ -853,7 +897,7 @@ pub fn client_label(n: u32) -> String {
 
 pub fn stop_client(model: &Shared, key: &str, n: u32) -> anyhow::Result<()> {
     if let Some(pid) = ctx(model, key)?.clients.get(&n).copied().flatten() {
-        kill(pid);
+        kill(model, key, pid);
     }
     lock(model).inst_mut(key).clients.insert(n, None);
     Ok(())
@@ -861,7 +905,7 @@ pub fn stop_client(model: &Shared, key: &str, n: u32) -> anyhow::Result<()> {
 
 pub fn stop_server(model: &Shared, key: &str) -> anyhow::Result<()> {
     if let Some(pid) = ctx(model, key)?.server_pid {
-        kill(pid);
+        kill(model, key, pid);
     }
     lock(model).inst_mut(key).server_pid = None;
     Ok(())
@@ -983,14 +1027,14 @@ fn ignore_missing(e: std::io::Error) -> std::io::Result<()> {
     if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }
 }
 
-/// Stops every dev server and client the launcher started, in every worktree.
+/// Stops every dev server and client the launcher started, in every worktree, removed ones too.
 pub fn stop_everything(model: &Shared) {
-    let pids: Vec<u32> = {
+    let running: Vec<(String, u32)> = {
         let m = lock(model);
-        m.inst.values().flat_map(|i| i.clients.values().flatten().copied().chain(i.server_pid)).collect()
+        m.inst.iter().flat_map(|(key, inst)| inst.pids().map(move |pid| (key.clone(), pid))).collect()
     };
-    for pid in pids {
-        kill(pid);
+    for (key, pid) in running {
+        kill(model, &key, pid);
     }
 }
 
@@ -1039,4 +1083,64 @@ pub fn ago(time: SystemTime) -> String {
 
 pub fn built_at(saved: &Saved) -> Option<SystemTime> {
     saved.bin.as_deref()?.parse::<u64>().ok().map(|s| UNIX_EPOCH + Duration::from_secs(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A launcher with its data in a folder of its own.
+    fn model(test: &str) -> Model {
+        let root = std::env::temp_dir().join(format!("fireside-launcher-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        Model::new(PathBuf::new(), root)
+    }
+
+    fn server(pid: u32) -> Running {
+        Running { server: Some(pid), ..Default::default() }
+    }
+
+    #[test]
+    fn a_folder_name_with_capitals_keeps_its_pids() {
+        let mut m = model("capitals");
+        let key = instance_key(Path::new("G:\\src\\Fireside"));
+        let path = PathBuf::from("G:\\src\\Fireside");
+        m.worktrees.push(Worktree { path, key: key.clone(), branch: String::new(), head: String::new(), info: None });
+        let exe = m.dir(&key).join("bin").join("1").join(exe_name(CLIENT_EXE));
+        let (found, _) = owner(&m.root.join("worktrees"), &exe).unwrap();
+        note_running(&mut m, HashMap::from([(found, Running { server: Some(7), clients: BTreeMap::from([(1, 8)]) })]));
+        assert_eq!(m.inst.len(), 1);
+        assert_eq!(m.inst[&key].pids().collect::<Vec<_>>(), [8, 7]);
+    }
+
+    #[test]
+    fn what_a_removed_worktree_left_running_can_be_stopped() {
+        let mut m = model("removed");
+        // Seen while its worktree was listed, and ended since.
+        m.inst.insert("ended".into(), Inst { server_pid: Some(5), ..Default::default() });
+        // Two that were running before the launcher opened. One's worktree is still there.
+        let there = m.root.join("there");
+        std::fs::create_dir_all(there.join(".git")).unwrap();
+        for (key, worktree) in [("gone", m.root.join("gone")), ("elsewhere", there)] {
+            let saved = Saved { worktree: worktree.display().to_string(), ..Default::default() };
+            store_saved(&m.dir(key), &saved).unwrap();
+        }
+        note_running(&mut m, HashMap::from([("gone".into(), server(6)), ("elsewhere".into(), server(7))]));
+        assert_eq!(m.inst.values().flat_map(Inst::pids).collect::<Vec<_>>(), [6]);
+        let _ = std::fs::remove_dir_all(&m.root);
+    }
+
+    #[test]
+    fn only_the_launchers_own_programs_are_killed() {
+        let mut m = model("kill");
+        let worktrees = m.root.join("worktrees");
+        let exe = |folder: &str, name| worktrees.join(folder).join(exe_name(name));
+        assert_eq!(owner(&worktrees, &exe("a-1", SERVER_EXE)), Some(("a-1".into(), true)));
+        assert_eq!(owner(&worktrees, &exe("a-1", CLIENT_EXE)), Some(("a-1".into(), false)));
+        assert_eq!(owner(&worktrees, &exe("a-1", "notepad")), None);
+        assert_eq!(owner(&m.root.join("work"), &exe("a-1", SERVER_EXE)), None);
+        // A pid that now belongs to another program: this one, which would end here.
+        m.inst.insert("a-1".into(), Inst { server_pid: Some(std::process::id()), ..Default::default() });
+        stop_everything(&Arc::new(Mutex::new(m)));
+    }
 }

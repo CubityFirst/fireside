@@ -279,6 +279,8 @@ pub struct Pings {
 
 #[derive(Clone)]
 pub struct Db {
+    /// A transaction that reads before it writes has to start with `BEGIN IMMEDIATE`. SQLite only
+    /// waits for another write to finish at the start of one: after a read, it fails at once.
     pub(crate) pool: SqlitePool,
     /// For searches, which can run long (see [`crate::search`]).
     pub(crate) search: SqlitePool,
@@ -297,6 +299,11 @@ pub fn now() -> i64 {
 /// Unix time in milliseconds.
 pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// Did the database cause `e`?
+pub fn failed(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| cause.is::<sqlx::Error>())
 }
 
 impl Db {
@@ -320,6 +327,13 @@ impl Db {
     }
 
     async fn open_with(path: &Path, flushed: bool) -> anyhow::Result<Self> {
+        // SQLite would make one everyone can read. The -wal and -shm files get this one's mode.
+        if !path.exists()
+            && let Err(e) = crate::private::create(path)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(e).with_context(|| format!("creating {}", path.display()));
+        }
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -410,7 +424,7 @@ impl Db {
     /// overridable bits are stored. False if the channel or role doesn't exist.
     pub async fn set_overwrite(&self, channel: ChannelId, o: Overwrite) -> anyhow::Result<bool> {
         let o = o.clean();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let found: Option<(i64,)> =
             sqlx::query_as("SELECT 1 FROM channels WHERE id = ? AND EXISTS (SELECT 1 FROM roles WHERE id = ?)")
                 .bind(channel)
@@ -514,7 +528,7 @@ impl Db {
         category: Option<CategoryId>,
         index: usize,
     ) -> anyhow::Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let exists: Option<(i64,)> =
             sqlx::query_as("SELECT id FROM channels WHERE id = ?").bind(id).fetch_optional(&mut *tx).await?;
         if exists.is_none() {
@@ -581,7 +595,7 @@ impl Db {
 
     /// Deletes a category. Its channels move to the end of the uncategorized ones, in order.
     pub async fn delete_category(&self, id: CategoryId) -> anyhow::Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let (top,): (i64,) =
             sqlx::query_as("SELECT COALESCE(MAX(position), -1) + 1 FROM channels WHERE category_id IS NULL")
                 .fetch_one(&mut *tx)
@@ -598,7 +612,7 @@ impl Db {
 
     /// Moves a category to `index` among the categories (clamped to the end).
     pub async fn move_category(&self, id: CategoryId, index: usize) -> anyhow::Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut order: Vec<i64> = sqlx::query_as::<_, (i64,)>("SELECT id FROM categories ORDER BY position, id")
             .fetch_all(&mut *tx)
             .await?
@@ -887,7 +901,7 @@ impl Db {
     /// [`Self::prune_candidates`] stays. Keys they redeemed keep their `used_at` but lose
     /// `used_by`, which references the deleted row. Returns who was removed.
     pub async fn prune_members(&self, uids: &[String], cutoff: i64) -> anyhow::Result<Vec<String>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut removed = Vec::new();
         for uid in uids {
             let gone: Option<(String,)> =
@@ -991,7 +1005,7 @@ impl Db {
         if id == EVERYONE_ROLE {
             return Ok(false);
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut order = Self::role_order(&mut tx).await?;
         let Some(from) = order.iter().position(|r| *r == id) else { return Ok(false) };
         order.remove(from);
@@ -1156,7 +1170,7 @@ impl Db {
     /// (see [`resolve_group`]). `None` if the key doesn't exist or was already used. A key whose
     /// group matches no role is still used up.
     pub async fn redeem_privilege_key(&self, token: &str, uid: &str) -> anyhow::Result<Option<Redeemed>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row: Option<(String,)> =
             sqlx::query_as("SELECT grp FROM privilege_keys WHERE token = ? AND used_at IS NULL")
                 .bind(token.trim())
@@ -1233,13 +1247,36 @@ impl Db {
     pub async fn insert_message_with(
         &self,
         channel: ChannelId,
-        (uid, nickname): (&str, &str),
+        author: (&str, &str),
         body: &str,
         pings: Pings,
         reply: Option<Reply>,
         files: &[AttachmentId],
     ) -> anyhow::Result<Option<TextMessage>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut message = Self::store_message(&mut tx, channel, author, body, pings, reply).await?;
+        if !crate::attachments::claim_for_message(&mut tx, files, author.0, channel, message.id).await? {
+            return Ok(None);
+        }
+        tx.commit().await?;
+        if !files.is_empty() {
+            // Not `message.reply`: its preview counted the original's files already.
+            let reply = message.reply.take();
+            self.add_attachments([&mut message]).await?;
+            message.reply = reply;
+        }
+        Ok(Some(message))
+    }
+
+    /// Stores a message without files, as part of `tx`.
+    pub(crate) async fn store_message(
+        tx: &mut sqlx::SqliteConnection,
+        channel: ChannelId,
+        (uid, nickname): (&str, &str),
+        body: &str,
+        pings: Pings,
+        reply: Option<Reply>,
+    ) -> anyhow::Result<TextMessage> {
         let Pings { people: pings, mass, roles: role_pings, here } = pings;
         // `sent_ms` is unique and increasing per channel (see migration 0008); `sent_at` is its
         // second. It's also after everyone's read markers for the channel: an IRC client may mark
@@ -1266,9 +1303,6 @@ impl Db {
         .bind(reply.as_ref().map(|r| r.to))
         .fetch_one(&mut *tx)
         .await?;
-        if !crate::attachments::claim_for_message(&mut tx, files, uid, channel, id).await? {
-            return Ok(None);
-        }
         if mass == Some(MassMention::Here) && !here.is_empty() {
             sqlx::query(
                 "INSERT INTO here_pings (message_id, uid)
@@ -1279,8 +1313,7 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         }
-        tx.commit().await?;
-        let mut message = TextMessage {
+        Ok(TextMessage {
             id,
             channel,
             author_uid: uid.to_owned(),
@@ -1295,14 +1328,7 @@ impl Db {
             pinned: None,
             reactions: Vec::new(),
             attachments: Vec::new(),
-        };
-        if !files.is_empty() {
-            // Not `message.reply`: its preview counted the original's files already.
-            let reply = message.reply.take();
-            self.add_attachments([&mut message]).await?;
-            message.reply = reply;
-        }
-        Ok(Some(message))
+        })
     }
 
     /// A preview of message `id` for a reply to it, if it exists and is in `channel`.
@@ -1388,7 +1414,7 @@ impl Db {
     /// Puts every message with a `:` in it through `rewrite`, in one transaction, and returns how
     /// many changed. For one-off conversions of what's stored.
     pub async fn rewrite_bodies(&self, rewrite: impl Fn(&str) -> String) -> anyhow::Result<u64> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let rows: Vec<(i64, String)> =
             sqlx::query_as("SELECT id, body FROM messages WHERE instr(body, ':') > 0").fetch_all(&mut *tx).await?;
         let mut changed = 0;
@@ -1943,6 +1969,49 @@ mod tests {
         assert_eq!(db.redeem_privilege_key(&key, "carol").await.unwrap().unwrap().role, None);
         assert!(db.member_roles("carol").await.unwrap().is_empty());
         assert!(db.redeem_privilege_key(&key, "carol").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn changes_that_read_first_wait_for_another_write() {
+        let (db, _guard) = open().await;
+        for uid in ["alice", "old"] {
+            add_user(&db, uid).await;
+        }
+        let general = db.channels().await.unwrap().iter().find(|c| c.name == "general").unwrap().id;
+        let categories = db.categories().await.unwrap();
+        let mods = db.create_role("Mods", None, Permissions::NONE, false, false).await.unwrap();
+        let key = db.create_privilege_key("mods").await.unwrap();
+        let hidden = Overwrite { role: EVERYONE_ROLE, allow: Permissions::NONE, deny: Permissions::VIEW_CHANNELS };
+        let old = ["old".to_owned()];
+        let account = crate::sign_in::oidc::Account {
+            sub: "1".into(),
+            name: "Alice".into(),
+            admin: false,
+            groups: Vec::new(),
+            id_token: String::new(),
+        };
+
+        let writing = db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let (_, set, channel, deleted, category, role, redeemed, pruned, signed_in) = tokio::join!(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                writing.commit().await.unwrap();
+            },
+            db.set_overwrite(general, hidden),
+            db.move_channel(general, None, 0),
+            db.delete_category(categories[1].id),
+            db.move_category(categories[0].id, 0),
+            db.move_role(mods, 1),
+            db.redeem_privilege_key(&key, "alice"),
+            db.prune_members(&old, now() + 1),
+            db.sign_in("alice", "https://id.example", &account, &[], now() + 100),
+        );
+        for changed in [set, channel, deleted, category, role] {
+            assert!(changed.unwrap());
+        }
+        assert_eq!(redeemed.unwrap().unwrap().role.map(|r| r.id), Some(mods));
+        assert_eq!(pruned.unwrap(), old);
+        signed_in.unwrap();
     }
 
     async fn set_last_seen(db: &Db, uid: &str, at: i64) {

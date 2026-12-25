@@ -164,7 +164,15 @@ fn swatch(rgb: Option<[u8; 3]>, selected: bool, p: &Palette) -> El {
         Some([r, g, b]) => (format!("profile/banner-{r:02x}{g:02x}{b:02x}"), format!("Banner #{r:02x}{g:02x}{b:02x}")),
         None => ("profile/banner-none".to_owned(), "No banner colour".to_owned()),
     };
-    let mut s = el().key(key).role("radio").label(label.clone()).help(label).size(28.0, 28.0).radius(14.0).center();
+    let mut s = el()
+        .key(key)
+        .role("radio")
+        .label(label.clone())
+        .help(label)
+        .checked(selected)
+        .size(28.0, 28.0)
+        .radius(14.0)
+        .center();
     s = match rgb {
         Some([r, g, b]) => s.fill(Color::srgb_u8(r, g, b)),
         None => s.fill(p.chrome).border(1.5, p.faint).child(icon(&icons::CLOSE, 16.0).color(p.faint)),

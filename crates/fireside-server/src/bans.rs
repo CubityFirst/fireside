@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use fireside_proto::bans::{self, Ban, BannedBy};
-use fireside_proto::{Hierarchy, JoinMethod, Member, Permissions, Role, RoleId, ServerMsg, SessionId, UserInfo};
+use fireside_proto::{Hierarchy, Permissions, Role, RoleId, ServerMsg, SessionId};
 
 use crate::Ctx;
 use crate::conn::close_soon;
@@ -260,19 +260,13 @@ impl Ctx {
     /// may ban the rest.
     async fn announce_ban_change(&self, uid: &str) -> anyhow::Result<()> {
         let Some(member) = self.db.member(uid).await? else { return Ok(()) };
-        let roles = self.roles();
-        let may = |u: &UserInfo, perm| u.permissions(&roles).has(perm);
-        // How they joined is for people who manage roles, as in the member list.
-        self.hub.send_each(None, |u| {
-            let joined_via =
-                if may(u, Permissions::ASSIGN_ROLES) { member.joined_via.clone() } else { JoinMethod::Unknown };
-            ServerMsg::MemberUpdated(Member { joined_via, ..member.clone() })
-        });
+        self.announce_member(&member);
         let msg = match self.db.ban_of(uid).await? {
             Some(ban) => ServerMsg::BanAdded(ban),
             None => ServerMsg::BanLifted { uid: uid.to_owned() },
         };
-        self.hub.broadcast_if(&msg, None, |u| may(u, Permissions::BAN_MEMBERS));
+        let roles = self.roles();
+        self.hub.broadcast_if(&msg, None, |u| u.permissions(&roles).has(Permissions::BAN_MEMBERS));
         self.integrations.ban_changed(self, uid).await;
         Ok(())
     }

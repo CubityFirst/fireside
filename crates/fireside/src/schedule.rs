@@ -21,6 +21,10 @@ pub const SINCE: u32 = 18;
 pub const CUSTOM_FIELD: &str = "send-later/custom";
 /// The hour a day without a time means ("tomorrow", "monday").
 const MORNING: i8 = 9;
+/// The hour "tonight" means.
+const EVENING: i8 = 20;
+/// The hour before which it's still last night.
+const NIGHT_END: i8 = 5;
 
 #[derive(Default)]
 pub struct ScheduleUi {
@@ -144,8 +148,8 @@ enum Roll {
 }
 
 /// Reads a time typed in the menu: `18:30`, `6pm`, `6:30 pm`, `noon`, `tomorrow 9am`,
-/// `fri 17:00`, `24 dec 18:00`, `2026-12-24 18:00`, or `in 2h`, `in 1h 30m`, `in 3 days`. A
-/// time alone is the next time it comes round; a day alone is 09:00.
+/// `fri 17:00`, `24 dec 18:00`, `2026-12-24 18:00`, `tonight 8`, or `in 2h`, `in 1h 30m`, `in 3
+/// days`. A time alone is the next time it comes round; a day alone is 09:00, and `tonight` 20:00.
 pub fn parse(input: &str, now: &Zoned) -> Option<Zoned> {
     let text = input.trim().to_lowercase();
     if let Some(span) = parse_in(&text) {
@@ -167,16 +171,29 @@ pub fn parse(input: &str, now: &Zoned) -> Option<Zoned> {
             day = Some(d);
             i += used;
         } else if time.is_none()
-            && let Some((t, used)) = parse_time(words[i], words.get(i + 1).copied())
+            && let Some((hour, minute, bare, used)) = parse_time(words[i], words.get(i + 1).copied())
         {
-            time = Some(t);
+            time = Some(((hour, minute), bare));
             i += used;
         } else {
             return None;
         }
     }
-    let (date, roll) = day.unwrap_or((now.date(), Roll::Day));
-    let mut result = at(date, time.unwrap_or((MORNING, 0)), now.time_zone())?;
+    let (date, mut roll) = day.unwrap_or((now.date(), Roll::Day));
+    let tonight = words.contains(&"tonight");
+    let ((mut hour, minute), bare) = time.unwrap_or(((if tonight { EVENING } else { MORNING }, 0), false));
+    if tonight {
+        match hour {
+            12 if bare => hour = 0,
+            NIGHT_END..12 if bare => hour += 12,
+            _ => {}
+        }
+        // After midnight is still tonight.
+        if hour < NIGHT_END {
+            roll = Roll::Day;
+        }
+    }
+    let mut result = at(date, (hour, minute), now.time_zone())?;
     if result <= *now {
         let step: Span = match roll {
             Roll::None => return Some(result),
@@ -184,7 +201,7 @@ pub fn parse(input: &str, now: &Zoned) -> Option<Zoned> {
             Roll::Week => 7.days(),
             Roll::Year => 1.year(),
         };
-        result = at(date.checked_add(step).ok()?, time.unwrap_or((MORNING, 0)), now.time_zone())?;
+        result = at(date.checked_add(step).ok()?, (hour, minute), now.time_zone())?;
     }
     Some(result)
 }
@@ -231,11 +248,12 @@ fn parse_in(text: &str) -> Option<Span> {
     (any && minutes <= 366 * 24 * 60).then(|| minutes.minutes())
 }
 
-/// `9`, `09:30`, `21:30`, `9pm`, `9:30am`, `9 pm`, `noon`, `midnight`, and how many words it took.
-fn parse_time(word: &str, next: Option<&str>) -> Option<((i8, i8), usize)> {
+/// `9`, `09:30`, `21:30`, `9pm`, `9:30am`, `9 pm`, `noon`, `midnight`, whether it's only numbers, and
+/// how many words it took.
+fn parse_time(word: &str, next: Option<&str>) -> Option<(i8, i8, bool, usize)> {
     match word {
-        "noon" | "midday" => return Some(((12, 0), 1)),
-        "midnight" => return Some(((0, 0), 1)),
+        "noon" | "midday" => return Some((12, 0, false, 1)),
+        "midnight" => return Some((0, 0, false, 1)),
         _ => {}
     }
     let (mut core, mut pm, mut used) = (word, None, 1);
@@ -269,10 +287,10 @@ fn parse_time(word: &str, next: Option<&str>) -> Option<((i8, i8), usize)> {
         None if hour <= 23 => hour,
         None => return None,
     };
-    Some(((hour, minute), used))
+    Some((hour, minute, pm.is_none(), used))
 }
 
-/// `today`, `tomorrow`, a weekday, `2026-12-24`, `24 dec`, `dec 24th`, and how many words it took.
+/// `today`, `tonight`, `tomorrow`, a weekday, `2026-12-24`, `24 dec`, `dec 24th`, and how many words it took.
 fn parse_day(words: &[&str], today: Date) -> Option<((Date, Roll), usize)> {
     let first = *words.first()?;
     match first {
@@ -476,6 +494,19 @@ mod tests {
         assert_eq!(read("dec 24, 18:00").as_deref(), Some("Thu 2026-12-24 18:00"));
         // An exact day that's over stays put, so the menu can say it's passed.
         assert_eq!(read("today 8:00").as_deref(), Some("Mon 2026-12-21 08:00"));
+    }
+
+    #[test]
+    fn tonight_is_in_the_evening() {
+        for input in ["tonight", "tonight 8", "8 tonight", "tonight at 8pm", "tonight 20:00"] {
+            assert_eq!(read(input).as_deref(), Some("Mon 2026-12-21 20:00"), "{input:?}");
+        }
+        assert_eq!(read("tonight 9:30").as_deref(), Some("Mon 2026-12-21 21:30"));
+        for input in ["tonight midnight", "tonight at 12", "tonight 12am"] {
+            assert_eq!(read(input).as_deref(), Some("Tue 2026-12-22 00:00"), "{input:?}");
+        }
+        assert_eq!(read("tonight 1").as_deref(), Some("Tue 2026-12-22 01:00"));
+        assert_eq!(custom("tonight 8am", &monday()), Custom::Past);
     }
 
     #[test]

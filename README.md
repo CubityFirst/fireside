@@ -211,6 +211,11 @@ invite link: fireside://localhost:7710?fp=3f9a…
 nobody has claimed this server yet. Admin privilege key (use it once): Xk2…
 ```
 
+On Linux and macOS only the account the server runs as can open `config.toml`, the certificate's key,
+the database and attached files, so run its commands as that account. If every account can open one of
+them, the server puts that right when it starts. It leaves alone a file you've opened to just a group
+(mode `0640`), and an attachments folder outside the data directory.
+
 Set `public_address` in `config.toml` (for example `voice.example.com:7710`) so the printed link
 works for other people, and open **UDP** port 7710 in your firewall.
 

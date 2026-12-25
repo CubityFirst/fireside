@@ -188,6 +188,31 @@ fn a_code_you_didnt_save_doesnt_count() {
 }
 
 #[test]
+fn a_code_is_only_copied_if_the_clipboard_took_it() {
+    let mut w = World::new();
+    let clipboard = rune::clipboard::memory();
+    w.rt.use_clipboard(&clipboard);
+    w.rt.update(|s, _| s.make_recovery_code());
+    w.rt.frame(1.0);
+    let copy = |w: &mut World| {
+        w.click("recovery/copy");
+        w.rt.update(|s, _| assert!(s.settle_copies()));
+        w.rt.frame(2.0);
+    };
+    let says_copied = |w: &World| !w.rt.find_all_by_role("button", "Copied").is_empty();
+
+    clipboard.fail_writes(Some("it's busy"));
+    copy(&mut w);
+    assert!(!says_copied(&w) && w.rt.find("recovery/copy-failed").is_some());
+
+    clipboard.fail_writes(None);
+    copy(&mut w);
+    assert!(says_copied(&w) && w.rt.find("recovery/copy-failed").is_none());
+    let Some(Dialog::Save { code, .. }) = &w.rt.state.recovery.dialog else { panic!() };
+    assert_eq!(clipboard.text().unwrap().as_str(), code.text().as_str());
+}
+
+#[test]
 fn the_newest_goes_to_every_server() {
     let mut w = World::new();
     w.offers(0, Some("Ash"), None);

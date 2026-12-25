@@ -43,8 +43,8 @@ fn main() {
     let settings = AudioSettings {
         mode: TransmitMode::VoiceActivity,
         vad_threshold_db: threshold,
-        input_device: std::env::var("LOOPBACK_INPUT").ok(),
-        output_device: std::env::var("LOOPBACK_OUTPUT").ok(),
+        input_device: std::env::var("LOOPBACK_INPUT").ok().map(|name| name.as_str().into()),
+        output_device: std::env::var("LOOPBACK_OUTPUT").ok().map(|name| name.as_str().into()),
         ..AudioSettings::default()
     };
     let started = Instant::now();

@@ -30,7 +30,12 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
             let code = el().w_full().padding(14.0).radius(8.0).fill(p.chrome).center().child(
                 text(code.text().to_string()).key("recovery/code").font(theme::MONO).color(p.text).selectable(true),
             );
+            let copied = copied.as_ref().and_then(|c| c.outcome.as_ref());
+            let copy = if copied == Some(&Ok(())) { "Copied" } else { "Copy" };
             let mut body = vec![paragraph(what, p), code, paragraph(WHERE, p)];
+            if let Some(Err(why)) = copied {
+                body.push(alert(why, p).key("recovery/copy-failed"));
+            }
             if s.recovery.backup().is_some() {
                 body.push(paragraph("It takes the place of the code you have now.", p));
             }
@@ -39,7 +44,7 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    button("recovery/copy", if *copied { "Copied" } else { "Copy" }, Kind::Secondary, p)
+                    button("recovery/copy", copy, Kind::Secondary, p)
                         .on_press(|s: &mut State, tx: &mut Tx| s.copy_recovery_code(tx)),
                 )
                 .child(spacer())

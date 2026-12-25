@@ -122,14 +122,7 @@ pub fn clean_name(name: &str) -> String {
         .map(|c| if c.is_control() || r#"<>:"|?*"#.contains(c) { '_' } else { c })
         .collect();
     trim_name(&mut out);
-    if out.len() > MAX_NAME {
-        // The extension stays, unless it's too long to be one.
-        let ext = out.rfind('.').map(|i| out[i..].to_owned()).filter(|e| e.len() <= 16).unwrap_or_default();
-        let cut = out.floor_char_boundary(MAX_NAME - ext.len());
-        out.truncate(cut);
-        trim_name(&mut out);
-        out.push_str(&ext);
-    }
+    shorten(&mut out);
     if out.is_empty() {
         return "file".to_owned();
     }
@@ -137,8 +130,21 @@ pub fn clean_name(name: &str) -> String {
     let numbered = |prefix| stem.strip_prefix(prefix).is_some_and(|n: &str| n.len() == 1 && n != "0" && is_digit(n));
     if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT") {
         out.insert(0, '_');
+        shorten(&mut out);
     }
     out
+}
+
+/// Cuts a trimmed `name` to [`MAX_NAME`] bytes, keeping its extension.
+fn shorten(name: &mut String) {
+    if name.len() <= MAX_NAME {
+        return;
+    }
+    // One longer than 16 bytes is part of the name.
+    let ext = name.rfind('.').map(|i| name[i..].to_owned()).filter(|e| e.len() <= 16).unwrap_or_default();
+    name.truncate(name.floor_char_boundary(MAX_NAME - ext.len()));
+    trim_name(name);
+    name.push_str(&ext);
 }
 
 fn is_digit(s: &str) -> bool {
@@ -248,12 +254,22 @@ mod tests {
 
     #[test]
     fn long_names_keep_their_extension() {
-        for raw in ["é".repeat(300) + ".jpeg", "x".repeat(300), format!("a.{}", "b".repeat(300)), " .".repeat(200)] {
+        let b = "b".repeat(300);
+        for raw in [
+            "é".repeat(300) + ".jpeg",
+            "x".repeat(300),
+            format!("a.{b}"),
+            " .".repeat(200),
+            format!("con.{b}"),
+            format!("con.{b}.txt"),
+        ] {
             let clean = clean_name(&raw);
             assert!(!clean.is_empty() && clean.len() <= MAX_NAME, "{clean}");
             assert_eq!(clean_name(&clean), clean);
         }
         assert!(clean_name(&("é".repeat(300) + ".jpeg")).ends_with("é.jpeg"));
+        // Only a reserved name once it's cut.
+        assert_eq!(clean_name(&format!("con{}x.txt", " ".repeat(300))), "_con.txt");
     }
 
     #[test]

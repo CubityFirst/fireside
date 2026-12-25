@@ -156,6 +156,7 @@ fn main() -> anyhow::Result<()> {
                 c.core.send(Command::BeginSignIn { server: 1, url });
             }
             ServerEvent::Message(ServerMsg::SignInFailed { message }) => bail!("failed: {message}"),
+            ServerEvent::Message(ServerMsg::BackupRefused { message }) => bail!("backup refused: {message}"),
             ServerEvent::Message(ServerMsg::SignedOut { url }) => {
                 println!("signed out here. Open this to sign out there:\n{url}");
                 return Ok(());

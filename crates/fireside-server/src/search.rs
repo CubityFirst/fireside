@@ -49,10 +49,18 @@ pub struct Found {
 /// except a single letter, which would match nearly everything.
 fn match_expression(terms: &[Term]) -> String {
     let quoted = terms.iter().map(|t| {
-        let whole = t.phrase || (t.text.len() == 1);
+        let whole = t.phrase || single_letter(&t.text);
         format!("\"{}\"{}", t.text.replace('"', "\"\""), if whole { "" } else { " *" })
     });
     quoted.collect::<Vec<_>>().join(" AND ")
+}
+
+/// Whether `text` is one letter of an alphabet. One character can be a whole word in Chinese,
+/// Japanese, Korean, Thai and their neighbours, and the index doesn't split their words up, so
+/// those don't count.
+fn single_letter(text: &str) -> bool {
+    let word = |c: char| matches!(c, '\u{0E00}'..='\u{109F}' | '\u{1780}'..='\u{17FF}' | '\u{2E80}'..);
+    text.chars().count() == 1 && !text.contains(word)
 }
 
 impl Db {
@@ -221,6 +229,13 @@ mod tests {
         assert_eq!(read("raid night"), r#""raid" * AND "night" *"#);
         assert_eq!(read(r#""raid night" a"#), r#""raid night" AND "a""#);
         assert_eq!(read("body:x* OR NOT(y)"), r#""body:x*" * AND "OR" * AND "NOT(y)" *"#);
+    }
+
+    #[test]
+    fn one_letter_is_only_itself_in_any_alphabet() {
+        let read = |text: &str| match_expression(&terms(text));
+        assert_eq!(read("é я ế ω"), r#""é" AND "я" AND "ế" AND "ω""#);
+        assert_eq!(read("日 か 비 ก"), r#""日" * AND "か" * AND "비" * AND "ก" *"#);
     }
 
     #[tokio::test]

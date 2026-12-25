@@ -84,7 +84,8 @@ pub fn snippet(body: &str) -> (String, u8) {
 /// The same links the app shows as embeds.
 pub fn is_image_link(word: &str) -> bool {
     let lower = word.to_ascii_lowercase();
-    let Some(start) = lower.find("http://").or_else(|| lower.find("https://")) else { return false };
+    // The first one: a link can have another inside it.
+    let Some(start) = ["http://", "https://"].into_iter().filter_map(|s| lower.find(s)).min() else { return false };
     // Only wrapping punctuation, or a Markdown image's `![alt](`, may come before the link.
     let before = &lower[..start];
     let wrapped = before.chars().all(|c| matches!(c, '<' | '(' | '"' | '\'' | '*' | '_'));
@@ -131,7 +132,13 @@ mod tests {
 
     #[test]
     fn only_picture_urls_are_image_links() {
-        for yes in ["https://a.example/b.png", "<http://a.example/x/y.jpeg>", "https://a.example/b.webp#frag"] {
+        for yes in [
+            "https://a.example/b.png",
+            "<http://a.example/x/y.jpeg>",
+            "https://a.example/b.webp#frag",
+            "https://web.archive.org/web/2020/http://a.example/b.png",
+            "https://a.example/b.png?src=http://b.example/c",
+        ] {
             assert!(is_image_link(yes), "{yes}");
         }
         for no in ["https://a.example/", "https://photo.gif", "ftp://a.example/b.png", "see:https://a.example/b.png"] {

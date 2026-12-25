@@ -128,6 +128,7 @@ pub fn toggle(key: &str, label: &str, on: bool, p: &Palette) -> El {
         .key(key.to_owned())
         .role("switch")
         .label(label.to_owned())
+        .checked(on)
         .w_full()
         .h(36.0)
         .gap(12.0)
@@ -414,5 +415,59 @@ mod date_tests {
         assert_eq!(date(1_709_251_200), "1 Mar 2024");
         assert_eq!(date(1_798_675_200), "31 Dec 2026");
         assert_eq!(date(-1), "31 Dec 1969");
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use rune::a11y::{Role, Toggled};
+    use rune::{Env, Runtime};
+
+    use crate::state::State;
+
+    /// What a screen reader hears of the switch or checkbox `key`: whether it's on. Every other one
+    /// on the page says so too.
+    fn on(rt: &Runtime<State>, key: &str) -> Option<Toggled> {
+        let tree = rt.accessibility_tree();
+        for (_, node) in &tree.nodes {
+            let either = matches!(node.role(), Role::Switch | Role::CheckBox);
+            assert!(!either || node.toggled().is_some(), "{:?} doesn't say", node.label());
+        }
+        tree.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).and_then(|(_, n)| n.toggled())
+    }
+
+    #[test]
+    fn switches_and_checkboxes_say_whether_they_are_on() {
+        type Scene = (fn(&mut State), &'static str);
+        let scenes: [Scene; 7] = [
+            (crate::voice_settings, "voice/noise-suppression"),
+            (crate::profile_card, "profile-card/local-mute"),
+            (crate::roles, "roles/hoist"),
+            (crate::roles, "roles/mentionable"),
+            (crate::reply_composer, "chat/replying/ping"),
+            (crate::app_edit, "integrations/channel-7"),
+            (crate::members_prune, "dialog/prune-roles"),
+        ];
+        for (scene, key) in scenes {
+            let mut s = crate::offline_state();
+            scene(&mut s);
+            let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 2400.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            let before = on(&rt, key);
+            rt.click(key);
+            rt.frame(1.0);
+            let after = on(&rt, key);
+            let flipped = [(Toggled::False, Toggled::True), (Toggled::True, Toggled::False)];
+            assert!(before.zip(after).is_some_and(|both| flipped.contains(&both)), "{key}: {before:?}, {after:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_of_members_partly_ticked_is_neither() {
+        let mut s = crate::offline_state();
+        crate::members_bulk(&mut s);
+        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 2400.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert_eq!(on(&rt, "members/select-page"), Some(Toggled::Mixed));
     }
 }

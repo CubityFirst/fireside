@@ -24,8 +24,6 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use fireside_proto::video::StreamId;
-
 /// How often the budget is reconsidered.
 const WINDOW: Duration = Duration::from_millis(500);
 /// A queue this long is delaying voice.
@@ -104,7 +102,9 @@ struct Empty {
 /// The upload side of one connection, shared by the video streams on it.
 #[derive(Debug)]
 pub(crate) struct Uplink {
-    streams: HashMap<StreamId, Stream>,
+    /// By the number each got from [`Self::join`].
+    streams: HashMap<u32, Stream>,
+    joined: u32,
     /// Bits per second for all streams together. `None` until there has been a queue.
     budget: Option<f64>,
 
@@ -146,6 +146,7 @@ impl Uplink {
     pub fn new(now: Instant) -> Self {
         Self {
             streams: HashMap::new(),
+            joined: 0,
             budget: None,
             base: [Duration::MAX; 2],
             base_since: now,
@@ -170,17 +171,27 @@ impl Uplink {
         }
     }
 
-    pub fn join(&mut self, stream: StreamId) {
+    /// Adds a stream. Returns what to call it here: not its stream id, as the one before it on that id
+    /// may still be ending.
+    pub fn join(&mut self) -> u32 {
+        let stream = self.joined;
+        self.joined += 1;
         self.streams.insert(stream, Stream { wanted: 0, sent: 0, blocked: false, used: 1.0 });
+        stream
     }
 
-    pub fn leave(&mut self, stream: StreamId) {
+    pub fn leave(&mut self, stream: u32) {
         self.streams.remove(&stream);
+    }
+
+    #[cfg(test)]
+    pub fn streams(&self) -> usize {
+        self.streams.len()
     }
 
     /// Whether `stream` may send a frame, given the connection's round trip and how long ago its
     /// oldest frame still on its way was sent.
-    pub fn ready(&mut self, stream: StreamId, rtt: Duration, oldest: Option<Duration>, now: Instant) -> bool {
+    pub fn ready(&mut self, stream: u32, rtt: Duration, oldest: Option<Duration>, now: Instant) -> bool {
         // First: the best round trip mustn't run out while waiting for the line to get back to it.
         if self.paused(rtt, now) {
             return false;
@@ -207,14 +218,14 @@ impl Uplink {
     }
 
     /// The bitrate for `stream`, which would use `wanted` alone.
-    pub fn bitrate(&mut self, stream: StreamId, wanted: u32) -> u32 {
+    pub fn bitrate(&mut self, stream: u32, wanted: u32) -> u32 {
         if let Some(s) = self.streams.get_mut(&stream) {
             s.wanted = wanted;
         }
         self.share(stream, wanted)
     }
 
-    pub fn sent(&mut self, stream: StreamId, bytes: usize, now: Instant) {
+    pub fn sent(&mut self, stream: u32, bytes: usize, now: Instant) {
         if let Some(s) = self.streams.get_mut(&stream) {
             s.sent += bytes as u64;
         }
@@ -289,7 +300,7 @@ impl Uplink {
     }
 
     /// `stream`'s part of the budget: what it wants, scaled down by what the others want and use.
-    fn share(&self, stream: StreamId, wanted: u32) -> u32 {
+    fn share(&self, stream: u32, wanted: u32) -> u32 {
         let Some(budget) = self.budget else { return wanted };
         let others: f64 =
             self.streams.iter().filter(|(id, _)| **id != stream).map(|(_, s)| f64::from(s.wanted) * s.used).sum();
@@ -318,8 +329,7 @@ impl Uplink {
         (self.asked, self.held) = (0, 0);
         let long_held = std::mem::replace(&mut self.was_held, held) && held;
 
-        let targets: HashMap<StreamId, u32> =
-            self.streams.iter().map(|(&id, s)| (id, self.share(id, s.wanted))).collect();
+        let targets: HashMap<u32, u32> = self.streams.iter().map(|(&id, s)| (id, self.share(id, s.wanted))).collect();
         let (mut sent, mut wanted, mut expected) = (0.0, 0.0, 0.0);
         // Whether a stream is really sending, and whether one could use more than its part.
         let (mut pushing, mut short) = (false, false);
@@ -499,7 +509,7 @@ mod tests {
         }
 
         fn add(&mut self, wanted: u32) {
-            self.uplink.join(self.streams.len() as StreamId);
+            self.uplink.join();
             self.streams.push(Sender {
                 wanted,
                 use_: 1.0,
@@ -549,13 +559,13 @@ mod tests {
                     s.frames.pop_front();
                 }
                 let oldest = s.frames.front().map(|(sent, _)| now - *sent);
-                if !self.uplink.ready(i as StreamId, self.smoothed, oldest, at) {
+                if !self.uplink.ready(i as u32, self.smoothed, oldest, at) {
                     if self.uplink.measuring() && self.measures {
                         self.send(40, false);
                     }
                     continue;
                 }
-                s.target = self.uplink.bitrate(i as StreamId, s.wanted);
+                s.target = self.uplink.bitrate(i as u32, s.wanted);
                 if i == 0 {
                     self.rates.push(s.target);
                 }
@@ -566,7 +576,7 @@ mod tests {
                 s.to_key = if s.to_key == 0 { 299 } else { s.to_key - 1 };
                 let bytes = (f64::from(s.target) / 8.0 / 30.0 * s.use_ * vary * key) as usize;
                 s.sent += 1;
-                self.uplink.sent(i as StreamId, bytes, at);
+                self.uplink.sent(i as u32, bytes, at);
                 let done = self.send(bytes, true);
                 self.streams[i].frames.push_back((now, done));
             }
@@ -777,7 +787,7 @@ mod tests {
         let start = Instant::now();
         let ms = Duration::from_millis;
         let mut uplink = Uplink::new(start);
-        uplink.join(0);
+        uplink.join();
         assert!(uplink.ready(0, ms(40), None, start));
         uplink.budget = Some(1e6);
         uplink.queue = Some(Queue { last: ms(100), longest: ms(100), windows: PATIENCE, budget: None });

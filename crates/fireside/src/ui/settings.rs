@@ -12,7 +12,7 @@ use super::widgets::{
 use crate::icons;
 use crate::keybinds::{Action, key_label};
 use crate::mic_test::{self, Level};
-use crate::state::{MIC_FLOOR_DB, State, UserTab, default_device_label};
+use crate::state::{MIC_FLOOR_DB, State, UserTab};
 use crate::theme::{self, Palette};
 
 /// Shared by user and server settings: a nav column, the page, and a close button.
@@ -368,6 +368,19 @@ fn identity_list(s: &State, p: &Palette) -> El {
         c = c.child(text(why.clone()).font(theme::LABEL).color(p.danger).w_full().wrap());
     } else if let Some(notice) = &ids.notice {
         c = c.child(text(notice.clone()).font(theme::LABEL).color(p.muted).w_full().wrap());
+    } else if let Some((nickname, copied)) = &ids.copied
+        && let Some(outcome) = &copied.outcome
+    {
+        let stays = if cfg!(target_arch = "wasm32") {
+            "It stays on the clipboard until you copy something else."
+        } else {
+            "Fireside clears it from the clipboard in two minutes."
+        };
+        let (what, color) = match outcome {
+            Ok(()) => (format!("Copied the export key for {nickname}. {stays}"), p.muted),
+            Err(why) => (why.clone(), p.danger),
+        };
+        c = c.child(text(what).key("identities/copied").font(theme::LABEL).color(color).w_full().wrap());
     }
     c
 }
@@ -447,10 +460,6 @@ fn identity_row(s: &State, id: &fireside_core::IdentitySummary, active: bool, p:
 }
 
 fn voice(s: &State, window_width: f32, p: &Palette) -> El {
-    let device_label = |input: bool| -> String {
-        let chosen = if input { &s.settings.input_device } else { &s.settings.output_device };
-        chosen.clone().unwrap_or_else(|| default_device_label(input).to_owned())
-    };
     let half = |child: El| col().w(0.0).grow(1.0).shrink().child(child);
     let devices = row()
         .w_full()
@@ -458,14 +467,14 @@ fn voice(s: &State, window_width: f32, p: &Palette) -> El {
         .child(half(field(
             "Microphone",
             None,
-            dropdown(INPUT_MENU, &device_label(true), p)
+            dropdown(INPUT_MENU, &s.chosen_device_label(true), p)
                 .on_press(|s: &mut State, tx: &mut Tx| s.device_menu(true, INPUT_MENU, tx)),
             p,
         )))
         .child(half(field(
             "Speaker",
             None,
-            dropdown(OUTPUT_MENU, &device_label(false), p)
+            dropdown(OUTPUT_MENU, &s.chosen_device_label(false), p)
                 .on_press(|s: &mut State, tx: &mut Tx| s.device_menu(false, OUTPUT_MENU, tx)),
             p,
         )));
@@ -875,6 +884,7 @@ fn updates(s: &State, p: &Palette) -> El {
         Some(UpdateEvent::Installing { version }) => format!("Downloading Fireside {version}…"),
         Some(UpdateEvent::Installed { version }) => format!("Fireside {version} is installed. Restart to use it."),
         Some(UpdateEvent::Failed(reason)) => format!("The last check failed: {reason}"),
+        Some(UpdateEvent::InstallFailed(reason)) => format!("The update couldn't be installed: {reason}"),
     };
     let mut actions = row().gap(8.0);
     match &s.update {
@@ -888,6 +898,16 @@ fn updates(s: &State, p: &Palette) -> El {
                 .child(
                     button("updates/notes", "What's new", Kind::Ghost, p)
                         .on_press(move |_: &mut State, tx: &mut Tx| widgets::open_url(tx, &url)),
+                );
+        }
+        Some(UpdateEvent::InstallFailed(_)) => {
+            actions = actions
+                .child(
+                    button("updates/install", "Try again", Kind::Primary, p)
+                        .on_press(|s: &mut State| s.install_update()),
+                )
+                .child(
+                    button("updates/check", "Check now", Kind::Ghost, p).on_press(|s: &mut State| s.check_for_update()),
                 );
         }
         Some(UpdateEvent::Installed { .. }) => {
@@ -924,4 +944,27 @@ fn updates(s: &State, p: &Palette) -> El {
                 .wrap(),
         )
         .child(spacer())
+}
+
+#[cfg(test)]
+mod tests {
+    use fireside_core::{Command, CoreHandle};
+    use rune::{Env, Runtime};
+
+    use super::*;
+
+    #[test]
+    fn a_failed_install_says_so_and_can_be_tried_again() {
+        let mut s = crate::offline_state();
+        crate::demo(&mut s);
+        let (core, mut commands) = CoreHandle::detached();
+        s.core = Some(core);
+        s.update = Some(UpdateEvent::InstallFailed("disk full".into()));
+        s.open_user_settings(UserTab::Updates);
+        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(!rt.find_all_by_role("text", "The update couldn't be installed: disk full").is_empty());
+        rt.click("updates/install");
+        assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|c| matches!(c, Command::InstallUpdate)));
+    }
 }

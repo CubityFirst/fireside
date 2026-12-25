@@ -269,6 +269,12 @@ fn a_press_opens_the_chat_and_never_joins() {
         s.open_channel_link(nowhere.0, nowhere.1);
         assert_eq!(s.servers[0].text_channel, Some(4));
     }
+    // Offline they still read as links, but there'd be no way back from another channel.
+    let lost = fireside_core::ServerEvent::Disconnected { reason: "lost".into() };
+    s.apply(fireside_core::Event::Server { server: id, event: lost });
+    assert_eq!(s.servers[0].links().readable("#!2"), "#screenshots");
+    s.open_channel_link(id, SCREENSHOTS);
+    assert_eq!(s.servers[0].text_channel, Some(4));
     let sent = sent();
     assert!(!sent.iter().any(|m| matches!(m, ClientMsg::JoinVoice { .. } | ClientMsg::LeaveVoice)), "{sent:?}");
 }

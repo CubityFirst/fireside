@@ -155,12 +155,13 @@ impl State {
     /// A reaction's tooltip: who reacted, you first, then by name as far as [`NAMED`], and the
     /// emoji's shortcode. Someone not known by name yet counts among the others.
     pub fn reactors(&self, server: &Server, r: &Reaction) -> String {
-        let mine = server.reacted(r);
+        let me = &self.me.uid;
+        let mine = r.by(me);
         let mut names: Vec<String> = Vec::new();
         if mine {
             names.push("You".into());
         }
-        let others = r.uids.iter().filter(|uid| !server.is_my_uid(uid));
+        let others = r.uids.iter().filter(|uid| *uid != me);
         names.extend(others.filter_map(|uid| self.name_of(server, uid)).take(NAMED - names.len()));
         let rest = (r.count as usize).saturating_sub(names.len());
         let who = match (names.as_slice(), rest) {
@@ -261,6 +262,30 @@ mod tests {
         assert_eq!(first(&s).len(), before, "the last one out takes it away");
     }
 
+    /// Names asked for on a connection that's gone are asked for again on the next.
+    #[test]
+    fn a_name_lost_with_the_connection_is_asked_for_again() {
+        let mut s = crate::offline_state();
+        crate::reactions_chat(&mut s);
+        let back = crate::reads::tests::signed_in(&s, fireside_proto::PROTOCOL_VERSION);
+        let (core, mut rx) = fireside_core::CoreHandle::detached();
+        s.core = Some(core);
+        let mut asked = |s: &mut State| {
+            let thumb = Reaction { emoji: "👍".into(), count: 1, uids: vec!["stranger".into()] };
+            s.servers[0].messages.insert(1, vec![message(1, vec![thumb])]);
+            s.look_up_reactors(1, 1, "👍");
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|c| matches!(c, Command::Send { msg: ClientMsg::FetchUser { uid }, .. } if uid == "stranger"))
+                .count()
+        };
+        assert_eq!((asked(&mut s), asked(&mut s)), (1, 0), "once per connection");
+        let lost = ServerEvent::Disconnected { reason: "lost".into() };
+        s.apply(fireside_core::Event::Server { server: 1, event: lost });
+        s.connect(0);
+        s.apply(fireside_core::Event::Server { server: 1, event: back });
+        assert_eq!(asked(&mut s), 1);
+    }
+
     #[test]
     fn tooltips_name_who_reacted() {
         let mut s = crate::offline_state();
@@ -278,5 +303,7 @@ mod tests {
         assert_eq!(s.reactors(server, &r(2, &[&ash, &me])), format!("You and {} reacted with :+1:", name(&ash)));
         assert_eq!(s.reactors(server, &r(4, &[&ash])), format!("{} and 3 others reacted with :+1:", name(&ash)));
         assert_eq!(s.reactors(server, &r(2, &["stranger", "nobody"])), "2 people reacted with :+1:");
+        s.servers[0].session = None;
+        assert_eq!(s.reactors(&s.servers[0], &r(1, &[&me])), "You reacted with :+1:", "offline too");
     }
 }

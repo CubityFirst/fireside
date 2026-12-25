@@ -35,7 +35,7 @@ impl PictureSink for Screen {
 }
 
 /// The frames sent, up to and including the first that `done` says ends it.
-fn until(frames: &Receiver<EncodedFrame>, done: impl Fn(&EncodedFrame) -> bool) -> Vec<EncodedFrame> {
+fn until(frames: &Receiver<EncodedFrame>, mut done: impl FnMut(&EncodedFrame) -> bool) -> Vec<EncodedFrame> {
     let (mut seen, start) = (Vec::new(), Instant::now());
     loop {
         assert!(start.elapsed() < Duration::from_secs(20), "waited too long");
@@ -96,8 +96,15 @@ fn a_share_goes_over_to_av1_and_back() {
 
     // Someone plays it, someone else doesn't: both, of the same pictures.
     sharer.set_av1_viewers(Av1Viewers::Some);
-    first.extend(until(&frames, |f| f.header.codec == Codec::Av1));
-    if let Ok(SharerEvent::Av1Failed(why)) = news.try_recv() {
+    let mut failed = None;
+    first.extend(until(&frames, |f| {
+        failed = news.try_iter().find_map(|event| match event {
+            SharerEvent::Av1Failed(why) => Some(why),
+            _ => None,
+        });
+        failed.is_some() || f.header.codec == Codec::Av1
+    }));
+    if let Some(why) = failed {
         return eprintln!("{why}: nothing more tested");
     }
     assert!(first.last().unwrap().header.keyframe, "AV1 starts with a keyframe");

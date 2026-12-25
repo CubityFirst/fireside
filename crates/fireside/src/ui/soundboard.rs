@@ -440,6 +440,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_rename_left_open_isnt_for_another_server() {
+        let mut s = crate::offline_state();
+        keeper(&mut s, Permissions::MANAGE_EMOJI | Permissions::MANAGE_SOUNDBOARD, MEMBER);
+        s.open_server_settings(ServerTab::Soundboard);
+        let sound = sounds_of(&s)[0].clone();
+        s.start_sound_rename(&sound, &mut Tx::default());
+        s.start_emoji_rename("campfire", &mut Tx::default());
+        s.close_settings();
+        s.select(1);
+        s.open_server_settings(ServerTab::Soundboard);
+        assert!(s.soundboard.renaming.is_none() && s.emoji_admin.renaming.is_none());
+    }
+
     /// Server settings open on the first thing you can do there.
     #[test]
     fn settings_open_on_the_only_thing_you_manage() {

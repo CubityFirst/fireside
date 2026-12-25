@@ -41,10 +41,10 @@ impl Sounds {
         Some(pcm)
     }
 
-    /// The message that fetches `clip`, unless it's cached. Asked again even if a fetch is on its
-    /// way, since that one's connection may have ended.
+    /// The message that fetches `clip`, unless it's cached and intact. Asked again even if a fetch
+    /// is on its way, since that one's connection may have ended.
     pub fn want(&self, clip: ImageHash) -> Option<ClientMsg> {
-        let cached = self.decoded.lock().unwrap().contains_key(&clip) || self.store.contains(&clip);
+        let cached = self.decoded.lock().unwrap().contains_key(&clip) || self.store.get(&clip).is_some();
         (!cached).then_some(ClientMsg::FetchSound { hash: clip })
     }
 
@@ -132,6 +132,14 @@ mod tests {
         let again = Sounds::new(ImageStore::sounds(dir.clone()));
         assert_eq!(again.want(hash), None);
         assert!(again.pcm(hash).is_some());
+
+        // One whose file is damaged is fetched again, and plays from then on.
+        std::fs::write(dir.join(image::to_hex(&hash)), [0; 8]).unwrap();
+        let damaged = Sounds::new(ImageStore::sounds(dir.clone()));
+        assert_eq!(damaged.want(hash), Some(ClientMsg::FetchSound { hash }));
+        damaged.received(hash, Some(&bytes));
+        assert_eq!(damaged.want(hash), None);
+        assert!(damaged.pcm(hash).is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -21,7 +21,7 @@ use crate::Ctx;
 use crate::db::Db;
 
 /// How often a running server looks for a change made on the host, to tell clients about it.
-const WATCH_EVERY: Duration = Duration::from_secs(5);
+pub const WATCH_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Subcommand)]
 pub enum OwnerAction {

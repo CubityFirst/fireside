@@ -345,11 +345,30 @@ impl Drop for Sharer {
 }
 
 /// Counters for the current one-second stats window.
-#[derive(Default)]
 struct Window {
+    started: Instant,
     frames: u32,
     bytes: u64,
     encode: Duration,
+}
+
+impl Window {
+    fn new() -> Self {
+        Self { started: Instant::now(), frames: 0, bytes: 0, encode: Duration::ZERO }
+    }
+
+    /// Once the second is over, puts its numbers in `stats` and starts the next one.
+    fn roll(&mut self, stats: &mut ShareStats) {
+        let elapsed = self.started.elapsed();
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
+        let secs = elapsed.as_secs_f32();
+        stats.fps = self.frames as f32 / secs;
+        stats.bitrate = (self.bytes as f32 * 8.0 / secs) as u32;
+        stats.encode_ms = if self.frames == 0 { 0.0 } else { self.encode.as_secs_f32() * 1000.0 / self.frames as f32 };
+        *self = Self::new();
+    }
 }
 
 /// The size to ask a camera for: the preset's box within the server's limits. (The camera may
@@ -397,8 +416,7 @@ fn run(
 
     let mut any_key = false;
     let mut next_at = Instant::now();
-    let mut window = Window::default();
-    let mut window_start = Instant::now();
+    let mut window = Window::new();
     let mut stats = ShareStats::default();
 
     while !control.stop.load(Ordering::Relaxed) {
@@ -499,8 +517,7 @@ fn run(
             }
             stats.paused = false;
             control.stats.lock().unwrap().paused = false;
-            window = Window::default();
-            window_start = Instant::now();
+            window = Window::new();
         }
         if !av1_runs && control.keyframe[Codec::Av1 as usize].swap(false, Ordering::Relaxed) {
             // They still get H.264.
@@ -510,6 +527,8 @@ fn run(
         let resend = skipping.is_some() || (want_key && last.is_some());
         if (frame.is_none() && !resend) || !sink.ready() {
             held = frame;
+            window.roll(&mut stats);
+            *control.stats.lock().unwrap() = stats;
             // Time to spare: the preview catches up with the last frame sent.
             if let (Some((w, h, at)), Some(preview)) = (sent, control.share_preview.lock().unwrap().as_mut()) {
                 preview.idle(if last_sent { &i420 } else { &before }, (w, h), at);
@@ -674,21 +693,8 @@ fn run(
         let busy = t0.elapsed();
         window.encode += busy;
 
-        let elapsed = window_start.elapsed();
-        if elapsed >= Duration::from_secs(1) {
-            let secs = elapsed.as_secs_f32();
-            stats.width = ow;
-            stats.height = oh;
-            stats.fps = window.frames as f32 / secs;
-            stats.bitrate = (window.bytes as f32 * 8.0 / secs) as u32;
-            stats.encode_ms =
-                if window.frames == 0 { 0.0 } else { window.encode.as_secs_f32() * 1000.0 / window.frames as f32 };
-            window = Window::default();
-            window_start = Instant::now();
-        } else if stats.width == 0 {
-            stats.width = ow;
-            stats.height = oh;
-        }
+        (stats.width, stats.height) = (ow, oh);
+        window.roll(&mut stats);
         *control.stats.lock().unwrap() = stats;
         // Last, so it never delays the frame it shows.
         if went && let Some(preview) = control.share_preview.lock().unwrap().as_mut() {
@@ -1041,6 +1047,29 @@ mod tests {
         screen.expect_nothing();
         screen.sharer.set_watched(true);
         screen.expect_key(160);
+    }
+
+    #[test]
+    fn the_numbers_go_to_zero_when_the_screen_goes_still_or_the_network_backs_up() {
+        let screen = Screen::share();
+        for still in [true, false] {
+            screen.ready.store(true, Ordering::Relaxed);
+            for i in 0..30 {
+                screen.show(640, 360, 40 + i * 4);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let stats = screen.sharer.stats();
+            assert!(stats.fps > 0.0 && stats.bitrate > 0 && stats.encode_ms > 0.0, "{stats:?}");
+            if !still {
+                screen.ready.store(false, Ordering::Relaxed);
+                screen.show(640, 360, 200);
+            }
+            // The rest of that second, then a whole one.
+            std::thread::sleep(Duration::from_millis(2500));
+            let stats = screen.sharer.stats();
+            assert_eq!((stats.fps, stats.bitrate, stats.encode_ms), (0.0, 0, 0.0));
+            assert_eq!((stats.width, stats.height), (640, 360));
+        }
     }
 
     #[test]

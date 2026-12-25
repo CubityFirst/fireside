@@ -5,16 +5,19 @@
 //! on one machine. In the browser it's the site's `localStorage` (see [`crate::fs`]), except the
 //! image cache.
 
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use fireside_audio::NoiseSuppression;
+use fireside_audio::{AudioDevice, NoiseSuppression};
 use fireside_identity::backup::Backup;
 use fireside_identity::{Identity, Uid};
 use fireside_proto::{ImageHash, image};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::fs;
+use crate::notifications::{LoadError, set_aside, set_aside_as};
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -127,18 +130,39 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     fs::write_atomic(path, text.as_bytes()).with_context(|| format!("writing {}", path.display()))
 }
 
-fn load_toml<T: serde::de::DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
-    if !fs::exists(path) {
-        return Ok(T::default());
+/// [`write_atomic`] for what can't be had again (see [`fs::write_durable`]).
+fn write_durable(path: &Path, text: &str) -> anyhow::Result<()> {
+    fs::write_durable(path, text.as_bytes()).with_context(|| format!("writing {}", path.display()))
+}
+
+/// `None` if there's no such file.
+fn read_text(path: &Path) -> Result<Option<String>, LoadError> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == ErrorKind::InvalidData => Err(LoadError::Damaged(e.to_string())),
+        Err(e) => Err(LoadError::Unreadable(e.to_string())),
     }
-    let text = fs::read_to_string(path)?;
-    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+fn read_toml<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, LoadError> {
+    let parse = |text: String| toml::from_str(&text).map_err(|e| LoadError::Damaged(e.message().to_owned()));
+    read_text(path)?.map(parse).transpose()
+}
+
+pub(crate) fn load_toml<T: DeserializeOwned + Default>(path: &Path) -> Result<T, LoadError> {
+    Ok(read_toml(path)?.unwrap_or_default())
 }
 
 /// What the core remembers about the local user besides the identity itself.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct Profile {
+    /// The UID this is the profile of, which tells whether `profile.toml` is the active identity's
+    /// or was left by a switch that stopped part-way. `None` in files from before this was kept,
+    /// and in memory while the active identity's hasn't been read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     /// SHA-256 (hex) of the profile picture in the image cache.
     pub avatar: Option<String>,
     /// Next counter the identity search tries, so stopping and restarting doesn't redo work.
@@ -149,12 +173,12 @@ pub struct Profile {
 }
 
 impl Profile {
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
+    pub fn load(path: &Path) -> Result<Self, LoadError> {
         load_toml(path)
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        write_atomic(path, &toml::to_string_pretty(self)?)
+        write_durable(path, &toml::to_string_pretty(self)?)
     }
 
     pub fn avatar_hash(&self) -> Option<ImageHash> {
@@ -209,11 +233,15 @@ pub struct Settings {
     pub target_security_level: u8,
     pub self_mute: bool,
     pub self_deaf: bool,
-    /// Microphone device name; `None` is the system default.
+    /// Microphone device name; `None` is the system default. See [`Self::device`].
     pub input_device: Option<String>,
+    /// Which of the microphones with that name. `None` in settings from before this was kept.
+    pub input_device_id: Option<String>,
     /// Speaker device name; `None` is the default communications device (Windows), else the
     /// system default.
     pub output_device: Option<String>,
+    /// Which of the speakers with that name.
+    pub output_device_id: Option<String>,
     /// Microphone volume, 0.0 to 2.0.
     pub input_volume: f32,
     /// Speaker volume, 0.0 to 2.0.
@@ -276,6 +304,25 @@ impl Settings {
             (true, true) => NoiseSuppression::Strong,
         }
     }
+
+    /// The microphone (`input`) or speakers chosen, `None` for the default.
+    pub fn device(&self, input: bool) -> Option<AudioDevice> {
+        let (name, id) = if input {
+            (&self.input_device, &self.input_device_id)
+        } else {
+            (&self.output_device, &self.output_device_id)
+        };
+        Some(AudioDevice { name: name.clone()?, id: id.clone() })
+    }
+
+    pub fn set_device(&mut self, input: bool, device: Option<AudioDevice>) {
+        let (name, id) = device.map_or((None, None), |device| (Some(device.name), device.id));
+        if input {
+            (self.input_device, self.input_device_id) = (name, id);
+        } else {
+            (self.output_device, self.output_device_id) = (name, id);
+        }
+    }
 }
 
 impl Default for Settings {
@@ -293,7 +340,9 @@ impl Default for Settings {
             self_mute: false,
             self_deaf: false,
             input_device: None,
+            input_device_id: None,
             output_device: None,
+            output_device_id: None,
             input_volume: 1.0,
             output_volume: 1.0,
             echo_cancellation: true,
@@ -315,7 +364,7 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
+    pub fn load(path: &Path) -> Result<Self, LoadError> {
         load_toml(path)
     }
 
@@ -421,14 +470,6 @@ impl ImageStore {
         Some(bytes)
     }
 
-    pub fn contains(&self, hash: &ImageHash) -> bool {
-        #[cfg(web)]
-        if self.state.lock().unwrap().memory.contains_key(hash) {
-            return true;
-        }
-        fs::exists(&self.path(hash))
-    }
-
     /// Never deletes `hash` to make room, from now until the app closes: an image no server
     /// could be asked for again.
     pub fn keep(&self, hash: ImageHash) {
@@ -469,7 +510,7 @@ impl ImageStore {
         #[cfg(web)]
         {
             let path = self.path(&hash);
-            if !fs::exists(&path) {
+            if fs::read(&path).ok().as_deref() != Some(bytes) {
                 fs::write_atomic(&path, bytes)?;
             }
         }
@@ -478,14 +519,18 @@ impl ImageStore {
         Ok(hash)
     }
 
-    /// Writes an image that isn't cached yet, then makes room if the cache has outgrown its
-    /// limit. One at a time, so each is counted once and none is deleted half written.
+    /// Writes an image that isn't cached yet, or whose file is damaged, then makes room if the
+    /// cache has outgrown its limit. One at a time, so each is counted once and none is deleted
+    /// half written.
     #[cfg(not(web))]
     fn write(&self, hash: &ImageHash, bytes: &[u8]) -> anyhow::Result<()> {
         let mut state = self.state.lock().unwrap();
         let path = self.path(hash);
-        if fs::exists(&path) {
-            return Ok(());
+        match fs::read(&path) {
+            // What it replaces was counted, so everything is counted again.
+            Ok(cached) if cached != bytes => state.bytes = None,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            _ => return Ok(()),
         }
         fs::write_atomic(&path, bytes)?;
         // Counted from the files the first time, which includes this one.
@@ -553,22 +598,29 @@ struct CachedFile {
 
 /// Reads an identity file (see [`Identity::to_file_string`]).
 pub fn load_identity(path: &Path) -> anyhow::Result<Identity> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    Identity::parse(&text, "").with_context(|| format!("parsing {}", path.display()))
+    let read = || format!("reading {}", path.display());
+    read_identity(path).with_context(read)?.context("there's no such file").with_context(read)
+}
+
+/// `None` if there's no such file.
+fn read_identity(path: &Path) -> Result<Option<Identity>, LoadError> {
+    let parse = |text: String| Identity::parse(&text, "").map_err(|e| LoadError::Damaged(e.to_string()));
+    read_text(path)?.map(parse).transpose()
 }
 
 /// Writes an identity file. It holds the secret key.
 pub fn save_identity(identity: &Identity, path: &Path) -> anyhow::Result<()> {
-    write_atomic(path, &identity.to_file_string())
+    write_durable(path, &identity.to_file_string())
 }
 
 /// The name a new identity gets when the system has none to lend it, as in a browser.
 pub const DEFAULT_NICKNAME: &str = "Wanderer";
 
-/// Loads the identity, creating one on first run.
+/// Loads the identity, creating one on first run. One that's there but can't be loaded is an error,
+/// and stays as it is.
 pub fn load_or_create_identity(path: &Path) -> anyhow::Result<Identity> {
-    if fs::exists(path) {
-        return load_identity(path).context("loading the identity");
+    if let Some(identity) = read_identity(path).with_context(|| format!("loading {}", path.display()))? {
+        return Ok(identity);
     }
     let nickname = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
@@ -630,51 +682,117 @@ fn read_saved(dir: &Path) -> anyhow::Result<SavedIdentity> {
     Ok(SavedIdentity { identity, profile })
 }
 
-pub fn load_saved_identity(paths: &Paths, uid: Uid) -> anyhow::Result<SavedIdentity> {
-    let saved = read_saved(&paths.saved_dir(uid)).context("that identity isn't saved on this device")?;
-    anyhow::ensure!(saved.identity.uid() == uid, "the saved identity for {uid} holds a different key");
-    Ok(saved)
+/// The identity saved with this UID, if there is one. A damaged one is set aside, and counts as
+/// none. One that can't be read is an error, so that nothing is saved over it.
+pub fn load_saved_identity(paths: &Paths, uid: Uid) -> anyhow::Result<Option<SavedIdentity>> {
+    let path = paths.saved_dir(uid).join("identity.toml");
+    let identity = match read_identity(&path) {
+        Err(LoadError::Damaged(why)) => {
+            tracing::error!("setting {} aside: {why}", path.display());
+            set_aside(&path).with_context(|| format!("setting {} aside", path.display()))?;
+            None
+        }
+        read => read.with_context(|| format!("reading {}", path.display()))?,
+    };
+    let Some(identity) = identity else { return Ok(None) };
+    anyhow::ensure!(identity.uid() == uid, "the saved identity for {uid} holds a different key");
+    let profile = load_saved_profile(paths, uid)?.unwrap_or_default();
+    Ok(Some(SavedIdentity { identity, profile }))
 }
 
-/// Adds or overwrites a saved identity.
+/// The profile saved with this UID, if there is one, on the same terms as [`load_saved_identity`].
+pub(crate) fn load_saved_profile(paths: &Paths, uid: Uid) -> anyhow::Result<Option<Profile>> {
+    read_profile(paths, &paths.saved_dir(uid).join("profile.toml"))
+}
+
+/// Reads a profile, or sets it aside if it's damaged: beside `profile.toml`, since a saved
+/// identity's folder goes once it's in use.
+fn read_profile(paths: &Paths, path: &Path) -> anyhow::Result<Option<Profile>> {
+    match read_toml::<Profile>(path) {
+        Err(LoadError::Damaged(why)) => {
+            tracing::error!("setting {} aside: {why}", path.display());
+            set_aside_as(path, &paths.profile()).with_context(|| format!("setting {} aside", path.display()))?;
+            Ok(None)
+        }
+        read => read.with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// The profile of the active identity. Finishes a switch to it that stopped part-way, which leaves
+/// `profile.toml` as the old identity's and the new one's in its saved copy. Also returns whether
+/// `profile.toml` was damaged, and set aside.
+pub(crate) fn load_active_profile(paths: &Paths, uid: Uid) -> anyhow::Result<(Profile, bool)> {
+    let owner = Some(uid.to_string());
+    let there = fs::exists(&paths.profile());
+    let read = read_profile(paths, &paths.profile())?;
+    let damaged = there && read.is_none();
+    let mut profile = read.unwrap_or_default();
+    let mut finished = profile.owner == owner;
+    let other = profile.owner.as_deref().and_then(Uid::parse).filter(|other| *other != uid);
+    // From before profiles said whose they are, one with a whole saved copy was left by a switch.
+    if !finished && (other.is_some() || fs::is_file(&paths.saved_dir(uid).join("identity.toml"))) {
+        let saved = load_saved_profile(paths, uid)?;
+        if let Some(other) = other {
+            // A switch saved this already, but something else may have replaced identity.toml.
+            let copy = paths.saved_dir(other).join("profile.toml");
+            if !fs::exists(&copy) {
+                profile.save(&copy)?;
+            }
+            profile = Profile::default();
+        }
+        if let Some(saved) = saved {
+            profile = saved;
+        }
+        profile.owner = owner.clone();
+        // The saved copy stays until this works, for the next start.
+        match profile.save(&paths.profile()) {
+            Ok(()) => finished = true,
+            Err(e) => tracing::error!("finishing an identity switch: {e:#}"),
+        }
+    }
+    if finished && let Err(e) = delete_saved_identity(paths, uid) {
+        tracing::warn!("removing the saved copy of the active identity: {e:#}");
+    }
+    profile.owner = owner;
+    Ok((profile, damaged))
+}
+
+/// Adds or overwrites a saved identity. The profile goes first: without its key it's nobody's, but
+/// an identity without its profile would look like one that never had any.
 pub fn save_saved_identity(paths: &Paths, identity: &Identity, profile: &Profile) -> anyhow::Result<()> {
     let dir = paths.saved_dir(identity.uid());
+    profile.save(&dir.join("profile.toml"))?;
     save_identity(identity, &dir.join("identity.toml"))
-        .with_context(|| format!("saving the identity in {}", dir.display()))?;
-    profile.save(&dir.join("profile.toml"))
+}
+
+/// Makes a deletion of something that's gone already a success.
+fn gone(deleted: io::Result<()>) -> io::Result<()> {
+    match deleted {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        deleted => deleted,
+    }
 }
 
 pub fn delete_saved_identity(paths: &Paths, uid: Uid) -> anyhow::Result<()> {
     let dir = paths.saved_dir(uid);
-    fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))
+    gone(fs::remove_dir_all(&dir)).with_context(|| format!("deleting {}", dir.display()))
 }
 
 /// Deletes a saved identity, its direct messages, its notification settings and the sealed copy of
-/// it here (not those on servers).
+/// it here (not those on servers). Its key goes last: until everything else is gone it's still
+/// listed, to try again.
 pub fn forget_identity(paths: &Paths, uid: Uid) -> anyhow::Result<()> {
-    delete_saved_identity(paths, uid)?;
-    let backup = paths.backup(uid);
-    if fs::exists(&backup)
-        && let Err(e) = fs::remove_file(&backup)
-    {
-        tracing::warn!("deleting {}: {e}", backup.display());
-    }
-    // With any damaged ones set aside.
-    let notifications = paths.notifications(uid);
-    for file in fs::entries(&paths.notifications_dir()) {
-        if file.file_stem() == notifications.file_stem()
-            && let Err(e) = fs::remove_file(&file)
-        {
-            tracing::warn!("deleting {}: {e}", file.display());
-        }
-    }
     let dms = paths.dms(uid);
-    match fs::remove_dir_all(&dms) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(e).with_context(|| format!("deleting {}", dms.display()))
-        }
-        _ => Ok(()),
+    gone(fs::remove_dir_all(&dms)).with_context(|| format!("deleting {}", dms.display()))?;
+    let notifications = paths.notifications(uid);
+    let mut files = fs::entries(&paths.notifications_dir());
+    // With any damaged ones set aside.
+    files.retain(|file| file.file_stem() == notifications.file_stem());
+    files.extend([paths.backup(uid), paths.saved_dir(uid).join("profile.toml")]);
+    for file in files {
+        gone(fs::remove_file(&file)).with_context(|| format!("deleting {}", file.display()))?;
     }
+    delete_saved_identity(paths, uid)
 }
 
 /// The identity with this UID, active or saved, read fresh from disk (for exporting).
@@ -683,7 +801,10 @@ pub fn find_identity(paths: &Paths, uid: Uid) -> anyhow::Result<Identity> {
     if active.uid() == uid {
         return Ok(active);
     }
-    Ok(load_saved_identity(paths, uid)?.identity)
+    let saved = load_identity(&paths.saved_dir(uid).join("identity.toml"))
+        .context("that identity isn't saved on this device")?;
+    anyhow::ensure!(saved.uid() == uid, "the saved identity for {uid} holds a different key");
+    Ok(saved)
 }
 
 /// A saved server.
@@ -703,17 +824,12 @@ struct BookmarkFile {
     servers: Vec<Bookmark>,
 }
 
-pub fn load_bookmarks(path: &Path) -> anyhow::Result<Vec<Bookmark>> {
-    if !fs::exists(path) {
-        return Ok(Vec::new());
-    }
-    let text = fs::read_to_string(path)?;
-    let file: BookmarkFile = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    Ok(file.servers)
+pub fn load_bookmarks(path: &Path) -> Result<Vec<Bookmark>, LoadError> {
+    Ok(load_toml::<BookmarkFile>(path)?.servers)
 }
 
 pub fn save_bookmarks(path: &Path, servers: &[Bookmark]) -> anyhow::Result<()> {
-    write_atomic(path, &toml::to_string_pretty(&BookmarkFile { servers: servers.to_vec() })?)
+    write_durable(path, &toml::to_string_pretty(&BookmarkFile { servers: servers.to_vec() })?)
 }
 
 #[cfg(test)]
@@ -743,11 +859,110 @@ mod tests {
     }
 
     #[test]
+    fn forgetting_an_identity_can_be_tried_again() {
+        let home = CacheDir::new("forget");
+        let paths = Paths { dir: home.0.clone() };
+        let identity = Identity::generate("other").unwrap();
+        let uid = identity.uid();
+        save_saved_identity(&paths, &identity, &Profile::default()).unwrap();
+        // Its messages can't be deleted, for want of a folder.
+        std::fs::create_dir_all(paths.dir.join("dms")).unwrap();
+        std::fs::write(paths.dms(uid), "in the way").unwrap();
+        assert!(forget_identity(&paths, uid).is_err());
+        assert!(load_saved_identity(&paths, uid).unwrap().is_some());
+        std::fs::remove_file(paths.dms(uid)).unwrap();
+        forget_identity(&paths, uid).unwrap();
+        assert!(load_saved_identity(&paths, uid).unwrap().is_none());
+        forget_identity(&paths, uid).expect("nothing left to delete");
+    }
+
+    #[test]
+    fn a_switch_that_stopped_part_way_is_finished_without_losing_a_profile() {
+        let home = CacheDir::new("switch");
+        let paths = Paths { dir: home.0.clone() };
+        let (old, new) = (Identity::generate("old").unwrap(), Identity::generate("new").unwrap());
+        let copy = paths.saved_dir(new.uid());
+        let bio =
+            |text: &str| Profile { card: UserProfile { bio: text.into(), ..Default::default() }, ..Default::default() };
+        let owned = |by: &Identity, text: &str| Profile { owner: Some(by.uid().to_string()), ..bio(text) };
+        let expect = |text: &str| {
+            assert_eq!(load_active_profile(&paths, new.uid()).unwrap(), (owned(&new, text), false));
+            assert_eq!(Profile::load(&paths.profile()).unwrap(), owned(&new, text));
+            assert!(!copy.exists());
+        };
+
+        // It stopped before profile.toml was the new identity's.
+        owned(&old, "old").save(&paths.profile()).unwrap();
+        save_saved_identity(&paths, &new, &bio("new")).unwrap();
+        expect("new");
+        // It got that far, but the copy couldn't be deleted, and the profile was changed since.
+        save_saved_identity(&paths, &new, &bio("before")).unwrap();
+        expect("new");
+        // From before profiles said whose they are: the copy counts, if it has one.
+        bio("old").save(&paths.profile()).unwrap();
+        save_saved_identity(&paths, &new, &bio("new")).unwrap();
+        expect("new");
+        bio("mine").save(&paths.profile()).unwrap();
+        save_identity(&new, &copy.join("identity.toml")).unwrap();
+        expect("mine");
+        // Something else replaced identity.toml: the other identity's profile is kept for it.
+        let other = paths.saved_dir(old.uid());
+        std::fs::remove_dir_all(&other).unwrap();
+        owned(&old, "old").save(&paths.profile()).unwrap();
+        expect("");
+        assert_eq!(Profile::load(&other.join("profile.toml")).unwrap(), owned(&old, "old"));
+
+        // One that can't be read isn't taken for an empty one.
+        owned(&old, "old").save(&paths.profile()).unwrap();
+        std::fs::create_dir_all(copy.join("profile.toml")).unwrap();
+        assert!(load_active_profile(&paths, new.uid()).is_err());
+        assert_eq!(Profile::load(&paths.profile()).unwrap(), owned(&old, "old"));
+        // A damaged one is kept, but not in the folder that goes.
+        std::fs::remove_dir(copy.join("profile.toml")).unwrap();
+        std::fs::write(copy.join("profile.toml"), "bio = ").unwrap();
+        expect("");
+        assert_eq!(std::fs::read_to_string(paths.dir.join("profile.damaged-1")).unwrap(), "bio = ");
+        // Nor is a damaged profile.toml lost, and the caller hears of it.
+        std::fs::write(paths.profile(), "avatar = 1").unwrap();
+        assert_eq!(load_active_profile(&paths, new.uid()).unwrap(), (owned(&new, ""), true));
+        assert_eq!(std::fs::read_to_string(paths.dir.join("profile.damaged-2")).unwrap(), "avatar = 1");
+    }
+
+    #[test]
+    fn a_damaged_saved_identity_makes_way_for_a_good_copy() {
+        let home = CacheDir::new("damaged-identity");
+        let paths = Paths { dir: home.0.clone() };
+        let identity = Identity::generate("other").unwrap();
+        let dir = paths.saved_dir(identity.uid());
+        save_saved_identity(&paths, &identity, &Profile { search_from: 7, ..Default::default() }).unwrap();
+        std::fs::write(dir.join("identity.toml"), "half").unwrap();
+        assert!(load_saved_identity(&paths, identity.uid()).unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("identity.damaged-1")).unwrap(), "half");
+        assert_eq!(load_saved_profile(&paths, identity.uid()).unwrap().unwrap().search_from, 7);
+    }
+
+    #[test]
     fn microphone_cleanup_is_on_for_settings_from_before_it_existed() {
         let old: Settings = toml::from_str("input_volume = 0.5\n").unwrap();
         assert!(old.noise_suppression && old.echo_cancellation);
         let changed = Settings { echo_cancellation: false, ..old };
         assert_eq!(toml::from_str::<Settings>(&toml::to_string_pretty(&changed).unwrap()).unwrap(), changed);
+    }
+
+    #[test]
+    fn devices_are_kept_by_name_and_id() {
+        // From before ids were kept.
+        let mut settings: Settings = toml::from_str("input_device = \"Headset\"\n").unwrap();
+        assert_eq!((settings.device(true), settings.device(false)), (Some("Headset".into()), None));
+        let speakers = AudioDevice { name: "HDMI".into(), id: Some("hw:CARD=1,DEV=3".into()) };
+        settings.set_device(false, Some(speakers.clone()));
+        let text = toml::to_string_pretty(&settings).unwrap();
+        // An older app reads the name as it always has.
+        assert!(text.contains("output_device = \"HDMI\"\n"), "{text}");
+        let mut loaded: Settings = toml::from_str(&text).unwrap();
+        assert_eq!((loaded.device(true), loaded.device(false)), (Some("Headset".into()), Some(speakers)));
+        loaded.set_device(false, None);
+        assert_eq!((loaded.output_device, loaded.output_device_id), (None, None));
     }
 
     #[test]
@@ -789,6 +1004,7 @@ mod tests {
     #[test]
     fn profile_round_trips_through_toml() {
         let profile = Profile {
+            owner: Some("me".into()),
             avatar: Some("ab".repeat(32)),
             search_from: 42,
             card: UserProfile {
@@ -863,15 +1079,17 @@ mod tests {
         store.keep(hashes[1]);
         // A ninth is one too many. The oldest go until there's an eighth to spare.
         let ninth = store.put(&tiny_gif(8)).unwrap();
-        let left: Vec<usize> = (0..8).filter(|n| store.contains(&hashes[*n])).collect();
+        let left: Vec<usize> = (0..8).filter(|n| store.path(&hashes[*n]).exists()).collect();
         assert_eq!(left, [0, 1, 4, 5, 6, 7]);
-        assert!(store.contains(&ninth));
+        assert!(store.path(&ninth).exists());
         // So the next one fits without deleting anything, and the one after doesn't.
         store.put(&tiny_gif(9)).unwrap();
         assert_eq!(dir.files(), 8);
         store.put(&tiny_gif(10)).unwrap();
         assert_eq!(dir.files(), 7);
-        assert!(store.contains(&hashes[1]) && !store.contains(&hashes[4]) && !store.contains(&hashes[5]));
+        assert!(
+            store.path(&hashes[1]).exists() && !store.path(&hashes[4]).exists() && !store.path(&hashes[5]).exists()
+        );
         // Storing one that's already there changes nothing.
         store.put(&tiny_gif(10)).unwrap();
         store.put(&tiny_gif(10)).unwrap();
@@ -895,8 +1113,8 @@ mod tests {
         let store = ImageStore::with_limit(dir.0.clone(), 8 * MIN_FILE_COST);
         let new = store.put(&tiny_gif(200)).unwrap();
         assert_eq!(dir.files(), 7);
-        assert!(store.contains(&new));
-        assert!(old[14..].iter().all(|hash| store.contains(hash)));
+        assert!(store.path(&new).exists());
+        assert!(old[14..].iter().all(|hash| store.path(hash).exists()));
         assert!(!dir.0.join("abandoned.tmp").exists());
     }
 
@@ -913,7 +1131,7 @@ mod tests {
         assert_eq!(store.get(&mine), Some(tiny_gif(0)));
         // What's kept still counts: with nothing else left to delete, the cache stays over.
         let kept: Vec<ImageHash> = (100..110).map(|n| store.put_local(&tiny_gif(n)).unwrap()).collect();
-        assert!(kept.iter().all(|hash| store.contains(hash)) && store.contains(&mine));
+        assert!(kept.iter().all(|hash| store.path(hash).exists()) && store.path(&mine).exists());
     }
 
     #[test]
@@ -945,13 +1163,17 @@ mod tests {
         assert!(store.put(&huge).is_err() && store.put_local(&huge).is_err());
         std::fs::create_dir_all(&dir.0).unwrap();
         std::fs::write(store.path(&hash), &huge).unwrap();
-        assert!(store.contains(&hash));
+        assert!(store.path(&hash).exists());
         assert_eq!(store.get(&hash), None);
-        // A file that's been damaged isn't handed back either.
+        // A file that's been damaged isn't handed back either, and is replaced by an intact one.
         let good = tiny_gif(2);
         let hash = store.put(&good).unwrap();
+        for put in [ImageStore::put, ImageStore::put_local] {
+            assert_eq!(store.get(&hash), Some(good.clone()));
+            std::fs::write(store.path(&hash), b"GIF89a").unwrap();
+            assert_eq!(store.get(&hash), None);
+            put(&store, &good).unwrap();
+        }
         assert_eq!(store.get(&hash), Some(good));
-        std::fs::write(store.path(&hash), b"GIF89a").unwrap();
-        assert_eq!(store.get(&hash), None);
     }
 }

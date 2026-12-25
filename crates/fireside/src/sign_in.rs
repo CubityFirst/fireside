@@ -108,6 +108,17 @@ impl State {
         }
     }
 
+    /// Takes back the invite keys kept while signing in was on another page, whether or not that
+    /// worked. Call before [`State::connect_all`].
+    #[cfg(target_arch = "wasm32")]
+    pub fn take_kept_keys(&mut self) {
+        for s in &mut self.servers {
+            if let Some(key) = kept_key::take(s.bookmark.id) {
+                s.pending_key = Some(key);
+            }
+        }
+    }
+
     fn sign_in_answered(&mut self, index: usize, answer: Answer, connect: bool) {
         let s = &self.servers[index];
         if let Some(why) = problem(&answer, s.sign_in.provider().unwrap_or("the server's provider")) {
@@ -260,6 +271,12 @@ impl State {
     /// Opens what's ready to be. On the web that leaves this page, which the browser comes back to.
     pub fn open_sign_in_links(&mut self, tx: &mut Tx) {
         for (server, url) in std::mem::take(&mut self.sign_in_links) {
+            #[cfg(target_arch = "wasm32")]
+            if let Some(s) = self.servers.iter().find(|s| s.bookmark.id == server)
+                && let Some(key) = &s.pending_key
+            {
+                kept_key::put(server, key);
+            }
             let failed = move |s: &mut State| {
                 s.cancel_sign_in(server);
                 if let Some(i) = s.servers.iter().position(|s| s.bookmark.id == server) {
@@ -275,6 +292,32 @@ impl State {
                 failed(self);
             }
         }
+    }
+}
+
+/// Signing in leaves the page, which starts afresh afterwards. An invite's key that hasn't got you in
+/// yet waits in the tab's own storage meanwhile, which goes when the tab is closed.
+#[cfg(target_arch = "wasm32")]
+mod kept_key {
+    fn storage() -> Option<web_sys::Storage> {
+        web_sys::window()?.session_storage().ok()?
+    }
+
+    fn name(server: u64) -> String {
+        format!("fireside:invite-key:{server}")
+    }
+
+    pub fn put(server: u64, key: &str) {
+        if storage().and_then(|s| s.set_item(&name(server), key).ok()).is_none() {
+            tracing::warn!("couldn't keep the invite's key while signing in");
+        }
+    }
+
+    pub fn take(server: u64) -> Option<String> {
+        let (storage, name) = (storage()?, name(server));
+        let key = storage.get_item(&name).ok()??;
+        let _ = storage.remove_item(&name);
+        Some(key)
     }
 }
 

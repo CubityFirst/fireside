@@ -2,13 +2,14 @@
 //! config directory. The last tests sign in to a server of their own, to see what reaches it and
 //! what still comes from it.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use fireside_core::store::{self, Paths};
 use fireside_core::{Command, CoreConfig, CoreHandle, Event, Identity, IdentitySummary, ServerEvent};
 use fireside_proto::{
-    ClientMsg, MessageId, PROTOCOL_VERSION, RejectReason, ServerInfo, ServerMsg, read_frame, write_frame,
+    ClientMsg, MessageId, PROTOCOL_VERSION, RejectReason, ServerInfo, ServerMsg, UserProfile, read_frame, write_frame,
 };
 
 struct Harness {
@@ -23,6 +24,11 @@ impl Harness {
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths { dir };
         identity.save(&paths.identity()).unwrap();
+        Self::open(paths, identity)
+    }
+
+    /// Starts a core with what's in `paths` already.
+    fn open(paths: Paths, identity: Identity) -> Self {
         let (tx, events) = mpsc::channel();
         let config = CoreConfig {
             identity,
@@ -46,6 +52,13 @@ impl Harness {
                 return found;
             }
         }
+    }
+
+    fn me(&self) -> IdentitySummary {
+        self.wait(|e| match e {
+            Event::Identity(me) => Some(me),
+            _ => None,
+        })
     }
 
     fn saved(&self) -> Vec<String> {
@@ -104,11 +117,7 @@ fn create_import_switch_and_delete() {
 
     // Switching makes beta the file other tools read, and keeps alpha saved.
     h.core.send(Command::SwitchIdentity { uid: beta.uid.clone() });
-    let now = h.wait(|e| match e {
-        Event::Identity(me) => Some(me),
-        _ => None,
-    });
-    assert_eq!(now.uid, beta.uid);
+    assert_eq!(h.me().uid, beta.uid);
     assert_eq!(h.saved(), ["alpha", "gamma"]);
     h.wait(|e| matches!(e, Event::IdentitySwitched).then_some(()));
     assert_eq!(h.active_on_disk().uid().to_string(), beta.uid);
@@ -118,6 +127,7 @@ fn create_import_switch_and_delete() {
     h.core.send(Command::DeleteIdentity { uid: beta.uid.clone() });
     assert!(h.error().contains("the one you're using"));
     h.core.send(Command::DeleteIdentity { uid: gamma.uid().to_string() });
+    h.wait(|e| matches!(e, Event::IdentityDeleted(uid) if uid == gamma.uid().to_string()).then_some(()));
     assert_eq!(h.saved(), ["alpha"]);
 
     h.core.send(Command::SwitchIdentity { uid: alpha.uid().to_string() });
@@ -125,6 +135,89 @@ fn create_import_switch_and_delete() {
     assert_eq!(h.active_on_disk().uid(), alpha.uid());
     let saved = store::list_saved_identities(&h.paths, alpha.uid());
     assert_eq!(saved.iter().map(|s| s.identity.nickname.as_str()).collect::<Vec<_>>(), ["beta"]);
+
+    // A copy of the active one at a higher level raises it.
+    let mut raised = alpha.clone();
+    raised.improve_to(alpha.security_level() + 1, &AtomicBool::new(false));
+    h.core.send(Command::ImportIdentity { text: raised.export_string(), nickname: "x".into() });
+    let level = h.wait(|e| match e {
+        Event::IdentityRaised(level) => Some(level),
+        _ => None,
+    });
+    assert_eq!(level, raised.security_level());
+    assert_eq!(h.active_on_disk().counter(), raised.counter());
+}
+
+#[test]
+fn what_cant_be_saved_is_said_and_doesnt_happen() {
+    let alpha = Identity::generate("alpha").unwrap();
+    let mut h = Harness::start("unsaved", alpha.clone());
+    assert!(h.saved().is_empty());
+    h.core.send(Command::CreateIdentity { nickname: "beta".into() });
+    let beta = h.added();
+
+    // A folder where identity.toml would be written first.
+    let blocked = h.paths.dir.join("identity.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    h.core.send(Command::SetNickname("gamma".into()));
+    assert_eq!(h.me().nickname, "alpha");
+    assert!(h.error().contains("Couldn't save your nickname"));
+    h.core.send(Command::SwitchIdentity { uid: beta.uid });
+    assert!(h.error().contains("Couldn't switch identities"));
+    std::fs::remove_dir(&blocked).unwrap();
+    // The switch got as far as saving a copy of alpha, which an older version would go back to.
+    assert_eq!(std::fs::read_dir(h.paths.saved()).unwrap().count(), 1, "only beta");
+
+    let details = UserProfile { bio: "Still here".into(), ..Default::default() };
+    h.core.send(Command::SetProfileDetails(details.clone()));
+    assert_eq!(h.me().profile, details);
+    finish(&mut h);
+    let again = Harness::open(h.paths.clone(), h.active_on_disk());
+    let me = again.me();
+    assert_eq!((me.uid, me.profile), (alpha.uid().to_string(), details));
+    assert_eq!(again.saved(), ["beta"]);
+}
+
+#[test]
+fn a_profile_that_cant_be_read_isnt_replaced() {
+    let alpha = Identity::generate("alpha").unwrap();
+    let mut h = Harness::start("unread-profile", alpha.clone());
+    let details = UserProfile { bio: "Water, mostly.".into(), ..Default::default() };
+    let mut picture = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff".to_vec();
+    picture.extend(b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b");
+    let avatar = Some(fireside_proto::image::hash(&picture));
+    h.core.send(Command::SetAvatar(Some(picture)));
+    h.core.send(Command::SetProfileDetails(details.clone()));
+    h.wait(|e| matches!(e, Event::Identity(me) if me.profile == details).then_some(()));
+    finish(&mut h);
+
+    // Out of reach, with something in its place that can't be read as a file.
+    let (path, away) = (h.paths.profile(), h.paths.dir.join("away"));
+    std::fs::rename(&path, &away).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let again = Harness::open(h.paths.clone(), alpha);
+    assert!(again.error().contains("Couldn't load your profile"));
+    assert_eq!(again.me().profile, UserProfile::default());
+    again.core.send(Command::SetAvatar(None));
+    assert!(again.error().contains("Couldn't save your picture"));
+    // Once it can be read, what's in it is shown instead of being replaced by what was typed
+    // without seeing it.
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&away, &path).unwrap();
+    let typed = UserProfile { bio: "Fire".into(), ..Default::default() };
+    again.core.send(Command::SetProfileDetails(typed.clone()));
+    again.wait(|e| matches!(e, Event::ImageReady { hash, .. } if Some(hash) == avatar).then_some(()));
+    let read = again.wait(|e| match e {
+        Event::ProfileRead { avatar, profile } => Some((avatar, profile)),
+        _ => None,
+    });
+    assert_eq!(read, (avatar, details.clone()));
+    let me = again.me();
+    assert_eq!((me.avatar, me.profile), (avatar, details));
+    assert!(again.error().contains("only be read just now"));
+    again.core.send(Command::SetProfileDetails(typed.clone()));
+    let me = again.me();
+    assert_eq!((me.avatar, me.profile), (avatar, typed));
 }
 
 /// What one connection sent before it ended.

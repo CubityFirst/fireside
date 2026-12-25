@@ -60,8 +60,9 @@ struct Stage {
 }
 
 impl Stage {
-    /// Registers a connection for streams, unless it was closed while it signed in: it may finish
-    /// after the one that replaced it, and would take that one's place, then leave nobody there.
+    /// Registers a connection for streams or direct messages, unless it was closed while it signed in:
+    /// it may finish after the one that replaced it, and would take that one's place, then leave
+    /// nobody there.
     fn if_wanted<T>(&self, register: impl FnOnce() -> T) -> Option<T> {
         (!self.closed.load(Ordering::Relaxed)).then(register)
     }
@@ -293,7 +294,8 @@ impl Welcome {
         // Direct messages: send what's queued for people here, and stop when this connection ends.
         let identity = shared.identity.read().unwrap();
         anyhow::ensure!(identity.uid() == uid, "switched identities");
-        shared.dms.connected(server, conn, info, users, internal_tx.clone(), &identity);
+        // It may have been closed during those writes.
+        stage.if_wanted(|| shared.dms.connected(server, conn, info, users, internal_tx.clone(), &identity));
         Ok(((voice, links), (Out { control: internal_tx, bulk: uploads }, internal_rx)))
     }
 }
@@ -762,6 +764,55 @@ mod tests {
         while shared.video.is_connected(1) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// The one after it would get no direct messages, and send none.
+    #[tokio::test]
+    async fn one_closed_as_it_signs_in_leaves_direct_messages_to_the_one_after_it() {
+        let (shared, _events) = core("late-messages");
+        let uid = shared.identity.read().unwrap().uid();
+        let answer = welcome(Vec::new());
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &answer).await.unwrap();
+        let ServerMsg::Welcome { server: info, .. } = answer else { unreachable!() };
+        let stage = Stage::default();
+        let Ok(Reply::Welcomed(welcomed)) = read_reply(&mut &wire[..], &shared, 1, uid, &stage).await else {
+            panic!("not welcomed")
+        };
+        let (link, _endpoints) = crate::voice::tests::link().await;
+        // Too little room for the voice state it starts with, so it waits for that to be read.
+        let (mut send, mut far) = tokio::io::duplex(1);
+        let mut starting = Box::pin(welcomed.start(&mut send, &shared, 1, link, uid, &stage, None));
+        assert!(rt::timeout(Duration::from_millis(50), &mut starting).await.is_err(), "it's still writing");
+        stage.closed.store(true, Ordering::Relaxed);
+        let (control, mut queue) = mpsc::unbounded_channel();
+        shared.dms.connected(1, usize::MAX, &info, &[], control, &shared.identity.read().unwrap());
+        let (started, said) = tokio::join!(starting, read_frame::<_, ClientMsg>(&mut far));
+        assert!(matches!(said, Ok(ClientMsg::SetVoiceState { .. })));
+        drop(started);
+        assert_eq!(queue.try_recv(), Err(mpsc::error::TryRecvError::Empty), "it was taken off");
+    }
+
+    /// The server may keep the rest of the connection open, and then nothing else ends it.
+    #[tokio::test]
+    async fn losing_the_control_stream_ends_the_connection() {
+        let (shared, events) = core("lost-control");
+        let (_link, _far, [server, _client]) = crate::voice::tests::link_and_far_end().await;
+        let params = Params {
+            server: 1,
+            address: server.local_addr().unwrap().to_string(),
+            fingerprint: None,
+            privilege_key: None,
+            sign_in: None,
+        };
+        let connection = spawn(params, shared);
+        let conn = server.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        assert!(matches!(read_frame(&mut recv).await, Ok(ClientMsg::Hello { .. })));
+        write_frame(&mut send, &welcome(Vec::new())).await.unwrap();
+        send.finish().unwrap();
+        assert!(rt::timeout(Duration::from_secs(5), connection.ended).await.is_ok(), "it's still there");
+        assert!(matches!(events.try_iter().last(), Some(ServerEvent::Disconnected { .. })));
     }
 
     /// `Connecting` after that would leave the server showing it for good.

@@ -112,7 +112,7 @@ async fn accept(listener: TcpListener, tls: Option<TlsAcceptor>, ctx: Arc<Ctx>, 
                 None => session::run(stream, peer, false, ctx).await,
             };
             if let Err(e) = result {
-                tracing::debug!(%peer, "IRC connection ended: {e:#}");
+                crate::log_ended("IRC connection", peer, &e);
             }
         });
     }

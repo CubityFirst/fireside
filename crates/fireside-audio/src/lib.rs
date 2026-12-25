@@ -62,7 +62,7 @@ pub use cues::Cue;
 pub use device::list_devices;
 #[cfg(not(target_arch = "wasm32"))]
 pub use engine::Audio;
-pub use settings::{AudioEvent, AudioSettings, NoiseSuppression};
+pub use settings::{AudioDevice, AudioEvent, AudioSettings, NoiseSuppression};
 #[cfg(target_arch = "wasm32")]
 pub use web::{Audio, list_devices};
 

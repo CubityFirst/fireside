@@ -506,17 +506,12 @@ impl State {
             ServerMsg::VideoStreams(list) => {
                 self.video.streams.insert(server, list.clone());
             }
-            // Leaving or switching voice channels ends your streams; the server says so next.
+            // Leaving or switching voice channels ends your streams.
             ServerMsg::UserUpdated(user) => {
                 let Some(s) = self.servers.iter().find(|s| s.bookmark.id == server) else { return };
                 let moved = s.session == Some(user.session) && s.my_voice_channel() != user.voice_channel;
                 if moved {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if self.video.sharing.as_ref().is_some_and(|sh| sh.server == server) {
-                        self.video.sharing = None;
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    self.video.cameras.retain(|c| c.server != server);
+                    self.end_streams_on(server);
                     if user.voice_channel.is_none() && self.video.call_open == Some(server) {
                         self.video.call_open = None;
                     }
@@ -531,26 +526,54 @@ impl State {
         self.video.streams.remove(&server);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.share_disconnected(server);
+            self.streams_disconnected(server);
             if self.video.picker.as_ref().is_some_and(|p| p.server == server) {
                 self.video.picker = None;
-            }
-            if self.video.camera_picker.as_ref().is_some_and(|p| p.server == server) {
-                self.close_camera_picker();
             }
         }
         self.sync_feeds();
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl State {
+    /// The connection to `server` is gone or being replaced, and your streams there with it. Doesn't
+    /// wait for the core to say so: a connection closed on purpose (switching identities) ends
+    /// without a word, and the picture would stay up meanwhile.
+    pub(crate) fn streams_disconnected(&mut self, server: u64) {
+        // First, or it would go back to a preview of the camera that's turned off.
+        if self.video.camera_picker.as_ref().is_some_and(|p| p.server == server) {
+            self.close_camera_picker();
+        }
+        if let Some(ended) = self.end_streams_on(server) {
+            self.error = Some(format!("{ended}: disconnected from the server"));
+        }
+    }
+
+    /// Stops your share and cameras on `server`. Also when the server ends them itself: one that's
+    /// still starting it hasn't heard of, and would let you send wherever you are by then. Returns
+    /// what ended, if anything did.
+    pub(crate) fn end_streams_on(&mut self, server: u64) -> Option<String> {
+        let mut ended = None;
+        if self.video.sharing.as_ref().is_some_and(|sh| sh.server == server) {
+            self.stop_share();
+            ended = Some("Your screen share ended".to_owned());
+        }
+        while let Some(camera) = self.video.cameras.iter().find(|c| c.server == server) {
+            let device = camera.device.clone();
+            ended = Some(format!("{} turned off", camera.name));
+            self.turn_camera_off(&device);
+        }
+        ended
+    }
+}
+
 /// Nothing of yours is ever sent from the browser.
 #[cfg(target_arch = "wasm32")]
 impl State {
-    pub(crate) fn share_disconnected(&mut self, _server: u64) {}
+    pub(crate) fn streams_disconnected(&mut self, _server: u64) {}
 
-    pub(crate) fn end_share_on(&mut self, _server: u64) -> bool {
-        false
-    }
+    pub(crate) fn end_streams_on(&mut self, _server: u64) {}
 }
 
 /// Decoded pictures go straight into `pixels`, handing the previous buffer back to the decoder.

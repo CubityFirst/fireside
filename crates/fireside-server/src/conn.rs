@@ -192,7 +192,7 @@ where
         Ok(profile) => (profile, None),
         Err(why) => (UserProfile::default(), Some(format!("your profile wasn't accepted: {why}"))),
     };
-    // Stored before registering, so a failed write can't leave a member nobody removes.
+    // Stored before registering, so if it fails, nobody sees them come and go.
     ctx.db.set_profile(&uid, &profile).await?;
     let roles = ctx.db.member_roles(&uid).await?;
     // A privilege key or signing in may just have granted a role: the identity's other sessions get it too,
@@ -254,6 +254,7 @@ where
         drop(role_guard);
         reject!(RejectReason::ServerFull);
     }
+    let registered = Registered { ctx: ctx.clone(), session };
     // Under the lock ownership changes are announced under, so a newer one can't be overtaken.
     if let Some(uid) = owner {
         let _ = tx.send(ServerMsg::ServerOwner { uid: Some(uid) });
@@ -261,10 +262,11 @@ where
     drop(role_guard);
     // A channel change between reading the snapshot and registering reached neither the welcome
     // nor this session's broadcasts, so it's sent now. Later changes arrive by broadcast.
-    let categories = ctx.db.categories().await?;
     {
-        // Under the lock channel lists go out under, so a newer one can't be overtaken by this.
+        // Under the lock channel and category lists go out under, so a newer one can't be overtaken
+        // by this.
         let _channels = ctx.channel_lock.lock().await;
+        let categories = ctx.db.categories().await?;
         let channels = ctx.hub.user(session).map(|u| ctx.visible_channels(&u)).unwrap_or_default();
         if (&channels, &categories) != (&snapshot.0, &snapshot.1) {
             let _ = tx.send(ServerMsg::CategoriesUpdated(categories));
@@ -312,7 +314,7 @@ where
 
     // Writer: drains the outbound queue into the control stream. It ends with the connection, and
     // the queue with it, which tells whoever is waiting to add to the queue (see `Client::pace`).
-    let writer = tokio::spawn({
+    let mut writer = tokio::spawn({
         let (link, ctx) = (link.clone(), ctx.clone());
         async move {
             loop {
@@ -374,16 +376,27 @@ where
         tracing::warn!(%uid, session, "{nickname} wasn't reading and its queue filled up: disconnecting it");
         link.close(b"too far behind");
     }
+    let database_failed = result.as_ref().is_err_and(crate::db::failed);
+    if database_failed {
+        let message = "the server's database had a problem, so it disconnected you".into();
+        let _ = tx.send(ServerMsg::Error { message });
+    }
 
     voice_task.abort();
     if let Some(video_task) = video_task {
         video_task.abort();
     }
-    ctx.video.moved(&ctx, session, None);
     drop(client);
     drop(tx);
-    // Tells whoever could see it.
-    ctx.hub.remove(session);
+    drop(registered);
+    if database_failed {
+        // Give the reason time to arrive before the connection drops.
+        let told = async {
+            let _ = (&mut writer).await;
+            link.closed().await;
+        };
+        let _ = timeout(Duration::from_secs(2), told).await;
+    }
     writer.abort();
     // So the member list's last_seen is when they left. Best effort: the session is over anyway.
     if let Err(e) = ctx.db.touch_user(&uid).await {
@@ -391,6 +404,21 @@ where
     }
     tracing::info!(%uid, session, "{nickname} disconnected");
     result
+}
+
+/// A session in the hub. Dropping it takes the session out, so nobody is left online however their
+/// connection ends, even by an error before they were welcomed.
+struct Registered {
+    ctx: Arc<Ctx>,
+    session: SessionId,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        self.ctx.video.moved(&self.ctx, self.session, None);
+        // Tells whoever could see it.
+        self.ctx.hub.remove(self.session);
+    }
 }
 
 /// A connected, authenticated client. The IRC gateway drives one too, so both front ends share
@@ -1241,6 +1269,8 @@ impl Client {
                 | AdminAction::AddSound { .. }
                 | AdminAction::RenameSound { .. }
                 | AdminAction::DeleteSound { .. }
+                // Two at once mustn't each count the other's as the text channel that's left.
+                | AdminAction::DeleteChannel { .. }
                 // Role edits check who the owner is.
                 | AdminAction::TransferOwnership { .. }
         );
@@ -1784,7 +1814,7 @@ impl Client {
                     if ctx.hub.seen_online(&uid) {
                         member.last_seen = crate::db::now();
                     }
-                    ctx.hub.broadcast(&ServerMsg::MemberUpdated(member), None);
+                    ctx.announce_member(&member);
                 }
                 if !live.is_empty() {
                     // What they can see may have changed; this also takes them out of voice if
@@ -2267,6 +2297,8 @@ impl Client {
     }
 
     async fn broadcast_categories(&self) -> anyhow::Result<()> {
+        // So the lists go out in the order the changes were made, as channel lists do.
+        let _guard = self.ctx.channel_lock.lock().await;
         let categories = self.ctx.db.categories().await?;
         self.ctx.hub.broadcast(&ServerMsg::CategoriesUpdated(categories), None);
         Ok(())
@@ -2531,6 +2563,21 @@ pub(crate) fn close_soon(link: Option<Link>, why: &'static [u8]) {
     });
 }
 
+impl Ctx {
+    /// Sends everyone `member` as it is now. How they joined is only for people who manage roles,
+    /// as in the member list, since it names privilege keys.
+    pub(crate) fn announce_member(&self, member: &Member) {
+        let roles = self.roles();
+        self.hub.send_each(None, |u| {
+            let mut member = member.clone();
+            if !u.permissions(&roles).has(Permissions::ASSIGN_ROLES) {
+                member.joined_via = JoinMethod::Unknown;
+            }
+            ServerMsg::MemberUpdated(member)
+        });
+    }
+}
+
 /// `msg` as `session`'s client, on protocol `version`, can read it, or `None` if it has no use for it.
 fn for_reader(mut msg: ServerMsg, version: u32, session: SessionId, ctx: &Ctx) -> Option<ServerMsg> {
     if version < channel_link::SINCE {
@@ -2779,6 +2826,129 @@ pub(crate) mod tests {
         admin.send(ClientMsg::FetchMembers).await;
         let list = listed(&mut admin).unwrap();
         assert!(list.iter().all(|m| m.joined_via == JoinMethod::Invite));
+    }
+
+    #[tokio::test]
+    async fn only_role_managers_hear_how_someone_joined_when_they_change() {
+        let s = server().await;
+        let mods = s.ctx.db.create_role("Mods", None, Permissions::NONE, false, false).await.unwrap();
+        s.ctx.reload_roles().await.unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut misty = Device::connect(&s.ctx, "misty", false).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        s.ctx.db.record_join_key("ash", "0123456789abcdef", "admin").await.unwrap();
+        let via_key = JoinMethod::PrivilegeKey { key: "01234567".into(), group: "admin".into() };
+        let heard = |d: &mut Device| -> Vec<JoinMethod> {
+            let joined = |m: ServerMsg| if let ServerMsg::MemberUpdated(m) = m { Some(m.joined_via) } else { None };
+            d.received().into_iter().filter_map(joined).collect()
+        };
+
+        for action in [
+            AdminAction::SetMemberRole { uid: "ash".into(), role: mods, granted: true },
+            AdminAction::SetMemberRole { uid: "ash".into(), role: mods, granted: false },
+            AdminAction::BanMember { uid: "ash".into(), reason: String::new() },
+        ] {
+            admin.send(ClientMsg::Admin(action)).await;
+            assert_eq!(heard(&mut admin), std::slice::from_ref(&via_key));
+            assert_eq!(heard(&mut misty), [JoinMethod::Unknown]);
+            assert!(heard(&mut ash).iter().all(|joined| *joined == JoinMethod::Unknown));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_while_signing_in_leaves_nobody_online() {
+        let s = server().await;
+        s.ctx.config.write().unwrap().min_security_level = 0;
+        let mut misty = Device::connect(&s.ctx, "misty", false).await;
+        // First read once they're registered.
+        sqlx::query("DROP TABLE scheduled_messages").execute(&s.ctx.db.pool).await.unwrap();
+        let identity = fireside_identity::Identity::generate("ash").unwrap();
+        let uid = identity.uid().to_string();
+        let (_conn, _send, mut recv) = crate::owner::tests::knock(&s, &identity, None).await;
+        let answer = timeout(SOON, read_frame::<_, ServerMsg>(&mut recv)).await.expect("the connection ends");
+        assert!(answer.is_err(), "{answer:?}");
+
+        let heard = misty.received();
+        assert!(heard.iter().any(|m| matches!(m, ServerMsg::UserJoined(u) if u.uid == uid)), "{heard:?}");
+        assert!(heard.iter().any(|m| matches!(m, ServerMsg::UserLeft { .. })), "{heard:?}");
+        assert!(s.ctx.hub.sessions_of(&uid).is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_people_cant_delete_the_last_two_text_channels_at_once() {
+        let s = server().await;
+        let general = channel_named(&s.ctx, "general").await;
+        let other = s.ctx.db.create_channel("other", ChannelKind::Text, None).await.unwrap();
+        s.ctx.channels_changed(None).await.unwrap();
+        let mut ash = Device::connect(&s.ctx, "ash", true).await;
+        let mut misty = Device::connect(&s.ctx, "misty", true).await;
+        let delete = |channel| ClientMsg::Admin(AdminAction::DeleteChannel { channel });
+        tokio::join!(ash.send(delete(general)), misty.send(delete(other)));
+
+        let refused = [errors(&ash.received()), errors(&misty.received())].concat();
+        assert_eq!(refused, ["a server needs at least one text channel"]);
+        let left = s.ctx.db.channels().await.unwrap();
+        assert_eq!(left.iter().filter(|c| c.kind == ChannelKind::Text).count(), 1);
+    }
+
+    /// Names in each category list in `msgs`.
+    fn category_lists(msgs: &[ServerMsg]) -> Vec<Vec<String>> {
+        let names = |m: &ServerMsg| match m {
+            ServerMsg::CategoriesUpdated(list) => Some(list.iter().map(|c| c.name.clone()).collect::<Vec<_>>()),
+            _ => None,
+        };
+        msgs.iter().filter_map(names).collect()
+    }
+
+    #[tokio::test]
+    async fn category_lists_are_read_when_its_their_turn_to_go_out() {
+        let s = server().await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let turn = s.ctx.channel_lock.lock().await;
+        let meanwhile = async {
+            while s.ctx.db.categories().await.unwrap().iter().all(|c| c.name != "First") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Long enough for a list that doesn't wait its turn to go out.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            s.ctx.db.create_category("Second").await.unwrap();
+            drop(turn);
+        };
+        let create = ClientMsg::Admin(AdminAction::CreateCategory { name: "First".into() });
+        tokio::join!(admin.send(create), meanwhile);
+        let lists = category_lists(&admin.received());
+        assert!(lists.len() == 1 && lists[0].ends_with(&["First".into(), "Second".into()]), "{lists:?}");
+    }
+
+    #[tokio::test]
+    async fn a_category_made_while_someone_signs_in_reaches_them() {
+        let s = server().await;
+        s.ctx.config.write().unwrap().min_security_level = 0;
+        let identity = fireside_identity::Identity::generate("ash").unwrap();
+        let uid = identity.uid().to_string();
+        let turn = s.ctx.channel_lock.lock().await;
+        let (_conn, _send, mut recv) = crate::owner::tests::knock(&s, &identity, None).await;
+        let known = async {
+            while s.ctx.hub.sessions_of(&uid).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(SOON, known).await.expect("they got in");
+        // Long enough for them to read the list, if they don't wait their turn.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        s.ctx.db.create_category("New").await.unwrap();
+        drop(turn);
+
+        let told = async {
+            loop {
+                let msg = read_frame::<_, ServerMsg>(&mut recv).await.unwrap();
+                if let Some(list) = category_lists(&[msg]).pop() {
+                    return list;
+                }
+            }
+        };
+        let list = timeout(SOON, told).await.expect("told of the new category");
+        assert_eq!(list.last().unwrap(), "New");
     }
 
     fn kicked(msgs: &[ServerMsg]) -> Option<bool> {
