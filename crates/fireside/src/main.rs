@@ -14,6 +14,10 @@
 // No console window behind the app in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// For its features alone (see tools/shared-deps.py).
+#[cfg(windows)]
+use fireside_deps as _;
+
 mod attach;
 mod bans;
 #[cfg(not(target_arch = "wasm32"))]

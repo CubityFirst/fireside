@@ -54,6 +54,10 @@ hmac = "0.13"
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
 
+# One build of each dependency for every `-p` (see tools/shared-deps.py).
+[target.'cfg(windows)'.dependencies]
+fireside-deps = { workspace = true }
+
 [dev-dependencies]
 # Keys for the sign-in tests' provider.
 rsa = "0.9"
