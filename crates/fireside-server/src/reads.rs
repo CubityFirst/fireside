@@ -204,11 +204,11 @@ macro_rules! looked {
 }
 
 /// A list of ids as JSON, for `json_each`.
-fn json(ids: &[i64]) -> String {
+pub(crate) fn json(ids: &[i64]) -> String {
     format!("[{}]", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","))
 }
 
-fn json_pairs(pairs: &[(i64, i64)]) -> String {
+pub(crate) fn json_pairs(pairs: &[(i64, i64)]) -> String {
     format!("[{}]", pairs.iter().map(|(a, b)| format!("[{a},{b}]")).collect::<Vec<_>>().join(","))
 }
 

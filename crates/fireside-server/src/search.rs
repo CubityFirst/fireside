@@ -5,17 +5,19 @@
 //! keeps it right. What people type never reaches it as a query: each word goes in as a quoted
 //! string (see [`match_expression`]).
 //!
-//! A search can have a lot to look through, say for a common word in a channel with little in it.
-//! So searches have database connections of their own, where they hold up nothing but each other,
-//! and one that runs past [`TIME_LIMIT`] is stopped.
+//! A search can have a lot to look through, say for a common word. So searches have database
+//! connections of their own, where they hold up nothing but each other, and one that runs past
+//! [`TIME_LIMIT`] is stopped. One that only wants someone or somewhere with little to say doesn't go
+//! through everyone's matches for theirs: see [`among_few`].
 
+use std::ops::Range;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fireside_proto::search::{SEARCH_PAGE, Term};
 use fireside_proto::{ChannelId, MessageId, SearchQuery, ServerMsg, SessionId, TextMessage};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
-use sqlx::{QueryBuilder, Sqlite};
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use crate::Ctx;
 use crate::db::Db;
@@ -29,10 +31,26 @@ const WAIT: Duration = Duration::from_secs(10);
 /// How many SQLite instructions run between looks at the clock.
 const CHECK_EVERY: i32 = 10_000;
 
-/// The connections searches run on. They can only read.
+/// The most messages [`among_few`] looks through.
+const FEW: i64 = 1000;
+
+/// The connections searches run on. They can only read, but for a table each keeps in memory for
+/// [`among_few`], which nothing else can see.
 pub(crate) fn pool(path: &Path) -> SqlitePool {
-    let options = SqliteConnectOptions::new().filename(path).read_only(true);
-    SqlitePoolOptions::new().max_connections(AT_ONCE).acquire_timeout(WAIT).connect_lazy_with(options)
+    let options = SqliteConnectOptions::new().filename(path).read_only(true).pragma("temp_store", "memory");
+    SqlitePoolOptions::new()
+        .max_connections(AT_ONCE)
+        .acquire_timeout(WAIT)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                // Splits text into words as `messages_fts` does, so the same things match.
+                let few = "CREATE VIRTUAL TABLE temp.few
+                           USING fts5(body, content = '', tokenize = 'unicode61 remove_diacritics 2')";
+                sqlx::query(few).execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_lazy_with(options)
 }
 
 /// A page of [`Db::search`].
@@ -78,42 +96,13 @@ impl Db {
         if channels.is_empty() {
             return Ok(Some(Found::default()));
         }
-        let mut sql = QueryBuilder::<Sqlite>::new("SELECT m.id, m.channel_id FROM ");
-        // Walks the matches (or that person's messages) newest first, so it can stop at a page.
-        // CROSS JOIN and the `+`s keep SQLite from starting somewhere it would have to sort.
-        if terms.is_empty() {
-            sql.push("messages m WHERE m.id < ").push_bind(before.unwrap_or(MessageId::MAX));
-        } else {
-            sql.push("messages_fts CROSS JOIN messages m ON m.id = messages_fts.rowid WHERE messages_fts MATCH ")
-                .push_bind(match_expression(terms))
-                .push(" AND messages_fts.rowid < ")
-                .push_bind(before.unwrap_or(MessageId::MAX));
-        }
-        if let Some(author) = &query.author {
-            sql.push(if terms.is_empty() { " AND m.author_uid = " } else { " AND +m.author_uid = " })
-                .push_bind(author.clone());
-        }
-        if let Some(since) = query.since {
-            sql.push(" AND m.sent_at >= ").push_bind(since);
-        }
-        if let Some(until) = query.until {
-            sql.push(" AND m.sent_at < ").push_bind(until);
-        }
-        sql.push(" AND +m.channel_id IN (");
-        let mut list = sql.separated(", ");
-        for channel in channels {
-            list.push_bind(*channel);
-        }
-        sql.push(if terms.is_empty() { ") ORDER BY m.id" } else { ") ORDER BY messages_fts.rowid" });
-        sql.push(" DESC LIMIT ").push_bind(SEARCH_PAGE as i64 + 1);
-
         let mut conn = self.search.acquire().await?;
         let deadline = Instant::now() + limit;
         // Every search sets its own, so what one leaves on its connection is replaced.
         conn.lock_handle().await?.set_progress_handler(CHECK_EVERY, move || Instant::now() < deadline);
-        let rows: Result<Vec<(MessageId, ChannelId)>, _> = sql.build_query_as().fetch_all(&mut *conn).await;
-        let mut messages = match rows {
-            Ok(rows) => rows,
+        let mut messages = match find(&mut conn, terms, query, channels, before, deadline).await {
+            Ok(Some(messages)) => messages,
+            Ok(None) => return Ok(None),
             Err(_) if Instant::now() >= deadline => return Ok(None),
             Err(e) => return Err(e.into()),
         };
@@ -122,6 +111,157 @@ impl Db {
         let next = messages.last().map(|(id, _)| *id).filter(|_| more);
         Ok(Some(Found { messages, next }))
     }
+}
+
+/// What [`Db::search`] finds, and one more if there's more than a page. `None` if it was past
+/// `deadline` between two steps.
+async fn find(
+    conn: &mut SqliteConnection,
+    terms: &[Term],
+    query: &SearchQuery,
+    channels: &[ChannelId],
+    before: Option<MessageId>,
+    deadline: Instant,
+) -> sqlx::Result<Option<Vec<(MessageId, ChannelId)>>> {
+    let mut ids = 0..before.unwrap_or(MessageId::MAX);
+    if query.since.is_some() || query.until.is_some() {
+        let sent = sent_between(conn, query, channels).await?;
+        ids = sent.start..sent.end.min(ids.end);
+    }
+    let few = !terms.is_empty() && are_few(conn, query, channels, &ids).await?;
+    // The steps so far can be too short for the progress handler to have looked.
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
+    if few {
+        return among_few(conn, terms, query, channels, &ids).await.map(Some);
+    }
+    let mut sql = QueryBuilder::<Sqlite>::new("SELECT m.id, m.channel_id FROM ");
+    // Walks the matches (or that person's messages) newest first, so it can stop at a page.
+    // CROSS JOIN and the `+`s keep SQLite from starting somewhere it would have to sort.
+    if terms.is_empty() {
+        sql.push("messages m WHERE m.id >= ").push_bind(ids.start).push(" AND m.id < ").push_bind(ids.end);
+        push_about(&mut sql, "", query, channels);
+    } else {
+        sql.push("messages_fts CROSS JOIN messages m ON m.id = messages_fts.rowid WHERE messages_fts MATCH ")
+            .push_bind(match_expression(terms))
+            .push(" AND messages_fts.rowid >= ")
+            .push_bind(ids.start)
+            .push(" AND messages_fts.rowid < ")
+            .push_bind(ids.end);
+        push_about(&mut sql, "+", query, channels);
+    }
+    push_rest(&mut sql, query, channels);
+    sql.push(if terms.is_empty() { " ORDER BY m.id" } else { " ORDER BY messages_fts.rowid" });
+    sql.push(" DESC LIMIT ").push_bind(SEARCH_PAGE as i64 + 1);
+    sql.build_query_as().fetch_all(conn).await.map(Some)
+}
+
+/// Whose messages `m` the search is about, and where if that's one channel: what there are indexes
+/// for, unless `plus` is one.
+fn push_about(sql: &mut QueryBuilder<Sqlite>, plus: &str, query: &SearchQuery, channels: &[ChannelId]) {
+    if let Some(author) = &query.author {
+        sql.push(format_args!(" AND {plus}m.author_uid = ")).push_bind(author.clone());
+    }
+    if let [channel] = channels {
+        sql.push(format_args!(" AND {plus}m.channel_id = ")).push_bind(*channel);
+    }
+}
+
+/// What else the search asks of a message `m`.
+fn push_rest(sql: &mut QueryBuilder<Sqlite>, query: &SearchQuery, channels: &[ChannelId]) {
+    if let Some(since) = query.since {
+        sql.push(" AND m.sent_at >= ").push_bind(since);
+    }
+    if let Some(until) = query.until {
+        sql.push(" AND m.sent_at < ").push_bind(until);
+    }
+    if channels.len() != 1 {
+        sql.push(" AND +m.channel_id IN (");
+        let mut list = sql.separated(", ");
+        for channel in channels {
+            list.push_bind(*channel);
+        }
+        sql.push(")");
+    }
+}
+
+/// Ids that everything in `channels` from between `query`'s dates is within, so nothing newer or
+/// older has to be looked at. (Some of what's within may still be from another time.)
+///
+/// In a channel `sent_ms` goes up with the id, whatever the clock did, and is never before
+/// `sent_at`. It's in the same second too, except for messages from before migration 0008 if the
+/// clock was set back: those have an index, and none are left out.
+async fn sent_between(
+    conn: &mut SqliteConnection,
+    query: &SearchQuery,
+    channels: &[ChannelId],
+) -> sqlx::Result<Range<MessageId>> {
+    let (first, last, apart): (Option<MessageId>, Option<MessageId>, Option<MessageId>) = sqlx::query_as(
+        "SELECT MIN((SELECT id FROM messages WHERE channel_id = value AND sent_ms >= ?2
+                     ORDER BY sent_ms, id LIMIT 1)),
+                MAX((SELECT id FROM messages WHERE channel_id = value AND sent_ms < ?3
+                     ORDER BY sent_ms DESC, id DESC LIMIT 1)),
+                (SELECT MAX(id) FROM messages INDEXED BY messages_sent_apart WHERE sent_at <> sent_ms / 1000)
+         FROM json_each(?1)",
+    )
+    .bind(crate::reads::json(channels))
+    .bind(query.since.map_or(i64::MIN, |s| s.saturating_mul(1000)))
+    .bind(query.until.map_or(i64::MAX, |s| s.saturating_mul(1000)))
+    .fetch_one(conn)
+    .await?;
+    Ok(first.unwrap_or(MessageId::MAX)..last.max(apart).map_or(0, |id| id.saturating_add(1)))
+}
+
+/// Whether it's quicker to look through all that whoever or wherever `query` is about has said (see
+/// [`among_few`]) than to go through everyone's matches for theirs.
+async fn are_few(
+    conn: &mut SqliteConnection,
+    query: &SearchQuery,
+    channels: &[ChannelId],
+    ids: &Range<MessageId>,
+) -> sqlx::Result<bool> {
+    if query.author.is_none() && channels.len() != 1 {
+        return Ok(false);
+    }
+    let mut sql = QueryBuilder::<Sqlite>::new("SELECT COUNT(*), (SELECT MAX(id) FROM messages) FROM (SELECT 1");
+    sql.push(" FROM messages m WHERE m.id >= ").push_bind(ids.start).push(" AND m.id < ").push_bind(ids.end);
+    push_about(&mut sql, "", query, channels);
+    sql.push(" LIMIT ").push_bind(FEW + 1).push(")");
+    let (theirs, all): (i64, Option<i64>) = sql.build_query_as().fetch_one(conn).await?;
+    // The fewer of all messages are theirs, the more of the others' are passed before a page is full:
+    // about a page of theirs' worth, `SEARCH_PAGE * all / theirs`. Indexing one costs about as much
+    // as passing six.
+    Ok(theirs <= FEW && theirs * theirs <= all.unwrap_or(0) * 4)
+}
+
+/// [`find`] for when [`are_few`]: indexes just those messages, and searches that.
+async fn among_few(
+    conn: &mut SqliteConnection,
+    terms: &[Term],
+    query: &SearchQuery,
+    channels: &[ChannelId],
+    ids: &Range<MessageId>,
+) -> sqlx::Result<Vec<(MessageId, ChannelId)>> {
+    // Cleared first as well as after: the search before may have been stopped, or given up on, at any
+    // point, and nothing of it may be found in this one.
+    let clear = "INSERT INTO few(few) VALUES ('delete-all')";
+    sqlx::query(clear).execute(&mut *conn).await?;
+    let mut fill = QueryBuilder::<Sqlite>::new("INSERT INTO few (rowid, body) SELECT m.id, m.body");
+    fill.push(" FROM messages m WHERE m.id >= ").push_bind(ids.start).push(" AND m.id < ").push_bind(ids.end);
+    push_about(&mut fill, "", query, channels);
+    push_rest(&mut fill, query, channels);
+    fill.build().execute(&mut *conn).await?;
+    let found = sqlx::query_as(
+        "SELECT m.id, m.channel_id FROM few CROSS JOIN messages m ON m.id = few.rowid
+         WHERE few MATCH ? ORDER BY few.rowid DESC LIMIT ?",
+    )
+    .bind(match_expression(terms))
+    .bind(SEARCH_PAGE as i64 + 1)
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query(clear).execute(conn).await?;
+    Ok(found)
 }
 
 /// Answers `session`'s [`ClientMsg::SearchMessages`](fireside_proto::ClientMsg::SearchMessages).
@@ -164,11 +304,8 @@ async fn run(
         .map(|c| c.id)
         .collect();
     let Some(found) = ctx.db.search(terms, query, &channels, before, TIME_LIMIT).await? else { return Ok(None) };
-    let mut messages = Vec::with_capacity(found.messages.len());
-    for (id, channel) in found.messages {
-        // `None` if it was deleted just now.
-        messages.extend(ctx.db.message(channel, id).await?);
-    }
+    // Without any deleted just now.
+    let mut messages = ctx.db.messages(&found.messages).await?;
     // Checked again: access may have gone while searching.
     let me = ctx.hub.user(session);
     messages.retain(|m| me.as_ref().is_some_and(|me| ctx.can_view(me, m.channel)));

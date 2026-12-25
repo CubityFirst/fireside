@@ -1,5 +1,6 @@
 //! SQLite storage. One file per server, so self-hosters have no database to run.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1389,6 +1390,26 @@ impl Db {
         let mut message = row.map(|row| message_from_row(channel, row));
         self.add_attachments(&mut message).await?;
         Ok(message)
+    }
+
+    /// Those of `ids` that are still there, each in its channel, newest first.
+    pub async fn messages(&self, ids: &[(MessageId, ChannelId)]) -> anyhow::Result<Vec<TextMessage>> {
+        // CROSS JOIN keeps SQLite from starting with every message there is.
+        let sql = concat!(
+            "SELECT ",
+            message_columns!(),
+            " FROM json_each(?) CROSS JOIN ",
+            reply_join!(),
+            " WHERE m.id = json_extract(value, '$[0]') AND m.channel_id = json_extract(value, '$[1]')
+              ORDER BY m.id DESC"
+        );
+        let rows: Vec<MessageRow> =
+            sqlx::query_as(sql).bind(crate::reads::json_pairs(ids)).fetch_all(&self.pool).await?;
+        let channels: HashMap<MessageId, ChannelId> = ids.iter().copied().collect();
+        let mut messages: Vec<TextMessage> =
+            rows.into_iter().map(|row| message_from_row(channels[&row.0], row)).collect();
+        self.add_attachments(&mut messages).await?;
+        Ok(messages)
     }
 
     /// Who wrote message `id`, if it exists and is in `channel`.
