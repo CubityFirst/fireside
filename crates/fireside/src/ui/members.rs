@@ -35,7 +35,8 @@ pub fn page(s: &State, server: &Server, form: &ServerForm, p: &Palette) -> El {
             .child(top)
             .child(card(p).child(text("Loading members…").font(theme::BODY).color(p.faint)));
     };
-    let online = all.iter().filter(|m| server.online(&m.uid)).count();
+    let online = server.online_uids();
+    let online = all.iter().filter(|m| online.contains(m.uid.as_str())).count();
     top = top.child(
         text(format!("{} {} · {online} online", all.len(), if all.len() == 1 { "member" } else { "members" }))
             .font(theme::LABEL)

@@ -375,7 +375,9 @@ impl Server {
             return Vec::new();
         }
         let online = self.people().into_iter().map(|u| (&u.uid, &u.nickname));
-        let offline = self.members.iter().flatten().filter(|m| !self.online(&m.uid)).map(|m| (&m.uid, &m.nickname));
+        let shown = self.online_uids();
+        let offline =
+            self.members.iter().flatten().filter(|m| !shown.contains(m.uid.as_str())).map(|m| (&m.uid, &m.nickname));
         let mut found: Vec<(bool, String, &String, &String)> = online
             .chain(offline)
             .map(|(uid, name)| (name.to_lowercase(), uid, name))

@@ -1,5 +1,6 @@
 //! App state and how core events and user actions change it. No drawing here.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -100,6 +101,8 @@ pub struct Server {
     pub protocol: u32,
     /// This device's session.
     pub session: Option<SessionId>,
+    /// Where [`Server::me`] last found this device in `users`; it checks before trusting it.
+    me_at: Cell<usize>,
     pub channels: Vec<Channel>,
     pub categories: Vec<Category>,
     /// Categories folded shut in the sidebar, on this device only.
@@ -232,6 +235,7 @@ impl Server {
             info: None,
             protocol: 0,
             session: None,
+            me_at: Cell::new(0),
             channels: Vec::new(),
             categories: Vec::new(),
             collapsed: HashSet::new(),
@@ -266,7 +270,13 @@ impl Server {
 
     pub fn me(&self) -> Option<&UserInfo> {
         let session = self.session?;
-        self.users.iter().find(|u| u.session == session)
+        // Asked several times for each message drawn, so look where you were last time first.
+        if let Some(me) = self.users.get(self.me_at.get()).filter(|u| u.session == session) {
+            return Some(me);
+        }
+        let at = self.users.iter().position(|u| u.session == session)?;
+        self.me_at.set(at);
+        Some(&self.users[at])
     }
 
     /// Your effective permissions here. Nothing while offline.
@@ -443,17 +453,33 @@ impl Server {
         self.roles.iter().filter(|r| roles.contains(&r.id)).map(|r| r.position).max().unwrap_or(0)
     }
 
+    /// Everyone [`Self::online`] is true for. Ask this instead when checking a list of people:
+    /// that looks through everyone each time.
+    pub fn online_uids(&self) -> HashSet<&str> {
+        let me = self.me().map(|me| me.uid.as_str());
+        self.people()
+            .into_iter()
+            .filter(|u| u.shown_presence() != Presence::Invisible || me == Some(u.uid.as_str()))
+            .map(|u| u.uid.as_str())
+            .collect()
+    }
+
     /// The members list in `sort` order. Ties fall back to name.
     pub fn sorted_members(&self, sort: MemberSort) -> Vec<&Member> {
         use std::cmp::Reverse;
         let Some(members) = &self.members else { return Vec::new() };
         let mut list: Vec<&Member> = members.iter().collect();
         let name = |m: &Member| m.nickname.to_lowercase();
+        let online = match sort.column {
+            MemberColumn::Activity | MemberColumn::LastSeen => self.online_uids(),
+            _ => HashSet::new(),
+        };
+        let online = |m: &Member| online.contains(m.uid.as_str());
         // Online counts as seen right now.
-        let seen = |m: &Member| if self.online(&m.uid) { i64::MAX } else { m.last_seen };
+        let seen = |m: &Member| if online(m) { i64::MAX } else { m.last_seen };
         match sort.column {
             MemberColumn::Activity => {
-                list.sort_by_cached_key(|m| (!self.online(&m.uid), Reverse(self.rank_of(&m.roles)), name(m)))
+                list.sort_by_cached_key(|m| (!online(m), Reverse(self.rank_of(&m.roles)), name(m)))
             }
             MemberColumn::Name => list.sort_by_cached_key(|m| (name(m), m.uid.clone())),
             MemberColumn::Since => list.sort_by_cached_key(|m| (m.first_seen, name(m))),
@@ -501,7 +527,9 @@ impl Server {
     /// Members who show as offline (invisible ones included), by name. Empty until the list
     /// arrives.
     pub fn offline_members(&self) -> Vec<&Member> {
-        let mut offline: Vec<&Member> = self.members.iter().flatten().filter(|m| !self.online(&m.uid)).collect();
+        let online = self.online_uids();
+        let mut offline: Vec<&Member> =
+            self.members.iter().flatten().filter(|m| !online.contains(m.uid.as_str())).collect();
         offline.sort_by_cached_key(|m| (m.nickname.to_lowercase(), m.uid.clone()));
         offline
     }
@@ -4456,6 +4484,85 @@ mod tests {
         };
         s.apply(Event::Server { server: 1, event });
         s
+    }
+
+    /// Lists of people come out as they did when each person was looked up on their own.
+    #[test]
+    fn lists_of_people_match_looking_each_one_up() {
+        use std::cmp::Reverse;
+        let roles = vec![role(EVERYONE_ROLE, 0, Permissions::DEFAULT_EVERYONE), role(1, 1, Permissions::NONE)];
+        // 60 people, some on two devices, in every status; you're in the middle, and invisible.
+        let mut users: Vec<UserInfo> = Vec::new();
+        for i in 2..=90 {
+            let mut u = user(i, if i % 5 == 0 { &[1] } else { &[] });
+            u.uid = format!("uid{}", i % 60);
+            u.presence = Presence::ALL[(i % 60) as usize % Presence::ALL.len()];
+            u.voice_channel = (i % 7 == 0).then_some(1);
+            users.push(u);
+        }
+        let mut me = user(1, &[]);
+        me.presence = Presence::Invisible;
+        users.insert(40, me);
+        let mut s = online(roles, users);
+        s.servers[0].members = Some(
+            (0..120)
+                .map(|i| Member {
+                    uid: format!("uid{i}"),
+                    nickname: format!("Name {}", i * 37 % 40),
+                    avatar: None,
+                    roles: if i % 4 == 0 { vec![1] } else { Vec::new() },
+                    first_seen: i,
+                    last_seen: 1000 - i % 9,
+                    banned: false,
+                    security_level: 8,
+                    joined_via: JoinMethod::Unknown,
+                })
+                .collect(),
+        );
+        let check = |server: &Server| {
+            let members = server.members.as_ref().unwrap();
+            for m in members {
+                let online = server.online_uids().contains(m.uid.as_str());
+                assert_eq!(online, server.online(&m.uid), "{}", m.uid);
+            }
+            let uids = |list: Vec<&Member>| list.iter().map(|m| m.uid.clone()).collect::<Vec<_>>();
+            let name = |m: &Member| m.nickname.to_lowercase();
+            let mut offline: Vec<&Member> = members.iter().filter(|m| !server.online(&m.uid)).collect();
+            offline.sort_by_cached_key(|m| (name(m), m.uid.clone()));
+            assert!(!offline.is_empty() && offline.len() < members.len());
+            assert_eq!(uids(server.offline_members()), uids(offline));
+            for descending in [false, true] {
+                let mut activity: Vec<&Member> = members.iter().collect();
+                let mut seen = activity.clone();
+                activity.sort_by_cached_key(|m| (!server.online(&m.uid), Reverse(server.rank_of(&m.roles)), name(m)));
+                seen.sort_by_cached_key(|m| (if server.online(&m.uid) { i64::MAX } else { m.last_seen }, name(m)));
+                if descending {
+                    activity.reverse();
+                    seen.reverse();
+                }
+                let sorted = |column| uids(server.sorted_members(MemberSort { column, descending }));
+                assert_eq!(sorted(MemberColumn::Activity), uids(activity));
+                assert_eq!(sorted(MemberColumn::LastSeen), uids(seen));
+            }
+        };
+        check(&s.servers[0]);
+        // You're still found when the list moves around you: someone leaves, you change status
+        // (which moves you to the end), and after reconnecting as another session.
+        let apply = |s: &mut State, msg| s.apply(Event::Server { server: 1, event: ServerEvent::Message(msg) });
+        assert_eq!(s.servers[0].me().unwrap().session, 1);
+        apply(&mut s, ServerMsg::UserLeft { session: 2 });
+        assert_eq!(s.servers[0].me().unwrap().session, 1);
+        check(&s.servers[0]);
+        let mut me = user(1, &[]);
+        me.presence = Presence::Away;
+        apply(&mut s, ServerMsg::UserUpdated(me));
+        assert_eq!(s.servers[0].me().unwrap().presence, Presence::Away);
+        check(&s.servers[0]);
+        s.servers[0].session = Some(30);
+        assert_eq!(s.servers[0].me().unwrap().session, 30);
+        s.servers[0].session = Some(1000);
+        assert!(s.servers[0].me().is_none());
+        check(&s.servers[0]);
     }
 
     #[test]

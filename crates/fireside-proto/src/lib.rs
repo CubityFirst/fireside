@@ -58,6 +58,8 @@
 //!
 //! [postcard]: https://docs.rs/postcard
 
+use std::collections::{HashMap, hash_map::Entry};
+
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -478,10 +480,17 @@ impl UserInfo {
 /// first session appears.
 pub fn people<'a>(users: impl IntoIterator<Item = &'a UserInfo>, prefer: Option<SessionId>) -> Vec<&'a UserInfo> {
     let mut out: Vec<&UserInfo> = Vec::new();
+    // Where each identity is in `out`. Clients ask every time they draw, and with thousands of
+    // people online, looking through `out` for each one would cost millions of comparisons.
+    let mut at: HashMap<&str, usize> = HashMap::new();
     for user in users {
-        match out.iter_mut().find(|p| p.uid == user.uid) {
-            None => out.push(user),
-            Some(pick) => {
+        match at.entry(&user.uid) {
+            Entry::Vacant(new) => {
+                new.insert(out.len());
+                out.push(user);
+            }
+            Entry::Occupied(at) => {
+                let pick = &mut out[*at.get()];
                 let rank = |u: &UserInfo| (u.voice_channel.is_some(), Some(u.session) == prefer);
                 if rank(user) > rank(pick) {
                     *pick = user;
@@ -2054,6 +2063,43 @@ mod tests {
         let users = [user(1, "a", None), user(2, "b", None), user(4, "a", None)];
         assert_eq!(people(&users, Some(4)).iter().map(|u| u.session).collect::<Vec<_>>(), [4, 2]);
         assert_eq!(people(&users, Some(2)).iter().map(|u| u.session).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    /// The hash lookup in [`people`] picks the same sessions, in the same order, as looking
+    /// through everyone already picked did.
+    #[test]
+    fn people_match_a_plain_search() {
+        fn plain(users: &[UserInfo], prefer: Option<SessionId>) -> Vec<&UserInfo> {
+            let mut out: Vec<&UserInfo> = Vec::new();
+            for user in users {
+                match out.iter_mut().find(|p| p.uid == user.uid) {
+                    None => out.push(user),
+                    Some(pick) => {
+                        let rank = |u: &UserInfo| (u.voice_channel.is_some(), Some(u.session) == prefer);
+                        if rank(user) > rank(pick) {
+                            *pick = user;
+                        }
+                    }
+                }
+            }
+            out
+        }
+        let mut seed = 7u64;
+        let mut next = |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        for round in 0..200 {
+            let users: Vec<UserInfo> = (0..next(60))
+                .map(|session| {
+                    let uid = format!("uid{}", next(20));
+                    user(session as SessionId, &uid, (next(3) == 0).then_some(1))
+                })
+                .collect();
+            let prefer = (round % 4 != 0).then(|| next(60) as SessionId);
+            let sessions = |list: Vec<&UserInfo>| list.iter().map(|u| u.session).collect::<Vec<_>>();
+            assert_eq!(sessions(people(&users, prefer)), sessions(plain(&users, prefer)));
+        }
     }
 
     #[test]

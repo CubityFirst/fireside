@@ -54,16 +54,27 @@ pub struct Mention {
 /// Every mention of one of `nicknames` in `body`, in order. Where names overlap the longest one
 /// wins (`@Ash Ketchum` over `@Ash`); duplicate nicknames report the first.
 pub fn find(body: &str, nicknames: &[&str]) -> Vec<Mention> {
-    // Longest first, so the first name that matches at a spot is the longest.
-    let mut order: Vec<usize> = (0..nicknames.len()).filter(|i| !nicknames[*i].trim().is_empty()).collect();
-    order.sort_by_key(|i| std::cmp::Reverse(nicknames[*i].chars().count()));
-    let longest_at = |at: usize| order.iter().find_map(|&i| match_name(&body[at..], nicknames[i]).map(|len| (i, len)));
+    // The longest name at a spot, as (which, its length in `body`). Few messages have a spot that
+    // could hold one, so this looks through the names only then, and they needn't be in order:
+    // clients ask this for every message they draw.
+    let longest_at = |at: usize| {
+        let mut longest: Option<(usize, usize, usize)> = None;
+        for (i, name) in nicknames.iter().enumerate() {
+            let Some(len) = match_name(&body[at..], name).filter(|_| !name.trim().is_empty()) else { continue };
+            let chars = name.chars().count();
+            if longest.is_none_or(|(.., best)| chars > best) {
+                longest = Some((i, len, chars));
+            }
+        }
+        longest.map(|(i, len, _)| (i, len))
+    };
 
     let mut found = Vec::new();
     let mut from = 0;
     // IRC style: the name opens the message and a `:` or `,` follows it.
     let start = body.len() - body.trim_start().len();
-    if let Some((who, len)) = longest_at(start)
+    if body[start..].contains([':', ','])
+        && let Some((who, len)) = longest_at(start)
         && matches!(body[start + len..].chars().next(), Some(':' | ','))
     {
         found.push(Mention { range: start..start + len, who });
@@ -141,7 +152,13 @@ pub fn strip_prefix_ignore_case(hay: &str, prefix: &str) -> Option<usize> {
     let mut chars = hay.char_indices();
     for p in prefix.chars() {
         let (_, h) = chars.next()?;
-        if h != p && !h.to_lowercase().eq(p.to_lowercase()) {
+        // Plain letters don't need Unicode's tables, which cost far more.
+        let same = if h.is_ascii() && p.is_ascii() {
+            h.eq_ignore_ascii_case(&p)
+        } else {
+            h == p || h.to_lowercase().eq(p.to_lowercase())
+        };
+        if !same {
             return None;
         }
     }
@@ -201,6 +218,74 @@ mod tests {
     #[test]
     fn several_mentions_in_order() {
         assert_eq!(spans("nepp: ask @ember and @Nepp", &["ember", "nepp"]), ["nepp", "@ember", "@Nepp"]);
+    }
+
+    /// [`find`] finds what it did when it sorted the names first and tried them in turn.
+    #[test]
+    fn finds_what_sorting_the_names_did() {
+        fn sorted(body: &str, nicknames: &[&str]) -> Vec<Mention> {
+            fn starts(hay: &str, name: &str) -> Option<usize> {
+                let mut chars = hay.char_indices();
+                for p in name.chars() {
+                    let (_, h) = chars.next()?;
+                    if h != p && !h.to_lowercase().eq(p.to_lowercase()) {
+                        return None;
+                    }
+                }
+                let len = chars.next().map_or(hay.len(), |(i, _)| i);
+                let ends = match (name.chars().next_back(), hay[len..].chars().next()) {
+                    (_, None) => true,
+                    (Some(last), Some(next)) => !(is_name_char(last) && is_name_char(next)),
+                    (None, Some(_)) => false,
+                };
+                ends.then_some(len)
+            }
+            let mut order: Vec<usize> = (0..nicknames.len()).filter(|i| !nicknames[*i].trim().is_empty()).collect();
+            order.sort_by_key(|i| std::cmp::Reverse(nicknames[*i].chars().count()));
+            let longest_at =
+                |at: usize| order.iter().find_map(|&i| starts(&body[at..], nicknames[i]).map(|len| (i, len)));
+            let mut found = Vec::new();
+            let mut from = 0;
+            let start = body.len() - body.trim_start().len();
+            if let Some((who, len)) = longest_at(start)
+                && matches!(body[start + len..].chars().next(), Some(':' | ','))
+            {
+                found.push(Mention { range: start..start + len, who });
+                from = start + len;
+            }
+            let mut prev = body[..from].chars().next_back();
+            for (i, c) in body[from..].char_indices().map(|(i, c)| (i + from, c)) {
+                let at_word_start = !prev.is_some_and(is_name_char);
+                prev = Some(c);
+                if c != '@' || !at_word_start || found.last().is_some_and(|m: &Mention| i < m.range.end) {
+                    continue;
+                }
+                if let Some((who, len)) = longest_at(i + 1) {
+                    found.push(Mention { range: i..i + 1 + len, who });
+                }
+            }
+            found
+        }
+        let mut seed = 11u64;
+        let mut next = |below: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        // Few letters, so names often start alike, repeat and turn up in the text. The Kelvin sign
+        // is a `k` in lower case, and `İ` grows there.
+        let letters = ['a', 'B', 'b', 'é', 'É', '\u{212a}', 'k', 'İ', 'i', ' ', ':', ',', '@', '!', '_'];
+        let (mut hits, mut irc) = (0, 0);
+        for _ in 0..20_000 {
+            let mut word = |most: usize| (0..next(most)).map(|_| letters[next(letters.len())]).collect::<String>();
+            let names: Vec<String> = (0..8).map(|_| word(4)).collect();
+            let body = word(14);
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let found = find(&body, &names);
+            hits += found.len();
+            irc += found.iter().filter(|m| !body[m.range.start..].starts_with('@')).count();
+            assert_eq!(found, sorted(&body, &names), "{body:?} {names:?}");
+        }
+        assert!(hits > 500 && irc > 100, "{hits} {irc}");
     }
 
     #[test]
