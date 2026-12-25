@@ -249,7 +249,8 @@ fn levels(record: &[u8]) -> Option<Vec<(u64, u64)>> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use fireside_proto::{AdminAction, ChannelKind, ClientMsg, SearchQuery, ServerMsg};
+    use fireside_proto::attachment::CHUNK;
+    use fireside_proto::{AdminAction, AttachmentId, ChannelKind, ClientMsg, SearchQuery, ServerMsg, UploadTarget};
 
     use super::*;
     use crate::conn::tests::{Device, Server, server};
@@ -574,5 +575,45 @@ mod tests {
         worker.abort();
         let _ = worker.await;
         no_trace(&s).await;
+    }
+
+    /// People are talking in the channel, halfway through sending a file to it, and have one there
+    /// they haven't sent yet.
+    #[tokio::test]
+    async fn whoever_is_busy_in_it_is_stopped() {
+        let s = busy(FEW + 10).await;
+        run_sql(&s.ctx.db, &["UPDATE channels SET kind = 'voice' WHERE id = 100"]).await;
+        s.ctx.channels_changed(None).await.unwrap();
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        let files = || std::fs::read_dir(s.path.with_extension("files")).unwrap().count();
+        let [unsent, halfway] = [1, 2].map(|n| AttachmentId([n; 16]));
+        let start = |id, size| ClientMsg::StartUpload {
+            id,
+            target: UploadTarget::Channel(100),
+            name: "a".into(),
+            media_type: String::new(),
+            size,
+        };
+        ash.send(ClientMsg::JoinVoice { channel: 100 }).await;
+        ash.send(start(unsent, 3)).await;
+        ash.send(ClientMsg::UploadChunk { id: unsent, data: vec![1; 3] }).await;
+        ash.send(start(halfway, CHUNK as u64 + 3)).await;
+        ash.send(ClientMsg::UploadChunk { id: halfway, data: vec![1; CHUNK] }).await;
+        assert_eq!((s.ctx.hub.user(ash.session()).unwrap().voice_channel, files()), (Some(100), 2));
+
+        admin.send(ClientMsg::Admin(AdminAction::DeleteChannel { channel: 100 })).await;
+        assert_eq!(s.ctx.hub.user(ash.session()).unwrap().voice_channel, None);
+        ash.received();
+        ash.send(ClientMsg::UploadChunk { id: halfway, data: vec![1; 3] }).await;
+        let got = ash.received();
+        assert!(matches!(&got[..], [ServerMsg::UploadRefused { id, .. }] if *id == halfway), "{got:?}");
+        ash.send(ClientMsg::JoinVoice { channel: 100 }).await;
+        assert_eq!(s.ctx.hub.user(ash.session()).unwrap().voice_channel, None);
+
+        clean_up(&s.ctx).await.unwrap();
+        crate::attachments::sweep(&s.ctx).await.unwrap();
+        assert_eq!(files(), 0);
+        assert_eq!(count(&s.ctx.db, "SELECT COUNT(*) FROM attachments WHERE channel_id = 100").await, 0);
     }
 }
