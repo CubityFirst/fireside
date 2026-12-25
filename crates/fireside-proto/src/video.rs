@@ -213,7 +213,8 @@ pub struct VideoStream {
     /// The sharer sends the shared application's sound with it.
     #[serde(default)]
     pub sound: bool,
-    /// Sessions watching right now.
+    /// Sessions watching right now, if it's yours. Empty for everyone else's (older servers list
+    /// theirs too).
     pub viewers: Vec<SessionId>,
     /// It can come in AV1 too.
     #[serde(default)]

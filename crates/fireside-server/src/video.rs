@@ -212,6 +212,7 @@ pub struct Moved {
 }
 
 impl Moved {
+    #[cfg(test)]
     pub fn changed(&self) -> bool {
         !self.stopped.is_empty() || !self.unwatched.is_empty()
     }
@@ -566,7 +567,7 @@ impl Video {
         };
         if changed {
             self.want_keyframe(hub, viewer, key);
-            self.announce(ctx);
+            self.announce_viewers(ctx, [key.0]);
         }
         Ok(())
     }
@@ -580,7 +581,7 @@ impl Video {
             state.registry.unwatch(viewer, key)
         };
         if removed {
-            self.announce(ctx);
+            self.announce_viewers(ctx, [key.0]);
         }
     }
 
@@ -604,8 +605,10 @@ impl Video {
                 let _ = tx.send(ServerMsg::VideoStopped { stream, reason: "you left the voice channel".into() });
             }
         }
-        if moved.changed() {
+        if !moved.stopped.is_empty() {
             self.announce(ctx);
+        } else {
+            self.announce_viewers(ctx, moved.unwatched.iter().map(|key| key.0));
         }
     }
 
@@ -657,6 +660,23 @@ impl Video {
         self.announce_to(ctx, None);
     }
 
+    /// Tells `sharers` who's watching them, when that's all that changed. Only their apps go by it.
+    /// Under the lock, as in [`Self::announce_to`].
+    fn announce_viewers(&self, ctx: &Ctx, sharers: impl IntoIterator<Item = SessionId>) {
+        let sharers: BTreeSet<_> = sharers.into_iter().collect();
+        if sharers.is_empty() {
+            return;
+        }
+        let state = self.state.lock().unwrap();
+        let (channels, roles) = (ctx.channels(), ctx.roles());
+        let streams = state.registry.list();
+        for sharer in sharers {
+            if let Some((tx, _, user)) = ctx.hub.handle(sharer) {
+                let _ = tx.send(ServerMsg::VideoStreams(visible_streams(&streams, &channels, &roles, &user)));
+            }
+        }
+    }
+
     /// Registers and announces a stream for a test session, which has no video link to start one.
     #[cfg(test)]
     pub fn start_unlinked(&self, ctx: &Ctx, key: Key, request: ShareRequest) {
@@ -685,7 +705,7 @@ impl Video {
             state.registry.watch(viewer, channel, key)?;
             state.registry.listen(viewer, key, true);
         }
-        self.announce(ctx);
+        self.announce_viewers(ctx, [key.0]);
         Ok(())
     }
 
@@ -808,7 +828,8 @@ pub async fn receive(conn: quinn::Connection, sharer: SessionId, ctx: Arc<crate:
     }
 }
 
-/// The streams in `streams` that `user` can see: those in channels it may view.
+/// The streams in `streams` that `user` can see: those in channels it may view. Who watches is only
+/// said of its own, as only the sender's app goes by it.
 fn visible_streams(streams: &[VideoStream], channels: &[Channel], roles: &[Role], user: &UserInfo) -> Vec<VideoStream> {
     let sees = |id| {
         channels
@@ -816,7 +837,12 @@ fn visible_streams(streams: &[VideoStream], channels: &[Channel], roles: &[Role]
             .find(|c| c.id == id)
             .is_some_and(|c| user.channel_permissions(roles, c).has(Permissions::VIEW_CHANNELS))
     };
-    streams.iter().filter(|s| sees(s.channel)).cloned().collect()
+    let seen = streams.iter().filter(|s| sees(s.channel));
+    seen.map(|s| {
+        let own = |sessions: &[SessionId]| if s.session == user.session { sessions.to_vec() } else { Vec::new() };
+        VideoStream { viewers: own(&s.viewers), av1_viewers: own(&s.av1_viewers), ..s.clone() }
+    })
+    .collect()
 }
 
 /// Sends one stream's frames to one viewer until the link is dropped.
@@ -902,8 +928,10 @@ async fn forward(
 #[cfg(test)]
 mod tests {
     use fireside_proto::video::ShareSource;
+    use fireside_proto::{ChannelKind, ClientMsg};
 
     use super::*;
+    use crate::conn::tests::{Device, server};
 
     const LIMITS: VideoLimits = VideoLimits { max_width: 1920, max_height: 1080, max_fps: 30, max_bitrate: 4_000_000 };
     const CAMERA: VideoLimits = VideoLimits { max_width: 1280, max_height: 720, max_fps: 30, max_bitrate: 2_000_000 };
@@ -916,6 +944,91 @@ mod tests {
 
     fn camera(width: u32, height: u32, fps: u32) -> ShareRequest {
         ShareRequest { source: ShareSource::Camera, width, height, fps, sound: false, av1: false }
+    }
+
+    /// What `device` was told about streams since last time: for each list, the streams in it and who
+    /// watches them.
+    fn told(device: &mut Device) -> Vec<Vec<(Key, Vec<SessionId>)>> {
+        let lists = device.received().into_iter().filter_map(|m| match m {
+            ServerMsg::VideoStreams(list) => Some(list),
+            _ => None,
+        });
+        lists.map(|list| list.into_iter().map(|s| ((s.session, s.stream), s.viewers)).collect()).collect()
+    }
+
+    #[tokio::test]
+    async fn only_the_sharer_hears_who_is_watching() {
+        let s = server().await;
+        let ctx = &s.ctx;
+        let lounge = ctx.channels().iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id;
+        // Ash shares from their PC. Dee isn't in the call.
+        let mut pc = Device::connect(ctx, "ash", true).await;
+        let mut phone = Device::connect(ctx, "ash", true).await;
+        let mut bo = Device::connect(ctx, "bo", false).await;
+        let mut cy = Device::connect(ctx, "cy", false).await;
+        let mut dee = Device::connect(ctx, "dee", false).await;
+        for device in [&mut pc, &mut bo, &mut cy] {
+            device.send(ClientMsg::JoinVoice { channel: lounge }).await;
+        }
+        let (screen, cam, theirs) = ((pc.session(), 0), (pc.session(), 1), (cy.session(), 0));
+        let (b, c) = (bo.session(), cy.session());
+        let nobody = |keys: &[Key]| vec![keys.iter().map(|&key| (key, vec![])).collect::<Vec<_>>()];
+        let quiet = Vec::<Vec<(Key, Vec<SessionId>)>>::new();
+
+        ctx.video.start_unlinked(ctx, screen, request(1280, 720, 30));
+        for device in [&mut pc, &mut phone, &mut bo, &mut cy, &mut dee] {
+            assert_eq!(told(device), nobody(&[screen]), "it started");
+        }
+        ctx.video.watch_unlinked(ctx, b, screen).unwrap();
+        ctx.video.watch_unlinked(ctx, c, screen).unwrap();
+        assert_eq!(told(&mut pc), [[(screen, vec![b])], [(screen, vec![b, c])]]);
+        for device in [&mut phone, &mut bo, &mut cy, &mut dee] {
+            assert_eq!(told(device), quiet, "someone watches");
+        }
+
+        // Someone who connects meanwhile, and the sharer's own list sent again.
+        let mut eve = Device::connect(ctx, "eve", false).await;
+        ctx.video.announce_to(ctx, Some("eve"));
+        assert_eq!(told(&mut eve), nobody(&[screen]));
+        ctx.video.announce_to(ctx, Some("ash"));
+        assert_eq!(told(&mut pc), [[(screen, vec![b, c])]]);
+        assert_eq!(told(&mut phone), nobody(&[screen]));
+
+        // A change to the share, and a camera: news for everyone, but not who watches.
+        ctx.video.start_unlinked(ctx, screen, request(640, 360, 30));
+        ctx.video.start_unlinked(ctx, cam, camera(640, 360, 30));
+        let watched = (screen, vec![b, c]);
+        assert_eq!(told(&mut pc), [vec![watched.clone()], vec![watched, (cam, vec![])]]);
+        for device in [&mut phone, &mut bo, &mut cy, &mut dee, &mut eve] {
+            assert_eq!(told(device), [nobody(&[screen]), nobody(&[screen, cam])].concat());
+        }
+
+        // Each sharer hears once that Bo left, however many of their streams Bo watched.
+        ctx.video.start_unlinked(ctx, theirs, request(1280, 720, 30));
+        ctx.video.watch_unlinked(ctx, b, cam).unwrap();
+        ctx.video.watch_unlinked(ctx, b, theirs).unwrap();
+        for device in [&mut pc, &mut phone, &mut bo, &mut cy, &mut dee, &mut eve] {
+            told(device);
+        }
+        bo.send(ClientMsg::LeaveVoice).await;
+        assert_eq!(told(&mut pc), [[(screen, vec![c]), (cam, vec![]), (theirs, vec![])]]);
+        assert_eq!(told(&mut cy), nobody(&[screen, cam, theirs]));
+        for device in [&mut phone, &mut bo, &mut dee, &mut eve] {
+            assert_eq!(told(device), quiet, "someone left");
+        }
+        ctx.video.unwatch(ctx, c, screen);
+        // They weren't watching any more: no news.
+        ctx.video.unwatch(ctx, c, screen);
+        assert_eq!(told(&mut pc), nobody(&[screen, cam, theirs]));
+        assert_eq!(told(&mut cy), quiet);
+
+        // Cy leaves, whose own share ends with that: news for everyone.
+        ctx.video.watch_unlinked(ctx, c, screen).unwrap();
+        told(&mut pc);
+        cy.send(ClientMsg::LeaveVoice).await;
+        for device in [&mut pc, &mut phone, &mut bo, &mut cy, &mut dee, &mut eve] {
+            assert_eq!(told(device), nobody(&[screen, cam]));
+        }
     }
 
     #[test]
