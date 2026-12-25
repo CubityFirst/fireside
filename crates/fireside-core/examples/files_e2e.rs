@@ -67,6 +67,7 @@ impl Client {
         let stop_at = StopAt::default();
         let (stopping, (answered, answer)) = (stop_at.clone(), mpsc::channel());
         let answer = Mutex::new(answer);
+        let whole = Mutex::new(support::Whole::default());
         // Events come from the very task that sends the message, so it's held here meanwhile.
         let core = fireside_core::start(config, move |e| {
             let due = stopping.lock().unwrap().take_if(|(job, when, _)| match &e {
@@ -85,7 +86,7 @@ impl Client {
             if matches!(e, Event::File(FileEvent::Stopped(_))) {
                 let _ = answered.send(());
             }
-            let _ = tx.send(e);
+            let _ = tx.send(whole.lock().unwrap().of(e));
         });
         Ok(Self {
             name,

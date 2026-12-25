@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use fireside_core::dm::MessageId as DmId;
-use fireside_core::dm::{Conversation, DmCommand, DmEvent};
+use fireside_core::dm::{Change, Conversation, DmCommand, DmEvent};
 use fireside_core::{Command, ServerId};
 use rune::{PointerPress, PopupItem, PopupMenu, TextEdit, Tx};
 
@@ -171,6 +171,22 @@ impl State {
                     self.mark_dm_read();
                 }
             }
+            DmEvent::Changed { peer, change } => {
+                // The core sends the whole of a new one first. This is about one that's gone from
+                // here, with the identity it belongs to.
+                let Some(c) = self.dms.conversations.get_mut(&peer) else { return };
+                let added = matches!(change, Change::Added { .. });
+                c.apply(change);
+                if self.dms.problems.contains_key(&peer) && !c.has_queued() {
+                    self.dms.problems.remove(&peer);
+                }
+                if added {
+                    self.search.dms_changed();
+                }
+                if self.page == Page::Dms && self.dms.selected.as_deref() == Some(peer.as_str()) {
+                    self.mark_dm_read();
+                }
+            }
             DmEvent::Reachable(reachable) => self.dms.reachable = reachable,
             DmEvent::Opened(uid) => self.select_dm(&uid),
             DmEvent::Problem { peer, server, message } => {
@@ -192,10 +208,72 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use fireside_core::dm::{Change, DmCommand, DmEvent, DmMessage};
     use fireside_core::store::Settings;
-    use fireside_core::{IdentitySummary, store::Bookmark};
+    use fireside_core::{Command, Event, IdentitySummary, store::Bookmark};
 
     use crate::state::State;
+
+    /// Only what changed is told, and the app's copy ends up the same as the core's.
+    #[test]
+    fn changes_reach_the_apps_copy() {
+        let mut s = crate::offline_state();
+        crate::dms(&mut s);
+        let (core, mut commands) = fireside_core::CoreHandle::detached();
+        s.core = Some(core);
+        let mut told = move || {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter(|c| matches!(c, Command::Dm(DmCommand::MarkRead { .. })))
+                .count()
+        };
+        let mut core = s.dms.current().unwrap().clone();
+        let peer = core.contact.uid.clone();
+        core.messages.retain(|m| !m.queued());
+        core.unread = 0;
+        s.apply(Event::Dm(DmEvent::Conversation(Box::new(core.clone()))));
+        told();
+        let mut happen = |s: &mut State, change: Change| {
+            core.apply(change.clone());
+            s.apply(Event::Dm(DmEvent::Changed { peer: peer.clone(), change }));
+            assert_eq!(s.dms.conversations[&peer].messages, core.messages);
+            peer.clone()
+        };
+        let message = |n: u8, outgoing| DmMessage {
+            id: [n; 16],
+            outgoing,
+            sent_at: i64::MAX,
+            body: format!("zebra {n}"),
+            stored_on: vec![],
+            reply: None,
+            attachments: vec![],
+            files_on: vec![],
+        };
+        s.search.dm_text = rune::TextEdit::new("zebra");
+        assert_eq!(s.dm_hits().unwrap().hits.len(), 0);
+
+        // Sent, refused for now, then stored: only then is the refusal gone.
+        let peer = happen(&mut s, Change::Added { messages: vec![message(1, true)], unread: 0 });
+        assert_eq!(s.dm_hits().unwrap().hits.len(), 1, "a search finds it");
+        let problem = DmEvent::Problem { peer: peer.clone(), server: None, message: "not now".into() };
+        s.apply(Event::Dm(problem));
+        happen(&mut s, Change::Added { messages: vec![message(2, false)], unread: 1 });
+        assert!(s.dms.problems.contains_key(&peer));
+        assert_eq!((s.dms.conversations[&peer].unread, told()), (0, 1), "it's open, so it's read");
+        happen(&mut s, Change::Stored { id: [1; 16], server: 1 });
+        assert!(!s.dms.problems.contains_key(&peer));
+
+        // Not looking at it.
+        s.page = crate::state::Page::Server;
+        happen(&mut s, Change::Added { messages: vec![message(3, false)], unread: 1 });
+        assert_eq!((s.dms.conversations[&peer].unread, told()), (1, 0));
+        happen(&mut s, Change::Read);
+        assert_eq!(s.dms.conversations[&peer].unread, 0);
+
+        // The last of the identity you've just switched from.
+        s.dms = Default::default();
+        s.apply(Event::Dm(DmEvent::Changed { peer, change: Change::Read }));
+        assert!(s.dms.conversations.is_empty());
+    }
 
     #[test]
     fn a_removed_servers_id_is_never_reused() {

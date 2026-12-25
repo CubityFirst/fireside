@@ -886,6 +886,8 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
     sink(Event::Identity(shared.summary()));
     shared.dms.startup(&shared.images);
     dm::spawn_retry(shared.clone());
+    #[cfg(not(web))]
+    dm::spawn_folding(shared.clone());
     shared.send_saved();
 
     let mut connections: HashMap<ServerId, conn::Handle> = HashMap::new();
@@ -1232,7 +1234,16 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
         progress.stop.store(true, Ordering::Relaxed);
     }
     #[cfg(not(web))]
-    futures_util::future::join_all(connections.into_values().map(conn::Handle::finish)).await;
+    {
+        let fold = || {
+            let shared = shared.clone();
+            tokio::task::spawn_blocking(move || shared.dms.fold(Duration::ZERO))
+        };
+        let last_words = futures_util::future::join_all(connections.into_values().map(conn::Handle::finish));
+        // Once right away, as there's little time, and once for what the servers answered since.
+        let _ = tokio::join!(last_words, fold());
+        let _ = fold().await;
+    }
     #[cfg(web)]
     for (_, c) in connections {
         c.close();
