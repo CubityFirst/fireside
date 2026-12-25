@@ -170,10 +170,7 @@ impl Lists {
     ) -> El {
         let shared = self.get(list.name);
         let shown = &mut *shared.borrow_mut();
-        if shown.view + 1 < self.views.get() {
-            // It's been away, and starts from its beginning again.
-            shown.at = None;
-        }
+        let been_away = shown.view + 1 < self.views.get();
         shown.view = self.views.get();
         let width = (list.width, self.text.get());
         if shown.width != width {
@@ -218,6 +215,11 @@ impl Lists {
         if let Some(at) = shown.at {
             // It might not follow the bottom: another channel starts from where this one was.
             near.push((at.top - at.height, at.top + 2.0 * at.height));
+            if been_away && list.from_bottom {
+                // Rune puts it back where it was, and says nothing if that's all as before. If it
+                // has forgotten, the list starts from its bottom.
+                near.push((end - UNSEEN, end));
+            }
         }
         let aim = shown.aim.as_ref().and_then(|aim| match aim {
             Aim::Key(aim) => (0..rows.len()).find(|&i| key(i) == *aim),

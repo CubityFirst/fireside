@@ -130,7 +130,7 @@ impl Twins {
             } else {
                 self.compare(what, frame);
             }
-            if !moving && (late == usize::MAX || frame > late + 2) {
+            if !moving && frame >= 3 && (late == usize::MAX || frame > late + 2) {
                 break;
             }
         }
@@ -289,15 +289,24 @@ fn jumps_land_in_the_first_frame() {
         t.wheel(700.0, by);
     }
     // Another channel, or page, and back.
-    t.jump(50);
     let elsewhere: [fn(&mut State); 2] = [|s| s.select_text_channel(2), |s| s.open_add()];
     let back: [fn(&mut State); 2] = [|s| s.select_text_channel(1), |s| s.select(0)];
-    for (away, back) in elsewhere.into_iter().zip(back) {
+    let trips = elsewhere.into_iter().zip(back);
+    for (from, (away, back)) in [50, 50, 200, 200].into_iter().zip(trips.clone().chain(trips)) {
+        t.jump(from);
         t.both(|rt| rt.update(|s, _| away(s)));
         t.frame();
         t.frame();
         t.both(|rt| rt.update(|s, _| back(s)));
-        t.settles("away and back", 0.0);
+        t.settles(&format!("away from {from} and back"), 0.0);
+    }
+    // From the top, and from the bottom.
+    for by in [-1e6, 1e6] {
+        t.wheel(700.0, by);
+        t.both(|rt| rt.update(|s, _| s.open_add()));
+        t.frame();
+        t.both(|rt| rt.update(|s, _| s.select(0)));
+        t.settles("another page and back", 0.0);
     }
     // A channel with nothing in it leaves you at the top of the next one.
     t.jump(100);
