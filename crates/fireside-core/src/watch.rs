@@ -31,12 +31,14 @@ pub(crate) type Key = (SessionId, StreamId);
 /// A decoded picture ready to show.
 #[cfg(web)]
 #[derive(Debug)]
-pub struct Picture {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-    /// From the frame header: the sharer's clock at capture.
-    pub captured_us: u64,
+pub enum Picture {
+    /// On a canvas, which the next one is drawn over.
+    Canvas(web_sys::OffscreenCanvas),
+    Rgba {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
 }
 
 /// Where decoded pictures of a watched stream go, called on the decoder thread. Return a spent

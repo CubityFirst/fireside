@@ -1,6 +1,6 @@
 //! Video state shared by screen shares and cameras: everyone's streams, the ones this client
-//! receives ("feeds"), the call view, and the stream in focus. No drawing here; `ui::call` and
-//! `ui::screen_share` draw it.
+//! receives ("feeds"), the call view, and the stream in focus. `ui::call` and `ui::screen_share`
+//! draw it.
 //!
 //! What to receive follows from what's on screen, so it's worked out again after every change
 //! ([`State::sync_feeds`]) rather than tracked by hand:
@@ -15,6 +15,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+#[cfg(target_arch = "wasm32")]
+use std::sync::atomic::Ordering::Relaxed;
 
 use fireside_core::Event;
 use fireside_core::store::LocalUser;
@@ -23,7 +25,7 @@ use fireside_core::video::{Picture, VideoOutput, WatchStats};
 use fireside_core::video::{Resolution, SharingStatus};
 use fireside_proto::video::{Limits, ShareSource, StreamId, VideoStream};
 use fireside_proto::{ServerMsg, SessionId};
-use rune::{Pixels, WindowHandle};
+use rune::{El, Pixels, SurfaceFit, WindowHandle};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::camera::{CameraPicker, MyCamera};
@@ -116,7 +118,7 @@ impl Default for VideoState {
 /// A stream this client receives.
 pub struct Feed {
     /// Decoded pictures land here from the decoder thread.
-    pub pixels: Pixels,
+    pub pixels: Shown,
     pub stats: Option<WatchStats>,
     /// Why it can't be shown here at all (in a browser without the decoder).
     pub failed: Option<String>,
@@ -188,7 +190,7 @@ pub struct MyStream<'a> {
     pub camera: bool,
     /// The camera, screen or window it shows.
     pub name: &'a str,
-    pub pixels: &'a Pixels,
+    pub pixels: &'a Shown,
 }
 
 /// "screen", "window" or "camera".
@@ -413,8 +415,11 @@ impl State {
             if self.video.feeds.contains_key(&key) {
                 continue;
             }
-            let pixels = Pixels::new();
+            let pixels = Shown::default();
+            #[cfg(not(target_arch = "wasm32"))]
             let output = output_to(&pixels);
+            #[cfg(target_arch = "wasm32")]
+            let output = output_to(&pixels, self.app.clone());
             self.video.feeds.insert(key, Feed { pixels, stats: None, failed: None });
             let volume = self.stream_volume(key);
             let (server, session, stream) = key;
@@ -632,7 +637,79 @@ impl State {
     pub(crate) fn end_streams_on(&mut self, _server: u64) {}
 }
 
+/// The newest picture of a stream.
+#[cfg(not(target_arch = "wasm32"))]
+pub type Shown = Pixels;
+
+/// The newest picture of a stream: in `canvas` if WebGPU draws the page, or else in `pixels`, since
+/// Rune then draws canvases over everything else.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Default)]
+pub struct Shown {
+    canvas: rune::NativeSurface,
+    pixels: Pixels,
+    /// The newest is in `canvas`.
+    in_canvas: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Whether there's been a picture yet.
+pub fn has_picture(shown: &Shown) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    if shown.in_canvas.load(Relaxed) {
+        return true;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let shown = &shown.pixels;
+    shown.size().0 > 0
+}
+
+/// Draws the picture in `el`.
+pub fn draw_picture(el: El, shown: &Shown, fit: SurfaceFit) -> El {
+    #[cfg(target_arch = "wasm32")]
+    if shown.in_canvas.load(Relaxed) {
+        return el.native_surface(&shown.canvas, fit);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let shown = &shown.pixels;
+    el.pixels_fit(shown, fit)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn output_to(shown: &Shown, app: Option<rune::AppHandle<State>>) -> VideoOutput {
+    // Unlike `Pixels`, a canvas doesn't have the page drawn by itself.
+    if let Some(app) = app.clone() {
+        shown.canvas.set_waker(Arc::new(move || app.wake()));
+    }
+    let shown = shown.clone();
+    VideoOutput(Arc::new(move |picture| {
+        let looks = || (has_picture(&shown), shown.in_canvas.load(Relaxed));
+        let before = looks();
+        let spent = match picture {
+            Picture::Rgba { width, height, rgba } => {
+                shown.in_canvas.store(false, Relaxed);
+                Some(shown.pixels.replace(width, height, rgba))
+            }
+            Picture::Canvas(canvas) => {
+                let image = rune::native_surface::web::WebExternalImage::from_offscreen_canvas(canvas);
+                match image.and_then(|image| shown.canvas.push_web_external(image, 0)) {
+                    Ok(()) => shown.in_canvas.store(true, Relaxed),
+                    Err(e) => tracing::debug!("couldn't show a picture: {e}"),
+                }
+                None
+            }
+        };
+        // The first picture, or the first in the other form, needs a new view to be seen.
+        if looks() != before
+            && let Some(app) = &app
+        {
+            app.update(|_, _| {});
+        }
+        spent
+    }))
+}
+
 /// Decoded pictures go straight into `pixels`, handing the previous buffer back to the decoder.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn output_to(pixels: &Pixels) -> VideoOutput {
     let target = pixels.clone();
     VideoOutput(Arc::new(move |picture: Picture| Some(target.replace(picture.width, picture.height, picture.rgba))))

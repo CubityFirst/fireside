@@ -8,7 +8,7 @@ use fireside_core::store::LocalUser;
 use fireside_core::video::{CAMERA_FRAME_RATES, Resolution, ShareSound};
 use fireside_proto::video::ShareSource;
 use fireside_proto::{SessionId, UserInfo};
-use rune::{Color, Cx, Drag, El, Phase, Pixels, SharedWindowSpec, SurfaceFit, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, Cx, Drag, El, Phase, SharedWindowSpec, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 
 use super::live::{bitrate, live_badge};
 #[cfg(target_arch = "wasm32")]
@@ -22,7 +22,7 @@ use super::widgets::{panel, panel_header, panel_over_everything, segment, segmen
 use crate::icons;
 use crate::state::{Server, State};
 use crate::theme::{self, Palette, palette};
-use crate::video::{FeedKey, noun};
+use crate::video::{FeedKey, Shown, draw_picture, has_picture, noun};
 
 /// Title bar and the call view's header, above the tiles.
 const ABOVE: f32 = super::TITLEBAR_HEIGHT + 48.0;
@@ -256,7 +256,7 @@ fn tile_el(s: &State, server: &Server, tile: Tile, size: (f32, f32), p: &Palette
 /// A camera picture filling the tile, or the person's picture until the first frame arrives.
 fn video_tile(
     tile: El,
-    pixels: &Pixels,
+    pixels: &Shown,
     user: Option<&UserInfo>,
     label: &str,
     talking: bool,
@@ -264,14 +264,18 @@ fn video_tile(
     p: &Palette,
 ) -> El {
     let tile = tile.outline(if talking { 2.0 } else { 0.0 }, 0.0, p.live);
-    if pixels.size().0 == 0 {
+    if !has_picture(pixels) {
         let mut waiting = col().gap(8.0).center();
         if let Some(u) = user {
             waiting = waiting.child(user_picture(s, u, 56.0, false, p));
         }
         return tile.center().child(waiting).child(name_overlay(label, Some(&icons::VIDEOCAM), p));
     }
-    tile.fill(stage_fill()).pixels_fit(pixels, SurfaceFit::Fill).child(name_overlay(label, Some(&icons::VIDEOCAM), p))
+    draw_picture(tile.fill(stage_fill()), pixels, SurfaceFit::Fill).child(name_overlay(
+        label,
+        Some(&icons::VIDEOCAM),
+        p,
+    ))
 }
 
 /// A name in a dark pill in the tile's bottom-left corner.
@@ -568,16 +572,18 @@ fn stage(s: &State, key: FeedKey, full: bool, popout: bool, (room, trailing): (f
         None => format!("Waiting for {whose}…"),
     };
     let pixels = mine.map(|m| m.pixels).or(feed.map(|f| &f.pixels));
-    let picture = match pixels.filter(|pixels| pixels.size().0 > 0) {
-        Some(pixels) => el()
-            .key("stage/video")
-            .role("img")
-            .label(whose)
-            // Out of the layout: its own height would push the page past the bottom of a short window.
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .pixels_fit(pixels, SurfaceFit::Fit),
+    let picture = match pixels.filter(|pixels| has_picture(pixels)) {
+        Some(pixels) => {
+            let picture = el()
+                .key("stage/video")
+                .role("img")
+                .label(whose)
+                // Out of the layout: its own height would push the page past the bottom of a short window.
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full();
+            draw_picture(picture, pixels, SurfaceFit::Fit)
+        }
         None => el()
             .w_full()
             .grow(1.0)
