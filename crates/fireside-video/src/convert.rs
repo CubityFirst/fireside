@@ -1,15 +1,18 @@
 //! Pixel work between capture and the encoder: area-averaging downscale and BGRA to I420 (and
 //! back, small, for the sharer's own preview).
 //!
-//! Both use SIMD code from pure-Rust crates (`fast_image_resize`, `yuvutils-rs`), so builds
-//! still need nothing beyond a C compiler for OpenH264, and a 1440p frame scales and converts in
-//! a few milliseconds.
+//! Pictures are converted first, which leaves 1.5 bytes a pixel to shrink instead of 4, by
+//! [`shrink`]. `yuvutils-rs` converts and `fast_image_resize` scales what isn't I420. Both are pure
+//! Rust, so builds still need nothing beyond a C compiler for OpenH264, and a 1440p frame converts
+//! and shrinks in a few milliseconds.
 
 use std::cell::RefCell;
 
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use yuvutils_rs::{BufferStoreMut, YuvConversionMode, YuvPlanarImage, YuvPlanarImageMut, YuvRange, YuvStandardMatrix};
+
+use crate::shrink;
 
 thread_local! {
     /// The resizer keeps scratch buffers between calls; the sharer scales on one thread.
@@ -63,6 +66,45 @@ pub fn bgra_to_i420(src: &[u8], w: u32, h: u32, stride: usize, out: &mut Vec<u8>
     .expect("planes sized above");
 }
 
+/// Converts captured BGRA (alpha ignored) of any size to I420 of `dw` x `dh`, which must be even,
+/// in `out`. `scratch` is kept between calls.
+pub fn bgra_to_scaled_i420(
+    src: &[u8],
+    (w, h): (u32, u32),
+    stride: usize,
+    (dw, dh): (u32, u32),
+    scratch: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) {
+    // I420 has no odd sizes, but windows do: their last row or column is left out.
+    let even = (w & !1, h & !1);
+    if even == (dw, dh) {
+        bgra_to_i420(src, dw, dh, stride, out);
+    } else if dw <= even.0 && dh <= even.1 {
+        bgra_to_i420(src, even.0, even.1, stride, scratch);
+        shrink_i420(scratch, even, (dw, dh), out);
+    } else {
+        // A thin strip, made larger for the encoder's smallest size.
+        debug_assert_eq!(stride, w as usize * 4, "captured rows are packed");
+        scale(src, w, h, dw, dh, scratch);
+        bgra_to_i420(scratch, dw, dh, dw as usize * 4, out);
+    }
+}
+
+/// Shrinks I420 (as [`bgra_to_i420`] makes it) to `dw` x `dh` by area averaging, into `out`. All
+/// sizes must be even.
+fn shrink_i420(src: &[u8], (w, h): (u32, u32), (dw, dh): (u32, u32), out: &mut Vec<u8>) {
+    debug_assert!([w, h, dw, dh].iter().all(|v| v.is_multiple_of(2)), "I420 needs even sizes");
+    let [w, h, dw, dh] = [w, h, dw, dh].map(|v| v as usize);
+    out.resize(dw * dh * 3 / 2, 0);
+    let (y, uv) = src.split_at(w * h);
+    let (dy, duv) = out.split_at_mut(dw * dh);
+    shrink::plane(y, (w, h), dy, (dw, dh));
+    for (from, to) in uv.chunks_exact(w * h / 4).zip(duv.chunks_exact_mut(dw * dh / 4)) {
+        shrink::plane(from, (w / 2, h / 2), to, (dw / 2, dh / 2));
+    }
+}
+
 /// Converts NV12 (the Y plane, then U and V interleaved, BT.601 limited range, no gaps between
 /// rows) to opaque RGBA in `out` (resized to `w * h * 4`).
 #[cfg(windows)]
@@ -86,23 +128,12 @@ pub fn i420_to_small_rgba(
     out: &mut Vec<u8>,
 ) {
     debug_assert!([w, h, dw, dh].iter().all(|v| v.is_multiple_of(2)), "I420 needs even sizes");
-    let luma = |w: u32, h: u32| w as usize * h as usize;
-    let (y, uv) = (luma(w, h), luma(w, h) / 4);
-    let (dy, duv) = (luma(dw, dh), luma(dw, dh) / 4);
+    let dy = dw as usize * dh as usize;
+    let duv = dy / 4;
     let small = if (w, h) == (dw, dh) {
         src
     } else {
-        planes.resize(dy + 2 * duv, 0);
-        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Box));
-        let mut plane = |from: std::ops::Range<usize>, to: std::ops::Range<usize>, shrink: u32| {
-            let src = ImageRef::new(w / shrink, h / shrink, &src[from], PixelType::U8).expect("a whole plane");
-            let mut dst = Image::from_slice_u8(dw / shrink, dh / shrink, &mut planes[to], PixelType::U8)
-                .expect("planes sized above");
-            RESIZER.with_borrow_mut(|r| r.resize(&src, &mut dst, &options)).expect("same pixel types");
-        };
-        plane(0..y, 0..dy, 1);
-        plane(y..y + uv, dy..dy + duv, 2);
-        plane(y + uv..y + 2 * uv, dy + duv..dy + 2 * duv, 2);
+        shrink_i420(src, (w, h), (dw, dh), planes);
         planes
     };
     out.resize(dy * 4, 0);
@@ -171,5 +202,111 @@ mod tests {
         assert!(close(&y[..8], &[235, 235, 16, 16, 82, 82, 144, 144]), "Y {:?}", &y[..8]);
         assert!(close(&uv[..4], &[128, 128, 90, 54]), "U {:?}", &uv[..4]);
         assert!(close(&uv[4..], &[128, 128, 240, 34]), "V {:?}", &uv[4..]);
+    }
+
+    /// What it replaced: shrinking the four channels, then converting.
+    fn scaled_first(src: &[u8], (w, h): (u32, u32), (dw, dh): (u32, u32)) -> Vec<u8> {
+        let (mut scaled, mut out) = (Vec::new(), Vec::new());
+        scale(src, w, h, dw, dh, &mut scaled);
+        bgra_to_i420(&scaled, dw, dh, dw as usize * 4, &mut out);
+        out
+    }
+
+    /// `w` x `h` with rows `stride` apart and white between them, `px` giving each pixel.
+    fn picture((w, h): (u32, u32), stride: usize, mut px: impl FnMut(u32, u32) -> [u8; 3]) -> Vec<u8> {
+        let mut out = vec![255; stride * h as usize];
+        for (y, row) in out.chunks_exact_mut(stride).enumerate() {
+            for x in 0..w as usize {
+                row[x * 4..x * 4 + 3].copy_from_slice(&px(x as u32, y as u32));
+            }
+        }
+        out
+    }
+
+    fn furthest(a: &[u8], b: &[u8]) -> u8 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+    }
+
+    #[test]
+    fn converting_first_gives_the_same_picture_in_every_shape() {
+        // Slow waves in each colour, so anything moved, tinted or read from the wrong place shows.
+        let wave = |at: u32| (at % 256).min(255 - at % 256) as u8;
+        for size in [
+            (2560, 1440),
+            (1440, 2560),
+            (3440, 1440),
+            (3840, 2160),
+            (1920, 1080),
+            (1366, 768),
+            (1281, 721),
+            (801, 601),
+            (333, 1001),
+            (34, 18),
+            (17, 17),
+            (16, 1001),
+            (1001, 9),
+            (3, 2),
+        ] {
+            for gap in [0, 52] {
+                let stride = size.0 as usize * 4;
+                let px = |x, y| [wave(x), wave(y + 40), wave(x + y + 90)];
+                let packed = picture(size, stride, px);
+                for (max_w, max_h) in [(1920, 1080), (1280, 720), (640, 360)] {
+                    let to = fireside_proto::video::fit_within(size.0, size.1, max_w, max_h);
+                    if gap > 0 && (to.0 > size.0 & !1 || to.1 > size.1 & !1) {
+                        continue; // Made larger, which takes packed rows.
+                    }
+                    let src = if gap == 0 { packed.clone() } else { picture(size, stride + gap, px) };
+                    let (mut scratch, mut out) = (Vec::new(), Vec::new());
+                    bgra_to_scaled_i420(&src, size, stride + gap, to, &mut scratch, &mut out);
+                    let off = furthest(&out, &scaled_first(&packed, size, to));
+                    assert!(off <= 4, "{size:?} to {to:?}, {gap} between rows: {off} off");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn converting_first_gives_the_same_noise_at_half_and_a_third() {
+        // Where each pixel covers whole ones, the way it was done before was right too.
+        let mut seed = 1u32;
+        let src = picture((768, 432), 768 * 4, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            [(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8]
+        });
+        for to in [(384, 216), (256, 144)] {
+            let (mut scratch, mut out) = (Vec::new(), Vec::new());
+            bgra_to_scaled_i420(&src, (768, 432), 768 * 4, to, &mut scratch, &mut out);
+            let off = furthest(&out, &scaled_first(&src, (768, 432), to));
+            assert!(off <= 3, "to {to:?}: {off} off");
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement, not a check: run it optimised, with --nocapture"]
+    fn how_long_shrinking_takes() {
+        let quickest = |f: &mut dyn FnMut()| {
+            let once = |_| {
+                let started = std::time::Instant::now();
+                f();
+                started.elapsed().as_secs_f64() * 1000.0
+            };
+            (0..30).map(once).fold(f64::MAX, f64::min)
+        };
+        for (size, to) in [
+            ((2560, 1440), (1920, 1080)),
+            ((3840, 2160), (1920, 1080)),
+            ((3840, 2160), (2560, 1440)),
+            ((1920, 1080), (1280, 720)),
+            ((1366, 768), (1280, 718)),
+        ] {
+            let src = crate::synthetic::TestPattern::new(size.0, size.1).render(0);
+            let before = quickest(&mut || drop(scaled_first(&src, size, to)));
+            let (mut scratch, mut out) = (Vec::new(), Vec::new());
+            let stride = size.0 as usize * 4;
+            let now = quickest(&mut || bgra_to_scaled_i420(&src, size, stride, to, &mut scratch, &mut out));
+            println!("{size:?} to {to:?}: {now:.1} ms, {before:.1} ms if scaled first");
+        }
     }
 }

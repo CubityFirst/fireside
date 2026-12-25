@@ -19,6 +19,7 @@ mod player;
 mod preview;
 mod share_preview;
 mod sharer;
+mod shrink;
 pub mod synthetic;
 
 pub use camera::{CameraDevice, CameraId};
