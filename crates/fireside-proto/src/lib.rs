@@ -2069,7 +2069,7 @@ mod tests {
     /// through everyone already picked did.
     #[test]
     fn people_match_a_plain_search() {
-        fn plain<'a>(users: &'a [UserInfo], prefer: Option<SessionId>) -> Vec<&'a UserInfo> {
+        fn plain(users: &[UserInfo], prefer: Option<SessionId>) -> Vec<&UserInfo> {
             let mut out: Vec<&UserInfo> = Vec::new();
             for user in users {
                 match out.iter_mut().find(|p| p.uid == user.uid) {
