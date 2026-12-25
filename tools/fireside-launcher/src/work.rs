@@ -114,6 +114,7 @@ fn fnv(s: &str) -> u32 {
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 #[serde(default)]
 pub struct Saved {
+    pub worktree: String,
     pub port: u16,
     /// Name of the current directory in `bin/`.
     pub bin: Option<String>,
@@ -305,7 +306,7 @@ pub fn refresh_git(model: &Shared) {
             }
             let mut m = lock(model);
             for wt in &list {
-                m.inst_mut(&wt.key); // Reads what's saved about it.
+                m.inst_mut(&wt.key).saved.worktree = wt.path.display().to_string();
             }
             m.worktrees = list;
             m.git_error = None;
