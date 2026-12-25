@@ -7,8 +7,8 @@
 use fireside_core::dm::{Conversation, DmMessage};
 use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, spacer, text, text_input};
 
-use super::server::user_panel;
 use super::rows::{self, List, Row};
+use super::server::user_panel;
 use super::widgets::{self, separator};
 use super::{attachments, reply};
 use crate::attach::{Item, Spot};
@@ -225,13 +225,8 @@ fn chat(s: &State, window: f32, p: &Palette) -> El {
             look: rows::look((m.queued(), m.files_lost(), m.attachments.len())),
             keep: s.replies.dm_hovered == Some(m.id),
         };
-        let list = List {
-            name: DM_SCROLL,
-            of: rows::look(&c.contact.uid),
-            width: window,
-            below: 16.0,
-            from_bottom: true,
-        };
+        let list =
+            List { name: DM_SCROLL, of: rows::look(&c.contact.uid), width: window, below: 16.0, from_bottom: true };
         messages = messages.child(s.rows.rows(
             list,
             &c.messages.iter().enumerate().map(of_message).collect::<Vec<_>>(),

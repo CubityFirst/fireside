@@ -69,7 +69,8 @@ impl Twins {
         let Some(area) = all.iter().find(|e| e.key.as_deref() == Some(self.area)).map(|e| e.rect) else {
             return Vec::new();
         };
-        let shown = all.iter().filter(|e| !e.exiting && e.rect[1] < area[1] + area[3] && e.rect[1] + e.rect[3] > area[1]);
+        let shown =
+            all.iter().filter(|e| !e.exiting && e.rect[1] < area[1] + area[3] && e.rect[1] + e.rect[3] > area[1]);
         shown.filter_map(|e| Some((e.key.clone().filter(|k| k.starts_with(self.row))?, e.rect))).collect()
     }
 
