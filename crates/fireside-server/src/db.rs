@@ -2593,11 +2593,13 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        // One transaction: over 1000 of them, each waiting for the disk, take minutes on a slow one.
+        let mut tx = pool.begin().await.unwrap();
         for (channel, sent_at) in [(1, 100), (1, 100), (2, 100), (1, 100), (1, 101)] {
             sqlx::query("INSERT INTO messages (channel_id, author_uid, author_nickname, body, sent_at) VALUES (?, 'x', 'x', '', ?)")
                 .bind(channel)
                 .bind(sent_at)
-                .execute(&pool)
+                .execute(&mut *tx)
                 .await
                 .unwrap();
         }
@@ -2605,10 +2607,11 @@ mod tests {
         for sent_at in std::iter::repeat_n(200, 1001).chain([201]) {
             sqlx::query("INSERT INTO messages (channel_id, author_uid, author_nickname, body, sent_at) VALUES (3, 'x', 'x', '', ?)")
                 .bind(sent_at)
-                .execute(&pool)
+                .execute(&mut *tx)
                 .await
                 .unwrap();
         }
+        tx.commit().await.unwrap();
         pool.close().await;
 
         let db = Db::open(&guard.0).await.unwrap();
