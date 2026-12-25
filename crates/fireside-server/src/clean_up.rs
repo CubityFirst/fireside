@@ -75,10 +75,11 @@ impl Db {
     }
 
     /// A connection for [`step`]. It doesn't wait for the disk, which would hold everyone up: a power
-    /// cut can only undo steps, and they're done again.
+    /// cut can only undo steps, and they're done again. It does wait long for its turn to write, which
+    /// it may not get for a while if a lot is being said.
     async fn cleaner(&self) -> anyhow::Result<SqliteConnection> {
         let options = self.pool.connect_options().as_ref().clone();
-        Ok(options.synchronous(SqliteSynchronous::Normal).connect().await?)
+        Ok(options.synchronous(SqliteSynchronous::Normal).busy_timeout(RETRY).connect().await?)
     }
 }
 
