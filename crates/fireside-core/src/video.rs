@@ -159,7 +159,8 @@ pub struct SharingStatus {
 struct Uploader {
     tx: mpsc::UnboundedSender<EncodedFrame>,
     link: VoiceLink,
-    stream: StreamId,
+    /// What it's called on the uplink.
+    member: u32,
     state: Arc<UploadState>,
 }
 
@@ -187,7 +188,7 @@ impl FrameSink for Uploader {
             in_flight.front().map(|(sent, _)| sent.elapsed())
         };
         let mut uplink = self.uplink.lock().unwrap();
-        let ready = uplink.ready(self.stream, self.link.conn().rtt(), oldest, Instant::now());
+        let ready = uplink.ready(self.member, self.link.conn().rtt(), oldest, Instant::now());
         if !ready && uplink.measuring() {
             // Too short for a voice packet, so the server ignores it. Its acknowledgement is enough.
             self.link.send(vec![0].into());
@@ -201,7 +202,7 @@ impl FrameSink for Uploader {
     }
 
     fn bitrate(&mut self, wanted: u32) -> u32 {
-        self.uplink.lock().unwrap().bitrate(self.stream, wanted)
+        self.uplink.lock().unwrap().bitrate(self.member, wanted)
     }
 
     fn take_lost(&mut self) -> bool {
@@ -218,14 +219,14 @@ impl std::ops::Deref for Uploader {
 
 impl Drop for Uploader {
     fn drop(&mut self) {
-        self.uplink.lock().unwrap().leave(self.stream);
+        self.uplink.lock().unwrap().leave(self.member);
     }
 }
 
 impl Uploader {
-    fn start(stream: StreamId, link: VoiceLink, uplink: Arc<Mutex<Uplink>>, runtime: &tokio::runtime::Handle) -> Self {
+    fn start(link: VoiceLink, uplink: Arc<Mutex<Uplink>>, runtime: &tokio::runtime::Handle) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<EncodedFrame>();
-        uplink.lock().unwrap().join(stream);
+        let member = uplink.lock().unwrap().join();
         let state = Arc::new(UploadState {
             uplink,
             queued: AtomicU64::new(0),
@@ -258,7 +259,7 @@ impl Uploader {
                     }
                     let bytes = prefix.len() + frame.data.len();
                     let done = Arc::new(AtomicBool::new(false));
-                    state.uplink.lock().unwrap().sent(stream, bytes, Instant::now());
+                    state.uplink.lock().unwrap().sent(member, bytes, Instant::now());
                     state.in_flight.lock().unwrap().push_back((Instant::now(), done.clone()));
                     let state = state.clone();
                     tokio::spawn(async move {
@@ -274,7 +275,7 @@ impl Uploader {
                 }
             }
         });
-        Self { tx, link, stream, state }
+        Self { tx, link, member, state }
     }
 }
 
@@ -393,10 +394,20 @@ struct ActivePreview {
     _preview: CameraPreview,
 }
 
+/// What you last asked of one of your streams. Known at once, while the worker may still be opening
+/// a camera for an earlier one.
+struct Wanted {
+    /// The run it's to show, or `None` once you stopped it.
+    run: Option<RunId>,
+    /// You turned that run's sound off.
+    silent: bool,
+}
+
 /// The video side of the engine.
 pub(crate) struct Video {
     servers: Mutex<HashMap<ServerId, ServerVideo>>,
     streams: Mutex<HashMap<StreamId, ActiveStream>>,
+    wanted: Mutex<HashMap<StreamId, Wanted>>,
     preview: Mutex<Option<ActivePreview>>,
     sink: Sink,
     /// Where the sounds of streams you watch play.
@@ -424,6 +435,7 @@ impl Video {
         let video = Arc::new(Self {
             servers: Mutex::default(),
             streams: Mutex::default(),
+            wanted: Mutex::default(),
             preview: Mutex::default(),
             sink,
             sounds,
@@ -543,10 +555,7 @@ impl Video {
                 }
             }
             ServerMsg::VideoStopped { stream, reason } => {
-                let running = self.runs(|st| st.server == server);
-                if let Some(&(id, run)) = running.iter().find(|(id, _)| id == stream) {
-                    self.end_run(id, run, reason.clone());
-                }
+                self.end_now(*stream, |st| st.server == server, Some(reason.clone()));
             }
             _ => {}
         }
@@ -554,6 +563,11 @@ impl Video {
 
     // -----------------------------------------------------------------------------------------
     // Sending
+
+    /// `stream` is to show `run`, which [`Self::start`] is about to be queued for.
+    pub fn want(&self, stream: StreamId, run: RunId) {
+        self.wanted.lock().unwrap().insert(stream, Wanted { run: Some(run), silent: false });
+    }
 
     /// Starts sending `target` as `stream` on `server`, replacing whatever that stream showed.
     /// Streams on other servers end: you can only be in voice on one. `sound` sends its
@@ -570,11 +584,14 @@ impl Video {
         preview: Option<VideoOutput>,
         sound: bool,
     ) -> Result<(), String> {
+        if called_off(&self.wanted.lock().unwrap(), stream, run) {
+            return Ok(());
+        }
         for (id, other) in self.runs(|st| st.server != server) {
             self.end_run(id, other, "you started video on another server".into());
         }
         // Replacing a stream: the UI already shows the new one.
-        self.end_own(stream, Some(server));
+        drop(self.take(stream, |_| true));
         // The picker's preview holds the camera; let go of it first.
         if let VideoTarget::Camera(camera) = &target {
             let mut preview = self.preview.lock().unwrap();
@@ -615,7 +632,7 @@ impl Video {
                 })
             }))
         });
-        let uploader = Uploader::start(stream, link, uplink, &tokio::runtime::Handle::current());
+        let uploader = Uploader::start(link, uplink, &tokio::runtime::Handle::current());
         let (say, news) = std::sync::mpsc::channel();
         let on_event = move |event| drop(say.send(event));
         let sharer = match &target {
@@ -633,7 +650,7 @@ impl Video {
             }
         }
         // Registered before asking, so the server's answer always finds it.
-        let active = ActiveStream {
+        let mut active = ActiveStream {
             run,
             server,
             conn: conn_id,
@@ -645,7 +662,20 @@ impl Video {
             watched,
             av1_failed: false,
         };
-        self.begin(stream, active, news);
+        {
+            // Held until it's registered: a stop from then on finds it there.
+            let wanted = self.wanted.lock().unwrap();
+            if called_off(&wanted, stream, run) {
+                // Closing the capture can take seconds.
+                drop(wanted);
+                return Ok(());
+            }
+            if wanted.get(&stream).is_some_and(|wanted| wanted.silent) {
+                active.sound = OwnSound::Off;
+                active.request.sound = false;
+            }
+            self.begin(stream, active, news);
+        }
         // Disconnected (or reconnected) while the capture started: nothing would end it otherwise.
         let live = self.servers.lock().unwrap().get(&server).is_some_and(|s| s.link.conn().stable_id() == conn_id);
         if !live {
@@ -682,8 +712,12 @@ impl Video {
         }
     }
 
-    /// Stops sending a stream's sound and carries on with its picture.
+    /// Stops sending a stream's sound and carries on with its picture. One that's still starting
+    /// starts without it.
     pub fn stop_sound(&self, stream: StreamId) {
+        if let Some(wanted) = self.wanted.lock().unwrap().get_mut(&stream) {
+            wanted.silent = true;
+        }
         let sound = {
             let mut streams = self.streams.lock().unwrap();
             let Some(active) = streams.get_mut(&stream) else { return };
@@ -692,24 +726,31 @@ impl Video {
             let _ = active.control.send(ClientMsg::StartVideo { stream, request: active.request });
             std::mem::replace(&mut active.sound, OwnSound::Off)
         };
-        // Joins its thread; outside the lock.
-        drop(sound);
+        let_go(Some(sound));
     }
 
-    /// Stops one of your streams, if it's running, and tells its server.
+    /// Stops one of your streams, running or about to, and tells its server.
     pub fn stop(&self, stream: StreamId) {
-        self.end_own(stream, None);
+        self.wanted.lock().unwrap().insert(stream, Wanted { run: None, silent: false });
+        self.end_now(stream, |_| true, None);
     }
 
-    /// Stops a stream and tells its server; reports it ended unless it's being replaced on
-    /// `replacing`.
-    fn end_own(&self, stream: StreamId, replacing: Option<ServerId>) {
-        let Some(active) = self.take(stream, |_| true) else { return };
-        let (run, server) = (active.run, active.server);
-        drop(active);
-        if replacing != Some(server) {
-            (self.sink)(Event::VideoEnded { run, server, stream, reason: None });
-        }
+    /// Ends `stream` if it matches, without waiting for it to close, which can take a camera
+    /// seconds. That's on a thread of its own, as the worker may be busy for seconds opening
+    /// another. The worker waits for it, so whatever it opens next finds the camera free.
+    fn end_now(&self, stream: StreamId, matches: impl Fn(&ActiveStream) -> bool, reason: Option<String>) {
+        let (closed, closing) = std::sync::mpsc::channel::<()>();
+        // Before the stream is gone, so whoever finds it gone comes after this in the queue.
+        self.in_order(move || {
+            let _ = closing.recv();
+        });
+        let Some(active) = self.take(stream, matches) else { return };
+        let (run, server, sink) = (active.run, active.server, self.sink.clone());
+        std::thread::spawn(move || {
+            drop(active);
+            drop(closed);
+            sink(Event::VideoEnded { run, server, stream, reason });
+        });
     }
 
     /// Ends `run` without you asking, if it's still what `stream` shows.
@@ -954,6 +995,11 @@ fn let_go(what: Option<impl Send + 'static>) {
     }
 }
 
+/// Whether `run` was stopped or replaced before it got to start.
+fn called_off(wanted: &HashMap<StreamId, Wanted>, stream: StreamId, run: RunId) -> bool {
+    wanted.get(&stream).is_some_and(|wanted| wanted.run != Some(run))
+}
+
 /// Whether `list` says for certain that nobody watches `key`. A stream that isn't in it (the server
 /// hasn't started it yet, or won't show it to us) may well have viewers.
 fn unwatched(list: &[VideoStream], key: Key) -> bool {
@@ -1174,7 +1220,7 @@ mod tests {
         for stream in [video::SCREEN_STREAM, 1] {
             let (video, events) = engine();
             let (first, mut old) = begin(&video, stream, 7);
-            video.end_own(stream, Some(1));
+            drop(video.take(stream, |_| true));
             assert_eq!(sent(&mut old), ["start", "stop"]);
             let (second, mut new) = begin(&video, stream, 7);
             video.end_run(stream, first, "the window closed".into());
@@ -1238,7 +1284,7 @@ mod tests {
         let (_, thread) = start(resize_and_end());
         wait_finished("ended", &thread);
         let (_, thread) = start(Vec::new());
-        video.end_own(1, Some(1));
+        drop(video.take(1, |_| true));
         wait_finished("replaced", &thread);
         // The connection went away while the capture started.
         let (run, thread) = start(Vec::new());
@@ -1254,6 +1300,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stream_the_server_stops_holds_nothing_up_as_it_closes() {
+        /// Is busy until the other end of the channel is gone.
+        struct Busy(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+        impl FrameSink for Busy {
+            fn ready(&mut self) -> bool {
+                let _ = self.0.send(());
+                let _ = self.1.recv_timeout(Duration::from_secs(10));
+                true
+            }
+            fn send(&mut self, _: EncodedFrame) {}
+        }
+        let (video, events) = engine();
+        let ((busy, is_busy), (release, until)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let (mut active, news, mut told) = sharing(1, 7, Vec::new());
+        active.sharer = Sharer::test_pattern(1, 64, 64, active.sharer.config(), Busy(busy, until), |_| {});
+        let run = active.run;
+        video.begin(1, active, news);
+        is_busy.recv_timeout(Duration::from_secs(10)).unwrap();
+        video.message(1, &ServerMsg::VideoStopped { stream: 1, reason: "you were moved".into() });
+        assert_eq!(video.runs(|_| true), []);
+        assert_eq!(sent(&mut told), ["start", "stop"]);
+        assert_eq!(ended(&events), [], "it waited for it to close");
+        // Opening the same camera again, say.
+        let (say, next) = std::sync::mpsc::channel();
+        video.in_order(move || {
+            let _ = say.send(());
+        });
+        assert!(next.recv_timeout(Duration::from_millis(200)).is_err(), "the worker went on while it was closing");
+        drop(release);
+        assert_eq!(wait_ended(&events), (run, Some("you were moved".into())));
+        next.recv_timeout(Duration::from_secs(10)).expect("the worker is stuck");
+    }
+
+    /// As when a camera is turned on again while the last one is closing.
+    #[tokio::test]
+    async fn an_upload_that_ends_late_doesnt_take_the_next_one_off_the_uplink() {
+        let (link, _endpoints) = crate::voice::tests::link().await;
+        let uplink = Arc::new(Mutex::new(Uplink::new(Instant::now())));
+        let start = || Uploader::start(link.clone(), uplink.clone(), &tokio::runtime::Handle::current());
+        let (old, _new) = (start(), start());
+        drop(old);
+        assert_eq!(uplink.lock().unwrap().streams(), 1);
+    }
+
+    #[tokio::test]
     async fn a_lost_connection_ends_its_own_streams_only() {
         let (video, events) = engine();
         // A camera from before a reconnect, and a share started after it.
@@ -1263,6 +1354,81 @@ mod tests {
         assert_eq!(video.runs(|_| true), [(video::SCREEN_STREAM, share)]);
         assert_eq!((sent(&mut old), sent(&mut new)), (vec!["start", "stop"], vec!["start"]));
         assert_eq!(ended(&events), [(camera, Some("disconnected from the server".into()))]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_turned_off_while_a_camera_opens_isnt_live() {
+        let (video, events) = engine();
+        let (link, _server, _endpoints) = crate::voice::tests::link_and_far_end().await;
+        let (control, mut asked) = mpsc::unbounded_channel();
+        let _connected = video.connected(1, link, 7, control);
+        let (done, finished) = std::sync::mpsc::channel();
+        let start = |stream| {
+            let (video, run, done) = (video.clone(), RunId::new(), done.clone());
+            video.want(stream, run);
+            let target = VideoTarget::TestPattern { width: 64, height: 64, camera: true };
+            video.clone().in_order(move || {
+                let _ = done.send(video.start(run, 1, stream, target, 15, Resolution::P720, None, false));
+            });
+        };
+        let wait = || finished.recv_timeout(Duration::from_secs(10)).expect("the worker is stuck").unwrap();
+
+        // One is on, and the worker is busy with another. A third waits its turn.
+        let (on, mut told) = begin(&video, 1, 7);
+        let (release, busy) = std::sync::mpsc::channel::<()>();
+        video.in_order(move || {
+            let _ = busy.recv();
+        });
+        start(2);
+        video.stop(1);
+        video.stop(2);
+        assert_eq!(sent(&mut told), ["start", "stop"], "it stayed live until the worker was free");
+        assert_eq!(wait_ended(&events), (on, None), "it closes without the worker");
+        drop(release);
+        wait();
+        assert!(sent(&mut asked).is_empty(), "it went live after it was turned off");
+
+        // Turned off when its own start is under way.
+        let hold = video.servers.lock().unwrap();
+        start(2);
+        std::thread::sleep(Duration::from_millis(200));
+        video.stop(2);
+        drop(hold);
+        wait();
+        assert!(sent(&mut asked).is_empty(), "it went live after it was turned off");
+        assert_eq!(video.runs(|_| true), []);
+
+        // Turned on again, it's as wanted as ever.
+        start(2);
+        wait();
+        assert_eq!(sent(&mut asked).first(), Some(&"start"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sound_turned_off_while_a_share_starts_stays_off() {
+        let (video, _events) = engine();
+        let (link, _server, _endpoints) = crate::voice::tests::link_and_far_end().await;
+        let (control, mut asked) = mpsc::unbounded_channel();
+        let _connected = video.connected(1, link, 7, control);
+        video.message(1, &ServerMsg::VideoLimits(Limits { max_sound_bitrate: 64_000, ..Default::default() }));
+        let stream = video::SCREEN_STREAM;
+        let mut share = |turned_off: bool| {
+            let run = RunId::new();
+            video.want(stream, run);
+            if turned_off {
+                video.stop_sound(stream);
+            }
+            // What the last share was told.
+            while asked.try_recv().is_ok() {}
+            let target = VideoTarget::TestPattern { width: 64, height: 64, camera: false };
+            video.start(run, 1, stream, target, 15, Resolution::P720, None, true).unwrap();
+            std::iter::from_fn(|| asked.try_recv().ok()).find_map(|msg| match msg {
+                ClientMsg::StartVideo { request, .. } => Some(request.sound),
+                _ => None,
+            })
+        };
+        assert_eq!(share(true), Some(false));
+        assert_eq!(share(false), Some(true), "the next one has its own say");
     }
 
     #[test]

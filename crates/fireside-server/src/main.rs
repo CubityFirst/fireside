@@ -29,6 +29,7 @@ mod link;
 mod migrations;
 mod outbox;
 mod owner;
+mod private;
 mod reactions;
 mod reads;
 #[cfg(test)]
@@ -48,6 +49,7 @@ mod voice_chat;
 mod web;
 
 use std::io::IsTerminal;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
@@ -59,6 +61,10 @@ use tracing_subscriber::EnvFilter;
 use crate::config::Config;
 use crate::db::Db;
 use crate::hub::Hub;
+
+/// What's in the data directory that no other account on the machine should be able to open.
+#[cfg(unix)]
+const PRIVATE_FILES: [&str; 5] = ["config.toml", "key.der", "fireside.db", "fireside.db-wal", "fireside.db-shm"];
 
 #[derive(Parser)]
 #[command(version, about = "Self-hosted Fireside voice and text server")]
@@ -80,7 +86,7 @@ enum Command {
         #[arg(long, visible_alias = "role", default_value = db::ADMIN_GROUP)]
         group: String,
     },
-    /// Set the server icon from a PNG, JPEG, WebP or GIF file (at most 512 KB).
+    /// Set the server icon from a PNG, JPEG, WebP or GIF file (at most 512 KB). Works while the server runs.
     Icon {
         /// Image file. Omit with --clear to remove the icon.
         file: Option<PathBuf>,
@@ -229,12 +235,31 @@ impl Ctx {
 
     /// Changes the live config, saves it to disk, and returns what clients should now see.
     pub fn update_config(&self, change: impl FnOnce(&mut Config)) -> anyhow::Result<fireside_proto::ServerInfo> {
+        // So saving doesn't put the old icon back. If the file can't be read, `watch_icon` says so.
+        let _ = self.pick_up_icon();
         let mut config = self.config.write().unwrap();
         let mut next = config.clone();
         change(&mut next);
         next.save(&self.config_path)?;
         *config = next;
         Ok(config.server_info())
+    }
+
+    /// Takes in the icon `fireside-server icon` left in `config.toml`, if it's another one, and
+    /// tells clients.
+    fn pick_up_icon(&self) -> anyhow::Result<()> {
+        let info = {
+            let mut config = self.config.write().unwrap();
+            let icon = Config::load(&self.config_path)?.icon;
+            if icon == config.icon {
+                return Ok(());
+            }
+            config.icon = icon;
+            config.server_info()
+        };
+        tracing::info!("the server's icon was changed on the host");
+        self.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
+        Ok(())
     }
 
     /// Every role, `@everyone` first, then by position.
@@ -335,6 +360,32 @@ pub fn visible(channels: &[Channel], roles: &[Role], user: &UserInfo) -> Vec<Cha
     channels.iter().filter(|c| user.channel_permissions(roles, c).has(Permissions::VIEW_CHANNELS)).cloned().collect()
 }
 
+/// Picks up an icon set on the host while the server runs.
+async fn watch_icon(ctx: Arc<Ctx>) {
+    let mut seen = None;
+    loop {
+        tokio::time::sleep(owner::WATCH_EVERY).await;
+        let saved = std::fs::metadata(&ctx.config_path).and_then(|file| file.modified()).ok();
+        if saved == seen {
+            continue;
+        }
+        seen = saved;
+        if let Err(e) = ctx.pick_up_icon() {
+            tracing::warn!("couldn't check config.toml for a new server icon: {e:#}");
+        }
+    }
+}
+
+/// Logs the error that ended a connection. The network's are everyday, but whoever runs the server
+/// needs to know of the database's.
+pub fn log_ended(what: &str, peer: SocketAddr, e: &anyhow::Error) {
+    if db::failed(e) {
+        tracing::warn!(%peer, "{what} ended by a database error: {e:#}");
+    } else {
+        tracing::debug!(%peer, "{what} ended: {e:#}");
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -346,7 +397,7 @@ async fn main() -> anyhow::Result<()> {
     if matches!(cli.command, Some(Command::Owner { .. })) {
         owner::check_data(&cli.data)?;
     }
-    std::fs::create_dir_all(&cli.data).with_context(|| format!("creating {}", cli.data.display()))?;
+    private::create_dir_all(&cli.data).with_context(|| format!("creating {}", cli.data.display()))?;
     let config_path = cli.data.join("config.toml");
     let mut config = Config::load_or_create(&config_path)?;
     let db = Db::open(&cli.data.join("fireside.db")).await?;
@@ -373,18 +424,21 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Icon { file, clear } => {
-            match (file, clear) {
+            let icon = match (file, clear) {
                 (Some(file), _) => {
                     let bytes = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
                     let hash = fireside_proto::image::validate(&bytes).map_err(anyhow::Error::msg)?;
                     db.put_image(&hash, &bytes).await?;
-                    config.icon = Some(fireside_proto::image::to_hex(&hash));
+                    Some(fireside_proto::image::to_hex(&hash))
                 }
-                (None, true) => config.icon = None,
+                (None, true) => None,
                 (None, false) => anyhow::bail!("give an image file, or --clear"),
-            }
+            };
+            // Read again: a running server may have saved a change since.
+            let mut config = Config::load(&config_path)?;
+            config.icon = icon;
             config.save(&config_path)?;
-            println!("Server icon updated. Restart the server for connected clients to see it.");
+            println!("Server icon updated. If the server is running, clients show it within a few seconds.");
             Ok(())
         }
         Command::Owner { action } => owner::command(action, &db).await,
@@ -394,6 +448,11 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> anyhow::Result<()> {
+    // Only here: another command may be run by someone the server's files don't belong to.
+    #[cfg(unix)]
+    for file in PRIVATE_FILES {
+        private::tighten(&data.join(file));
+    }
     let tls = tls::load_or_create(&data)?;
     let web = match config.web.enabled {
         true if config.web.domain.trim().is_empty() => {
@@ -427,6 +486,7 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
     }
     tokio::spawn(scheduled::run(ctx.clone()));
     tokio::spawn(owner::watch(ctx.clone()));
+    tokio::spawn(watch_icon(ctx.clone()));
     if let Some(sign_in) = &ctx.sign_in {
         tracing::info!("{}", sign_in.describe());
     }
@@ -437,9 +497,10 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
                 let ctx = ctx.clone();
+                let peer = incoming.remote_address();
                 tokio::spawn(async move {
                     if let Err(e) = conn::handle(incoming, ctx).await {
-                        tracing::debug!("connection ended: {e:#}");
+                        log_ended("connection", peer, &e);
                     }
                 });
             }
@@ -521,4 +582,73 @@ async fn irc_command(action: IrcAction, config: &Config, db: &Db) -> anyhow::Res
 
 fn irc_time(secs: i64) -> String {
     irc::format_time(secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use fireside_proto::{ClientMsg, read_frame, write_frame};
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::conn::tests::{Device, Server, server};
+
+    const SOON: Duration = Duration::from_secs(10);
+
+    /// What `fireside-server icon` does to a running server's config. Returns the new icon.
+    fn set_icon_on_the_host(s: &Server) -> Option<String> {
+        s.ctx.update_config(|c| c.name = "Hearth".into()).unwrap();
+        let mut config = Config::load(&s.ctx.config_path).unwrap();
+        config.icon = Some("ab".repeat(32));
+        config.save(&s.ctx.config_path).unwrap();
+        config.icon
+    }
+
+    #[tokio::test]
+    async fn a_setting_changed_in_the_app_keeps_an_icon_set_on_the_host() {
+        let s = server().await;
+        let icon = set_icon_on_the_host(&s);
+        s.ctx.update_config(|c| c.motd = "hi".into()).unwrap();
+        let saved = Config::load(&s.ctx.config_path).unwrap();
+        assert_eq!((saved.name.as_str(), saved.motd.as_str(), &saved.icon), ("Hearth", "hi", &icon));
+    }
+
+    #[tokio::test]
+    async fn clients_hear_of_an_icon_set_on_the_host_once() {
+        let s = server().await;
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        set_icon_on_the_host(&s);
+        ash.received();
+        for told in [Some(Some([0xab; 32])), None] {
+            s.ctx.pick_up_icon().unwrap();
+            let icon = |m| if let ServerMsg::ServerUpdated(info) = m { Some(info.icon) } else { None };
+            assert_eq!(ash.received().into_iter().find_map(icon), told);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_is_told_when_the_database_ends_its_connection() {
+        let s = server().await;
+        s.ctx.config.write().unwrap().min_security_level = 0;
+        let identity = fireside_identity::Identity::generate("ash").unwrap();
+        let (_conn, mut send, mut recv) = owner::tests::knock(&s, &identity, None).await;
+        let welcome = timeout(SOON, read_frame::<_, ServerMsg>(&mut recv)).await.unwrap().unwrap();
+        assert!(matches!(welcome, ServerMsg::Welcome { .. }), "{welcome:?}");
+
+        s.ctx.db.pool.close().await;
+        write_frame(&mut send, &ClientMsg::FetchUser { uid: "nobody".into() }).await.unwrap();
+        let rest = async {
+            let mut heard = Vec::new();
+            while let Ok(msg) = read_frame::<_, ServerMsg>(&mut recv).await {
+                heard.push(msg);
+            }
+            heard
+        };
+        let heard = timeout(SOON, rest).await.expect("the connection ends");
+        assert!(
+            matches!(heard.last(), Some(ServerMsg::Error { message }) if message.contains("database")),
+            "{heard:?}"
+        );
+    }
 }

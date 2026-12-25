@@ -350,20 +350,17 @@ fn item(
         .child(widgets::picture(s, avatar, name, &uid, 36.0, false, p))
         .child(words)
         .child(
-            off_if(busy, row())
+            row()
                 .child(
-                    icon_button(&format!("{key}/edit"), &icons::EDIT, "Edit", p.muted, p)
-                        .disabled(busy)
+                    off_if(busy, icon_button(&format!("{key}/edit"), &icons::EDIT, "Edit", p.muted, p))
                         .on_press(move |s: &mut State, tx: &mut Tx| s.edit_integration(what, tx)),
                 )
                 .child(
-                    icon_button(&format!("{key}/renew"), &icons::KEY, renew, p.muted, p)
-                        .disabled(busy)
+                    off_if(busy, icon_button(&format!("{key}/renew"), &icons::KEY, renew, p.muted, p))
                         .on_press(ask(Confirm::Renew(of))),
                 )
                 .child(
-                    icon_button(&format!("{key}/delete"), &icons::TRASH, "Delete", p.danger, p)
-                        .disabled(busy)
+                    off_if(busy, icon_button(&format!("{key}/delete"), &icons::TRASH, "Delete", p.danger, p))
                         .on_press(ask(Confirm::Delete(of))),
                 ),
         );
@@ -529,6 +526,7 @@ fn app_fields(server: &Server, form: &Form, out: El, p: &Palette) -> El {
                 .key(format!("integrations/channel-{id}"))
                 .role("checkbox")
                 .label(format!("#{}", c.name))
+                .checked(on)
                 .h(28.0)
                 .max_w_full()
                 .px(10.0)

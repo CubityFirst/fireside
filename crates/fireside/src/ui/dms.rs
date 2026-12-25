@@ -208,6 +208,10 @@ fn chat(s: &State, p: &Palette) -> El {
             text(format!("Not sent yet. {problem}")).font(theme::LABEL).color(p.warn).px(16.0).py(6.0).w_full().wrap(),
         );
     }
+    if let Some(reason) = s.dms.unsaved.get(uid) {
+        let warning = format!("Couldn't save this conversation: {reason}");
+        body = body.child(text(warning).font(theme::LABEL).color(p.warn).px(16.0).py(6.0).w_full().wrap());
+    }
 
     let mut messages = col().w_full().gap(12.0).px(8.0).py(16.0).child(conversation_start(s, c, p));
     let now = crate::slow_mode::now_ms();

@@ -210,9 +210,9 @@ impl State {
     }
 
     /// A press on a link in a message of `server`: shows the channel, and for a voice channel its
-    /// chat. Never joins a call.
+    /// chat. Never joins a call. Offline it does nothing: there'd be no channel list to come back by.
     pub fn open_channel_link(&mut self, server: u64, id: ChannelId) {
-        let here = self.current().filter(|s| s.bookmark.id == server);
+        let here = self.current().filter(|s| s.bookmark.id == server && s.status == Status::Online);
         if here.is_some_and(|s| s.channel(id).is_some_and(|c| s.has_chat(c))) {
             self.select_text_channel(id);
         }

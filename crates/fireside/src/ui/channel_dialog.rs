@@ -248,7 +248,6 @@ fn prune_fields(o: PruneOptions, count: Option<u32>, p: &Palette) -> El {
         })
         .collect();
     let roles = toggle("dialog/prune-roles", "Include members with roles", o.include_roles, p)
-        .checked(o.include_roles)
         .on_press(move |s: &mut State| s.set_prune_options(PruneOptions { include_roles: !o.include_roles, ..o }));
     let explain = "Removes offline members ranked below you. Banned identities stay banned. Anyone pruned \
         can rejoin with an invite, as a new member. Their messages stay.";

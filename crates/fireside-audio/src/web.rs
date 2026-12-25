@@ -32,7 +32,8 @@ use crate::stream_sound::StreamSounds;
 use crate::voice_message::{End, Player, QUIET_AFTER, Recorder, VoiceMessage};
 use crate::web_state::{self, Answer, Cleanup, Generations, Requests, Setup};
 use crate::{
-    AudioEvent, AudioSettings, FRAME_MS, FRAME_SAMPLES, LocalUser, NoiseSuppression, SAMPLE_RATE, Source, TransmitMode,
+    AudioDevice, AudioEvent, AudioSettings, FRAME_MS, FRAME_SAMPLES, LocalUser, NoiseSuppression, SAMPLE_RATE, Source,
+    TransmitMode,
 };
 
 /// Mixed ticks the worklet should hold: enough to ride out a busy page without adding much delay.
@@ -362,7 +363,7 @@ impl Audio {
     }
 
     /// The browser picks the devices, so there's nothing to choose.
-    pub fn set_devices(&self, _input: Option<String>, _output: Option<String>) {}
+    pub fn set_devices(&self, _input: Option<AudioDevice>, _output: Option<AudioDevice>) {}
 
     /// Plays a chime, opening the speakers for it if voice playback is off.
     pub fn play_cue(&self, cue: Cue) {
@@ -434,8 +435,8 @@ impl Drop for Audio {
     }
 }
 
-/// Device names in the browser: none, it picks them.
-pub fn list_devices() -> (Vec<String>, Vec<String>) {
+/// Devices in the browser: none, it picks them.
+pub fn list_devices() -> (Vec<AudioDevice>, Vec<AudioDevice>) {
     (Vec::new(), Vec::new())
 }
 

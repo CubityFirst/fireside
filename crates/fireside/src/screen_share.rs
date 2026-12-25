@@ -191,24 +191,6 @@ impl State {
         }
     }
 
-    /// The connection to `server` is gone or being replaced, and your share there with it. Doesn't
-    /// wait for the core to say so: a connection closed on purpose (switching identities) ends
-    /// without a word, and the picture would stay up meanwhile.
-    pub(crate) fn share_disconnected(&mut self, server: u64) {
-        if self.end_share_on(server) {
-            self.error = Some("Your screen share ended: disconnected from the server".into());
-        }
-    }
-
-    /// Stops your share if it's on `server`. Whether it was.
-    pub(crate) fn end_share_on(&mut self, server: u64) -> bool {
-        let there = self.video.sharing.as_ref().is_some_and(|sh| sh.server == server);
-        if there {
-            self.stop_share();
-        }
-        there
-    }
-
     pub(crate) fn apply_screen_picker(&mut self, event: Event) {
         let Some(picker) = &mut self.video.picker else { return };
         match event {
@@ -484,12 +466,11 @@ mod tests {
         assert_eq!(s.error.as_deref(), Some("Your screen share ended: it went away"));
     }
 
-    #[test]
-    fn a_restarted_camera_ignores_the_failure_of_its_last_run() {
-        let mut s = sharing();
-        let first = RunId::new();
+    /// Turns on a camera on server 1.
+    fn camera(s: &mut State) -> RunId {
+        let run = RunId::new();
         s.video.cameras.push(crate::camera::MyCamera {
-            run: first,
+            run,
             server: 1,
             stream: 1,
             device: fireside_core::video::CameraId("cam".into()),
@@ -497,6 +478,13 @@ mod tests {
             self_view: Pixels::new(),
             status: None,
         });
+        run
+    }
+
+    #[test]
+    fn a_restarted_camera_ignores_the_failure_of_its_last_run() {
+        let mut s = sharing();
+        let first = camera(&mut s);
         s.set_camera_fps(15);
         s.apply(failed(first, 1));
         assert_eq!((s.video.cameras.len(), &s.error), (1, &None));
@@ -513,6 +501,54 @@ mod tests {
         s.remove_server(1);
         assert!(s.video.sharing.is_none());
         assert_eq!(s.error, None);
+    }
+
+    /// The server can't end one that's still starting: it hasn't heard of it yet.
+    #[test]
+    fn nothing_you_send_goes_along_to_another_channel_or_server() {
+        type End = (&'static str, Option<&'static str>, fn(&mut State));
+        let lost = Some("Cam turned off: disconnected from the server");
+        let ends: [End; 6] = [
+            ("left voice", None, |s| s.apply(server_event(ServerEvent::Message(ServerMsg::UserUpdated(me(None)))))),
+            ("moved", None, |s| s.apply(server_event(ServerEvent::Message(ServerMsg::UserUpdated(me(Some(4))))))),
+            ("left the server", None, |s| s.remove_server(1)),
+            ("disconnected", lost, |s| s.apply(server_event(ServerEvent::Disconnected { reason: "lost".into() }))),
+            ("reconnected", lost, |s| s.connect(0)),
+            ("switched identity", lost, |s| s.apply(Event::IdentitySwitched)),
+        ];
+        for (how, error, end) in ends {
+            let mut s = sharing();
+            camera(&mut s);
+            let (core, mut rx) = fireside_core::CoreHandle::detached();
+            s.core = Some(core);
+            end(&mut s);
+            assert!(s.video.sharing.is_none() && s.video.cameras.is_empty(), "{how}");
+            assert_eq!(s.error.as_deref(), error, "{how}");
+            let stopped: Vec<StreamId> = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|c| if let Command::StopVideo { stream } = c { Some(stream) } else { None })
+                .collect();
+            assert_eq!(stopped, [SCREEN_STREAM, 1], "{how}");
+        }
+    }
+
+    #[test]
+    fn a_lost_connection_doesnt_turn_the_camera_back_on_for_its_dialog() {
+        let ends: [fn(&mut State); 3] = [
+            |s| s.apply(server_event(ServerEvent::Disconnected { reason: "lost".into() })),
+            |s| s.connect(0),
+            |s| s.apply(Event::IdentitySwitched),
+        ];
+        for end in ends {
+            let mut s = sharing();
+            camera(&mut s);
+            s.open_camera_picker();
+            let (core, mut rx) = fireside_core::CoreHandle::detached();
+            s.core = Some(core);
+            end(&mut s);
+            assert!(s.video.camera_picker.is_none() && s.video.cameras.is_empty());
+            let sent: Vec<Command> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            assert!(!sent.iter().any(|c| matches!(c, Command::PreviewCamera(Some(_)))));
+        }
     }
 
     #[test]
@@ -538,7 +574,7 @@ mod tests {
         }
         // Another server going away has nothing to do with it.
         let mut s = sharing();
-        s.share_disconnected(2);
+        s.streams_disconnected(2);
         assert!(s.video.sharing.is_some());
     }
 

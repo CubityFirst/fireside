@@ -877,6 +877,10 @@ pub fn camera_picker(s: &State, p: &Palette) -> Option<El> {
         .child(option("Quality", segments(resolution_options, p)))
         .child(option("Frame rate", segments(fps_options, p)));
 
+    let allowed = match limits.max_cameras {
+        1 => "This server allows 1 camera at once".to_owned(),
+        n => format!("This server allows {n} cameras at once"),
+    };
     let action = match (selected, mine) {
         (Some(device), Some(_)) => {
             let id = device.id.clone();
@@ -895,7 +899,7 @@ pub fn camera_picker(s: &State, p: &Palette) -> Option<El> {
             } else if limits.max_cameras == 0 {
                 on = on.help("This server doesn't allow cameras");
             } else if !free {
-                on = on.help(format!("This server allows {} cameras at once", limits.max_cameras));
+                on = on.help(allowed.clone());
             }
             on
         }
@@ -903,13 +907,9 @@ pub fn camera_picker(s: &State, p: &Palette) -> Option<El> {
     };
     let rule = match limits.max_cameras {
         0 => "This server doesn't allow cameras.".to_owned(),
-        n => format!(
-            "This server allows {} {} at once, up to {}×{} at {} fps.",
-            n,
-            if n == 1 { "camera" } else { "cameras" },
-            limits.camera.max_width,
-            limits.camera.max_height,
-            limits.camera.max_fps
+        _ => format!(
+            "{allowed}, up to {}×{} at {} fps.",
+            limits.camera.max_width, limits.camera.max_height, limits.camera.max_fps
         ),
     };
     let footer = row()

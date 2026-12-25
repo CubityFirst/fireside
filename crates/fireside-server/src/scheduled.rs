@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fireside_proto::{
-    ChannelId, Permissions, RoleId, ScheduleFailure, ScheduledId, ScheduledText, ServerMsg, effective_permissions,
-    mention,
+    ChannelId, Permissions, RoleId, ScheduleFailure, ScheduledId, ScheduledText, ServerMsg, TextMessage,
+    effective_permissions, mention,
 };
 
 use crate::Ctx;
@@ -111,14 +111,27 @@ impl Db {
         Ok(rows.into_iter().map(|(uid, id, c, b, p, r, at, f)| (uid, from_row((id, c, b, p, r, at, f)))).collect())
     }
 
-    /// Takes a waiting message out of the table, right before it's posted. False if it's gone
-    /// already (cancelled while it was being checked), in which case it mustn't be posted.
-    async fn claim_scheduled(&self, id: ScheduledId) -> anyhow::Result<bool> {
+    /// Moves a waiting message to the channel's messages, in one transaction, so it can't be lost
+    /// or posted twice. `None` if it's gone already (cancelled while it was being checked).
+    async fn post_scheduled(
+        &self,
+        id: ScheduledId,
+        channel: ChannelId,
+        author: (&str, &str),
+        body: &str,
+        pings: Pings,
+    ) -> anyhow::Result<Option<TextMessage>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let done = sqlx::query("DELETE FROM scheduled_messages WHERE id = ? AND failure IS NULL")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-        Ok(done.rows_affected() > 0)
+        if done.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let message = Self::store_message(&mut tx, channel, author, body, pings, None).await?;
+        tx.commit().await?;
+        Ok(Some(message))
     }
 
     async fn fail_scheduled(&self, id: ScheduledId, failure: ScheduleFailure) -> anyhow::Result<()> {
@@ -172,19 +185,27 @@ pub async fn run(ctx: Arc<Ctx>) {
     }
 }
 
-/// Posts (or fails, or postpones) every message due now, and tells their authors.
+/// Posts (or fails, or postpones) every message due now, and tells their authors. If something goes
+/// wrong with one, it stays waiting and the others still go. Returns the first such error.
 pub async fn post_due(ctx: &Ctx) -> anyhow::Result<()> {
+    let mut result = Ok(());
     let mut authors: Vec<String> = Vec::new();
     for (uid, scheduled) in ctx.db.due_scheduled(now()).await? {
-        post(ctx, &uid, scheduled).await?;
+        let channel = scheduled.channel;
+        let posted = post(ctx, &uid, scheduled).await;
+        if posted.is_err() {
+            // Or trying again would be too soon after this.
+            ctx.slow_mode.forget(&uid, channel);
+        }
+        result = result.and(posted);
         if !authors.contains(&uid) {
             authors.push(uid);
         }
     }
     for uid in authors {
-        push_list(ctx, &uid).await?;
+        result = result.and(push_list(ctx, &uid).await);
     }
-    Ok(())
+    result
 }
 
 /// Checks one due message against its author's permissions now, and posts it if it may go.
@@ -224,13 +245,11 @@ async fn post(ctx: &Ctx, uid: &str, s: ScheduledText) -> anyhow::Result<()> {
         Some(user) => user.nickname,
         None => ctx.db.member(uid).await?.map_or_else(|| uid.to_owned(), |m| m.nickname),
     };
-    // Claimed last, so a failure before here leaves it waiting rather than lost.
-    if !ctx.db.claim_scheduled(s.id).await? {
-        return Ok(());
-    }
     // The server's emoji go in by id, as they do when sent straight away.
     let body = fireside_proto::emoji::tag(&s.body, &ctx.config().custom_emoji());
-    let message = ctx.db.insert_message(s.channel, uid, &nickname, &body, pings, None).await?;
+    let Some(message) = ctx.db.post_scheduled(s.id, s.channel, (uid, &nickname), &body, pings).await? else {
+        return Ok(());
+    };
     tracing::debug!(%uid, channel = s.channel, "posted scheduled message {}", s.id);
     ctx.broadcast_in(s.channel, &ServerMsg::Text(message), None);
     Ok(())
@@ -312,6 +331,43 @@ mod tests {
         // It's in the history like any other message, under alice's name.
         let history = ctx.db.history(channel).await.unwrap();
         assert_eq!(history.last().map(|m| (m.author_uid.as_str(), m.body.as_str())), Some(("alice", "good morning")));
+    }
+
+    #[tokio::test]
+    async fn one_that_couldnt_be_stored_is_posted_later_and_once() {
+        let t = server().await;
+        let ctx = &t.ctx;
+        let channel = general(ctx).await;
+        let other = ctx.db.create_channel("other", ChannelKind::Text, None).await.unwrap();
+        // Failing doesn't count as a post, which would hold the next try up.
+        ctx.db.update_channel(channel, "general", Default::default(), "", 60).await.unwrap();
+        ctx.channels_changed(None).await.unwrap();
+        let mut alice = Device::connect(ctx, "alice", false).await;
+        let mut bob = Device::connect(ctx, "bob", false).await;
+        alice.send(schedule(channel, "stuck", now() + 600)).await;
+        alice.send(schedule(other, "fine", now() + 600)).await;
+        alice.received();
+        sqlx::query(
+            "CREATE TRIGGER no_room BEFORE INSERT ON messages WHEN new.body = 'stuck'
+             BEGIN SELECT RAISE(ABORT, 'no room'); END",
+        )
+        .execute(&ctx.db.pool)
+        .await
+        .unwrap();
+
+        make_due(ctx).await;
+        assert!(post_due(ctx).await.is_err());
+        // It's still waiting, and didn't hold up the one after it.
+        assert_eq!(texts(&bob.received()), ["fine"]);
+        let list = lists(&alice.received()).pop().unwrap();
+        assert_eq!(list.iter().map(|s| (s.body.as_str(), s.failed)).collect::<Vec<_>>(), [("stuck", None)]);
+
+        sqlx::query("DROP TRIGGER no_room").execute(&ctx.db.pool).await.unwrap();
+        for _ in 0..2 {
+            post_due(ctx).await.unwrap();
+        }
+        assert_eq!(texts(&bob.received()), ["stuck"]);
+        assert_eq!(lists(&alice.received()), [Vec::new()]);
     }
 
     #[tokio::test]

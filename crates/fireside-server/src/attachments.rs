@@ -124,6 +124,16 @@ impl Store {
         }
     }
 
+    /// Keeps other accounts on the machine out of the folder, which servers used to leave open to
+    /// them. One that isn't inside `data` may be shared on purpose.
+    #[cfg(unix)]
+    fn tighten(&self, data: &Path) {
+        let inside = |dir: PathBuf| data.canonicalize().is_ok_and(|data| dir != data && dir.starts_with(data));
+        if self.dir.canonicalize().is_ok_and(inside) {
+            crate::private::tighten(&self.dir);
+        }
+    }
+
     /// Something that may have had files was deleted: clear them up soon.
     pub fn sweep_soon(&self) {
         self.swept.notify_one();
@@ -213,6 +223,8 @@ pub async fn sweep(ctx: &Ctx) -> anyhow::Result<()> {
 
 /// Clears away what a previous run left half done. Before anyone connects.
 pub async fn start(ctx: &Ctx) {
+    #[cfg(unix)]
+    ctx.attachments.tighten(ctx.config_path.parent().unwrap_or(Path::new("")));
     if let Err(e) = ctx.attachments.drop_strays(&ctx.db).await {
         tracing::warn!("looking for unfinished uploads in {}: {e:#}", ctx.attachments.dir.display());
     }
@@ -327,7 +339,7 @@ impl Uploads {
         let file = hex::encode(random);
         let path = ctx.attachments.dir.join(format!("{UNFINISHED}{file}"));
         let created = async {
-            fs::create_dir_all(&ctx.attachments.dir).await?;
+            crate::private::create_dir_all(&ctx.attachments.dir)?;
             fs::File::options().write(true).create_new(true).open(&path).await
         };
         let out = match created.await {
@@ -1157,6 +1169,22 @@ mod tests {
         assert_eq!(left, expected);
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         assert_eq!(download(&mut ash, id(1)).await, Some(b"file".to_vec()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_folder_inside_the_data_directory_is_tightened() {
+        use crate::private::tests::{mode, set_mode};
+        let temp = crate::web::install::TempDir::new();
+        let data = temp.0.join("data");
+        for (dir, becomes) in [("attachments", 0o700), ("../shared", 0o755), (".", 0o755)] {
+            let path = data.join(dir);
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::create_dir_all(&path).unwrap();
+            set_mode(&path, 0o755);
+            Store::new(&Config { dir: dir.into(), ..Default::default() }, &data).tighten(&data);
+            assert_eq!(mode(&path), becomes, "{dir}");
+        }
     }
 
     #[tokio::test]

@@ -25,12 +25,20 @@ pub const EXTENSIONS: &[&str] = &["mp3", "wav", "ogg", "flac"];
 const BITRATE_PER_CHANNEL: i32 = 48_000;
 /// A file longer than a clip can be is cut, fading out over this many milliseconds.
 const FADE_MS: usize = 50;
+/// Fewer samples a second than any real file has. Each would be stretched into so many at 48 kHz
+/// that a damaged file could take hundreds of megabytes.
+const LEAST_RATE: u32 = 1_000;
 const UNREADABLE: &str = "Fireside can't read that file. Sounds can be MP3, WAV, Ogg Vorbis or FLAC.";
 
 /// A clip from an audio file (one of [`EXTENSIONS`]): its first [`MAX_CLIP_MS`], mono or stereo
 /// as the file is.
 pub fn from_file(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
-    let (pcm, channels) = read(bytes)?;
+    if is_broken_wav(&bytes) {
+        return Err(UNREADABLE.to_owned());
+    }
+    // Symphonia panics on some damaged files.
+    let read = std::panic::catch_unwind(|| read(bytes));
+    let (pcm, channels) = read.unwrap_or_else(|_| Err(UNREADABLE.to_owned()))?;
     encode(&pcm, channels)
 }
 
@@ -45,6 +53,17 @@ pub fn decode(clip: &[u8]) -> Option<Vec<f32>> {
     Some(out)
 }
 
+/// A WAV file that claims 0 samples a second. Symphonia panics on it, and in browsers a panic
+/// can't be caught.
+fn is_broken_wav(bytes: &[u8]) -> bool {
+    // Symphonia finds a WAV after something else too.
+    let riff = bytes.windows(4).position(|w| w == b"RIFF");
+    riff.is_some_and(|at| {
+        let format = bytes[at..].windows(16).find(|chunk| chunk.starts_with(b"fmt "));
+        format.is_some_and(|chunk| chunk.ends_with(&[0; 4]))
+    })
+}
+
 /// The start of an audio file as 48 kHz samples, interleaved, and how many channels (1 or 2:
 /// beyond two, the first two).
 fn read(bytes: Vec<u8>) -> Result<(Vec<f32>, usize), String> {
@@ -55,6 +74,9 @@ fn read(bytes: Vec<u8>) -> Result<(Vec<f32>, usize), String> {
     let mut format = probed.format;
     let track = format.default_track().ok_or(UNREADABLE)?;
     let (track_id, rate) = (track.id, track.codec_params.sample_rate.ok_or(UNREADABLE)?);
+    if rate < LEAST_RATE {
+        return Err(UNREADABLE.to_owned());
+    }
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|_| UNREADABLE.to_owned())?;
@@ -197,5 +219,16 @@ mod tests {
     fn other_files_are_refused() {
         assert!(from_file(b"not audio at all".to_vec()).is_err());
         assert_eq!(decode(b"FSD1\x01"), None);
+    }
+
+    #[test]
+    fn damaged_wavs_are_refused() {
+        let unreadable = Err(UNREADABLE.to_owned());
+        for rate in [0, 1, 500] {
+            assert_eq!(from_file(wav(rate, 1, 20.0)), unreadable, "{rate} Hz");
+        }
+        // Refused before Symphonia, which panics on them.
+        assert!(is_broken_wav(&wav(0, 1, 1.0)));
+        assert!(is_broken_wav(&[b"junk".to_vec(), wav(0, 1, 1.0)].concat()));
     }
 }

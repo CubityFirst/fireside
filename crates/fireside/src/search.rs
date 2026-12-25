@@ -204,16 +204,64 @@ fn day(text: &str, today: Date) -> Option<Date> {
 
 /// Words as they're compared: in lower case, one space apart.
 fn plain(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().map(lower).collect()
+}
+
+/// `c` in lower case, always as one character: `İ` is just `i`, and both of the Greek small sigmas
+/// are the same.
+fn lower(c: char) -> char {
+    if c == 'ς' { 'σ' } else { c.to_lowercase().next().unwrap_or(c) }
+}
+
+/// The small letters that the server's index (SQLite's `unicode61 remove_diacritics 2`) takes for
+/// a plain one.
+const ACCENTED: [(char, &str); 25] = [
+    ('a', "àáâãäåāăąǎǟǻȁȃȧḁạảấầẩẫậắằẳẵặ"),
+    ('b', "ḃḅḇ"),
+    ('c', "çćĉċčḉ"),
+    ('d', "ďḋḍḏḑḓ"),
+    ('e', "èéêëēĕėęěȅȇȩḕḗḙḛḝẹẻẽếềểễệ"),
+    ('f', "ḟ"),
+    ('g', "ĝğġģǧǵḡ"),
+    ('h', "ĥȟḣḥḧḩḫẖ"),
+    ('i', "ìíîïĩīĭįǐȉȋḭḯỉị"),
+    ('j', "ĵǰ"),
+    ('k', "ķǩḱḳḵ"),
+    ('l', "ĺļľḷḹḻḽ"),
+    ('m', "ḿṁṃ"),
+    ('n', "ñńņňǹṅṇṉṋ"),
+    ('o', "òóôõöōŏőơǒǫǭȍȏȫȭȯȱṍṏṑṓọỏốồổỗộớờởỡợ"),
+    ('p', "ṕṗ"),
+    ('r', "ŕŗřȑȓṙṛṝṟ"),
+    ('s', "śŝşšșṡṣṥṧṩ"),
+    ('t', "ţťțṫṭṯṱẗ"),
+    ('u', "ùúûüũūŭůűųưǔǖǘǚǜȕȗṳṵṷṹṻụủứừửữự"),
+    ('v', "ṽṿ"),
+    ('w', "ŵẁẃẅẇẉẘ"),
+    ('x', "ẋẍ"),
+    ('y', "ýÿŷȳẏẙỳỵỷỹ"),
+    ('z', "źżžẑẓẕ"),
+];
+
+/// A small letter without its accent. `None` for an accent that's a character of its own.
+fn without_accent(c: char) -> Option<char> {
+    match c {
+        '\u{300}'..='\u{36F}' => None,
+        _ if c.is_ascii() => Some(c),
+        _ => Some(ACCENTED.iter().find(|(_, accented)| accented.contains(c)).map_or(c, |(plain, _)| *plain)),
+    }
 }
 
 /// Cuts `text` down to the part around the first of the `wanted` words, and finds them in it.
-/// With `words`, only at the start of a word, as the server's index does (and a single letter only
-/// by itself).
+/// With `words`, only at the start of a word and whatever the accents, as the server's index does
+/// (and a single letter only by itself).
 fn excerpt(text: &str, wanted: &[String], words: bool) -> Excerpt {
     let text: Vec<char> = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
-    let lower: Vec<char> = text.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
-    let wanted: Vec<Vec<char>> = wanted.iter().map(|w| w.chars().collect()).collect();
+    let compared = |c: char| if words { without_accent(lower(c)) } else { Some(lower(c)) };
+    // What's compared, and where in `text` each character of it is.
+    let (lower, places): (Vec<char>, Vec<usize>) =
+        text.iter().enumerate().filter_map(|(i, c)| Some((compared(*c)?, i))).unzip();
+    let wanted: Vec<Vec<char>> = wanted.iter().map(|w| w.chars().filter_map(compared).collect()).collect();
     let part_of_word = |i: usize| lower.get(i).is_some_and(|c| c.is_alphanumeric());
     let mut found: Vec<Range<usize>> = Vec::new();
     let mut i = 0;
@@ -226,7 +274,8 @@ fn excerpt(text: &str, wanted: &[String], words: bool) -> Excerpt {
             .max();
         match here {
             Some(len) => {
-                found.push(i..i + len);
+                // With the accents that follow its last letter.
+                found.push(places[i]..places.get(i + len).copied().unwrap_or(text.len()));
                 i += len;
             }
             None => i += 1,
@@ -907,6 +956,24 @@ mod tests {
         assert!(e.text.starts_with('…') && e.text.ends_with('…'));
         assert_eq!(e.text.chars().count(), EXCERPT + 2);
         assert_eq!(excerpt("", &wanted(&["x"]), true).text, "");
+
+        // Capitals whose small letters depend on how they're looked up.
+        for word in ["İstanbul", "ΟΔΟΣ"] {
+            let long = format!("{} {word} {}", "é ".repeat(300), "x ".repeat(300));
+            for words in [false, true] {
+                assert_eq!(marked(&excerpt(&long, &[plain(word)], words)), [word]);
+            }
+        }
+        assert_eq!(plain("ΟΔΟΣ"), plain("οδος"));
+
+        // The server finds words whatever their accents, written either way.
+        let long = "x ".repeat(300) + "Café";
+        assert_eq!(marked(&excerpt(&long, &wanted(&["cafe"]), true)), ["Café"]);
+        assert_eq!(marked(&excerpt("cafe menu", &wanted(&["café"]), true)), ["cafe"]);
+        let apart = excerpt("Re\u{301}sume\u{301}s, Cafe\u{301} menu", &wanted(&["résumé", "cafe"]), true);
+        assert_eq!(marked(&apart), ["Re\u{301}sume\u{301}", "Cafe\u{301}"]);
+        assert_eq!(marked(&excerpt("Ångström, ÖL", &wanted(&["angst", "ol"]), true)), ["Ångst", "ÖL"]);
+        assert!(marked(&excerpt("Café", &wanted(&["cafe"]), false)).is_empty(), "nor is it found in direct messages");
 
         let hidden = Found::new(
             message(1, 1, "**the** ||raid boss|| <:owl:3> see fireside://a.example/message/1/2"),

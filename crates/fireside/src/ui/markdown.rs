@@ -406,7 +406,7 @@ pub(super) fn find_ticks(s: &str, from: usize, n: usize) -> Option<usize> {
 /// Length of the bare URL at the start of `s`: up to whitespace or `<`, minus trailing
 /// punctuation (`.`, `,`, `)`, …) that more likely ends the sentence. A `)` stays when the URL
 /// opened one (Wikipedia links).
-fn url_len(s: &str) -> usize {
+pub(super) fn url_len(s: &str) -> usize {
     let mut end = s.find(|c: char| c.is_whitespace() || c == '<').unwrap_or(s.len());
     while end > 0 {
         let last = s[..end].chars().next_back().unwrap_or_default();

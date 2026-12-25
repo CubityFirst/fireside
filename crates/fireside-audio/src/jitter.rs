@@ -93,8 +93,12 @@ impl JitterBuffer {
     /// Audio buffered from the head to the newest packet, in samples per channel. A gap (or an
     /// unreadable packet) counts as long as the latest packet.
     fn buffered(&self) -> usize {
-        let latest = self.packet_samples();
-        (0..self.depth()).map(|d| self.frames.get(&d).and_then(|f| packet_samples(f)).unwrap_or(latest)).sum()
+        (0..self.depth()).map(|d| self.slot_samples(self.frames.get(&d).map(Vec::as_slice))).sum()
+    }
+
+    /// What one slot counts for in [`Self::buffered`].
+    fn slot_samples(&self, frame: Option<&[u8]>) -> usize {
+        frame.and_then(packet_samples).unwrap_or_else(|| self.packet_samples())
     }
 
     pub fn reset(&mut self) {
@@ -114,7 +118,11 @@ impl JitterBuffer {
             return;
         };
         let distance = seq.wrapping_sub(head) as i16 as i32;
-        if distance.abs() > RESET_DISTANCE {
+        // While priming, an earlier packet becomes the head, so what counts is how far it is from the
+        // newest one: numbers that keep falling mustn't stretch the buffer without end.
+        let moves_head = distance < 0 && !self.playing;
+        let span = if moves_head { i32::from(self.depth()) - 1 - distance } else { distance.abs() };
+        if span > RESET_DISTANCE {
             self.reset();
             self.head = Some(seq);
             self.frames.insert(0, opus);
@@ -133,12 +141,17 @@ impl JitterBuffer {
             return;
         }
         self.frames.entry(distance as u16).or_insert(opus);
-        if self.playing && self.buffered() > samples(MAX_MS) {
-            while self.buffered() > samples(TARGET_MS) {
-                if self.frames.contains_key(&0) {
+        if !self.playing {
+            return;
+        }
+        let mut buffered = self.buffered();
+        if buffered > samples(MAX_MS) {
+            while buffered > samples(TARGET_MS) {
+                let frame = self.advance();
+                buffered -= self.slot_samples(frame.as_deref());
+                if frame.is_some() {
                     self.dropped += 1;
                 }
-                self.advance();
             }
         }
     }
@@ -368,6 +381,26 @@ mod tests {
         assert!(!jb.is_playing());
         assert_eq!(jb.pop(), Playout::Silent);
         assert_eq!(jb.pop(), Playout::Packet(frame(9)));
+    }
+
+    /// Someone's sequence numbers keep falling while they prime, each by less than a restart.
+    #[test]
+    fn falling_sequence_numbers_dont_stretch_the_buffer() {
+        let mut jb = JitterBuffer::new();
+        for n in (0..100u16).rev() {
+            jb.push(n * 250, frame(n as u8));
+            assert!(i32::from(jb.depth()) <= RESET_DISTANCE + 1, "depth {}", jb.depth());
+        }
+        // Reordering as far as a restart is told apart still works.
+        let mut jb = JitterBuffer::new();
+        jb.push(250, frame(2));
+        jb.push(0, frame(1));
+        assert_eq!(jb.depth(), 251);
+        assert_eq!(jb.pop(), Playout::Packet(frame(1)));
+        // Trimmed in one go: gaps count, but only packets are dropped.
+        jb.push(251, frame(3));
+        assert_eq!((jb.buffered(), jb.depth(), jb.dropped), (samples(TARGET_MS), 3, 0));
+        assert_eq!(jb.pop(), Playout::Recover(frame(2)));
     }
 
     #[test]

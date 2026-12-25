@@ -17,6 +17,16 @@ pub use web::*;
 /// Writes `bytes` via a temporary file, so a crash never leaves half a file. In the browser one
 /// `localStorage` write is already all or nothing.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace(path, bytes, write)
+}
+
+/// [`write_atomic`] for what can't be had again. The new bytes are on the disk before the old ones
+/// go, so a power cut can't leave an empty file either.
+pub fn write_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace(path, bytes, write_synced)
+}
+
+fn replace(path: &Path, bytes: &[u8], write: fn(&Path, &[u8]) -> io::Result<()>) -> io::Result<()> {
     if cfg!(web) {
         return write(path, bytes);
     }
@@ -51,11 +61,21 @@ mod native {
         std::fs::write(path, bytes)
     }
 
-    /// Adds `bytes` to the end of a file, creating it if need be. Returns its new length.
+    /// [`write`], and waits for it to reach the disk.
+    pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    /// Adds `bytes` to the end of a file, creating it if need be, and waits for them to reach the
+    /// disk. Returns its new length.
     pub fn append(path: &Path, bytes: &[u8]) -> io::Result<u64> {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
         file.write_all(bytes)?;
+        file.sync_data()?;
         Ok(file.metadata()?.len())
     }
 
@@ -173,6 +193,11 @@ mod web {
             Err(_) => format!("{BINARY}{}", STANDARD.encode(bytes)),
         };
         storage()?.set_item(&key(path), &value).map_err(js_error)
+    }
+
+    /// The browser sees to it that what's written reaches the disk.
+    pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        write(path, bytes)
     }
 
     /// Adds `bytes` to the end of a file, creating it if need be. Returns its new length.

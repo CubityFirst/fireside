@@ -20,7 +20,7 @@ use crate::mixer::Mixer;
 use crate::stream_sound::StreamSounds;
 use crate::strong::{Pace, Strong};
 use crate::voice_message::{End, Player, QUIET_AFTER, Recorder, VoiceMessage};
-use crate::{AudioEvent, AudioSettings, LocalUser, NoiseSuppression, SAMPLE_RATE, Source, TransmitMode};
+use crate::{AudioDevice, AudioEvent, AudioSettings, LocalUser, NoiseSuppression, SAMPLE_RATE, Source, TransmitMode};
 
 /// How long to wait before reopening a device that failed.
 const RETRY: Duration = Duration::from_secs(3);
@@ -178,8 +178,8 @@ enum Ctl {
     /// Something that decides which streams should be open changed.
     Reconcile,
     Devices {
-        input: Option<String>,
-        output: Option<String>,
+        input: Option<AudioDevice>,
+        output: Option<AudioDevice>,
     },
     ListDevices,
     /// Monitoring or recording started: say so again if the microphone can't be opened.
@@ -194,6 +194,8 @@ enum Ctl {
     Cue(Duration),
     StreamFailed {
         input: bool,
+        /// Which stream, as in [`Slot::stream`].
+        id: u64,
         error: String,
     },
 }
@@ -242,6 +244,7 @@ impl Audio {
                         output_device: settings.output_device,
                         input: Slot::default(),
                         output: Slot::default(),
+                        streams: 0,
                         cue_until: None,
                         channels: None,
                         strong: Loaded::No,
@@ -419,10 +422,10 @@ impl Audio {
         self.state.mixer.lock().unwrap().set_volume(output);
     }
 
-    /// Device names from [`AudioEvent::Devices`], or `None` for the default: the system default
+    /// Devices from [`AudioEvent::Devices`], or `None` for the default: the system default
     /// microphone, and the default communications device for output where the system has one
     /// (Windows), else the system default.
-    pub fn set_devices(&self, input: Option<String>, output: Option<String>) {
+    pub fn set_devices(&self, input: Option<AudioDevice>, output: Option<AudioDevice>) {
         let _ = self.ctl.send(Ctl::Devices { input, output });
     }
 
@@ -488,7 +491,8 @@ impl Audio {
 /// One direction's stream and its failure bookkeeping.
 #[derive(Default)]
 struct Slot {
-    stream: Option<device::Open>,
+    /// With its number, from [`Control::streams`].
+    stream: Option<(u64, device::Open)>,
     /// Don't try to open before this.
     retry_at: Option<Instant>,
     /// An error was reported and nothing has worked since; stay quiet.
@@ -514,8 +518,8 @@ impl Slot {
         }
     }
 
-    fn opened(&mut self, stream: device::Open) {
-        self.stream = Some(stream);
+    fn opened(&mut self, id: u64, stream: device::Open) {
+        self.stream = Some((id, stream));
         self.retry_at = None;
         self.reported = false;
     }
@@ -538,10 +542,12 @@ enum Loaded {
 struct Control {
     state: Arc<State>,
     ctl: Sender<Ctl>,
-    input_device: Option<String>,
-    output_device: Option<String>,
+    input_device: Option<AudioDevice>,
+    output_device: Option<AudioDevice>,
     input: Slot,
     output: Slot,
+    /// How many streams there have been, which numbers them.
+    streams: u64,
     /// Keep the speakers open until then for a chime.
     cue_until: Option<Instant>,
     /// How many channels are taken from the open microphone, 1 or 2.
@@ -639,10 +645,10 @@ impl Control {
                 let (inputs, outputs) = device::list_devices();
                 (self.state.events)(AudioEvent::Devices { inputs, outputs });
             }
-            Ctl::StreamFailed { input, error } => {
+            Ctl::StreamFailed { input, id, error } => {
                 let slot = if input { &mut self.input } else { &mut self.output };
                 // Only if it's still the stream that failed, not one reopened since.
-                if slot.stream.is_some() {
+                if slot.stream.as_ref().is_some_and(|(open, _)| *open == id) {
                     slot.failed(input, error, &self.state.events);
                     if input {
                         self.stop_processor();
@@ -755,6 +761,8 @@ impl Control {
         if !self.state.controls.wants_input() {
             self.close_input();
         } else if self.input.due() {
+            self.streams += 1;
+            let id = self.streams;
             let (state, ctl, gone) = (self.state.clone(), self.ctl.clone(), self.ctl.clone());
             let mut opening = None;
             let prepare = |channels| {
@@ -765,7 +773,7 @@ impl Control {
                 }
             };
             let opened = device::open_input(
-                self.input_device.as_deref(),
+                self.input_device.as_ref(),
                 prepare,
                 move |captured, format, samples| {
                     if let Ok(mut microphone) = state.microphone.lock() {
@@ -781,12 +789,12 @@ impl Control {
                         });
                     }
                 },
-                move |e| report(&ctl, true, e),
+                move |e| report(&ctl, true, id, e),
             );
             match opened {
                 Ok((stream, name)) => {
                     tracing::info!("audio input: {name}");
-                    self.input.opened(stream);
+                    self.input.opened(id, stream);
                     self.channels = opening;
                 }
                 Err(e) => {
@@ -807,13 +815,15 @@ impl Control {
             // Unplayed chimes are stale by the time the speakers open again.
             self.state.mixer.lock().unwrap().clear_cues();
         } else if self.output.due() {
+            self.streams += 1;
+            let id = self.streams;
             let ctl = self.ctl.clone();
-            match device::open_output(self.output_device.as_deref(), self.state.mixer.clone(), move |e| {
-                report(&ctl, false, e)
+            match device::open_output(self.output_device.as_ref(), self.state.mixer.clone(), move |e| {
+                report(&ctl, false, id, e)
             }) {
                 Ok((stream, name)) => {
                     tracing::info!("audio output: {name}");
-                    self.output.opened(stream);
+                    self.output.opened(id, stream);
                 }
                 Err(e) => self.output.failed(false, e, &self.state.events),
             }
@@ -821,13 +831,13 @@ impl Control {
     }
 }
 
-fn report(ctl: &Sender<Ctl>, input: bool, error: cpal::Error) {
+fn report(ctl: &Sender<Ctl>, input: bool, id: u64, error: cpal::Error) {
     if device::is_recoverable(error.kind()) {
         tracing::debug!("audio stream: {error}");
         return;
     }
     let kind = if input { "microphone" } else { "speakers" };
-    let _ = ctl.send(Ctl::StreamFailed { input, error: format!("{kind} stopped: {error}") });
+    let _ = ctl.send(Ctl::StreamFailed { input, id, error: format!("{kind} stopped: {error}") });
 }
 
 #[cfg(test)]
@@ -1073,6 +1083,24 @@ mod tests {
         assert_eq!(*errors.lock().unwrap(), [missing.clone(), missing]);
     }
 
+    /// The old device fails just as another is chosen, and says so once that one is open.
+    #[test]
+    fn a_stream_that_failed_doesnt_close_the_next_one() {
+        fn slot(control: &mut Control, input: bool) -> &mut Slot {
+            if input { &mut control.input } else { &mut control.output }
+        }
+        let (_, mut control, _, errors) = by_hand(AudioSettings::default());
+        for input in [true, false] {
+            let failed = |id| Ctl::StreamFailed { input, id, error: "it stopped".into() };
+            slot(&mut control, input).opened(2, device::Open::nothing());
+            control.handle(failed(1));
+            assert!(slot(&mut control, input).stream.is_some() && errors.lock().unwrap().is_empty());
+            control.handle(failed(2));
+            assert!(slot(&mut control, input).stream.is_none());
+            assert_eq!(std::mem::take(&mut *errors.lock().unwrap()).len(), 1);
+        }
+    }
+
     /// An engine without its control thread, and what it reports.
     fn by_hand(settings: AudioSettings) -> (Audio, Control, Receiver<Ctl>, Arc<Mutex<Vec<AudioEvent>>>) {
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -1097,6 +1125,7 @@ mod tests {
             output_device: None,
             input: Slot::default(),
             output: Slot::default(),
+            streams: 0,
             cue_until: None,
             channels: None,
             strong: Loaded::No,

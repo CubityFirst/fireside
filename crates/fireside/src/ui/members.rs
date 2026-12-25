@@ -55,7 +55,7 @@ pub fn page(s: &State, server: &Server, form: &ServerForm, p: &Palette) -> El {
     if let Some(notice) = &server.members_notice {
         content = content.child(notice_bar(notice, p));
     }
-    let selected = all.iter().filter(|m| form.member_selection.contains(&m.uid)).count();
+    let selected = s.selected_members().len();
     content = content.child(if selected > 0 {
         bulk_bar(selected, p)
     } else {
@@ -510,18 +510,11 @@ impl From<bool> for Tick {
 
 /// A square checkbox. `Some` (part of a group ticked) shows a dash.
 fn checkbox(key: &str, label: &str, state: Tick, p: &Palette) -> El {
-    let b = el()
-        .key(key.to_owned())
-        .role("checkbox")
-        .label(label.to_owned())
-        .checked(state == Tick::On)
-        .size(18.0, 18.0)
-        .radius(5.0)
-        .center();
+    let b = el().key(key.to_owned()).role("checkbox").label(label.to_owned()).size(18.0, 18.0).radius(5.0).center();
     match state {
-        Tick::Off => b.border(1.5, p.faint).hover_fill(p.hover),
-        Tick::On => b.fill(p.accent).child(icon(&icons::CHECK, 14.0).color(p.on_accent)),
-        Tick::Some => b.fill(p.accent).child(icon(&icons::MINUS, 14.0).color(p.on_accent)),
+        Tick::Off => b.checked(false).border(1.5, p.faint).hover_fill(p.hover),
+        Tick::On => b.checked(true).fill(p.accent).child(icon(&icons::CHECK, 14.0).color(p.on_accent)),
+        Tick::Some => b.checked_mixed().fill(p.accent).child(icon(&icons::MINUS, 14.0).color(p.on_accent)),
     }
 }
 
@@ -541,7 +534,29 @@ pub fn ago(secs: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use fireside_core::{Event, ServerEvent};
+    use fireside_proto::ServerMsg;
+    use rune::{Env, Runtime};
+
     use super::{ago, page_slots};
+    use crate::state::State;
+
+    #[test]
+    fn the_bulk_bar_counts_only_who_you_can_still_change() {
+        let mut s = crate::offline_state();
+        crate::members_bulk(&mut s);
+        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let says = |rt: &Runtime<State>, words: &str| rt.elements().iter().any(|e| e.text.as_deref() == Some(words));
+        assert!(says(&rt, "4 selected"));
+        // One of them is given a role as high as yours.
+        let mut moss = rt.state.servers[0].members.iter().flatten().find(|m| m.nickname == "Moss").unwrap().clone();
+        moss.roles = vec![crate::ADMIN];
+        let event = ServerEvent::Message(ServerMsg::MemberUpdated(moss));
+        rt.update(|s, _| s.apply(Event::Server { server: 1, event }));
+        rt.frame(0.1);
+        assert!(says(&rt, "3 selected"));
+    }
 
     #[test]
     fn ages_read_naturally() {

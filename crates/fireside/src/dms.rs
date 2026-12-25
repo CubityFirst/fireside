@@ -21,6 +21,8 @@ pub struct Dms {
     pub draft: TextEdit,
     /// Latest refusal or failure per conversation. Cleared once nothing is queued.
     pub problems: HashMap<String, String>,
+    /// Why a conversation couldn't be written to disk, until it is.
+    pub unsaved: HashMap<String, String>,
 }
 
 impl Default for Dms {
@@ -31,6 +33,7 @@ impl Default for Dms {
             selected: None,
             draft: TextEdit::new(""),
             problems: HashMap::new(),
+            unsaved: HashMap::new(),
         }
     }
 }
@@ -161,6 +164,7 @@ impl State {
                 if !c.has_queued() {
                     self.dms.problems.remove(&uid);
                 }
+                self.dms.unsaved.remove(&uid);
                 self.dms.conversations.insert(uid.clone(), *c);
                 self.search.dms_changed();
                 if self.page == Page::Dms && self.dms.selected.as_deref() == Some(uid.as_str()) {
@@ -180,6 +184,8 @@ impl State {
                     self.error = Some(format!("Couldn't open a conversation: {text}"));
                 }
             }
+            DmEvent::NotSaved { peer, reason } => drop(self.dms.unsaved.insert(peer, reason)),
+            DmEvent::Notice(text) => self.show_error(text),
         }
     }
 }
@@ -210,5 +216,9 @@ mod tests {
         s.submit_add();
         assert_eq!(s.servers.len(), 2);
         assert!(s.servers[1].bookmark.id > removed, "contacts' servers would point at the new one");
+        // Nor by the invite the app starts with, once it has forgotten which there were.
+        let mut s = State::new(s.me, Vec::new(), Settings::default(), None, None, None);
+        s.add_startup_invite("d.example:7710");
+        assert_ne!(s.servers[0].bookmark.id, 1);
     }
 }

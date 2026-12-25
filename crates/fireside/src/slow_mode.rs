@@ -142,6 +142,11 @@ impl Cooldowns {
         self.pending.retain(|(s, _), _| *s != server);
     }
 
+    /// You're someone else now, who hasn't posted anywhere yet. Refused texts stay, as the draft does.
+    pub fn identity_switched(&mut self) {
+        *self = Self { refused_texts: std::mem::take(&mut self.refused_texts), ..Default::default() };
+    }
+
     /// The server's channel settings changed: drop the slow mode waits it gave, which may no
     /// longer apply. Any new one comes with the next refusal. Flood waits stay.
     pub fn channels_changed(&mut self, server: u64) {
@@ -398,6 +403,20 @@ mod tests {
         s.send_draft();
         assert_eq!(s.draft.text, "");
         assert!(s.slow_mode_wait(now_ms()).is_some());
+    }
+
+    #[test]
+    fn a_countdown_isnt_for_the_next_identity() {
+        let mut s = online_state();
+        s.slow_mode.echoed(K, None, now_ms());
+        s.slow_mode.refused(K, 60_000, TextLimit::Flood, now_ms());
+        assert!(s.slow_mode_wait(now_ms()).is_some());
+        let channels = s.servers[0].channels.clone();
+        s.apply(fireside_core::Event::IdentitySwitched);
+        // Back in, as someone else.
+        s.servers[0].channels = channels;
+        assert_eq!(s.servers[0].text_channel, Some(7));
+        assert_eq!(s.slow_mode_wait(now_ms()), None);
     }
 
     #[test]

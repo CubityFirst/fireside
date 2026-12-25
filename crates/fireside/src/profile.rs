@@ -160,9 +160,13 @@ impl State {
     }
 
     /// Opens the card for someone who isn't connected (the author of an old message), and asks
-    /// the server what it remembers about them.
+    /// the server what it remembers about them. With the server out of reach that can be you, and
+    /// then it's your own card.
     pub fn open_offline_card(&mut self, uid: String, nickname: String, anchor: String, side: Side) {
         self.open_profile_card(None, anchor, side);
+        if uid == self.me.uid {
+            return;
+        }
         let Some(card) = &mut self.profile_card else { return };
         let server = card.server;
         card.offline = Some(OfflineAuthor { uid: uid.clone(), nickname });
@@ -344,6 +348,10 @@ mod tests {
         s.open_offline_card("rook".into(), "Rook".into(), "msg-1/author".into(), Side::Right);
         assert!(s.card_is_live());
         assert_eq!(s.profile_card.as_ref().and_then(|c| c.offline.as_ref()).map(|a| a.uid.as_str()), Some("rook"));
+        // You aren't connected either, but yours is still your own card.
+        s.open_offline_card("me".into(), "me".into(), "msg-2/author".into(), Side::Right);
+        assert!(s.card_is_live() && s.profile_card.as_ref().is_some_and(|c| c.offline.is_none()));
+        assert!(!s.known_users.contains_key(&(1, "me".to_owned())));
     }
 
     #[test]

@@ -6,6 +6,8 @@ use anyhow::Context;
 use fireside_proto::{CustomEmoji, EmojiId, Sound, SoundId};
 use serde::{Deserialize, Serialize};
 
+use crate::private;
+
 /// `config.toml` in the data directory. Written with defaults on first run.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(default)]
@@ -290,22 +292,27 @@ impl Default for Config {
 impl Config {
     pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
         if path.exists() {
-            let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-            return toml::from_str(&text).with_context(|| format!("parsing {}", path.display()));
+            return Self::load(path);
         }
         let config = Self::default();
-        std::fs::write(path, toml::to_string_pretty(&config)?)
+        private::write(path, toml::to_string_pretty(&config)?.as_bytes())
             .with_context(|| format!("writing {}", path.display()))?;
         tracing::info!("wrote default config to {}", path.display());
         Ok(config)
+    }
+
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
     /// Rewrites the file. Admins change settings from their client, so this is the source of truth
     /// for both hand edits (while the server is stopped) and live edits.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, toml::to_string_pretty(self)?).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+        private::write(&tmp, toml::to_string_pretty(self)?.as_bytes())
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        private::replace(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
         Ok(())
     }
 

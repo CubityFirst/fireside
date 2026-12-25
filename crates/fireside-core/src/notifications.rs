@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::fs;
-use crate::store::{Bookmark, Paths, write_atomic};
+use crate::store::{Bookmark, Paths, load_toml, write_atomic};
 
 /// Which messages alert you.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -170,7 +170,7 @@ impl Effective {
     }
 }
 
-/// Why an identity's settings couldn't be loaded. They're still in the file, whatever's wrong.
+/// Why a file couldn't be loaded. What was in it still is, whatever's wrong.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadError {
     /// It was read, but it isn't a settings file.
@@ -200,12 +200,7 @@ pub struct Notifications {
 impl Notifications {
     /// Reads the file at `path`. No file is no settings.
     pub fn load(path: &Path) -> Result<Self, LoadError> {
-        match fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| LoadError::Damaged(e.message().to_owned())),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) if e.kind() == ErrorKind::InvalidData => Err(LoadError::Damaged(e.to_string())),
-            Err(e) => Err(LoadError::Unreadable(e.to_string())),
-        }
+        load_toml(path)
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
@@ -386,7 +381,12 @@ impl Notifications {
 /// Moves a damaged file out of the way of the next [`Notifications::save`], beside it under a name
 /// that isn't taken. Fine if it's gone already.
 pub fn set_aside(path: &Path) -> io::Result<()> {
-    let free = (1..).map(|n| path.with_extension(format!("damaged-{n}"))).find(|p| !fs::exists(p));
+    set_aside_as(path, path)
+}
+
+/// [`set_aside`], but beside `name` and named after it.
+pub(crate) fn set_aside_as(path: &Path, name: &Path) -> io::Result<()> {
+    let free = (1..).map(|n| name.with_extension(format!("damaged-{n}"))).find(|p| !fs::exists(p));
     match fs::rename(path, &free.expect("a free name")) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         moved => moved,

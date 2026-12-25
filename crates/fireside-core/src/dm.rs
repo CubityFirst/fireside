@@ -13,7 +13,9 @@
 //!   random envelope id keeps just one copy.
 //! - **On disk** (`<data dir>/dms/<uid hex>.toml`): plaintext. Encrypting it with a key derived
 //!   from the identity wouldn't protect anything, because the identity file sits in the same
-//!   directory; keeping it safe at rest is the job of the OS account and disk encryption.
+//!   directory; keeping it safe at rest is the job of the OS account and disk encryption. A file
+//!   that can't be read is never written over or deleted: it's tried again, and set aside once
+//!   something has to be written in its place.
 //! - **What a sender can make this machine do.** An arriving message, and your reading it, is
 //!   appended to a journal next to the conversation file (`<uid hex>.journal`) rather than
 //!   rewriting the file, so it costs its own size and no more. One person can add messages only
@@ -24,10 +26,12 @@ mod journal;
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context;
 use fireside_identity::dm::{Sealed, verify_key};
 use fireside_identity::{Identity, Uid};
 use fireside_proto::attachment::{strip_stand_in, with_stand_in};
@@ -146,6 +150,11 @@ pub enum DmEvent {
     Opened(String),
     /// A server refused a message that's still queued, or something else went wrong.
     Problem { peer: String, server: Option<ServerId>, message: String },
+    /// The conversation couldn't be written to disk. The next [`DmEvent::Conversation`] without
+    /// this after it means it was.
+    NotSaved { peer: String, reason: String },
+    /// Something to tell the person whatever they have open.
+    Notice(String),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -307,49 +316,31 @@ fn file_name(uid: &str) -> Option<String> {
 fn write_conversation(dir: &Path, c: &Conversation) -> anyhow::Result<()> {
     let path = dir.join(file_name(&c.contact.uid).ok_or_else(|| anyhow::anyhow!("bad uid"))?);
     let text = toml::to_string_pretty(&ConversationFile::of(c))?;
-    crate::store::write_atomic(&path, &text)?;
+    crate::fs::write_durable(&path, text.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
     journal::remove(&path);
     Ok(())
 }
 
-/// The conversations in `dir`, and the peers whose journal couldn't be folded into its file.
-fn load_conversations(dir: &Path) -> (HashMap<String, Conv>, HashSet<String>) {
-    let mut out = HashMap::new();
-    let mut unsaved = HashSet::new();
-    for path in crate::fs::entries(dir) {
-        if path.extension().is_none_or(|e| e != "toml") {
-            continue;
-        }
-        let parsed = crate::fs::read_to_string(&path)
-            .map_err(anyhow::Error::from)
-            .and_then(|text| Ok(toml::from_str::<ConversationFile>(&text)?))
-            .and_then(ConversationFile::into_conversation);
-        let mut conv = match parsed {
-            Ok(c) => Conv::new(c),
-            Err(e) => {
-                tracing::warn!("skipping unreadable conversation {}: {e:#}", path.display());
-                continue;
-            }
-        };
-        // What happened after the file was last written. Folded in now, so the journal starts
-        // each run empty and whole. If that fails the journal is still there for next time, but
-        // it may end in a line cut short, which anything added after it would be lost with.
-        if let Some(entries) = journal::read(&path) {
-            for entry in entries {
-                match entry {
-                    journal::Entry::Message(message) => drop(conv.receive(message)),
-                    journal::Entry::Read => conv.data.unread = 0,
-                }
-            }
-            conv.trim();
-            if let Err(e) = write_conversation(dir, &conv.data) {
-                tracing::warn!("folding the journal into {}: {e:#}", path.display());
-                unsaved.insert(conv.data.contact.uid.clone());
-            }
-        }
-        out.insert(conv.data.contact.uid.clone(), conv);
+fn read_conversation(path: &Path) -> anyhow::Result<Conversation> {
+    toml::from_str::<ConversationFile>(&crate::fs::read_to_string(path)?)?.into_conversation()
+}
+
+/// A conversation on disk that hasn't been read, so nothing may be written in its place yet.
+#[derive(Default)]
+struct Unreadable {
+    /// `None` before the first try.
+    why: Option<anyhow::Error>,
+    /// Its file was read, and only what's in the journal is missing.
+    journal_only: bool,
+}
+
+impl Unreadable {
+    /// Whether another try may work. What's damaged stays damaged.
+    fn may_pass(&self) -> bool {
+        self.why
+            .as_ref()
+            .is_none_or(|why| why.downcast_ref::<io::Error>().is_some_and(|e| e.kind() != io::ErrorKind::InvalidData))
     }
-    (out, unsaved)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -431,6 +422,47 @@ impl Conv {
         new
     }
 
+    /// Adds what a journal holds.
+    fn replay(&mut self, entries: Vec<journal::Entry>) {
+        for entry in entries {
+            match entry {
+                journal::Entry::Message(message) => drop(self.receive(message)),
+                journal::Entry::Read => self.data.unread = 0,
+            }
+        }
+    }
+
+    /// The messages from them that have been read: all but the newest ones.
+    fn read(&self) -> impl Iterator<Item = MessageId> {
+        let theirs = self.data.messages.iter().rev().filter(|m| !m.outgoing);
+        theirs.skip(self.data.unread as usize).map(|m| m.id)
+    }
+
+    /// This conversation, just read from disk, with what has happened here in the meantime: new
+    /// messages go after the rest, and one that both have is as it is here. `from_file` says that
+    /// `since` began as the conversation's file, not as a new conversation.
+    fn followed_by(self, since: Conv, from_file: bool) -> Conv {
+        let read: HashSet<MessageId> = self.read().chain(since.read()).collect();
+        let (before, mut contact) = (self.data.contact, since.data.contact);
+        if !from_file {
+            contact.seen_on.extend(before.seen_on);
+            // They weren't online, so there was nothing better to call them.
+            if contact.nickname == short(&contact.uid) {
+                (contact.nickname, contact.avatar) = (before.nickname, before.avatar);
+            }
+        }
+        let mut messages = self.data.messages;
+        let places: HashMap<MessageId, usize> = messages.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
+        for message in since.data.messages {
+            match places.get(&message.id) {
+                Some(place) => messages[*place] = message,
+                None => messages.push(message),
+            }
+        }
+        let unread = messages.iter().filter(|m| !m.outgoing && !read.contains(&m.id)).count() as u32;
+        Conv { intake: since.intake, ..Conv::new(Conversation { contact, messages, unread }) }
+    }
+
     /// Drops the oldest of what they've sent since your last message until the rest fits
     /// [`UNANSWERED_BUDGET`]. Returns whether anything went.
     fn trim(&mut self) -> bool {
@@ -505,6 +537,10 @@ struct Inner {
     /// offered to the rest.
     owed: HashMap<MessageId, BTreeSet<ServerId>>,
     reachable: BTreeSet<String>,
+    /// People who sent something only a newer version can read, which you've been told once.
+    ahead: HashSet<String>,
+    /// What to say about loading the conversations, once the UI has them.
+    loaded: Out,
 }
 
 pub(crate) struct Dms {
@@ -514,6 +550,9 @@ pub(crate) struct Dms {
     /// Peers whose last write failed, so their files are behind what's in memory. The next write
     /// is the whole conversation, never a line in the journal.
     unsaved: Mutex<HashSet<String>>,
+    /// Conversation files that are there and haven't been read, or the folder itself if it couldn't
+    /// be listed. See [`Dms::read_again`] and [`Dms::make_way`].
+    unreadable: Mutex<HashMap<PathBuf, Unreadable>>,
     sink: Sink,
 }
 
@@ -529,6 +568,15 @@ type Out = Vec<DmEvent>;
 
 fn now() -> i64 {
     crate::rt::SystemTime::now().duration_since(crate::rt::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Says that what couldn't be read of the conversation stored at `path` was kept.
+fn set_aside_notice(contact: &Contact, path: &Path) -> DmEvent {
+    DmEvent::Notice(format!(
+        "Some of your earlier messages with {} couldn't be read, so they were set aside in {}.",
+        contact.nickname,
+        path.parent().unwrap_or(path).display()
+    ))
 }
 
 fn short(uid: &str) -> String {
@@ -569,6 +617,12 @@ impl Inner {
     /// Someone online right now, on any server.
     fn online_peer(&self, uid: &str) -> Option<&Peer> {
         self.links.values().flat_map(|l| l.online.values()).find(|p| p.uid == uid)
+    }
+
+    /// What to call someone.
+    fn name(&self, uid: &str) -> String {
+        let contact = self.conversations.get(uid).map(|c| &c.data.contact.nickname);
+        contact.or_else(|| self.online_peer(uid).map(|p| &p.nickname)).cloned().unwrap_or_else(|| short(uid))
     }
 
     /// Whether `m` should be offered to `server`: it hasn't stored it, and either no server has,
@@ -694,23 +748,147 @@ impl Inner {
 
 impl Dms {
     pub fn load(dir: PathBuf, sink: Sink) -> Self {
-        let (conversations, unsaved) = load_conversations(&dir);
-        Self {
-            dir: Mutex::new(dir),
-            inner: Mutex::new(Inner { conversations, ..Default::default() }),
-            unsaved: Mutex::new(unsaved),
+        let dms = Self {
+            dir: Mutex::default(),
+            inner: Mutex::default(),
+            unsaved: Mutex::default(),
+            unreadable: Mutex::default(),
             sink,
-        }
+        };
+        dms.switch(dir);
+        dms
     }
 
     /// Swaps in another identity's conversations, after switching identities. Server links go
     /// too, since every connection is being replaced. Call [`Dms::startup`] to show them.
     pub fn switch(&self, dir: PathBuf) {
-        let (conversations, unsaved) = load_conversations(&dir);
         let mut inner = self.inner.lock().unwrap();
-        *inner = Inner { conversations, ..Default::default() };
+        *inner = Inner::default();
+        self.unsaved.lock().unwrap().clear();
+        *self.unreadable.lock().unwrap() = HashMap::from([(dir.clone(), Unreadable::default())]);
         *self.dir.lock().unwrap() = dir;
-        *self.unsaved.lock().unwrap() = unsaved;
+        let mut out = Vec::new();
+        self.read_again(&mut inner, &mut out);
+        out.retain(|event| !matches!(event, DmEvent::Conversation(_)));
+        inner.loaded = out;
+    }
+
+    /// Reads what hasn't been read yet, or couldn't be: another program may only have been holding
+    /// it. This comes before anything that may write a conversation.
+    fn read_again(&self, inner: &mut Inner, out: &mut Out) {
+        let mut again = std::mem::take(&mut *self.unreadable.lock().unwrap());
+        if again.is_empty() {
+            return;
+        }
+        let dir = self.dir.lock().unwrap().clone();
+        let mut failed = Vec::new();
+        if let Some(before) = again.remove(&dir) {
+            match crate::fs::read_dir(&dir) {
+                Ok(paths) => {
+                    for path in paths.into_iter().filter(|p| p.extension().is_some_and(|e| e == "toml")) {
+                        again.entry(path).or_default();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => failed.push((dir, before, Unreadable { why: Some(e.into()), journal_only: false })),
+            }
+        }
+        for (path, before) in again {
+            if !before.may_pass() {
+                self.unreadable.lock().unwrap().insert(path, before);
+            } else if let Err(now) = self.take_in(inner, &path, before.journal_only, out) {
+                failed.push((path, before, now));
+            }
+        }
+        for (path, before, now) in failed {
+            if let (None, Some(why)) = (before.why, &now.why) {
+                tracing::warn!("can't read the direct messages in {}: {why:#}", path.display());
+            }
+            self.unreadable.lock().unwrap().insert(path, now);
+        }
+    }
+
+    /// Reads a conversation's file and its journal, and adds what has happened here since. If only
+    /// the journal can't be read, that's what this fails with, and the rest is there.
+    fn take_in(&self, inner: &mut Inner, path: &Path, journal_only: bool, out: &mut Out) -> Result<(), Unreadable> {
+        let journal = journal::read(path);
+        if journal_only && let Err(e) = journal {
+            return Err(Unreadable { why: Some(e.into()), journal_only });
+        }
+        let conv = read_conversation(path).map_err(|why| Unreadable { why: Some(why), journal_only })?;
+        let uid = conv.contact.uid.clone();
+        if self.path_for(&uid).as_deref() != Some(path) {
+            // A copy someone made. Saving it would write over the real one.
+            tracing::warn!("leaving out {}, which is under another name than it should be", path.display());
+            return Ok(());
+        }
+        let mut conv = Conv::new(conv);
+        let (journal, unreadable) = match journal {
+            Ok(journal) => (journal, None),
+            Err(e) => (None, Some(e)),
+        };
+        let since = inner.conversations.remove(&uid);
+        let changed = since.is_some();
+        let behind = changed || journal.is_some();
+        let damaged = journal.as_ref().is_some_and(|j| j.damaged);
+        conv.replay(journal.map(|j| j.entries).unwrap_or_default());
+        if let Some(since) = since {
+            conv = conv.followed_by(since, journal_only);
+        }
+        if behind {
+            conv.trim();
+        }
+        let read = if let Some(e) = unreadable {
+            // Not saved yet, as that would take the place of what's in the journal.
+            self.unsaved.lock().unwrap().insert(uid.clone());
+            out.push(DmEvent::Conversation(Box::new(conv.data.clone())));
+            if changed {
+                out.push(DmEvent::NotSaved { peer: uid.clone(), reason: e.to_string() });
+            }
+            Err(Unreadable { why: Some(e.into()), journal_only: true })
+        } else {
+            // Written whole now, so the journal starts each run empty and whole. If that fails the
+            // journal is still there for next time, but it may end in a line cut short, which
+            // anything added after it would be lost with.
+            if !behind {
+                out.push(DmEvent::Conversation(Box::new(conv.data.clone())));
+            } else if self.commit(&conv.data, out) && damaged {
+                out.push(set_aside_notice(&conv.data.contact, path));
+            }
+            Ok(())
+        };
+        inner.conversations.insert(uid, conv);
+        read
+    }
+
+    /// Before a new conversation with `uid` is started: if there's one on disk after all, takes
+    /// that, or notes that it can't be read.
+    fn look_on_disk(&self, inner: &mut Inner, uid: &str, out: &mut Out) {
+        let Some(path) = self.path_for(uid) else { return };
+        if !inner.conversations.contains_key(uid) && (crate::fs::is_file(&path) || journal::exists(&path)) {
+            self.unreadable.lock().unwrap().entry(path).or_default();
+            self.read_again(inner, out);
+        }
+    }
+
+    /// Before a conversation is written: moves any file of it that couldn't be read out of the
+    /// way, and says so. If this fails the file is still there, and mustn't be written over.
+    fn make_way(&self, c: &Conversation, out: &mut Out) -> anyhow::Result<()> {
+        let uid = &c.contact.uid;
+        let Some(path) = self.path_for(uid) else { return Ok(()) };
+        let mut unreadable = self.unreadable.lock().unwrap();
+        let Some(Unreadable { journal_only, .. }) = unreadable.get(&path) else { return Ok(()) };
+        // Until it's written whole, some of it may only be in memory.
+        self.unsaved.lock().unwrap().insert(uid.clone());
+        let file = if *journal_only { Ok(()) } else { crate::notifications::set_aside(&path) };
+        file.and_then(|()| journal::set_aside(&path)).context("setting the unreadable older messages aside")?;
+        out.push(set_aside_notice(&c.contact, &path));
+        unreadable.remove(&path);
+        Ok(())
+    }
+
+    fn path_for(&self, uid: &str) -> Option<PathBuf> {
+        Some(self.dir.lock().unwrap().join(file_name(uid)?))
     }
 
     fn emit(&self, out: Out) {
@@ -734,7 +912,7 @@ impl Dms {
     /// Where `uid`'s conversation file is, if what happens next can go in its journal: the file
     /// is there, and holds everything the journal doesn't.
     fn journal_for(&self, uid: &str) -> Option<PathBuf> {
-        let path = self.dir.lock().unwrap().join(file_name(uid)?);
+        let path = self.path_for(uid)?;
         (!self.unsaved.lock().unwrap().contains(uid) && crate::fs::is_file(&path)).then_some(path)
     }
 
@@ -784,32 +962,32 @@ impl Dms {
 
     /// Saves and queues a UI update. Returns false (and logs) if the write failed.
     fn commit(&self, c: &Conversation, out: &mut Out) -> bool {
-        let ok = match self.save(c) {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::error!("saving conversation with {}: {e:#}", c.contact.uid);
-                out.push(DmEvent::Problem {
-                    peer: c.contact.uid.clone(),
-                    server: None,
-                    message: format!("couldn't save this conversation: {e:#}"),
-                });
-                false
-            }
-        };
+        let saved = self.make_way(c, out).and_then(|()| self.save(c));
         out.push(DmEvent::Conversation(Box::new(c.clone())));
-        ok
+        if let Err(e) = &saved {
+            tracing::error!("saving conversation with {}: {e:#}", c.contact.uid);
+            out.push(DmEvent::NotSaved { peer: c.contact.uid.clone(), reason: format!("{e:#}") });
+        }
+        saved.is_ok()
     }
 
     /// Tells the UI about every saved conversation, and the image cache about their avatars.
     pub fn startup(&self, images: &Images) {
         let mut out = Vec::new();
         {
-            let inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
             for c in inner.conversations.values() {
                 if let Some(hash) = c.data.contact.avatar {
                     images.announce_local(hash);
                 }
                 out.push(DmEvent::Conversation(Box::new(c.data.clone())));
+            }
+            out.append(&mut inner.loaded);
+            if !self.unreadable.lock().unwrap().is_empty() {
+                out.push(DmEvent::Notice(format!(
+                    "Some of your saved direct messages couldn't be read. Nothing was deleted: they're still in {}.",
+                    self.dir.lock().unwrap().display()
+                )));
             }
         }
         out.push(DmEvent::Reachable(BTreeSet::new()));
@@ -829,6 +1007,7 @@ impl Dms {
         let mut out = Vec::new();
         {
             let mut inner = self.inner.lock().unwrap();
+            self.read_again(&mut inner, &mut out);
             inner.inflight.retain(|(s, _), _| *s != server);
             inner.links.insert(server, Link { conn, tx, enabled: info.direct_messages, online: HashMap::new() });
             for user in users {
@@ -891,6 +1070,7 @@ impl Dms {
         let mut out = Vec::new();
         let pass = {
             let mut inner = self.inner.lock().unwrap();
+            self.read_again(&mut inner, &mut out);
             let pass = match msg {
                 ServerMsg::UserJoined(ref user) | ServerMsg::UserUpdated(ref user) => {
                     let here = |inner: &Inner| {
@@ -1019,15 +1199,17 @@ impl Dms {
             });
             let envelope = match opened {
                 Ok(plain) => DmEnvelope::from_bytes(&plain),
+                // Not acknowledged, so the server keeps it for the version that can read it, and
+                // sends it again on every connect until then.
                 Err(fireside_identity::dm::DmError::UnknownFormat(format)) => {
-                    out.push(DmEvent::Problem {
-                        peer: dm.from_uid.clone(),
-                        server: Some(server),
-                        message: format!(
-                            "they sent a message this version can't read (format {format}); update Fireside"
-                        ),
-                    });
-                    None
+                    tracing::warn!(server, from = %dm.from_uid, "left a DM with the server: it has format {format}");
+                    if inner.ahead.insert(dm.from_uid.clone()) {
+                        out.push(DmEvent::Notice(format!(
+                            "{} sent you a message this version can't read. Update Fireside to get it.",
+                            inner.name(&dm.from_uid)
+                        )));
+                    }
+                    continue;
                 }
                 Err(e) => {
                     tracing::warn!(server, from = %dm.from_uid, "dropping a DM: {e}");
@@ -1055,6 +1237,7 @@ impl Dms {
                 continue;
             };
             let peer = dm.from_uid.clone();
+            self.look_on_disk(inner, &peer, out);
             let live = inner.online_peer(&peer).cloned();
             let online = inner.online_on(&peer);
             let arrival = arrivals.entry(peer.clone()).or_default();
@@ -1095,19 +1278,18 @@ impl Dms {
             if arrival.held > 0 {
                 tracing::warn!(server, from = %peer, "left {} DMs with the server: they came too fast", arrival.held);
             }
-            match self.store(conv, &arrival) {
+            // Sent again even with nothing new in it, as that's what takes the warning away.
+            let behind = self.unsaved.lock().unwrap().contains(&peer);
+            let stored = self.make_way(&conv.data, out).and_then(|()| self.store(conv, &arrival));
+            if arrival.new > 0 || arrival.rewrite || behind {
+                out.push(DmEvent::Conversation(Box::new(conv.data.clone())));
+            }
+            match stored {
                 Ok(()) => acks.extend(arrival.acks),
                 Err(e) => {
                     tracing::error!("saving conversation with {peer}: {e:#}");
-                    out.push(DmEvent::Problem {
-                        peer: peer.clone(),
-                        server: None,
-                        message: format!("couldn't save this conversation: {e:#}"),
-                    });
+                    out.push(DmEvent::NotSaved { peer, reason: format!("{e:#}") });
                 }
-            }
-            if arrival.new > 0 || arrival.rewrite {
-                out.push(DmEvent::Conversation(Box::new(conv.data.clone())));
             }
         }
         if let Some(link) = inner.links.get(&server) {
@@ -1121,12 +1303,11 @@ impl Dms {
         let mut out = Vec::new();
         {
             let mut inner = self.inner.lock().unwrap();
+            self.read_again(&mut inner, &mut out);
             match command {
                 DmCommand::Open { server, uid } => self.open(&mut inner, server, uid, identity, &mut out),
+                DmCommand::Send { body, .. } if body.trim().is_empty() => {}
                 DmCommand::Send { peer, body, reply } => {
-                    if body.trim().is_empty() {
-                        return;
-                    }
                     if let Err(message) =
                         self.send(&mut inner, &peer, body, reply, Files::default(), identity, &mut out)
                     {
@@ -1150,6 +1331,7 @@ impl Dms {
         if Uid::parse(&uid) == Some(identity.uid()) {
             return;
         }
+        self.look_on_disk(inner, &uid, out);
         if inner.conversations.contains_key(&uid) {
             out.push(DmEvent::Opened(uid));
             return;
@@ -1198,7 +1380,13 @@ impl Dms {
     ) -> Result<(), String> {
         let mut out = Vec::new();
         let files = Files { attachments: files, on: servers };
-        let sent = self.send(&mut self.inner.lock().unwrap(), peer, body, reply, files, identity, &mut out);
+        let sent = {
+            let mut inner = self.inner.lock().unwrap();
+            self.read_again(&mut inner, &mut out);
+            let sent = self.send(&mut inner, peer, body, reply, files, identity, &mut out);
+            inner.update_reachable(&mut out);
+            sent
+        };
         self.emit(out);
         sent
     }
@@ -1243,9 +1431,17 @@ impl Dms {
         Ok(())
     }
 
-    /// Offers every queued message again to the servers that should get it.
+    /// Offers every queued message again to the servers that should get it, and tries again to
+    /// read what couldn't be.
     pub fn retry(&self, identity: &Identity) {
-        self.inner.lock().unwrap().flush_all(identity, None);
+        let mut out = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            self.read_again(&mut inner, &mut out);
+            inner.flush_all(identity, None);
+            inner.update_reachable(&mut out);
+        }
+        self.emit(out);
     }
 }
 
@@ -1844,7 +2040,7 @@ mod tests {
             sizes.push(std::fs::metadata(&journal).unwrap().len());
         }
         assert_eq!(std::fs::read(&file).unwrap(), written);
-        assert_eq!(std::fs::read_to_string(&journal).unwrap().lines().count(), 50);
+        assert_eq!(std::fs::read_to_string(&journal).unwrap().lines().filter(|l| !l.is_empty()).count(), 50);
         let steps: Vec<u64> = sizes.windows(2).map(|w| w[1] - w[0]).collect();
         assert!(steps.iter().all(|step| *step < 200), "each append is one short line: {steps:?}");
         // Each is acknowledged once it's there.
@@ -1868,7 +2064,7 @@ mod tests {
         let written = std::fs::read(&file).unwrap();
         bob.dms.command(DmCommand::MarkRead { peer: alice_uid.clone() }, &bob.identity);
         assert_eq!(std::fs::read(&file).unwrap(), written);
-        assert_eq!(std::fs::read_to_string(&journal).unwrap().lines().count(), 2);
+        assert_eq!(std::fs::read_to_string(&journal).unwrap().lines().filter(|l| !l.is_empty()).count(), 2);
         assert_eq!(conversation(&bob, &alice).unread, 0);
         arrive(52);
         let c = reloaded(&bob, &alice);
@@ -1900,7 +2096,9 @@ mod tests {
         std::fs::create_dir(&journal).unwrap();
         arrive(1);
         assert!(acks(&mut rx).is_empty(), "it isn't on disk, so the server must keep it");
-        assert!(matches!(bob.events.lock().unwrap().iter().rev().nth(1), Some(DmEvent::Problem { .. })));
+        // Last, so that the copy of the conversation doesn't take the warning away again.
+        let events = std::mem::take(&mut *bob.events.lock().unwrap());
+        assert!(matches!(events[events.len() - 2..], [DmEvent::Conversation(_), DmEvent::NotSaved { .. }]));
         assert_eq!(conversation(&bob, &alice).messages.len(), 2);
         assert_eq!(reloaded(&bob, &alice).messages.len(), 1);
 
@@ -1964,6 +2162,300 @@ mod tests {
         assert_eq!(acks(&mut rx), vec![vec![3]]);
         let bodies: Vec<String> = reloaded(&bob, &alice).messages.into_iter().map(|m| m.body).collect();
         assert_eq!(bodies, ["message 0", "message 1", "message 3"]);
+    }
+
+    /// What `side` has after a restart, not connected yet. Its events go where they did before.
+    fn restarted(side: &Side) -> Dms {
+        side.events.lock().unwrap().clear();
+        Dms::load(side.dir.clone(), side.dms.sink.clone())
+    }
+
+    fn connect(dms: &Dms, me: &Identity) -> tokio::sync::mpsc::UnboundedReceiver<ClientMsg> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        dms.connected(1, 1, &server_info(), &[info(me, 2)], tx, me);
+        rx
+    }
+
+    /// What the person was told since the last time this was asked.
+    fn notices(side: &Side) -> Vec<String> {
+        let events = std::mem::take(&mut *side.events.lock().unwrap());
+        events
+            .into_iter()
+            .filter_map(|e| match e {
+                DmEvent::Notice(text) => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn bodies(c: Conversation) -> Vec<String> {
+        c.messages.into_iter().map(|m| m.body).collect()
+    }
+
+    /// Bob, whose conversation with Alice has message 0 in its file and message 1 in the journal.
+    fn bob_with_history(alice: &Identity) -> Side {
+        let (bob, _rx) = bob_online();
+        for n in 0..2 {
+            let dm = dm_from(alice, &bob.identity, n, &format!("message {n}"));
+            bob.dms.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+        }
+        bob
+    }
+
+    /// Something in a file's place that can be moved but not read, holding the file itself.
+    fn block(file: &Path) {
+        let away = file.with_extension("away");
+        std::fs::rename(file, &away).unwrap();
+        std::fs::create_dir(file).unwrap();
+        std::fs::rename(&away, file.join("held")).unwrap();
+    }
+
+    fn unblock(file: &Path) {
+        let away = file.with_extension("away");
+        std::fs::rename(file.join("held"), &away).unwrap();
+        std::fs::remove_dir(file).unwrap();
+        std::fs::rename(&away, file).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_conversation_is_set_aside_not_replaced() {
+        let alice = Identity::generate("alice").unwrap();
+        let bob = bob_with_history(&alice);
+        let (file, journal) = files(&bob, &alice);
+        let journaled = std::fs::read(&journal).unwrap();
+        let damaged = std::fs::read(&file).unwrap()[..40].to_vec();
+        std::fs::write(&file, &damaged).unwrap();
+
+        let dms = restarted(&bob);
+        dms.startup(&Images::new(crate::store::ImageStore::new(bob.dir.join("images")), Arc::new(|_| {})));
+        assert_eq!(notices(&bob).len(), 1);
+        let mut rx = connect(&dms, &bob.identity);
+        assert_eq!(std::fs::read(&file).unwrap(), damaged, "left alone until something has to be written");
+
+        let dm = dm_from(&alice, &bob.identity, 2, "message 2");
+        dms.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+        assert_eq!(acks(&mut rx), vec![vec![2]]);
+        assert_eq!(std::fs::read(file.with_extension("damaged-1")).unwrap(), damaged);
+        assert_eq!(std::fs::read(file.with_extension("damaged-2")).unwrap(), journaled);
+        assert_eq!(notices(&bob).len(), 1);
+        assert_eq!(bodies(reloaded(&bob, &alice)), ["message 2"]);
+    }
+
+    #[test]
+    fn a_conversation_that_could_not_be_read_for_a_moment_comes_back() {
+        let alice = Identity::generate("alice").unwrap();
+        let bob = bob_with_history(&alice);
+        let (file, _) = files(&bob, &alice);
+        block(&file);
+        let dms = restarted(&bob);
+        assert!(dms.inner.lock().unwrap().conversations.is_empty());
+        unblock(&file);
+
+        let _rx = connect(&dms, &bob.identity);
+        let dm = dm_from(&alice, &bob.identity, 2, "message 2");
+        dms.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+        assert_eq!(bodies(reloaded(&bob, &alice)), ["message 0", "message 1", "message 2"]);
+        assert!(notices(&bob).is_empty());
+    }
+
+    /// Held by a program that doesn't share it, a file can't be moved either.
+    #[cfg(windows)]
+    #[test]
+    fn a_conversation_another_program_holds_is_not_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let alice = Identity::generate("alice").unwrap();
+        let bob = bob_with_history(&alice);
+        let (file, _) = files(&bob, &alice);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        let dms = restarted(&bob);
+        let mut rx = connect(&dms, &bob.identity);
+        let arrive = |n: u32| {
+            let dm = dm_from(&alice, &bob.identity, n, &format!("message {n}"));
+            dms.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+        };
+        arrive(2);
+        assert!(acks(&mut rx).is_empty(), "it isn't on disk, so the server must keep it");
+
+        drop(held);
+        arrive(3);
+        assert_eq!(acks(&mut rx), vec![vec![3]]);
+        assert_eq!(bodies(reloaded(&bob, &alice)), ["message 0", "message 1", "message 2", "message 3"]);
+    }
+
+    /// Left when the journal couldn't be removed after a crash.
+    #[test]
+    fn a_line_cut_short_doesnt_take_the_next_message_with_it() {
+        let alice = Identity::generate("alice").unwrap();
+        let bob = bob_with_history(&alice);
+        let (_, journal) = files(&bob, &alice);
+        let dms = restarted(&bob);
+        std::fs::write(&journal, "{\"message\":{\"id").unwrap();
+        let mut rx = connect(&dms, &bob.identity);
+        let dm = dm_from(&alice, &bob.identity, 2, "message 2");
+        dms.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+        assert_eq!(acks(&mut rx), vec![vec![2]]);
+        assert_eq!(bodies(reloaded(&bob, &alice)), ["message 0", "message 1", "message 2"]);
+    }
+
+    #[test]
+    fn a_journal_that_could_not_be_read_is_not_deleted() {
+        let alice = Identity::generate("alice").unwrap();
+        let alice_uid = alice.uid().to_string();
+        let send = || DmCommand::Send { peer: alice_uid.clone(), body: "hello".into(), reply: None };
+
+        // For good: it's set aside before the conversation is written.
+        let bob = bob_with_history(&alice);
+        let (file, journal) = files(&bob, &alice);
+        let journaled = std::fs::read(&journal).unwrap();
+        block(&journal);
+        let dms = restarted(&bob);
+        dms.command(send(), &bob.identity);
+        assert_eq!(std::fs::read(file.with_extension("damaged-1").join("held")).unwrap(), journaled);
+        assert_eq!(notices(&bob).len(), 1);
+        assert_eq!(bodies(reloaded(&bob, &alice)), ["message 0", "hello"]);
+
+        // For a moment: what's in it is read before the conversation is written.
+        let bob = bob_with_history(&alice);
+        let (_, journal) = files(&bob, &alice);
+        block(&journal);
+        let dms = restarted(&bob);
+        unblock(&journal);
+        dms.command(send(), &bob.identity);
+        assert!(notices(&bob).is_empty());
+        assert_eq!(bodies(reloaded(&bob, &alice)), ["message 0", "message 1", "hello"]);
+    }
+
+    #[test]
+    fn a_conversation_comes_back_before_its_journal() {
+        let alice = Identity::generate("alice").unwrap();
+        let bob = bob_with_history(&alice);
+        let (file, journal) = files(&bob, &alice);
+        block(&file);
+        block(&journal);
+        let dms = restarted(&bob);
+        let here = || bodies(dms.inner.lock().unwrap().conversations[&alice.uid().to_string()].data.clone());
+
+        unblock(&file);
+        dms.retry(&bob.identity);
+        assert_eq!(here(), ["message 0"]);
+        assert!(journal.join("held").exists(), "left alone");
+
+        // The rest is read, and can't be written yet (here: something else is where the temporary
+        // copy goes). The warning comes last, or the conversation would take it away.
+        unblock(&journal);
+        let tmp = file.with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        bob.events.lock().unwrap().clear();
+        dms.retry(&bob.identity);
+        assert_eq!(here(), ["message 0", "message 1"]);
+        assert!(matches!(bob.events.lock().unwrap()[..], [DmEvent::Conversation(_), DmEvent::NotSaved { .. }]));
+        std::fs::remove_dir(&tmp).unwrap();
+        assert_eq!(bodies(reloaded(&bob, &alice)), ["message 0", "message 1"]);
+    }
+
+    #[test]
+    fn conversations_that_could_not_be_listed_are_tried_again() {
+        let alice = Identity::generate("alice").unwrap();
+        let bob = bob_with_history(&alice);
+        // Something else is in the folder's place.
+        let away = bob.dir.with_extension("away");
+        std::fs::rename(&bob.dir, &away).unwrap();
+        std::fs::write(&bob.dir, "").unwrap();
+        let dms = restarted(&bob);
+        assert!(dms.inner.lock().unwrap().conversations.is_empty());
+        std::fs::remove_file(&bob.dir).unwrap();
+        std::fs::rename(&away, &bob.dir).unwrap();
+
+        dms.retry(&bob.identity);
+        let c = dms.inner.lock().unwrap().conversations[&alice.uid().to_string()].data.clone();
+        assert_eq!(bodies(c), ["message 0", "message 1"]);
+    }
+
+    #[test]
+    fn what_happened_since_wins_over_what_is_read_later() {
+        let alice = Identity::generate("alice").unwrap();
+        let message = |n: u8, outgoing: bool| DmMessage {
+            id: [n; 16],
+            outgoing,
+            sent_at: n.into(),
+            body: format!("message {n}"),
+            stored_on: Vec::new(),
+            reply: None,
+            attachments: Vec::new(),
+            files_on: Vec::new(),
+        };
+        let conv = |messages: Vec<DmMessage>, unread: u32| {
+            let contact = Contact {
+                uid: alice.uid().to_string(),
+                public_key: alice.public_key(),
+                nickname: "alice".into(),
+                avatar: None,
+                seen_on: BTreeSet::new(),
+            };
+            Conv::new(Conversation { contact, messages, unread })
+        };
+        // Since the file was read without its journal, which has message 3: a server stored
+        // message 2, message 1 was read and message 4 came.
+        let disk = conv(vec![message(1, false), message(2, true), message(3, false)], 2);
+        let stored = DmMessage { stored_on: vec![1], ..message(2, true) };
+        let since = conv(vec![message(1, false), stored.clone(), message(4, false)], 1);
+        let now = disk.followed_by(since, true).data;
+        assert_eq!(now.messages, [message(1, false), stored, message(3, false), message(4, false)]);
+        assert_eq!(now.unread, 2);
+    }
+
+    #[test]
+    fn a_journal_with_a_damaged_line_is_kept() {
+        let alice = Identity::generate("alice").unwrap();
+        let bob = bob_with_history(&alice);
+        let (file, journal) = files(&bob, &alice);
+        let mut damaged = b"{\"message\":{\"id\":\n".to_vec();
+        damaged.extend(std::fs::read(&journal).unwrap());
+        std::fs::write(&journal, &damaged).unwrap();
+
+        let dms = restarted(&bob);
+        dms.startup(&Images::new(crate::store::ImageStore::new(bob.dir.join("images")), Arc::new(|_| {})));
+        assert_eq!(notices(&bob).len(), 1);
+        assert!(!journal.exists());
+        assert_eq!(std::fs::read(file.with_extension("damaged-1")).unwrap(), damaged);
+        assert_eq!(bodies(reloaded(&bob, &alice)), ["message 0", "message 1"]);
+    }
+
+    #[test]
+    fn saving_again_takes_the_warning_away() {
+        let alice = Identity::generate("alice").unwrap();
+        let bob = bob_with_history(&alice);
+        let (file, journal) = files(&bob, &alice);
+        let arrive = || {
+            let dm = dm_from(&alice, &bob.identity, 2, "message 2");
+            bob.dms.observe(1, ServerMsg::DirectMessages(vec![dm]), &bob.identity);
+            std::mem::take(&mut *bob.events.lock().unwrap())
+        };
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::create_dir(&journal).unwrap();
+        assert!(matches!(arrive().last(), Some(DmEvent::NotSaved { .. })));
+        // The server sends it again. It's here already, and now it's saved too.
+        std::fs::remove_dir(&journal).unwrap();
+        assert!(matches!(arrive()[..], [DmEvent::Conversation(_)]));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("message 2"));
+    }
+
+    #[test]
+    fn a_message_in_a_newer_format_stays_with_the_server() {
+        let alice = Identity::generate("alice").unwrap();
+        let (bob, mut rx) = bob_online();
+        let newer = |n: u32| {
+            let mut dm = dm_from(&alice, &bob.identity, n, "from the future");
+            dm.sealed.format += 1;
+            dm
+        };
+        let frame = vec![newer(1), dm_from(&alice, &bob.identity, 2, "hi"), newer(3)];
+        bob.dms.observe(1, ServerMsg::DirectMessages(frame.clone()), &bob.identity);
+        assert_eq!(acks(&mut rx), vec![vec![2]]);
+        assert_eq!(notices(&bob).len(), 1);
+        // It's all sent again on the next connect, and you've been told.
+        bob.dms.observe(1, ServerMsg::DirectMessages(frame), &bob.identity);
+        assert!(notices(&bob).is_empty());
     }
 
     #[test]

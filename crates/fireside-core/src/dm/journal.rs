@@ -9,7 +9,8 @@
 //! loaded.
 //!
 //! A line cut short by a crash is skipped when reading: the message on it was never
-//! acknowledged, so its server sends it again.
+//! acknowledged, so its server sends it again. A journal with any other line that can't be read is
+//! set aside instead of removed.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,13 @@ pub(super) enum Entry {
     Read,
 }
 
+/// What a journal holds, oldest first.
+pub(super) struct Journal {
+    pub entries: Vec<Entry>,
+    /// There are lines in it that can't be read, besides a last one cut short.
+    pub damaged: bool,
+}
+
 /// One line of the file.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,7 +49,8 @@ fn path(conversation: &Path) -> PathBuf {
 }
 
 fn append(conversation: &Path, lines: impl Iterator<Item = Line>) -> io::Result<u64> {
-    let mut text = String::new();
+    // Ends any line that a crash cut short, which would take the first of these with it.
+    let mut text = String::from("\n");
     for line in lines {
         text.push_str(&serde_json::to_string(&line).map_err(io::Error::other)?);
         text.push('\n');
@@ -59,38 +68,48 @@ pub(super) fn append_read(conversation: &Path) -> io::Result<u64> {
     append(conversation, std::iter::once(Line::Read))
 }
 
-/// What the journal holds, oldest first, or `None` if there is no journal.
-pub(super) fn read(conversation: &Path) -> Option<Vec<Entry>> {
+pub(super) fn exists(conversation: &Path) -> bool {
+    fs::is_file(&path(conversation))
+}
+
+/// Moves a journal that can't be read out of the way. Fine if there is none.
+pub(super) fn set_aside(conversation: &Path) -> io::Result<()> {
+    crate::notifications::set_aside(&path(conversation))
+}
+
+/// The journal, or `None` if there is none.
+pub(super) fn read(conversation: &Path) -> io::Result<Option<Journal>> {
     let path = path(conversation);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) => {
-            if e.kind() != io::ErrorKind::NotFound {
-                tracing::warn!("reading {}: {e}", path.display());
-            }
-            return None;
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
-    let text = String::from_utf8_lossy(&bytes);
-    let entries = text.lines().filter_map(|line| {
+    let mut journal = Journal { entries: Vec::new(), damaged: false };
+    for line in String::from_utf8_lossy(&bytes).split_inclusive('\n') {
         let entry = match serde_json::from_str::<Line>(line) {
             Ok(Line::Message(message)) => message.into_message().map(Entry::Message),
             Ok(Line::Read) => Some(Entry::Read),
             Err(_) => None,
         };
-        if entry.is_none() && !line.is_empty() {
+        if entry.is_none() && !line.trim().is_empty() {
             tracing::warn!("skipping an unreadable line in {}", path.display());
+            journal.damaged |= line.ends_with('\n');
         }
-        entry
-    });
-    Some(entries.collect())
+        journal.entries.extend(entry);
+    }
+    Ok(Some(journal))
 }
 
-/// Removes the journal, once the conversation file holds everything in it.
+/// Removes the journal, once the conversation file holds everything in it that can be read. If
+/// that isn't all of it, it's set aside instead.
 pub(super) fn remove(conversation: &Path) {
-    let path = path(conversation);
-    match fs::remove_file(&path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => tracing::warn!("removing {}: {e}", path.display()),
-        _ => {}
+    let removed = match read(conversation) {
+        Ok(None) => Ok(()),
+        Ok(Some(journal)) if !journal.damaged => fs::remove_file(&path(conversation)),
+        _ => set_aside(conversation),
+    };
+    if let Err(e) = removed {
+        tracing::warn!("removing {}: {e}", path(conversation).display());
     }
 }

@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use fireside_proto::{JoinMethod, Member, Permissions, Role, RoleId, ServerMsg, SessionId, sign_in};
+use fireside_proto::{Role, RoleId, ServerMsg, SessionId, sign_in};
 
 use crate::Ctx;
 use crate::config::Config;
@@ -373,12 +373,7 @@ impl Ctx {
             if self.hub.seen_online(uid) {
                 member.last_seen = now();
             }
-            let roles = self.roles();
-            self.hub.send_each(None, |u| {
-                let may = u.permissions(&roles).has(Permissions::ASSIGN_ROLES);
-                let joined_via = if may { member.joined_via.clone() } else { JoinMethod::Unknown };
-                ServerMsg::MemberUpdated(Member { joined_via, ..member.clone() })
-            });
+            self.announce_member(&member);
         }
         if !live.is_empty() {
             self.resend_channels(Some(uid)).await;

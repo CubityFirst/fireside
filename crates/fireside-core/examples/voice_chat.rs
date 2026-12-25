@@ -115,7 +115,7 @@ impl Client {
         identity.save(&paths.identity())?;
         let uid = identity.uid().to_string();
         let (tx, rx) = mpsc::channel();
-        let nothing = Some("no such device".to_owned());
+        let nothing: Option<fireside_core::AudioDevice> = Some("no such device".into());
         let config = fireside_core::CoreConfig {
             identity,
             paths,

@@ -408,9 +408,7 @@ impl State {
         d.topic = TextEdit::new(channel.as_ref().map_or("", |c| c.topic.as_str()));
         d.voice = channel.as_ref().map_or_else(VoiceSettings::default, |c| c.voice);
         d.slow_mode_secs = channel.as_ref().map_or(0, |c| c.slow_mode_secs);
-        if let Some(c) = &channel {
-            d.kind = c.kind;
-        }
+        d.kind = ChannelKind::Text;
         d.override_role = EVERYONE_ROLE;
         d.open = Some((id, kind));
     }
@@ -728,6 +726,17 @@ mod tests {
             idle: false,
             entry_sound: None,
         }];
+    }
+
+    #[test]
+    fn a_new_channel_is_for_text_whatever_the_last_dialog_was_about() {
+        let mut s = crate::offline_state();
+        crate::demo(&mut s);
+        // The Lounge, a voice channel.
+        s.open_channel_dialog(DialogKind::EditChannel(3));
+        s.close_channel_dialog();
+        s.open_channel_dialog(DialogKind::NewChannel(Some(11)));
+        assert_eq!(s.channel_dialog.kind, ChannelKind::Text);
     }
 
     #[test]

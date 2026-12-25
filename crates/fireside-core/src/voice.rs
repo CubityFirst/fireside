@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use fireside_audio::{Audio, AudioEvent, AudioSettings, Cue, NoiseSuppression, Source, TransmitMode};
+use fireside_audio::{Audio, AudioDevice, AudioEvent, AudioSettings, Cue, NoiseSuppression, Source, TransmitMode};
 use fireside_proto::{
     Channel, ChannelId, ClientMsg, ImageHash, Permissions, Role, RoleId, ServerMsg, SessionId, Sound, SoundId,
     UserInfo, VoiceSettings, VoiceState,
@@ -109,9 +109,9 @@ pub struct AudioConfig {
     pub mode: VoiceMode,
     /// Voice activity threshold in dBFS.
     pub vad_threshold_db: f32,
-    /// Device names from [`Event::AudioDevices`]; `None` is the system default.
-    pub input_device: Option<String>,
-    pub output_device: Option<String>,
+    /// Devices from [`Event::AudioDevices`]; `None` is the system default.
+    pub input_device: Option<AudioDevice>,
+    pub output_device: Option<AudioDevice>,
     /// Microphone and speaker volume, 0.0 to 2.0.
     pub input_volume: f32,
     pub output_volume: f32,
@@ -143,8 +143,8 @@ impl AudioConfig {
         Self {
             mode: settings.voice_mode,
             vad_threshold_db: settings.voice_activity_threshold,
-            input_device: settings.input_device.clone(),
-            output_device: settings.output_device.clone(),
+            input_device: settings.device(true),
+            output_device: settings.device(false),
             input_volume: settings.input_volume,
             output_volume: settings.output_volume,
             echo_cancellation: settings.echo_cancellation,

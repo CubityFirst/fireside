@@ -70,7 +70,7 @@ use fireside_proto::{
     Category, Channel, ChannelKind, EVERYONE_NAME, EVERYONE_ROLE, Permissions, Presence, ProfileLink, Role, RoleId,
     ServerInfo, ServerMsg, TextMessage, UserInfo, UserProfile, VoiceSettings, VoiceState,
 };
-use rune::{App, AppSpec, ImageCache, Titlebar};
+use rune::{App, AppSpec, ImageCache, MessageDialog, Titlebar};
 
 use crate::state::{Page, ServerTab, State, Status, UserTab};
 
@@ -382,14 +382,26 @@ fn main() {
         .init();
 
     let paths = store::Paths::locate().expect("no config directory");
-    let identity = store::load_or_create_identity(&paths.identity()).expect("couldn't load or create the identity");
+    let identity = store::load_or_create_identity(&paths.identity()).unwrap_or_else(|e| {
+        // Release builds on Windows have no console to say it in.
+        MessageDialog::error("Fireside can't open your identity")
+            .title("Fireside")
+            .detail(format!(
+                "{e:#}\n\nIf the file is damaged, put a backup of it in its place. Without one, move it \
+                 somewhere else and start Fireside again: you'll get a new identity, and can import an exported copy \
+                 or use your recovery code."
+            ))
+            .show();
+        panic!("no identity: {e:#}");
+    });
     let me = IdentitySummary::of(&identity, None);
+    let mut unloaded = Vec::new();
     let bookmarks = store::load_bookmarks(&paths.servers()).unwrap_or_else(|e| {
-        tracing::error!("couldn't read the server list: {e:#}");
+        unloaded.push(("server list", paths.servers(), e));
         Vec::new()
     });
     let settings = Settings::load(&paths.settings()).unwrap_or_else(|e| {
-        tracing::error!("couldn't read settings, using defaults: {e:#}");
+        unloaded.push(("settings", paths.settings(), e));
         Settings::default()
     });
 
@@ -414,7 +426,7 @@ fn main() {
             s.sync_feeds();
             s.images.settle();
             s.reads_due(tx);
-            s.notify_clock() | s.gif_poll() | s.reconnect_due(tx) | s.voice_left()
+            s.notify_clock() | s.gif_poll() | s.reconnect_due(tx) | s.voice_left() | s.settle_copies()
         }),
         ..AppSpec::new(title, (1240.0, 780.0), || unreachable!("state comes from App::init"), ui::view)
     })
@@ -468,6 +480,9 @@ fn main() {
         state.identities.paths = Some(paths);
         state.load_notifications();
         state.load_recovery();
+        for (what, path, e) in unloaded {
+            state.couldnt_load(what, path, &e);
+        }
         // Global shortcuts register once the app is running.
         shortcuts.update(|s: &mut State, _| s.sync_keybinds());
         state.app = Some(shortcuts);
@@ -475,6 +490,8 @@ fn main() {
         if let Some(link) = startup_invite {
             state.add_startup_invite(&link);
         }
+        #[cfg(target_arch = "wasm32")]
+        state.take_kept_keys();
         #[cfg(target_arch = "wasm32")]
         if let Some((host, answer)) = signed_in_page() {
             state.returned_from_sign_in(&host, answer);
@@ -2746,7 +2763,8 @@ fn reply_text(s: &mut State) {
             2,
             "kestrel",
             60,
-            "Yes, but give me 20 minutes: I'm patching the server first, then rebooting the box, then making              sure the invite links still carry the right certificate fingerprint.",
+            "Yes, but give me 20 minutes: I'm patching the server first, then rebooting the box, then making \
+             sure the invite links still carry the right certificate fingerprint.",
             None,
         ),
         chat_message(3, "Wren", 120, "it doesnt even load anymore 😭", None),
@@ -2872,7 +2890,7 @@ fn multi_device(s: &mut State) {
     demo(s);
     s.select_text_channel(1);
     let server = &mut s.servers[0];
-    let devices: Vec<UserInfo> = [(7, 1), (8, 5), (9, 0)]
+    let devices: Vec<UserInfo> = [(10, 1), (8, 5), (9, 0)]
         .into_iter()
         .map(|(session, of)| UserInfo { session, voice_channel: None, ..server.users[of].clone() })
         .collect();
@@ -2881,7 +2899,7 @@ fn multi_device(s: &mut State) {
         s.apply(fireside_core::Event::Server { server: 1, event: ServerEvent::Message(msg) });
     }
     let now = slow_mode::now_ms();
-    for session in [2, 7] {
+    for session in [2, 10] {
         s.servers[0].typing.started(1, session, now);
     }
 }
@@ -3059,6 +3077,7 @@ fn emoji_saved(s: &mut State) {
 /// a message, showing its Add reaction controls.
 fn reactions_chat(s: &mut State) {
     custom_emoji_chat(s);
+    s.me.uid = demo_uid("ember");
     s.chat.picker = None;
     s.draft = rune::TextEdit::new("");
     let r = |emoji: &str, count, nicks: &[&str]| fireside_proto::Reaction {

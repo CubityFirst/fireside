@@ -131,6 +131,9 @@ where
     let (reader, writer) = tokio::io::split(stream);
     let mut irc = Irc::new(ctx, peer, secure, LineReader::new(reader), writer);
     let result = irc.run().await;
+    if result.as_ref().is_err_and(crate::db::failed) {
+        irc.fatal("The server's database had a problem");
+    }
     // Whatever is still queued, usually the ERROR that explains why.
     let _ = irc.flush().await;
     if irc.leave() {
@@ -1291,38 +1294,56 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     }
 
     /// Recomputes everyone's IRC nickname and announces what changed: NICK for renames, JOIN for
-    /// people who arrived.
+    /// people who arrived. A nickname is always given up before someone else takes it, since no two
+    /// people can have the same one on IRC.
     fn refresh_nicks(&mut self) {
         let new = self.assign_nicks();
         let old = std::mem::replace(&mut self.nicks, new);
         let joined = self.joined();
         let uids: Vec<String> = self.people().iter().map(|u| u.uid.clone()).collect();
+        // (uid, the nickname the client knows, the new one)
+        let mut renames: Vec<(String, String, String)> = uids
+            .iter()
+            .filter(|uid| **uid == self.uid || !joined.is_empty())
+            .filter_map(|uid| Some((uid.clone(), old.get(uid)?.clone(), self.nicks[uid].clone())))
+            .filter(|(_, before, nick)| before != nick)
+            .collect();
+        while !renames.is_empty() {
+            let free = renames.iter().position(|(uid, _, nick)| {
+                !renames.iter().any(|(other, held, _)| other != uid && fold(held) == fold(nick))
+            });
+            let (uid, before, nick) = match free {
+                Some(i) => renames.remove(i),
+                // They're trading nicknames, so one of them steps aside for the others first.
+                None => {
+                    let (uid, before, _) = &mut renames[0];
+                    let mut aside = format!("_{uid}");
+                    while old.values().chain(self.nicks.values()).any(|n| fold(n) == fold(&aside)) {
+                        aside.push('_');
+                    }
+                    (uid.clone(), std::mem::replace(before, aside.clone()), aside)
+                }
+            };
+            let line = Line::new(&Self::hostmask(&before, &uid), "NICK").text(&nick);
+            self.push(line);
+        }
         for uid in uids {
+            if uid == self.uid || old.contains_key(&uid) {
+                continue;
+            }
             let nick = self.nicks[&uid].clone();
-            match old.get(&uid) {
-                Some(before) if *before != nick => {
-                    if uid == self.uid || !joined.is_empty() {
-                        let line = Line::new(&Self::hostmask(before, &uid), "NICK").text(&nick);
-                        self.push(line);
-                    }
+            let admin = self.person(&uid).is_some_and(|u| self.is_op(u));
+            for (_, chan) in &joined {
+                let line = self.join_line(&uid, chan);
+                self.push(line);
+                if admin {
+                    let line = Line::new(&self.server, "MODE").arg(chan).arg("+o").arg(&nick).done();
+                    self.push(line);
                 }
-                Some(_) => {}
-                None if uid != self.uid => {
-                    let admin = self.person(&uid).is_some_and(|u| self.is_op(u));
-                    for (_, chan) in &joined {
-                        let line = self.join_line(&uid, chan);
-                        self.push(line);
-                        if admin {
-                            let line = Line::new(&self.server, "MODE").arg(chan).arg("+o").arg(&nick).done();
-                            self.push(line);
-                        }
-                    }
-                    // Arriving already away: say so after the JOIN, as away-notify asks.
-                    if let Some(reason) = self.person(&uid).and_then(away_reason) {
-                        self.away_notify(&uid, Some(reason));
-                    }
-                }
-                None => {}
+            }
+            // Arriving already away: say so after the JOIN, as away-notify asks.
+            if let Some(reason) = self.person(&uid).and_then(away_reason) {
+                self.away_notify(&uid, Some(reason));
             }
         }
     }
@@ -4127,6 +4148,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_database_error_is_named_as_the_reason() {
+        let s = server().await;
+        let mut ash = connect_with(&s.ctx, "ash", &[]).await;
+        ash.sync().await;
+        s.ctx.db.pool.close().await;
+        ash.send("PRIVMSG #general :hi").await;
+        let last = closed(&mut ash).await.pop();
+        assert_eq!(last.as_deref(), Some("ERROR :Closing Link: The server's database had a problem"));
+    }
+
+    #[tokio::test]
     async fn an_unban_over_irc_shows_in_the_app() {
         let s = server().await;
         let mut admin = crate::conn::tests::Device::connect(&s.ctx, "admin", true).await;
@@ -4295,6 +4327,54 @@ mod tests {
         s.ctx.hub.update_identity("misty", |u| u.presence = Presence::Online);
         until(&mut ash, "misty!fs@misty JOIN #general").await;
         assert!(ash.ask("NAMES #general").await.iter().any(|l| l.contains("misty")));
+    }
+
+    #[tokio::test]
+    async fn a_nickname_is_given_up_before_someone_takes_it() {
+        let s = server().await;
+        let (_ash, _) = Client::connect(&s.ctx, "ash", "").await;
+        let (_misty, _) = Client::connect(&s.ctx, "misty", "").await;
+        let (_brock, _) = Client::connect(&s.ctx, "brock", "").await;
+        let (mut oak, _) = Client::connect(&s.ctx, "oak", "").await;
+        let rename = |uid: &str, nickname: &str| {
+            s.ctx.hub.update_identity(uid, |u| u.nickname = nickname.to_owned());
+        };
+        let changes = |lines: Vec<String>| -> Vec<String> {
+            lines.into_iter().filter(|l| l.contains(" NICK ") || l.contains(" JOIN #general")).collect()
+        };
+        rename("brock", "misty|mist");
+        until(&mut oak, ":brock!fs@brock NICK ").await;
+
+        // Ash was here first, so misty makes way, and brock for misty.
+        rename("ash", "misty");
+        assert_eq!(
+            changes(until(&mut oak, ":ash!fs@ash NICK ").await),
+            [
+                ":misty|mist!fs@brock NICK :misty|mist|broc",
+                ":misty!fs@misty NICK :misty|mist",
+                ":ash!fs@ash NICK :misty",
+            ]
+        );
+
+        // The same when ash arrives with the name.
+        s.ctx.hub.update_identity("ash", |u| u.presence = Presence::Invisible);
+        until(&mut oak, "!fs@ash QUIT ").await;
+        s.ctx.hub.update_identity("ash", |u| u.presence = Presence::Online);
+        assert_eq!(
+            changes(until(&mut oak, "!fs@ash JOIN #general").await),
+            [
+                ":misty|mist!fs@brock NICK :misty|mist|broc",
+                ":misty!fs@misty NICK :misty|mist",
+                ":misty!fs@ash JOIN #general",
+            ]
+        );
+
+        // Ash and misty trade names.
+        rename("ash", "misty|mist");
+        assert_eq!(
+            changes(until(&mut oak, "!fs@ash NICK ").await),
+            [":misty!fs@ash NICK :_ash", ":misty|mist!fs@misty NICK :misty", ":_ash!fs@ash NICK :misty|mist"]
+        );
     }
 
     #[tokio::test]

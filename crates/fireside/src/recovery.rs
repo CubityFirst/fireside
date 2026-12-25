@@ -10,7 +10,7 @@ use fireside_proto::sign_in::{Code, Found};
 use fireside_proto::{ClientMsg, clean_nickname};
 use rune::{TextEdit, Tx};
 
-use crate::identities::CLEAR_COPIED_KEY;
+use crate::identities::CopiedSecret;
 use crate::state::{Server, State, unix_now};
 use crate::ui::date;
 
@@ -24,7 +24,7 @@ pub struct Recovery {
 
 pub enum Dialog {
     /// A new code, to write down. It only counts once you say you have.
-    Save { code: RecoveryCode, copied: bool },
+    Save { code: RecoveryCode, copied: Option<CopiedSecret> },
     /// You have the code, but no server has what it opens yet. Closes when one does.
     Sending { refused: Option<String> },
     /// The account you signed in with has these identities on `server`.
@@ -80,7 +80,7 @@ impl State {
     /// Shows a new recovery code, for the identity in use.
     pub fn make_recovery_code(&mut self) {
         match RecoveryCode::generate() {
-            Ok(code) => self.recovery.dialog = Some(Dialog::Save { code, copied: false }),
+            Ok(code) => self.recovery.dialog = Some(Dialog::Save { code, copied: None }),
             Err(e) => self.error = Some(format!("Couldn't make a recovery code: {e}")),
         }
     }
@@ -96,8 +96,7 @@ impl State {
 
     pub fn copy_recovery_code(&mut self, tx: &mut Tx) {
         if let Some(Dialog::Save { code, copied }) = &mut self.recovery.dialog {
-            let _ = tx.copy_secret(code.text().to_string(), CLEAR_COPIED_KEY);
-            *copied = true;
+            *copied = Some(CopiedSecret::new(code.text().to_string(), tx));
         }
     }
 
@@ -309,7 +308,7 @@ pub fn demo_made(s: &mut State) {
 
 pub fn demo_save(s: &mut State) {
     let code = RecoveryCode::parse("60RK-4CSM-6MV3-EE1S-C5H6-6S35-CR75").expect("a code");
-    s.recovery.dialog = Some(Dialog::Save { code, copied: false });
+    s.recovery.dialog = Some(Dialog::Save { code, copied: None });
 }
 
 fn demo_theirs() -> Found {

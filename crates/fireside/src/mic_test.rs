@@ -142,7 +142,7 @@ impl State {
         self.mic_cleanup_changed();
     }
 
-    fn mic_cleanup_changed(&self) {
+    fn mic_cleanup_changed(&mut self) {
         self.save_settings();
         let noise_suppression = match self.settings.noise_suppression_level() {
             // Asking for strong would try it again, when only echo cancellation changed.
@@ -240,6 +240,16 @@ mod tests {
         let mut s = testing();
         s.apply(Event::IdentitySwitched);
         assert!(s.mic_test.is_none());
+    }
+
+    #[test]
+    fn the_highest_threshold_has_no_minus() {
+        let mut s = testing();
+        for db in [-0.0, -0.3, 5.0] {
+            s.set_threshold(-20.0);
+            s.set_threshold(db);
+            assert_eq!(format!("{:.0} dB", s.settings.voice_activity_threshold), "0 dB", "{db}");
+        }
     }
 
     #[test]

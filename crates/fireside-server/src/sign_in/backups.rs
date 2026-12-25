@@ -106,7 +106,7 @@ impl Db {
     /// Keeps `backup` for this account, unless there's a newer one. Returns `false` if the account
     /// has too many already.
     async fn store_backup(&self, uid: &str, issuer: &str, sub: &str, backup: &Backup) -> anyhow::Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // One that's there already can always be replaced.
         let (others, here): (i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM identity_backups WHERE issuer = ? AND sub = ?),

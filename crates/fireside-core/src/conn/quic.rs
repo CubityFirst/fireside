@@ -197,7 +197,12 @@ pub(super) async fn serve(
             conn.close(0u32.into(), b"bye");
             "disconnected".to_owned()
         }
-        End::Lost(reason) => reason,
+        End::Lost(reason) => {
+            // If only the control stream ended, the wait below would last as long as the server keeps
+            // the connection.
+            conn.close(0u32.into(), b"lost");
+            reason
+        }
     };
     endpoint.wait_idle().await;
     Ok(reason)

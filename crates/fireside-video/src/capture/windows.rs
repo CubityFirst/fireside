@@ -1,10 +1,16 @@
 //! Windows.Graphics.Capture for frames, GDI for picker thumbnails.
 
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use windows::Foundation::TypedEventHandler;
+use windows::System::{DispatcherQueue, DispatcherQueueTimer};
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
@@ -14,7 +20,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId, IsIconic};
+use windows::core::IInspectable;
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
+use windows_capture::d3d11::StagingTexture;
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
 use windows_capture::monitor::Monitor;
@@ -214,8 +222,112 @@ impl Drop for Dib {
 
 struct Handler {
     slot: Arc<FrameSlot>,
-    min_interval: Duration,
+    output: Arc<Mutex<Output>>,
+    interval: Duration,
+    /// Goes off a frame interval after an early frame, on the thread that frames arrive on.
+    timer: DispatcherQueueTimer,
+}
+
+/// Reads frames back from the graphics card into the slot.
+struct Output {
+    slot: Arc<FrameSlot>,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    /// What frames are read back through.
+    staging: Option<StagingTexture>,
+    /// The last early frame and its size. It stays on the graphics card, as most are never read
+    /// back, and the screen may change far more often than frames are wanted.
+    kept: Option<(ID3D11Texture2D, (u32, u32))>,
+    /// When a frame last went to the slot.
     last: Option<Instant>,
+    /// The newest frame came too soon after that one and hasn't gone yet. This is when it was
+    /// captured.
+    early: Option<u64>,
+}
+
+impl Output {
+    /// Keeps a copy of an early `frame`.
+    fn keep(&mut self, frame: &Frame, captured_us: u64) -> windows::core::Result<()> {
+        let size = (frame.width(), frame.height());
+        if self.kept.as_ref().is_none_or(|(_, kept)| *kept != size) {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+                ..*frame.desc()
+            };
+            let mut texture = None;
+            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+            self.kept = Some((texture.ok_or_else(windows::core::Error::empty)?, size));
+        }
+        let (texture, _) = self.kept.as_ref().expect("made above");
+        unsafe { self.context.CopyResource(texture, frame.as_raw_texture()) };
+        self.early = Some(captured_us);
+        Ok(())
+    }
+
+    /// Reads `texture` back and puts it in the slot.
+    fn hand_over(&mut self, texture: &ID3D11Texture2D, captured_us: u64) -> Result<(), String> {
+        (self.last, self.early) = (Some(Instant::now()), None);
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        let fits = |s: &StagingTexture| (s.desc().Width, s.desc().Height) == (desc.Width, desc.Height);
+        if !self.staging.as_ref().is_some_and(fits) {
+            let made = StagingTexture::new(&self.device, desc.Width, desc.Height, desc.Format);
+            self.staging = Some(made.map_err(|e| format!("couldn't copy a captured frame: {e}"))?);
+        }
+        let staging = self.staging.as_ref().expect("made above");
+        unsafe { self.context.CopyResource(staging.texture(), texture) };
+        let (w, h) = (desc.Width as usize, desc.Height as usize);
+        let mut bgra = self.slot.buffer();
+        bgra.resize(w * h * 4, 0);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { self.context.Map(staging.texture(), 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+            .map_err(|e| format!("couldn't read a captured frame: {e}"))?;
+        let pitch = mapped.RowPitch as usize;
+        // SAFETY: the texture is mapped as `h` rows, `pitch` bytes apart, until it's unmapped below.
+        let raw = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * h) };
+        for (y, row) in bgra.chunks_exact_mut(w * 4).enumerate() {
+            row.copy_from_slice(&raw[y * pitch..y * pitch + w * 4]);
+        }
+        unsafe { self.context.Unmap(staging.texture(), 0) };
+        self.slot.put(CapturedFrame { width: w as u32, height: h as u32, stride: w * 4, bgra, captured_us });
+        Ok(())
+    }
+}
+
+/// A timer that hands over the early frame, if there still is one, `interval` after it's started.
+fn early_frame_timer(interval: Duration, output: Arc<Mutex<Output>>) -> windows::core::Result<DispatcherQueueTimer> {
+    let timer = DispatcherQueue::GetForCurrentThread()?.CreateTimer()?;
+    timer.SetInterval(interval.into())?;
+    timer.SetIsRepeating(false)?;
+    timer.Tick(&TypedEventHandler::<DispatcherQueueTimer, IInspectable>::new(move |_, _| {
+        let mut output = output.lock().unwrap();
+        if let (Some(captured_us), Some((texture, _))) = (output.early, output.kept.clone())
+            && output.hand_over(&texture, captured_us).is_err()
+        {
+            output.slot.close();
+        }
+        Ok(())
+    }))?;
+    Ok(timer)
+}
+
+impl Handler {
+    fn take(&self, frame: &Frame) -> Result<(), String> {
+        let captured_us = now_us();
+        let mut output = self.output.lock().unwrap();
+        // A little under the frame interval, so jitter doesn't make us skip every other frame.
+        if output.last.is_some_and(|t| t.elapsed() < self.interval.mul_f64(0.85)) {
+            // If the screen now stays still, no other frame comes, and this is its final picture.
+            // While it keeps changing, the next frame that isn't early always beats the timer.
+            let kept = output.keep(frame, captured_us);
+            let restarted = kept.and_then(|()| self.timer.Stop()).and_then(|()| self.timer.Start());
+            return restarted.map_err(|e| format!("couldn't keep a captured frame: {e}"));
+        }
+        output.hand_over(frame.as_raw_texture(), captured_us)
+    }
 }
 
 impl GraphicsCaptureApiHandler for Handler {
@@ -224,35 +336,23 @@ impl GraphicsCaptureApiHandler for Handler {
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
         let (slot, fps) = ctx.flags;
-        // A little under the frame interval, so jitter doesn't make us skip every other frame.
-        let min_interval = Duration::from_secs_f64(0.85 / fps.max(1) as f64);
-        Ok(Self { slot, min_interval, last: None })
+        let interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+        let output = Output {
+            slot: slot.clone(),
+            device: ctx.device,
+            context: ctx.device_context,
+            staging: None,
+            kept: None,
+            last: None,
+            early: None,
+        };
+        let output = Arc::new(Mutex::new(output));
+        let timer = early_frame_timer(interval, output.clone()).map_err(|e| format!("couldn't create a timer: {e}"))?;
+        Ok(Self { slot, output, interval, timer })
     }
 
     fn on_frame_arrived(&mut self, frame: &mut Frame, _: InternalCaptureControl) -> Result<(), Self::Error> {
-        let now = Instant::now();
-        if self.last.is_some_and(|t| now.duration_since(t) < self.min_interval) {
-            return Ok(());
-        }
-        self.last = Some(now);
-        let captured_us = now_us();
-        let mut buffer = match frame.buffer() {
-            Ok(buffer) => buffer,
-            Err(e) => {
-                self.slot.close();
-                return Err(format!("couldn't read a captured frame: {e}"));
-            }
-        };
-        let (w, h) = (buffer.width() as usize, buffer.height() as usize);
-        let pitch = buffer.row_pitch() as usize;
-        let raw = buffer.as_raw_buffer();
-        let mut bgra = self.slot.buffer();
-        bgra.resize(w * h * 4, 0);
-        for (y, row) in bgra.chunks_exact_mut(w * 4).enumerate() {
-            row.copy_from_slice(&raw[y * pitch..y * pitch + w * 4]);
-        }
-        self.slot.put(CapturedFrame { width: w as u32, height: h as u32, stride: w * 4, bgra, captured_us });
-        Ok(())
+        self.take(frame).inspect_err(|_| self.slot.close())
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {

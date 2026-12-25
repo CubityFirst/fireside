@@ -34,7 +34,7 @@ pub fn load_or_create(dir: &Path) -> anyhow::Result<ServerTls> {
         let cert = generated.cert.der().to_vec();
         let key = generated.signing_key.serialize_der();
         std::fs::write(&cert_path, &cert)?;
-        std::fs::write(&key_path, &key)?;
+        crate::private::write(&key_path, &key)?;
         tracing::info!("generated a new server certificate in {}", dir.display());
         (cert, key)
     };

@@ -2,19 +2,19 @@
 //! over mono or stereo at the device rate; playback takes the mixer's 48 kHz stereo and converts
 //! it to the device's rate and channel count.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     Device, ErrorKind, FromSample, InputStreamTimestamp, SampleFormat, SizedSample, StreamConfig, StreamInstant,
-    SupportedStreamConfig,
+    SupportedStreamConfig, SupportedStreamConfigRange,
 };
 
 use crate::mixer::{Mixer, TICK_LEN};
 use crate::resample::Resampler;
-use crate::{MOST_LATE, SAMPLE_RATE, UNSAID};
+use crate::{AudioDevice, MOST_LATE, SAMPLE_RATE, UNSAID};
 
 /// The longest sound is believed to have been on its way, as the system can stall anywhere along it.
 /// Beyond this the clock is nonsense.
@@ -23,29 +23,33 @@ const LONGEST_STALL: Duration = Duration::from_secs(60);
 const ROUNDING: Duration = Duration::from_micros(1);
 const BUILD_TIMEOUT: Option<Duration> = Some(Duration::from_secs(3));
 
-/// Input and output device names, as accepted by [`crate::Audio::set_devices`].
-pub fn list_devices() -> (Vec<String>, Vec<String>) {
+/// Input and output devices, as accepted by [`crate::Audio::set_devices`].
+pub fn list_devices() -> (Vec<AudioDevice>, Vec<AudioDevice>) {
     let host = cpal::default_host();
-    let names = |devices: Result<Vec<Device>, cpal::Error>| -> Vec<String> {
-        let mut names: Vec<String> = devices.unwrap_or_default().iter().filter_map(device_name).collect();
-        names.dedup();
-        names
+    let list = |devices: Result<Vec<Device>, cpal::Error>| -> Vec<AudioDevice> {
+        let mut seen = HashSet::new();
+        let devices = devices.unwrap_or_default();
+        devices.iter().filter_map(describe).filter(|device| seen.insert(device.clone())).collect()
     };
-    let inputs = names(host.input_devices().map(Iterator::collect));
-    let outputs = names(host.output_devices().map(Iterator::collect));
+    let inputs = list(host.input_devices().map(Iterator::collect));
+    let outputs = list(host.output_devices().map(Iterator::collect));
     (inputs, outputs)
+}
+
+fn describe(device: &Device) -> Option<AudioDevice> {
+    Some(AudioDevice { name: device_name(device)?, id: device.id().ok().map(|id| id.id().to_owned()) })
 }
 
 fn device_name(device: &Device) -> Option<String> {
     device.description().ok().map(|d| d.name().to_owned())
 }
 
-/// The named device, or the default one when `name` is `None`. A named device that's missing is
+/// The chosen device, or the default one when `chosen` is `None`. A chosen device that's missing is
 /// an error rather than a silent fallback, so the user hears about it.
-fn find(input: bool, name: Option<&str>) -> Result<Device, String> {
+fn find(input: bool, chosen: Option<&AudioDevice>) -> Result<Device, String> {
     let host = cpal::default_host();
     let kind = if input { "input" } else { "output" };
-    match name {
+    match chosen {
         None => {
             let device = if input {
                 host.default_input_device()
@@ -54,12 +58,12 @@ fn find(input: bool, name: Option<&str>) -> Result<Device, String> {
             };
             device.ok_or_else(|| format!("no default audio {kind} device"))
         }
-        Some(name) => {
-            let devices = if input { host.input_devices() } else { host.output_devices() };
-            devices
-                .map_err(|e| format!("couldn't list audio {kind} devices: {e}"))?
-                .find(|d| device_name(d).as_deref() == Some(name))
-                .ok_or_else(|| format!("audio {kind} device \"{name}\" isn't available"))
+        Some(chosen) => {
+            let devices = if input { host.input_devices() } else { host.output_devices() }
+                .map_err(|e| format!("couldn't list audio {kind} devices: {e}"))?;
+            chosen
+                .find(devices.filter_map(|device| Some((describe(&device)?, device))))
+                .ok_or_else(|| format!("audio {kind} device \"{}\" isn't available", chosen.name))
         }
     }
 }
@@ -96,12 +100,11 @@ fn default_comms_output(_: &cpal::Host) -> Option<Device> {
     None
 }
 
-/// Prefers 48 kHz (no resampling) in the device's default format and channel count, then 48 kHz
-/// in any format we handle, then the device default.
+/// What to open a device with: 48 kHz as it is, or else see [`best_config`].
 fn choose_config(device: &Device, input: bool) -> Result<SupportedStreamConfig, String> {
     let default = if input { device.default_input_config() } else { device.default_output_config() }
         .map_err(|e| e.to_string())?;
-    if default.sample_rate() == SAMPLE_RATE {
+    if default.sample_rate() == SAMPLE_RATE && supported_format(default.sample_format()) {
         return Ok(default);
     }
     let ranges: Vec<_> = if input {
@@ -109,16 +112,26 @@ fn choose_config(device: &Device, input: bool) -> Result<SupportedStreamConfig, 
     } else {
         device.supported_output_configs().map(Iterator::collect).unwrap_or_default()
     };
-    let fits =
-        |r: &cpal::SupportedStreamConfigRange| r.min_sample_rate() <= SAMPLE_RATE && SAMPLE_RATE <= r.max_sample_rate();
-    let same_shape = ranges
-        .iter()
-        .find(|r| fits(r) && r.channels() == default.channels() && r.sample_format() == default.sample_format());
-    let any = || ranges.iter().find(|r| fits(r) && supported_format(r.sample_format()));
-    Ok(match same_shape.or_else(any) {
-        Some(range) => range.with_sample_rate(SAMPLE_RATE),
-        None => default,
-    })
+    Ok(best_config(default, &ranges))
+}
+
+/// Prefers 48 kHz (no resampling) in the device's default format and channel count, then 48 kHz
+/// in the best format we handle, then the device default, then any other rate in a format we
+/// handle: ALSA hardware can default to 24-bit samples, which we don't.
+fn best_config(default: SupportedStreamConfig, ranges: &[SupportedStreamConfigRange]) -> SupportedStreamConfig {
+    let handled = || ranges.iter().filter(|r| supported_format(r.sample_format()));
+    let at_48k = || handled().filter(|r| r.contains_rate(SAMPLE_RATE));
+    let same_shape =
+        at_48k().find(|r| r.channels() == default.channels() && r.sample_format() == default.sample_format());
+    if let Some(range) = same_shape.or_else(|| at_48k().max_by(|a, b| a.cmp_default_heuristics(b))) {
+        return range.with_sample_rate(SAMPLE_RATE);
+    }
+    if supported_format(default.sample_format()) {
+        return default;
+    }
+    handled()
+        .max_by(|a, b| a.cmp_default_heuristics(b))
+        .map_or(default, |r| r.try_with_standard_sample_rate().unwrap_or_else(|| r.with_max_sample_rate()))
 }
 
 fn supported_format(format: SampleFormat) -> bool {
@@ -144,6 +157,14 @@ pub struct Open(Shared);
 
 type Shared = Arc<Mutex<Option<cpal::Stream>>>;
 
+#[cfg(test)]
+impl Open {
+    /// Stands in for a stream where there are no devices.
+    pub fn nothing() -> Self {
+        Self(Shared::default())
+    }
+}
+
 impl Drop for Open {
     fn drop(&mut self) {
         // Taken out first: closing it waits for a callback that may want the lock.
@@ -157,12 +178,12 @@ impl Drop for Open {
 /// thread, with how long before `now` its first sample was captured (see [`captured_ago`]): mono
 /// from a one-channel device, else interleaved stereo (see [`fold_to_stereo`]).
 pub fn open_input(
-    name: Option<&str>,
+    chosen: Option<&AudioDevice>,
     prepare: impl FnOnce(usize),
     on_audio: impl FnMut((Instant, Duration), (u32, usize), &[f32]) + Send + 'static,
     on_error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<(Open, String), String> {
-    let device = find(true, name)?;
+    let device = find(true, chosen)?;
     let label = device_name(&device).unwrap_or_else(|| "input".into());
     let supported = choose_config(&device, true)?;
     let format = supported.sample_format();
@@ -284,11 +305,11 @@ fn write_frame<T: SizedSample + FromSample<f32>>(frame: &mut [T], left: f32, rig
 
 /// Opens the speakers, playing whatever `mixer` renders.
 pub fn open_output(
-    name: Option<&str>,
+    chosen: Option<&AudioDevice>,
     mixer: Arc<Mutex<Mixer>>,
     on_error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<(Open, String), String> {
-    let device = find(false, name)?;
+    let device = find(false, chosen)?;
     let label = device_name(&device).unwrap_or_else(|| "output".into());
     let supported = choose_config(&device, false)?;
     let format = supported.sample_format();
@@ -396,6 +417,31 @@ mod tests {
         }
         let stamp = InputStreamTimestamp { capture: StreamInstant::ZERO, callback: StreamInstant::ZERO };
         assert_eq!(captured_ago(stamp, None, 960, 48_000), Duration::MAX);
+    }
+
+    #[test]
+    fn a_format_we_handle_is_picked_over_the_default() {
+        let range = |channels, min, max, format| {
+            SupportedStreamConfigRange::new(channels, min, max, cpal::SupportedBufferSize::Unknown, format)
+        };
+        let (short, long, float) = (SampleFormat::I16, SampleFormat::I24, SampleFormat::F32);
+        let best = |default: SupportedStreamConfigRange, ranges: &[SupportedStreamConfigRange]| {
+            let best = best_config(default.with_max_sample_rate(), ranges);
+            (best.channels(), best.sample_rate(), best.sample_format())
+        };
+        // Hardware that also offers 16 bits, at 48 kHz or not.
+        let hardware =
+            [range(1, 48_000, 48_000, short), range(2, 48_000, 48_000, short), range(2, 48_000, 48_000, long)];
+        assert_eq!(best(hardware[2], &hardware), (2, 48_000, short));
+        let slow = [range(2, 44_100, 44_100, short), range(2, 44_100, 44_100, long)];
+        assert_eq!(best(slow[1], &slow), (2, 44_100, short));
+        // Nothing we handle: the error names what it wants.
+        assert_eq!(best(slow[1], &slow[1..]), (2, 44_100, long));
+        // The default's own format and channels at 48 kHz, or else the default.
+        let default = range(1, 44_100, 44_100, short);
+        let ranges = [default, range(2, 8_000, 96_000, float), range(1, 8_000, 96_000, short)];
+        assert_eq!(best(default, &ranges), (1, 48_000, short));
+        assert_eq!(best(default, &ranges[..1]), (1, 44_100, short));
     }
 
     #[test]
