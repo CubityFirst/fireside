@@ -26,6 +26,9 @@ const ROW: f32 = 56.0;
 /// with one more in sight there if the jump goes to either end of the list. The other half is so
 /// [`Shown::scrolled`] doesn't ask for more on the way: a new view would cut the glide short.
 const AROUND_JUMP: f32 = 3.6;
+/// How many screens either way are built while a message above or on screen grows or shrinks. What's
+/// under it moves by as much, and brings what was further away into sight.
+const AROUND_CHANGE: f32 = 3.6;
 
 /// One row of a list.
 pub struct Row {
@@ -78,17 +81,50 @@ struct Known {
     look: u64,
     /// Tab stops in it.
     stop: bool,
-    /// Where it was last drawn. No height until then.
+    drawn: Rc<Drawn>,
+}
+
+/// A row's height as it was last drawn, and its height as laid out while that's not the same: a
+/// row that's on screen grows and shrinks over several frames.
+struct Drawn {
+    /// No height until it's been drawn.
     rect: Live<[f32; 4]>,
+    /// 0 when it's as drawn.
+    laid: Cell<f32>,
+    /// It was built with none of the rows next to it, as it's far from the screen.
+    apart: Cell<bool>,
+}
+
+impl Drawn {
+    /// 0 until it's been drawn.
+    fn height(&self) -> f32 {
+        let (drawn, laid) = (self.rect.get()[3], self.laid.get());
+        if (drawn - laid).abs() <= 0.5 {
+            self.laid.set(0.0);
+        }
+        if self.laid.get() > 0.0 { laid } else { drawn }
+    }
+
+    /// Whether it's yet to be drawn at its full height.
+    fn settling(&self) -> bool {
+        self.height() == 0.0 || self.laid.get() > 0.0
+    }
 }
 
 /// A row in the last view.
 struct Placed {
     gap: f32,
     height: f32,
-    /// Its height as drawn, if it's measured.
-    rect: Option<Live<[f32; 4]>>,
+    /// If its height is measured.
+    drawn: Option<Rc<Drawn>>,
     built: bool,
+}
+
+impl Placed {
+    /// Its height as drawn by now, or 0 before that.
+    fn height(&self) -> f32 {
+        self.drawn.as_ref().filter(|_| self.built).map_or(self.height, |drawn| drawn.rect.get()[3])
+    }
 }
 
 struct Shown {
@@ -184,10 +220,12 @@ impl Lists {
         let (mut tops, mut stops) = (Vec::with_capacity(rows.len()), Vec::new());
         let mut end = 0.0;
         for (i, row) in rows.iter().enumerate() {
-            let (height, rect) = match row.height {
+            let (height, drawn) = match row.height {
                 Some(height) => (height, None),
                 None => {
-                    let new = || Known { look: row.look, stop: stop(i), rect: Live::new([0.0; 4]) };
+                    let drawn =
+                        || Rc::new(Drawn { rect: Live::new([0.0; 4]), laid: Cell::new(0.0), apart: Cell::new(false) });
+                    let new = || Known { look: row.look, stop: stop(i), drawn: drawn() };
                     let row_known = known.entry(row.id).or_insert_with(new);
                     if row_known.look != row.look {
                         *row_known = new();
@@ -195,13 +233,13 @@ impl Lists {
                     if row_known.stop {
                         stops.push(i);
                     }
-                    (row_known.rect.get()[3], Some(row_known.rect.clone()))
+                    (row_known.drawn.height(), Some(row_known.drawn.clone()))
                 }
             };
             let kept = row.keep || shown.focused == Some(row.id) || shown.selected == Some(row.id);
             tops.push(end + row.gap);
             end += row.gap + if height > 0.0 { height } else { ROW };
-            placed.push(Placed { gap: row.gap, height, rect, built: kept || height == 0.0 });
+            placed.push(Placed { gap: row.gap, height, drawn, built: kept || height == 0.0 });
         }
         let bottom = |i: usize| tops.get(i + 1).map_or(end, |top| top - rows[i + 1].gap);
 
@@ -214,7 +252,10 @@ impl Lists {
         let mut near = vec![(top - height, top + 2.0 * height)];
         if let Some(at) = shown.at {
             // It might not follow the bottom: another channel starts from where this one was.
-            near.push((at.top - at.height, at.top + 2.0 * at.height));
+            let changing = |row: &Placed| row.drawn.as_ref().is_some_and(|drawn| drawn.settling());
+            let changed = placed.iter().zip(&tops).any(|(row, &top)| top < at.top + at.height && changing(row));
+            let around = if changed { AROUND_CHANGE } else { 1.0 } * at.height;
+            near.push((at.top - around, at.top + at.height + around));
             if been_away && list.from_bottom {
                 // Rune puts it back where it was, and says nothing if that's all as before. If it
                 // has forgotten, the list starts from its bottom.
@@ -228,10 +269,21 @@ impl Lists {
         if let Some(i) = aim {
             near.push((tops[i] - AROUND_JUMP * height, bottom(i) + AROUND_JUMP * height));
         }
+        // Rune slides rows that were there to their new places, but not ones just built. That would
+        // leave a hole where older messages arrive above during a jump, or next to one that was
+        // built on its own. Those go straight to where they belong.
+        let mut snaps = Vec::with_capacity(rows.len());
         for (i, place) in placed.iter_mut().enumerate() {
-            place.built |= near.iter().any(|&(from, to)| bottom(i) >= from && tops[i] <= to);
+            let is_near = near.iter().any(|&(from, to)| bottom(i) >= from && tops[i] <= to);
             #[cfg(test)]
-            (place.built |= self.all.get());
+            let is_near = is_near || self.all.get();
+            place.built |= is_near;
+            if let Some(drawn) = &place.drawn {
+                snaps.push(aim.is_some() || !is_near || drawn.apart.get());
+                drawn.apart.set(!is_near);
+            } else {
+                snaps.push(aim.is_some());
+            }
         }
         // The rows Tab goes to next, from what's on screen, from the focused row, and from either
         // end of the list.
@@ -260,13 +312,18 @@ impl Lists {
                 left_out = 0.0;
             }
             let mut row = build(i).mt(place.gap);
-            if aim.is_some() {
-                // Older messages above move the rows there were, which would slide into place and
-                // leave a hole next to the ones just built. The jump keeps them where they were.
+            if snaps[i] {
                 row = row.frame_motion(Anim::INSTANT);
             }
-            if let Some(rect) = &place.rect {
-                row = row.drawn_rect_into(rect);
+            if let Some(drawn) = &place.drawn {
+                row = row.drawn_rect_into(&drawn.rect);
+                if drawn.settling() {
+                    let drawn = drawn.clone();
+                    row = row.on_layout_any(move |[_, _, _, height], tx| {
+                        drawn.laid.set(height);
+                        tx.live_only();
+                    });
+                }
                 let (id, list) = (rows[i].id, shared.clone());
                 row = row.on_selection_change(move |_: &mut State, change, tx| {
                     tx.live_only();
@@ -335,8 +392,7 @@ impl Shown {
         let (mut runs, mut end): (Vec<(f32, f32)>, f32) = (Vec::new(), 0.0);
         let mut joined = false;
         for row in &self.placed {
-            let drawn = row.rect.as_ref().filter(|_| row.built).map(|rect| rect.get()[3]);
-            let height = drawn.unwrap_or(row.height);
+            let height = row.height();
             if height == 0.0 {
                 return None;
             }
@@ -354,12 +410,8 @@ impl Shown {
 
     /// Whether any of row `i` is.
     fn on_screen(&self, i: usize, at: At) -> bool {
-        let height = |row: &Placed| match &row.rect {
-            Some(rect) if row.built => rect.get()[3],
-            _ => row.height,
-        };
-        let top = self.placed[..i].iter().map(|row| row.gap + height(row)).sum::<f32>() + self.placed[i].gap;
-        top < at.top + at.height && top + height(&self.placed[i]) > at.top
+        let top = self.placed[..i].iter().map(|row| row.gap + row.height()).sum::<f32>() + self.placed[i].gap;
+        top < at.top + at.height && top + self.placed[i].height() > at.top
     }
 
     fn at(&self, at: ScrollPos, total: f32) -> At {

@@ -81,7 +81,10 @@ impl Twins {
         let (mut at, mut blank) = (area[1], 0.0);
         // Between rows there's never more than 12.
         let mut gap = |from: f32, to: f32| blank += (to - from - 12.0).max(0.0);
-        for (_, [_, y, _, h]) in self.seen(app) {
+        let mut seen: Vec<_> = self.seen(app).into_iter().map(|(_, rect)| rect).collect();
+        // Rows on their way to a new place go over others.
+        seen.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        for [_, y, _, h] in seen {
             gap(at, y);
             at = at.max(y + h);
         }
@@ -112,21 +115,21 @@ impl Twins {
 
     /// The same once `late` frames have gone by, and never blank before that.
     fn same_after(&mut self, what: &str, late: usize) {
-        self.follow(what, late, 0.0);
+        self.follow(what, late);
     }
 
-    /// The same once nothing moves, and until then never blanker than with every row built, by more
-    /// than `spare`. Rune slides rows that were there to their new places, but not ones just built.
-    fn settles(&mut self, what: &str, spare: f32) {
-        self.follow(what, usize::MAX, spare);
+    /// The same once nothing moves, and until then never blanker than with every row built. Rune
+    /// slides rows that were there to their new places, but not ones just built.
+    fn settles(&mut self, what: &str) {
+        self.follow(what, usize::MAX);
     }
 
-    fn follow(&mut self, what: &str, late: usize, spare: f32) {
+    fn follow(&mut self, what: &str, late: usize) {
         for frame in 0..90 {
             let moving = self.frame();
             if frame < late {
                 let (near, all) = (self.blank(NEAR), self.blank(ALL));
-                assert!(near < all + 30.0 + spare, "{what}, frame {frame}: {near} blank instead of {all}");
+                assert!(near < all + 30.0, "{what}, frame {frame}: {near} blank instead of {all}");
             } else {
                 self.compare(what, frame);
             }
@@ -222,21 +225,21 @@ fn few_rows_are_built() {
 fn stays_at_the_bottom() {
     let mut t = Twins::chat();
     t.apply(ServerMsg::Text(message(1001)));
-    t.settles("one arrives", 0.0);
+    t.settles("one arrives");
     t.apply(ServerMsg::Text(tall(1002)));
-    t.settles("a tall one arrives", 0.0);
+    t.settles("a tall one arrives");
     t.apply(ServerMsg::Text(message(1003)));
-    t.settles("one after it", 0.0);
+    t.settles("one after it");
     t.apply(ServerMsg::MessageDeleted { channel: 1, message: 1002 });
-    t.settles("the tall one is deleted", 0.0);
+    t.settles("the tall one is deleted");
     t.apply(edited(tall(1001)));
-    t.settles("one grows", 0.0);
+    t.settles("one grows");
     for size in [(1000.0, 600.0), (700.0, 900.0), WINDOW] {
         t.both(|rt| rt.set_viewport(size, 1.0));
-        t.settles("resized", 0.0);
+        t.settles("resized");
     }
     t.both(|rt| rt.set_viewport(WINDOW, 1.5));
-    t.settles("moved to another display", 0.0);
+    t.settles("moved to another display");
 }
 
 #[test]
@@ -244,21 +247,21 @@ fn keeps_its_place_further_back() {
     let mut t = Twins::chat();
     t.wheel(700.0, -4000.0);
     t.apply(ServerMsg::Text(message(1001)));
-    t.settles("one arrives", 0.0);
+    t.settles("one arrives");
     t.apply(ServerMsg::MessageDeleted { channel: 1, message: 40 });
-    t.settles("one above is deleted", 0.0);
+    t.settles("one above is deleted");
     t.apply(edited(tall(41)));
-    t.settles("one above grows", 0.0);
+    t.settles("one above grows");
     t.apply(ServerMsg::MessageDeleted { channel: 1, message: 41 });
-    t.settles("the tall one goes", 0.0);
+    t.settles("the tall one goes");
     t.both(|rt| rt.set_viewport((900.0, 600.0), 1.0));
-    t.settles("smaller", 0.0);
+    t.settles("smaller");
     t.both(|rt| rt.set_viewport(WINDOW, 1.0));
-    t.settles("back to size", 0.0);
+    t.settles("back to size");
     // Older pages arrive above, and what was on top stays in the middle of the screen.
     for first in [-99, -199] {
         t.both(|rt| older(rt, first));
-        t.settles("older messages", 0.0);
+        t.settles("older messages");
     }
 }
 
@@ -270,11 +273,11 @@ fn a_redraw_during_a_jump_changes_nothing() {
     for to in [100, 20, 230, 3] {
         t.jump(to);
         t.both(|rt| rt.update(|s, _| s.replies.flash.as_mut().unwrap().1 = crate::slow_mode::now_ms() + 150));
-        t.settles("highlighted", 0.0);
+        t.settles("highlighted");
         first -= 20;
         t.both(|rt| older(rt, first));
         std::thread::sleep(std::time::Duration::from_millis(200));
-        t.settles(&format!("older messages as the highlight on {to} runs out"), 0.0);
+        t.settles(&format!("older messages as the highlight on {to} runs out"));
     }
 }
 
@@ -298,7 +301,7 @@ fn jumps_land_in_the_first_frame() {
         t.frame();
         t.frame();
         t.both(|rt| rt.update(|s, _| back(s)));
-        t.settles(&format!("away from {from} and back"), 0.0);
+        t.settles(&format!("away from {from} and back"));
     }
     // From the top, and from the bottom.
     for by in [-1e6, 1e6] {
@@ -306,7 +309,7 @@ fn jumps_land_in_the_first_frame() {
         t.both(|rt| rt.update(|s, _| s.open_add()));
         t.frame();
         t.both(|rt| rt.update(|s, _| s.select(0)));
-        t.settles("another page and back", 0.0);
+        t.settles("another page and back");
     }
     // A channel with nothing in it leaves you at the top of the next one.
     t.jump(100);
@@ -319,7 +322,7 @@ fn jumps_land_in_the_first_frame() {
     t.frame();
     t.frame();
     t.both(|rt| rt.update(|s, _| s.select_text_channel(1)));
-    t.settles("back from an empty channel", 0.0);
+    t.settles("back from an empty channel");
 }
 
 #[test]
@@ -358,9 +361,9 @@ fn selected_text_stays_selected() {
     assert!(t.apps[NEAR].selected_text().is_some_and(|s| !s.is_empty()));
     t.wheel(700.0, 1e6);
     t.apply(ServerMsg::Text(message(1001)));
-    t.settles("one arrives", 0.0);
+    t.settles("one arrives");
     t.apply(ServerMsg::MessageDeleted { channel: 1, message: 100 });
-    t.settles("the one above goes", 0.0);
+    t.settles("the one above goes");
     assert!(t.apps[NEAR].selected_text().is_some_and(|s| !s.is_empty()));
 }
 
@@ -433,9 +436,7 @@ fn the_same_whatever_happens() {
                     t.both(|rt| older(rt, first - 20));
                 }
             }
-            // One further up that grows by half a screen leaves part of a frame blank: its new
-            // height isn't known until it's drawn.
-            t.settles(&format!("seed {seed}, step {step}, {what} on {some}"), if what == 3 { 100.0 } else { 0.0 });
+            t.settles(&format!("seed {seed}, step {step}, {what} on {some}"));
         }
     }
 }
@@ -465,14 +466,14 @@ fn direct_messages() {
         });
     };
     add(&mut t, (50..200).map(|n| dm(n, &format!("message {n}{}", " and more".repeat((n % 40).into())))).collect());
-    t.settles("a long conversation", 0.0);
+    t.settles("a long conversation");
     let (near, all) = t.built();
     assert!(all >= 150 && near < 80, "{near} of {all}");
     add(&mut t, vec![dm(201, &"tall\n".repeat(60))]);
-    t.settles("a tall one arrives", 0.0);
+    t.settles("a tall one arrives");
     t.wheel(700.0, -3000.0);
     add(&mut t, vec![dm(202, "hi")]);
-    t.settles("one arrives further down", 0.0);
+    t.settles("one arrives further down");
     for to in [60, 202, 130, 50] {
         t.both(|rt| rt.update(|s, tx| s.dm_jump_to([to; 16], tx)));
         t.keep_highlight();
@@ -500,14 +501,14 @@ fn the_member_list() {
     assert!(all >= 150 && near < 80, "{near} of {all}");
     t.wheel(1100.0, 3000.0);
     t.apply(ServerMsg::UserLeft { session: 1003 });
-    t.settles("someone above leaves", 0.0);
+    t.settles("someone above leaves");
     t.wheel(1100.0, 1e6);
     for what in ["folded", "shown"] {
         t.both(|rt| rt.update(|s, _| s.toggle_offline_members()));
-        t.settles(what, 0.0);
+        t.settles(what);
     }
     t.both(|rt| rt.set_viewport((1000.0, 600.0), 1.0));
-    t.settles("smaller window", 0.0);
+    t.settles("smaller window");
     t.wheel(900.0, -1e6);
 }
 
