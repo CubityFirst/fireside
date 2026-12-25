@@ -628,14 +628,10 @@ pub fn picker(s: &State, p: &Palette, max_h: f32) -> Vec<El> {
 
 #[cfg(test)]
 mod tests {
-    use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+    use rune::{Env, Key, Runtime, TextEdit};
 
     use super::*;
-
-    fn press(rt: &mut Runtime<State>, key: Key) {
-        rt.key(KeyEvent { key, mods: Mods::default() });
-        rt.frame(0.0);
-    }
+    use crate::test_support::{press, right_click};
 
     /// Typing `:fi`, picking 🔥 from the popup with the keyboard, then 😀 from the picker.
     #[test]
@@ -699,13 +695,6 @@ mod tests {
         rt.click("emoji-picker/scrim");
         rt.frame(0.0);
         assert!(rt.state.chat.picker.is_none());
-    }
-
-    fn right_click(rt: &mut Runtime<State>, key: &str) {
-        let (x, y) = rt.find(key).expect(key);
-        rt.secondary_down(x, y);
-        rt.secondary_up(x, y);
-        rt.frame(0.0);
     }
 
     /// Emoji put in the draft go first in "recently used", and a right-click makes one a

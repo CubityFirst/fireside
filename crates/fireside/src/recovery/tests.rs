@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use fireside_core::store::Paths;
 use fireside_core::{Event, IdentitySummary, ServerEvent};
 use fireside_proto::sign_in::SignIn as Offer;
@@ -9,6 +7,7 @@ use rune::{Env, Runtime};
 use super::*;
 use crate::sign_in::Step;
 use crate::state::Status;
+use crate::test_support::Scratch;
 
 /// Someone looking at the first of two servers that have a provider, connected to both, with their
 /// identity on disk.
@@ -16,20 +15,14 @@ struct World {
     rt: Runtime<State>,
     commands: Box<dyn FnMut() -> Vec<Command>>,
     me: Identity,
-    home: PathBuf,
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
+    _home: Scratch,
 }
 
 impl World {
     fn new() -> Self {
         let me = Identity::generate("Ash").unwrap();
-        let home = std::env::temp_dir().join(format!("fireside-recovery-{}", me.uid()));
-        let paths = Paths { dir: home.clone() };
+        let home = Scratch::new(&format!("recovery-{}", me.uid()));
+        let paths = Paths { dir: home.0.clone() };
         store::save_identity(&me, &paths.identity()).unwrap();
         let mut s = crate::offline_state();
         crate::demo(&mut s);
@@ -46,7 +39,7 @@ impl World {
         let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 900.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let commands = Box::new(move || std::iter::from_fn(|| commands.try_recv().ok()).collect());
-        Self { rt, commands, me, home }
+        Self { rt, commands, me, _home: home }
     }
 
     fn event(&mut self, server: usize, event: ServerEvent) {

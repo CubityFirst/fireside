@@ -2939,6 +2939,8 @@ mod tests {
         let other = s.ctx.db.create_channel("other", ChannelKind::Text, None).await.unwrap();
         s.ctx.channels_changed(None).await.unwrap();
         post(&s.ctx, general, 2).await;
+        // Times are unique in a channel, so two in one millisecond put the second ahead of the clock.
+        tokio::time::sleep(Duration::from_millis(5)).await;
         let elsewhere = post(&s.ctx, other, 1).await[0];
         let (mut c, _) = Client::connect(&s.ctx, "ash", CAPS).await;
 

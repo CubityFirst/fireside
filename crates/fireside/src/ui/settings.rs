@@ -489,7 +489,7 @@ fn voice(s: &State, window_width: f32, p: &Palette) -> El {
             |s, v, done| {
                 s.set_volume(true, v);
                 if done {
-                    s.commit_volume()
+                    s.save_settings()
                 }
             },
             p,
@@ -502,7 +502,7 @@ fn voice(s: &State, window_width: f32, p: &Palette) -> El {
             |s, v, done| {
                 s.set_volume(false, v);
                 if done {
-                    s.commit_volume()
+                    s.save_settings()
                 }
             },
             p,
@@ -810,7 +810,7 @@ fn mic_test(s: &State, window_width: f32, p: &Palette) -> El {
             |s: &mut State, d: &mut Drag, _: &mut Tx| {
                 s.set_threshold(y_to_db(d.y, d.h));
                 if d.phase == Phase::Up {
-                    s.commit_threshold();
+                    s.save_settings();
                 }
             },
         );

@@ -123,11 +123,7 @@ impl State {
         self.pick_file(tx, options, |s, picked| {
             let stem = picked.as_ref().map(|p| p.stem.clone()).unwrap_or_default();
             // Emoji are drawn at most a few lines tall, so 128 px is plenty even on HiDPI.
-            let Some(bytes) = s.check_picked_image(picked, limits::MAX_EMOJI_BYTES, 128) else { return };
-            let Ok(hash) = fireside_proto::image::validate(&bytes) else {
-                s.error = Some("Emoji must be PNG, JPEG, WebP or GIF images.".into());
-                return;
-            };
+            let Some((hash, bytes)) = s.check_picked_image(picked, limits::MAX_EMOJI_BYTES, 128) else { return };
             let name = name_from_file(&stem, current(s));
             s.add_custom_emoji(name, hash, bytes);
         });

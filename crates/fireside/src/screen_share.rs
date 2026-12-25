@@ -122,9 +122,7 @@ impl State {
             return Some("This server doesn't carry sound with screen shares.".into());
         }
         if let Err(why) = &picker.sound_check {
-            let mut rest = why.chars();
-            let first = rest.next()?.to_uppercase();
-            return Some(format!("{first}{}.", rest.as_str()));
+            return Some(crate::ui::sentence(why));
         }
         let server = self.servers.iter().find(|s| s.bookmark.id == picker.server)?;
         (!server.may_speak(server.me()?)).then(|| "You need permission to speak in this channel to send sound.".into())
@@ -214,30 +212,16 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use fireside_core::video::Picture;
-    use fireside_core::{IdentitySummary, ServerEvent, store};
+    use fireside_core::{ServerEvent, store};
     use fireside_proto::{ServerMsg, UserInfo};
     use fireside_video::{EncodedFrame, FrameSink, ShareConfig, SharePreview, Sharer};
 
     use super::*;
     use crate::state::Server;
+    use crate::test_support::{channel, user};
 
     fn me(voice_channel: Option<i64>) -> UserInfo {
-        UserInfo {
-            session: 1,
-            uid: "me".into(),
-            nickname: "ember".into(),
-            avatar: None,
-            roles: vec![],
-            first_seen: 0,
-            voice_channel,
-            voice: Default::default(),
-            security_level: 8,
-            profile: Default::default(),
-            public_key: [0; 32],
-            presence: Default::default(),
-            idle: false,
-            entry_sound: None,
-        }
+        UserInfo { voice_channel, ..user(1, "me") }
     }
 
     fn source(id: usize, name: &str) -> CaptureSource {
@@ -250,14 +234,7 @@ mod tests {
 
     /// In voice on server 1, sharing a window whose picture is showing.
     fn sharing() -> State {
-        let summary = IdentitySummary {
-            uid: "me".into(),
-            nickname: "ember".into(),
-            security_level: 8,
-            avatar: None,
-            profile: Default::default(),
-        };
-        let mut s = State::new(summary, Vec::new(), store::Settings::default(), None, None, None);
+        let mut s = crate::test_support::state();
         let mut server =
             Server::new(store::Bookmark { id: 1, name: "x".into(), address: "x.example".into(), fingerprint: None });
         server.session = Some(1);
@@ -382,17 +359,8 @@ mod tests {
         assert!(offered(old).contains("doesn't carry sound"));
         // Nobody may speak in this channel.
         let hushed = |s: &mut State| {
-            s.servers[0].channels = vec![fireside_proto::Channel {
-                id: 3,
-                name: "Stage".into(),
-                kind: fireside_proto::ChannelKind::Voice,
-                position: 0,
-                voice: Default::default(),
-                topic: String::new(),
-                category: None,
-                slow_mode_secs: 0,
-                overwrites: Vec::new(),
-            }];
+            let kind = fireside_proto::ChannelKind::Voice;
+            s.servers[0].channels = vec![fireside_proto::Channel { kind, ..channel(3, "Stage") }];
         };
         assert!(offered(hushed).contains("permission to speak"));
 

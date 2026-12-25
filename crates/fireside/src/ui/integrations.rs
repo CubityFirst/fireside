@@ -9,7 +9,7 @@ use rune::{Color, El, Tx, col, el, icon, row, text};
 
 use super::server::{POPUP_ROW, popup_card};
 use super::settings::card;
-use super::widgets::{self, Kind, button, dropdown, field, icon_button, input, separator};
+use super::widgets::{self, Kind, button, dropdown, field, icon_button, input, sentence, separator};
 use crate::icons;
 use crate::integrations::{CommandList, Confirm, Editing, Form};
 use crate::schedule;
@@ -268,13 +268,6 @@ fn off_if(off: bool, control: El) -> El {
 
 fn warning(words: &str, p: &Palette) -> El {
     text(words.to_owned()).font(theme::LABEL).color(p.warn).w_full().wrap()
-}
-
-/// The server's reasons are parts of sentences.
-fn sentence(why: &str) -> String {
-    let mut chars = why.chars();
-    let first: String = chars.next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-    format!("{first}{}{}", chars.as_str(), if why.ends_with(['.', '?', '!']) { "" } else { "." })
 }
 
 fn channel_name(server: &Server, id: ChannelId) -> String {
@@ -607,12 +600,6 @@ fn app_fields(server: &Server, form: &Form, out: El, p: &Palette) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reasons_read_as_sentences() {
-        assert_eq!(sentence("that webhook is gone"), "That webhook is gone.");
-        assert_eq!(sentence(""), ".");
-    }
 
     /// Everything on the page stays inside it, at the narrowest the window gets.
     #[test]

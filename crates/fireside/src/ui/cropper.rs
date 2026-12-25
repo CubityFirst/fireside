@@ -84,7 +84,7 @@ impl Cropper {
             raster_rgba_contain(&original, fit(sw), fit(sh), ImageLimits::default()).map_err(unreadable)?;
         let rgba: Arc<[u8]> = rgba.into();
         Ok(Cropper {
-            animated: crate::picture::is_animated(&original),
+            animated: fireside_proto::image::inspect(&original).is_ok_and(|i| i.frames > 1),
             original,
             w,
             h,

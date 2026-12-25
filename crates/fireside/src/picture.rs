@@ -45,65 +45,6 @@ pub fn encode(w: u32, h: u32, rgba: &[u8], max_bytes: usize) -> Result<Vec<u8>, 
     fit(png, max_bytes, w.max(h) * 3 / 4)
 }
 
-/// Whether `bytes` is an animated GIF, PNG (APNG) or WebP, from its headers alone.
-pub fn is_animated(bytes: &[u8]) -> bool {
-    use fireside_proto::ImageFormat;
-    match fireside_proto::image::sniff(bytes) {
-        Some(ImageFormat::Gif) => gif_frames(bytes) > 1,
-        // VP8X's flags: bit 1 says there's an animation.
-        Some(ImageFormat::Webp) => bytes.len() > 20 && &bytes[12..16] == b"VP8X" && bytes[20] & 0x02 != 0,
-        // An APNG has an acTL chunk before its first IDAT.
-        Some(ImageFormat::Png) => {
-            let mut at = 8;
-            while at + 8 <= bytes.len() {
-                let len = u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
-                match &bytes[at + 4..at + 8] {
-                    b"acTL" => return true,
-                    b"IDAT" | b"IEND" => return false,
-                    _ => at = at.saturating_add(12).saturating_add(len),
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-/// Counts a GIF's frames (image descriptors) by walking its blocks, stopping at two.
-fn gif_frames(bytes: &[u8]) -> usize {
-    /// Skips a run of data sub-blocks starting at `at`, returning the offset after them.
-    fn skip_sub_blocks(bytes: &[u8], mut at: usize) -> Option<usize> {
-        loop {
-            let len = *bytes.get(at)? as usize;
-            at += 1 + len;
-            if len == 0 {
-                return Some(at);
-            }
-        }
-    }
-    let Some(&flags) = bytes.get(10) else { return 0 };
-    let mut at = 13 + if flags & 0x80 != 0 { 3 << ((flags & 7) + 1) } else { 0 };
-    let mut frames = 0;
-    while frames < 2 {
-        match bytes.get(at) {
-            Some(0x2C) => {
-                let Some(&local) = bytes.get(at + 9) else { break };
-                at += 10 + if local & 0x80 != 0 { 3 << ((local & 7) + 1) } else { 0 };
-                // LZW minimum code size, then the image data.
-                let Some(next) = skip_sub_blocks(bytes, at + 1) else { break };
-                at = next;
-                frames += 1;
-            }
-            Some(0x21) => {
-                let Some(next) = skip_sub_blocks(bytes, at + 2) else { break };
-                at = next;
-            }
-            _ => break,
-        }
-    }
-    frames
-}
-
 /// The smallest encoding of these pixels that fits, preferring lossless when it's competitive.
 fn encode_within(w: u32, h: u32, rgba: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
     let lossless = [encode_webp_lossless(w, h, rgba), encode_png_rgba8(w, h, rgba)]
@@ -180,31 +121,6 @@ mod tests {
         let out = fit(png, 256 * 1024, 128).unwrap();
         assert!(out.len() <= 256 * 1024);
         assert_ne!(fireside_proto::image::sniff(&out), Some(fireside_proto::ImageFormat::Jpeg));
-    }
-
-    #[test]
-    fn spots_animations() {
-        // A 1x1 GIF with no colour table: header, screen descriptor, then `frames` images.
-        let gif = |frames: usize| {
-            let mut b = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
-            for _ in 0..frames {
-                b.extend_from_slice(b"\x21\xF9\x04\x00\x0A\x00\x00\x00"); // graphic control
-                b.extend_from_slice(b"\x2C\x00\x00\x00\x00\x01\x00\x01\x00\x00"); // descriptor
-                b.extend_from_slice(b"\x02\x02\x44\x01\x00"); // LZW data
-            }
-            b.push(0x3B);
-            b
-        };
-        assert!(!is_animated(&gif(1)));
-        assert!(is_animated(&gif(3)));
-        let png = encode_png_rgba8(2, 2, &[9; 16]).unwrap();
-        assert!(!is_animated(&png));
-        let mut apng = png[..8].to_vec();
-        apng.extend_from_slice(b"\x00\x00\x00\x08acTL\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00");
-        apng.extend_from_slice(&png[8..]);
-        assert!(is_animated(&apng));
-        let webp = encode_webp_lossless(2, 2, &[9; 16]).unwrap();
-        assert!(!is_animated(&webp));
     }
 
     #[test]

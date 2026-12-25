@@ -60,6 +60,7 @@ use fireside_proto::{
 use tokio::sync::mpsc;
 
 /// The files voice messages are ([`voice_message::VoiceMessage`]).
+pub use fireside_audio::vad::SILENCE_DB;
 pub use fireside_audio::voice_message;
 /// Making soundboard clips from audio files ([`sound::from_file`]).
 pub use fireside_audio::{AudioDevice, NoiseSuppression, sound};

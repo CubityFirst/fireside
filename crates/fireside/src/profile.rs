@@ -107,13 +107,7 @@ impl ProfileForm {
     /// The profile as typed, with blank link rows dropped, or the first problem. Links are
     /// numbered as the rows on the page.
     pub fn draft(&self) -> Result<UserProfile, String> {
-        let sentence = |e: &dyn std::fmt::Display| {
-            let mut msg = e.to_string();
-            if let Some(first) = msg.get_mut(..1) {
-                first.make_ascii_uppercase();
-            }
-            msg + "."
-        };
+        let sentence = |e: &dyn std::fmt::Display| crate::ui::sentence(&e.to_string());
         let mut links: Vec<ProfileLink> = Vec::new();
         for i in 0..self.links.len() {
             match self.link_status(i) {
@@ -307,45 +301,22 @@ pub fn ago(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fireside_core::IdentitySummary;
-    use fireside_core::store::{Bookmark, Settings};
-    use fireside_proto::{UserInfo, VoiceState};
+    use fireside_core::store::Bookmark;
 
     #[test]
     fn author_who_left_opens_their_offline_card() {
-        let me = IdentitySummary {
-            uid: "me".into(),
-            nickname: "me".into(),
-            security_level: 8,
-            avatar: None,
-            profile: Default::default(),
-        };
         let bookmark = Bookmark { id: 1, name: "test".into(), address: String::new(), fingerprint: None };
-        let mut s = State::new(me, vec![bookmark], Settings::default(), None, None, None);
+        let mut s = crate::test_support::state();
+        s.servers.push(crate::state::Server::new(bookmark));
         s.select(0);
-        s.servers[0].users.push(UserInfo {
-            session: 7,
-            uid: "rook".into(),
-            nickname: "Rook".into(),
-            avatar: None,
-            roles: Vec::new(),
-            first_seen: 0,
-            voice_channel: None,
-            voice: VoiceState::default(),
-            security_level: 9,
-            profile: UserProfile::default(),
-            public_key: [0; 32],
-            presence: Default::default(),
-            idle: false,
-            entry_sound: None,
-        });
+        s.servers[0].users.push(crate::test_support::user(7, "rook"));
         s.open_profile_card(Some(7), "msg-1/author".into(), Side::Right);
         assert!(s.card_is_live());
         // They disconnect; the card disappears. Clicking their name again opens the offline card
         // rather than toggling the invisible one off.
         s.servers[0].users.clear();
         assert!(!s.card_is_live());
-        s.open_offline_card("rook".into(), "Rook".into(), "msg-1/author".into(), Side::Right);
+        s.open_offline_card("rook".into(), "rook".into(), "msg-1/author".into(), Side::Right);
         assert!(s.card_is_live());
         assert_eq!(s.profile_card.as_ref().and_then(|c| c.offline.as_ref()).map(|a| a.uid.as_str()), Some("rook"));
         // You aren't connected either, but yours is still your own card.

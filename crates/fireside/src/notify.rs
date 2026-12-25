@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use fireside_core::notifications::{self, Effective, Kind, Level, LoadError, Notifications, Rule, Source, Temporary};
 use fireside_core::{Command, Uid};
-use fireside_proto::{ChannelId, ChannelKind, PRESENCE_VERSION, Presence, TextMessage};
+use fireside_proto::{ChannelId, ChannelKind, Presence, TextMessage};
 use rune::{Cx, PopupItem, PopupMenu, Tx};
 use web_time::Instant;
 
@@ -435,10 +435,10 @@ impl State {
     // Alerts
 
     /// Whether you're on Do Not Disturb as far as server `index` goes: your status there, or on
-    /// one too old to have statuses, the one you show elsewhere.
+    /// one you haven't connected to yet, the one you show elsewhere.
     pub fn do_not_disturb(&self, index: usize) -> bool {
         let Some(server) = self.servers.get(index) else { return false };
-        let me = if server.supports(PRESENCE_VERSION) { server.me() } else { self.my_info() };
+        let me = if server.protocol == 0 { self.my_info() } else { server.me() };
         me.is_some_and(|u| u.presence == Presence::DoNotDisturb)
     }
 
@@ -505,14 +505,16 @@ mod tests {
     use fireside_core::store::{Bookmark, Paths, Settings};
     use fireside_core::{CoreHandle, Event, Identity, IdentitySummary, ServerEvent};
     use fireside_proto::{
-        Channel, ChannelRead, ClientMsg, EVERYONE_ROLE, MassMention, Permissions, Role, ServerInfo, ServerMsg,
-        UserInfo, VOICE_CHAT_SINCE, VoiceSettings,
+        Channel, ClientMsg, EVERYONE_ROLE, MassMention, Permissions, Role, ServerInfo, ServerMsg, UserInfo,
+        VOICE_CHAT_SINCE,
     };
     use rune::{Env, Runtime};
 
     use super::*;
     use crate::bans::Removed;
+    use crate::reads::tests::{marks, read as counted};
     use crate::state::{Page, Status};
+    use crate::test_support::{Scratch, channel, right_click, role};
 
     /// The commands the app sent the core.
     struct Commands(Box<dyn FnMut() -> Option<Command>>);
@@ -544,47 +546,13 @@ mod tests {
     }
 
     fn user(session: u32, uid: &str) -> UserInfo {
-        UserInfo {
-            session,
-            uid: uid.into(),
-            nickname: format!("u{session}"),
-            avatar: None,
-            roles: if session == 1 { vec![ROLE] } else { vec![] },
-            first_seen: 0,
-            voice_channel: None,
-            voice: Default::default(),
-            security_level: 8,
-            profile: Default::default(),
-            public_key: [0; 32],
-            presence: Default::default(),
-            idle: false,
-            entry_sound: None,
-        }
+        let roles = if session == 1 { vec![ROLE] } else { vec![] };
+        UserInfo { roles, ..crate::test_support::user(session, uid) }
     }
 
     fn connected(uid: &str, version: u32) -> ServerEvent {
-        let channel = |id| Channel {
-            id,
-            name: format!("c{id}"),
-            kind: ChannelKind::Text,
-            position: id as i32,
-            voice: VoiceSettings::default(),
-            topic: String::new(),
-            category: None,
-            slow_mode_secs: 0,
-            overwrites: Vec::new(),
-        };
-        let role = |id, permissions| Role {
-            id,
-            name: format!("r{id}"),
-            color: None,
-            permissions,
-            position: 0,
-            hoist: false,
-            mentionable: true,
-            icon: None,
-            color_end: None,
-        };
+        let channel = |id| channel(id, &format!("c{id}"));
+        let role = |id, permissions| Role { mentionable: true, ..role(id, permissions) };
         ServerEvent::Connected {
             version,
             session: 1,
@@ -638,22 +606,8 @@ mod tests {
     fn message(channel: ChannelId) -> TextMessage {
         use std::sync::atomic::{AtomicI64, Ordering};
         static ID: AtomicI64 = AtomicI64::new(1);
-        TextMessage {
-            id: ID.fetch_add(1, Ordering::Relaxed),
-            channel,
-            author_uid: "them".into(),
-            author_nickname: "them".into(),
-            body: "hi".into(),
-            sent_at: 0,
-            pings: Vec::new(),
-            mass: None,
-            role_pings: Vec::new(),
-            reply: None,
-            edited_at: None,
-            pinned: None,
-            reactions: Vec::new(),
-            attachments: Vec::new(),
-        }
+        let id = ID.fetch_add(1, Ordering::Relaxed);
+        TextMessage { channel, author_uid: "them".into(), ..crate::chat_message(id, "them", 0, "hi", None) }
     }
 
     /// Delivers a message, and says how it alerted you.
@@ -814,11 +768,7 @@ mod tests {
         on(&mut s, 1, ServerEvent::Message(ServerMsg::UserUpdated(me)));
         let direct = at_me(&s, 2);
         assert_eq!(deliver(&mut s, 1, direct.clone()), alert(false, false));
-        assert_eq!(deliver(&mut s, 2, direct.clone()), alert(true, true));
-        // One too old to know your status goes by the one you show elsewhere.
-        let uid = s.me.uid.clone();
-        on(&mut s, 2, connected(&uid, PRESENCE_VERSION - 1));
-        assert_eq!(deliver(&mut s, 2, direct), alert(false, false));
+        assert_eq!(deliver(&mut s, 2, direct), alert(true, true));
         assert_eq!(commands.chimes(), 1);
     }
 
@@ -847,11 +797,6 @@ mod tests {
         assert_eq!(commands.chimes(), 0);
         // And what's set still applies after it.
         assert_eq!(deliver(&mut s, 1, message(2)), SOUND);
-    }
-
-    /// What the server counted in `channel`: `latest`, how far you've read, and what's after that.
-    fn counted(channel: ChannelId, latest: i64, read: i64, unread: u32, mentions: u32) -> ChannelRead {
-        ChannelRead { channel, latest, read, first_unread: (unread > 0).then_some(read + 1), unread, mentions }
     }
 
     #[test]
@@ -947,11 +892,7 @@ mod tests {
             // It only heard of the first.
             on(&mut s, 1, ServerEvent::Message(ServerMsg::ReadState(vec![counted(1, base + 3, base + 1, 2, 0)])));
             s.flush_reads();
-            let marks = commands.sent().into_iter().filter_map(|m| match m {
-                ClientMsg::MarkRead { channels } => Some(channels),
-                _ => None,
-            });
-            (s.servers[0].reads.unread(1), marks.flatten().collect::<Vec<_>>())
+            (s.servers[0].reads.unread(1), marks(commands.sent()))
         };
         let muted = run(true);
         assert_eq!(muted, run(false));
@@ -960,10 +901,9 @@ mod tests {
 
     #[test]
     fn a_mute_set_with_the_clock_ahead_doesnt_last_for_years() {
-        let home = std::env::temp_dir().join(format!("fireside-notify-clock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = Scratch::new("notify-clock");
         let me = Identity::generate("me").unwrap();
-        let (mut s, _commands) = app_as(&me, Some(home.clone()));
+        let (mut s, _commands) = app_as(&me, Some(home.0.clone()));
         s.change_notify(1, None, Change::ForAWhile(Level::Nothing, 60));
         let year = 365 * 24 * 60 * MINUTE_MS;
         let bookmark = s.servers[0].bookmark.clone();
@@ -977,12 +917,11 @@ mod tests {
             assert!((59 * MINUTE_MS..=60 * MINUTE_MS).contains(&left), "{left}");
         };
         // Noticed as a message arrives, and after a restart.
-        let (restarted, _commands) = app_as(&me, Some(home.clone()));
+        let (restarted, _commands) = app_as(&me, Some(home.0.clone()));
         lasts(&restarted);
         let m = at_me(&s, 2);
         assert_eq!(deliver(&mut s, 1, m), None);
         lasts(&s);
-        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -1003,11 +942,10 @@ mod tests {
     }
 
     /// An identity's settings file, in a home of its own, with a level and a mute in it.
-    fn saved(name: &str) -> (Identity, PathBuf, PathBuf) {
-        let home = std::env::temp_dir().join(format!("fireside-notify-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+    fn saved(name: &str) -> (Identity, Scratch, PathBuf) {
+        let home = Scratch::new(&format!("notify-{name}"));
         let me = Identity::generate("me").unwrap();
-        let (mut s, _commands) = app_as(&me, Some(home.clone()));
+        let (mut s, _commands) = app_as(&me, Some(home.0.clone()));
         assert_eq!(s.error, None, "having none yet isn't a failure");
         s.change_notify(1, None, Change::Level(Some(Level::All)));
         s.change_notify(2, None, Change::ForAWhile(Level::Nothing, 60));
@@ -1022,7 +960,7 @@ mod tests {
         for (n, text) in [(1, "[[server]]\nid = 1\naddr"), (2, "")] {
             let text = format!("{text}\u{fffd} not toml");
             std::fs::write(&file, &text).unwrap();
-            let (mut s, _commands) = app_as(&me, Some(home.clone()));
+            let (mut s, _commands) = app_as(&me, Some(home.0.clone()));
             assert!(s.error.take().unwrap().contains("damaged"), "you're told");
             // Nothing is written until you change something.
             let m = at_me(&s, 2);
@@ -1033,7 +971,7 @@ mod tests {
             s.change_notify(1, Some(2), Change::Level(Some(Level::All)));
             assert_eq!(s.error, None);
             assert_eq!(std::fs::read_to_string(file.with_extension(format!("damaged-{n}"))).unwrap(), text);
-            let (s, _commands) = app_as(&me, Some(home.clone()));
+            let (s, _commands) = app_as(&me, Some(home.0.clone()));
             assert_eq!(s.error, None);
             assert_eq!(s.notify_level(&s.servers[0], None, now_ms()).level, Level::Nothing);
             assert_eq!(s.notify_level(&s.servers[0], Some(2), now_ms()).level, Level::All);
@@ -1041,7 +979,6 @@ mod tests {
         let first = std::fs::read_to_string(file.with_extension("damaged-1")).unwrap();
         assert!(first.starts_with("[[server]]"), "the second didn't take its place");
         assert!(!file.with_extension("damaged-3").exists());
-        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -1059,7 +996,7 @@ mod tests {
         };
         let before = std::fs::read(&file).unwrap();
         lock();
-        let (mut s, _commands) = app_as(&me, Some(home.clone()));
+        let (mut s, _commands) = app_as(&me, Some(home.0.clone()));
         assert!(s.error.take().unwrap().contains("Couldn't load"));
         // Neither a message nor a change writes anything, and the change says why it wasn't made.
         assert_eq!(deliver(&mut s, 1, message(2)), None);
@@ -1072,10 +1009,10 @@ mod tests {
         // It can be read again by the next message, or the next change, which adds to it.
         assert_eq!(deliver(&mut s, 1, message(2)), SOUND);
         lock();
-        let (mut s, _commands) = app_as(&me, Some(home.clone()));
+        let (mut s, _commands) = app_as(&me, Some(home.0.clone()));
         unlock();
         s.change_notify(1, Some(2), Change::Level(Some(Level::Nothing)));
-        let (s, _commands) = app_as(&me, Some(home.clone()));
+        let (s, _commands) = app_as(&me, Some(home.0.clone()));
         let level = |server: usize, channel| s.notify_level(&s.servers[server], channel, now_ms());
         assert_eq!((level(0, None).level, level(0, Some(2)).level), (Level::All, Level::Nothing));
         assert_eq!(level(1, None).source, Source::ServerTemporary);
@@ -1083,13 +1020,12 @@ mod tests {
         assert_eq!(files, 1, "nothing was set aside");
         // It turns out to be damaged as you change something.
         lock();
-        let (mut s, _commands) = app_as(&me, Some(home.clone()));
+        let (mut s, _commands) = app_as(&me, Some(home.0.clone()));
         unlock();
         std::fs::write(&file, "damaged").unwrap();
         s.change_notify(1, None, Change::Level(Some(Level::All)));
         assert!(s.error.unwrap().contains("are damaged"));
         assert_eq!(std::fs::read(file.with_extension("damaged-1")).unwrap(), b"damaged");
-        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -1139,8 +1075,7 @@ mod tests {
         on(&mut s, 1, ServerEvent::Disconnected { reason: "you're banned here".into() });
         assert!(empty(&s));
         // Every page there still draws without them.
-        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 1400.0), Env::new(true, 1.0));
-        rt.frame(0.0);
+        let mut rt = view(s);
         rt.update(|s, _| s.select(0));
         rt.frame(0.0);
         rt.update(|s, _| s.open_server_settings(ServerTab::Notifications));
@@ -1266,10 +1201,9 @@ mod tests {
         for (what, open) in ways {
             std::fs::rename(&file, &real).unwrap();
             std::fs::create_dir(&file).unwrap();
-            let (mut s, _commands) = app_as(&me, Some(home.clone()));
+            let (mut s, _commands) = app_as(&me, Some(home.0.clone()));
             s.error = None;
-            let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 1400.0), Env::new(true, 1.0));
-            rt.frame(0.0);
+            let mut rt = view(s);
             let muted = |rt: &Runtime<State>| {
                 rt.state.notify_level(&rt.state.servers[1], None, now_ms()).source == Source::ServerTemporary
             };
@@ -1287,21 +1221,19 @@ mod tests {
                 assert_eq!(menu.find("notify/end").unwrap().title(), "Unmute (1 h left)");
             }
         }
-        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
     fn a_damaged_file_you_removed_yourself_doesnt_stop_saving() {
         let (me, home, file) = saved("removed");
         std::fs::write(&file, "damaged").unwrap();
-        let (mut s, _commands) = app_as(&me, Some(home.clone()));
+        let (mut s, _commands) = app_as(&me, Some(home.0.clone()));
         assert!(s.error.take().unwrap().contains("damaged"));
         std::fs::remove_file(&file).unwrap();
         s.change_notify(1, None, Change::Level(Some(Level::Nothing)));
         assert_eq!(s.error, None);
-        let (s, _commands) = app_as(&me, Some(home.clone()));
+        let (s, _commands) = app_as(&me, Some(home.0.clone()));
         assert_eq!(s.notify_level(&s.servers[0], None, now_ms()).level, Level::Nothing);
-        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -1351,9 +1283,8 @@ mod tests {
     #[test]
     fn switching_identity_leaves_nothing_read_or_set() {
         let (a, b) = (Identity::generate("a").unwrap(), Identity::generate("b").unwrap());
-        let home = std::env::temp_dir().join(format!("fireside-notify-switch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        let (mut s, mut commands) = app_as(&a, Some(home.clone()));
+        let home = Scratch::new("notify-switch");
+        let (mut s, mut commands) = app_as(&a, Some(home.0.clone()));
         let base = 1_000_000;
         let caught_up = |s: &mut State, read, unread, mentions| {
             for server in [1, 2] {
@@ -1370,11 +1301,7 @@ mod tests {
         deliver(&mut s, 1, TextMessage { id: base + 1, ..message(1) });
         let m = TextMessage { id: base + 2, ..at_me(&s, 1) };
         deliver(&mut s, 1, m);
-        let told = commands.sent().into_iter().filter_map(|m| match m {
-            ClientMsg::MarkRead { channels } => Some(channels),
-            _ => None,
-        });
-        assert_eq!(told.flatten().last(), Some((1, base)), "the last two are waiting their turn");
+        assert_eq!(marks(commands.sent()).last(), Some(&(1, base)), "the last two are waiting their turn");
 
         s.apply(Event::Identity(summary_of(&b)));
         // Between the two the old identity's counts are still here, and nothing alerts by them.
@@ -1397,7 +1324,6 @@ mod tests {
         assert_eq!(deliver(&mut s, 1, TextMessage { id: base + 4, ..message(2) }), None, "back to mentions only");
         let m = TextMessage { id: base + 4, ..at_me(&s, 2) };
         assert_eq!(deliver(&mut s, 2, m), SOUND, "and not muted");
-        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1416,10 +1342,9 @@ mod tests {
 
     #[test]
     fn each_identity_has_its_own_settings_and_they_last() {
-        let home = std::env::temp_dir().join(format!("fireside-notify-identities-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = Scratch::new("notify-identities");
         let (a, b) = (Identity::generate("a").unwrap(), Identity::generate("b").unwrap());
-        let (mut s, _commands) = app_as(&a, Some(home.clone()));
+        let (mut s, _commands) = app_as(&a, Some(home.0.clone()));
         s.change_notify(1, Some(2), Change::Level(Some(Level::All)));
         s.change_notify(2, None, Change::ForAWhile(Level::Nothing, 60));
 
@@ -1439,25 +1364,24 @@ mod tests {
         assert_eq!(deliver(&mut s, 1, m), None);
 
         // After a restart each still has its own.
-        let (mut s, _commands) = app_as(&a, Some(home.clone()));
+        let (mut s, _commands) = app_as(&a, Some(home.0.clone()));
         assert_eq!(deliver(&mut s, 1, message(2)), SOUND);
         let m = at_me(&s, 2);
         assert_eq!(deliver(&mut s, 2, m), None, "still muted");
-        let (mut s, _commands) = app_as(&b, Some(home.clone()));
+        let (mut s, _commands) = app_as(&b, Some(home.0.clone()));
         let m = at_me(&s, 2);
         assert_eq!(deliver(&mut s, 1, m), None);
 
         // Leaving a server forgets it for both; joining it again starts over.
         s.remove_server(1);
         for me in [&a, &b] {
-            let (mut s, _commands) = app_as(me, Some(home.clone()));
+            let (mut s, _commands) = app_as(me, Some(home.0.clone()));
             assert_eq!(deliver(&mut s, 1, message(2)), None);
             let m = at_me(&s, 2);
             assert_eq!(deliver(&mut s, 1, m), SOUND);
         }
-        let (s, _commands) = app_as(&a, Some(home.clone()));
+        let (s, _commands) = app_as(&a, Some(home.0.clone()));
         assert_eq!(s.notify_level(&s.servers[1], None, now_ms()).level, Level::Nothing, "the other server's stay");
-        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -1489,21 +1413,12 @@ mod tests {
     fn runtime(scene: fn(&mut State)) -> Runtime<State> {
         let mut s = crate::offline_state();
         scene(&mut s);
-        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 1400.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        rt
+        view(s)
     }
 
     fn pick(rt: &mut Runtime<State>, id: &str) {
         assert!(rt.popup_menu().expect("a menu opens").find(id).is_some_and(|i| i.is_enabled()), "{id}");
         rt.resolve_popup(Some(id)).unwrap();
-        rt.frame(0.0);
-    }
-
-    fn right_click(rt: &mut Runtime<State>, key: &str) {
-        let (x, y) = rt.find(key).expect(key);
-        rt.secondary_down(x, y);
-        rt.secondary_up(x, y);
         rt.frame(0.0);
     }
 

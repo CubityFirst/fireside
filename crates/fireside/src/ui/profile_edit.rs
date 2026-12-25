@@ -6,7 +6,7 @@ use rune::{Color, El, auto_grow, col, edit_access, el, icon, row, spacer, text, 
 
 use super::profile_card::{CARD_WIDTH, CardData, card_body};
 use super::settings::card;
-use super::widgets::{Kind, button, field, icon_button, input};
+use super::widgets::{Kind, button, field, icon_button, input, sentence};
 use crate::icons;
 use crate::profile::BANNER_SWATCHES;
 use crate::state::State;
@@ -137,12 +137,6 @@ pub fn details(s: &State, p: &Palette) -> El {
                 .child(text("PREVIEW").font(theme::SECTION).color(p.muted))
                 .child(preview),
         )
-}
-
-/// "that isn't a valid web address" as a sentence.
-fn sentence(msg: &str) -> String {
-    let mut chars = msg.chars();
-    chars.next().map(|c| c.to_uppercase().chain(chars).collect::<String>() + ".").unwrap_or_default()
 }
 
 /// What the preview shows while you type: whatever parts of the form are valid so far.

@@ -55,6 +55,7 @@ mod tests {
     use rune::{Env, Runtime};
 
     use crate::state::{Page, ServerTab};
+    use crate::test_support::right_click;
 
     fn runtime() -> Runtime<crate::state::State> {
         let mut s = crate::offline_state();
@@ -62,13 +63,6 @@ mod tests {
         let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt
-    }
-
-    fn right_click(rt: &mut Runtime<crate::state::State>, key: &str) {
-        let (x, y) = rt.find(key).expect(key);
-        rt.secondary_down(x, y);
-        rt.secondary_up(x, y);
-        rt.frame(0.0);
     }
 
     /// Right-click a rail icon, Leave server, confirm: it's gone and the next one shows.

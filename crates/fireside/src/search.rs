@@ -735,6 +735,7 @@ mod tests {
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
     use super::*;
+    use crate::test_support::press;
 
     type Sent = Box<dyn FnMut() -> Vec<Command>>;
 
@@ -763,11 +764,6 @@ mod tests {
         for c in text.chars() {
             rt.key(KeyEvent { key: Key::Text(c.to_string()), mods: Mods::default() });
         }
-        rt.frame(0.0);
-    }
-
-    fn press(rt: &mut Runtime<State>, key: Key) {
-        rt.key(KeyEvent { key, mods: Mods::default() });
         rt.frame(0.0);
     }
 
@@ -917,16 +913,10 @@ mod tests {
             click(&mut rt, "chat/search");
             rt.state.search.channel = Some(2);
             rt.state.search.text = TextEdit::new("raid");
-            let s = &rt.state.servers[0];
-            let connected = ServerEvent::Connected {
-                version: fireside_proto::PROTOCOL_VERSION,
-                session: s.session.unwrap(),
-                info: s.info.clone().unwrap(),
-                roles: s.roles.clone(),
-                channels: s.channels.iter().filter(|c| still_there || c.id != 2).cloned().collect(),
-                users: s.users.clone(),
-                categories: s.categories.clone(),
-            };
+            let mut connected = crate::reads::tests::signed_in(&rt.state, fireside_proto::PROTOCOL_VERSION);
+            if let ServerEvent::Connected { channels, .. } = &mut connected {
+                channels.retain(|c| still_there || c.id != 2);
+            }
             rt.state.apply(Event::Server { server: 1, event: connected });
             assert_eq!(rt.state.search.channel, want);
             rt.state.run_search();

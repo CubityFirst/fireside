@@ -20,7 +20,6 @@ use crate::theme::{self, Palette};
 pub struct Typers(HashMap<(ChannelId, SessionId), i64>);
 
 impl Typers {
-    /// `session` is typing in `channel`.
     pub fn started(&mut self, channel: ChannelId, session: SessionId, now: i64) {
         self.0.retain(|_, until| *until > now);
         self.0.insert((channel, session), now + TYPING_SHOWN_MS as i64);
@@ -156,25 +155,7 @@ pub fn wake(s: &State, cx: &mut Cx<State>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn user(session: SessionId, uid: &str) -> UserInfo {
-        UserInfo {
-            session,
-            uid: uid.into(),
-            nickname: uid.into(),
-            avatar: None,
-            roles: vec![],
-            first_seen: 0,
-            voice_channel: None,
-            voice: Default::default(),
-            security_level: 0,
-            profile: Default::default(),
-            public_key: [0; 32],
-            presence: Default::default(),
-            idle: false,
-            entry_sound: None,
-        }
-    }
+    use crate::test_support::user;
 
     #[test]
     fn labels_name_up_to_three() {

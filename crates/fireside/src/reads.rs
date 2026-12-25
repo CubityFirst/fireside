@@ -113,12 +113,12 @@ impl Unread {
     /// Turns everything into a count.
     fn fold(&mut self) {
         self.base = ChannelRead {
-            channel: self.base.channel,
             latest: self.latest(),
             read: self.read(),
             first_unread: self.first(),
             unread: self.unread(),
             mentions: self.mentions(),
+            ..Default::default()
         };
         self.live.clear();
     }
@@ -181,7 +181,6 @@ impl Reads {
     /// Someone else's message arrived.
     pub(crate) fn arrived(&mut self, channel: ChannelId, id: MessageId, mention: bool) {
         let c = self.channels.entry(channel).or_default();
-        c.base.channel = channel;
         // Unless the server has counted it already. A count from an earlier connection can't have.
         if (id > c.base.latest || !c.fresh)
             && let Err(at) = c.live.binary_search_by_key(&id, |(id, _)| *id)
@@ -196,7 +195,6 @@ impl Reads {
     /// Everything in `channel` up to `message` has been read. True if that's news.
     fn mark(&mut self, channel: ChannelId, message: MessageId) -> bool {
         let c = self.channels.entry(channel).or_default();
-        c.base.channel = channel;
         let news = message > c.read();
         c.marked = c.marked.max(message);
         news
@@ -461,6 +459,18 @@ pub(crate) mod tests {
         s.apply(Event::Server { server, event: ServerEvent::Message(msg) });
     }
 
+    /// You're moved to `channel`'s call, or out of voice.
+    pub(crate) fn moved(s: &mut State, channel: Option<ChannelId>) {
+        let mut me = s.servers[0].me().expect("you").clone();
+        me.voice_channel = channel;
+        apply(s, ServerMsg::UserUpdated(me));
+    }
+
+    pub(crate) fn without(s: &mut State, channel: ChannelId) {
+        let channels = s.servers[0].channels.iter().filter(|c| c.id != channel).cloned().collect();
+        apply(s, ServerMsg::ChannelsUpdated(channels));
+    }
+
     pub(crate) fn text(channel: ChannelId, id: MessageId, who: &str) -> TextMessage {
         TextMessage { channel, ..crate::chat_message(id, who, 0, "hi", None) }
     }
@@ -470,7 +480,13 @@ pub(crate) mod tests {
     }
 
     /// `latest`, `read`, then how many are unread and mention you, the first of them right after.
-    fn read(channel: ChannelId, latest: MessageId, read: MessageId, unread: u32, mentions: u32) -> ChannelRead {
+    pub(crate) fn read(
+        channel: ChannelId,
+        latest: MessageId,
+        read: MessageId,
+        unread: u32,
+        mentions: u32,
+    ) -> ChannelRead {
         ChannelRead { channel, latest, read, first_unread: (unread > 0).then_some(read + 1), unread, mentions }
     }
 
@@ -478,7 +494,7 @@ pub(crate) mod tests {
         (s.servers[0].reads.unread(channel), s.servers[0].reads.mentions(channel))
     }
 
-    fn marks(sent: Vec<ClientMsg>) -> Vec<(ChannelId, MessageId)> {
+    pub(crate) fn marks(sent: Vec<ClientMsg>) -> Vec<(ChannelId, MessageId)> {
         let marks = sent.into_iter().filter_map(|m| match m {
             ClientMsg::MarkRead { channels } => Some(channels),
             _ => None,

@@ -54,6 +54,8 @@ mod search;
 mod sign_in;
 mod slow_mode;
 mod state;
+#[cfg(test)]
+mod test_support;
 mod theme;
 mod typing;
 mod ui;

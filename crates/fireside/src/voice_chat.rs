@@ -225,10 +225,7 @@ impl State {
         let pings = std::mem::take(&mut self.chosen_pings);
         let reply = self.replies.to.take();
         let held = self.integrations.held.take();
-        self.mention_pick = None;
-        self.mention_dismissed = None;
-        self.tab_cycle = None;
-        self.who = None;
+        self.forget_picks();
         let was = std::mem::replace(&mut self.voice_drafts.of, of);
         if !draft.text.is_empty() || reply.is_some() {
             self.voice_drafts.kept.insert(was, Kept { draft, pings, reply, held, from });
@@ -274,12 +271,8 @@ impl State {
         self.forget_refused(&voice);
         if self.voice_drafts.in_use() {
             self.draft.clear();
-            self.chosen_pings.clear();
             self.replies.to = None;
-            self.mention_pick = None;
-            self.mention_dismissed = None;
-            self.tab_cycle = None;
-            self.who = None;
+            self.forget_picks();
             self.stop_editing();
             self.forget_gif_picker();
             self.schedule.menu = None;
