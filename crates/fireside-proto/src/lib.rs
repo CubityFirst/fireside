@@ -64,6 +64,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod attachment;
+pub mod audit;
 pub mod av1;
 pub mod bans;
 pub mod bulk;
@@ -93,7 +94,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = sign_in::SINCE;
+pub const PROTOCOL_VERSION: u32 = audit::SINCE;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -930,6 +931,16 @@ pub enum ClientMsg {
         #[serde(default)]
         after: Option<String>,
     },
+    /// Ask for the newest entries of the audit log (see [`audit`]), or with `before`, the newest
+    /// older than the entry with that id. Needs `VIEW_AUDIT_LOG`. Answered with
+    /// [`ServerMsg::AuditLog`]; for the next page, ask again with `before` as that answer's
+    /// `next`. Since [`audit::SINCE`].
+    FetchAuditLog {
+        #[serde(default)]
+        before: Option<i64>,
+        #[serde(default)]
+        filter: audit::AuditFilter,
+    },
     /// Ask to sign in with the server's provider (see [`sign_in`]). Answered with
     /// [`ServerMsg::SignInStarted`]. Since [`sign_in::SINCE`], like the next three.
     StartSignIn,
@@ -1592,6 +1603,21 @@ pub enum ServerMsg {
     BanLifted {
         uid: String,
     },
+    /// Answer to [`ClientMsg::FetchAuditLog`] with the same `before` and `filter`: up to
+    /// [`audit::PAGE`] entries, newest first.
+    AuditLog {
+        #[serde(default)]
+        before: Option<i64>,
+        #[serde(default)]
+        filter: audit::AuditFilter,
+        entries: Vec<audit::AuditEntry>,
+        /// There may be more: ask again with this as `before`.
+        #[serde(default)]
+        next: Option<i64>,
+    },
+    /// Something was just logged. Only for people with `VIEW_AUDIT_LOG`, from [`audit::SINCE`].
+    /// One that happens while a page is on its way may be in both.
+    AuditLogged(audit::AuditEntry),
     /// How signing in stands for you: after the welcome if the server offers it, and to all your
     /// devices when it changes. Since [`sign_in::SINCE`], like the next five.
     SignIn(sign_in::SignIn),

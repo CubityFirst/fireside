@@ -69,6 +69,9 @@ pub fn for_older_client(mut msg: ServerMsg, channels: &[Channel]) -> Option<Serv
         | ServerMsg::Bans { .. }
         | ServerMsg::BanAdded(_)
         | ServerMsg::BanLifted { .. }
+        // Likewise for people who may read the audit log, from version 57.
+        | ServerMsg::AuditLog { .. }
+        | ServerMsg::AuditLogged(_)
         | ServerMsg::RolesUpdated(_)
         | ServerMsg::RoleUpdateDone { .. }
         | ServerMsg::ServerUpdated(_)

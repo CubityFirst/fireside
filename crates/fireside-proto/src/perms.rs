@@ -7,7 +7,7 @@
 //! ```text
 //! ADMINISTRATOR                 everything, including the base permissions
 //! ├─ SERVER_MANAGEMENT          EDIT_SERVER, MANAGE_ROLES, ASSIGN_ROLES, MANAGE_EMOJI,
-//! │                             MANAGE_SOUNDBOARD
+//! │                             MANAGE_SOUNDBOARD, VIEW_AUDIT_LOG
 //! ├─ CHANNEL_MANAGEMENT         CREATE_CHANNELS, EDIT_CHANNELS, DELETE_CHANNELS,
 //! │                             MANAGE_CATEGORIES, ARRANGE_CHANNELS, MANAGE_WEBHOOKS
 //! ├─ TEXT_MANAGEMENT            DELETE_MESSAGES, SET_TOPICS, MENTION_EVERYONE,
@@ -86,6 +86,8 @@ impl Permissions {
     pub const MANAGE_EMOJI: Self = Self(1 << 11);
     /// Add, rename and delete the soundboard's sounds. Playing them needs [`Self::SPEAK`].
     pub const MANAGE_SOUNDBOARD: Self = Self(1 << 12);
+    /// Read the audit log (see [`crate::audit`]), which covers channels they can't see too.
+    pub const VIEW_AUDIT_LOG: Self = Self(1 << 13);
 
     // Channel management.
     pub const CREATE_CHANNELS: Self = Self(1 << 16);
@@ -311,6 +313,14 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
         false,
     ),
     info(
+        P::VIEW_AUDIT_LOG,
+        "view_audit_log",
+        "View audit log",
+        "See who kicked or banned someone and why, and who changed channels, including ones they can't see.",
+        Some(P::SERVER_MANAGEMENT),
+        false,
+    ),
+    info(
         P::CHANNEL_MANAGEMENT,
         "channel_management",
         "Channel management",
@@ -510,10 +520,10 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
 /// The group bits, in display order.
 pub const GROUPS: &[PermissionInfo] = &[
     PERMISSIONS[1],  // SERVER_MANAGEMENT
-    PERMISSIONS[7],  // CHANNEL_MANAGEMENT
-    PERMISSIONS[14], // TEXT_MANAGEMENT
-    PERMISSIONS[20], // VOICE_MANAGEMENT
-    PERMISSIONS[24], // MEMBER_MANAGEMENT
+    PERMISSIONS[8],  // CHANNEL_MANAGEMENT
+    PERMISSIONS[15], // TEXT_MANAGEMENT
+    PERMISSIONS[21], // VOICE_MANAGEMENT
+    PERMISSIONS[25], // MEMBER_MANAGEMENT
 ];
 
 /// Looks up the metadata for a single permission bit.

@@ -34,9 +34,11 @@ pub enum Costly {
     Reads,
     /// Signing in or out, or a sealed copy of your identity.
     SignIn,
+    /// A page of the audit log.
+    AuditLog,
 }
 
-const KINDS: usize = 9;
+const KINDS: usize = 10;
 
 impl Costly {
     const ALL: [Self; KINDS] = [
@@ -49,6 +51,7 @@ impl Costly {
         Self::File,
         Self::Reads,
         Self::SignIn,
+        Self::AuditLog,
     ];
 
     /// The kind of `msg`, if it's paced.
@@ -69,6 +72,7 @@ impl Costly {
             | ClientMsg::FinishSignIn(_)
             | ClientMsg::SignOut
             | ClientMsg::StoreBackup { .. } => Self::SignIn,
+            ClientMsg::FetchAuditLog { .. } => Self::AuditLog,
             _ => return None,
         })
     }
@@ -104,6 +108,9 @@ impl Costly {
             Self::Reads => (60.0, 5.0),
             // A press at a time, each but the last with a trip through the browser in between.
             Self::SignIn => (10.0, 0.5),
+            // One each time the log is opened or its filter changes, and one for each page as
+            // someone scrolls back through it: 1,500 entries, then 100 a second.
+            Self::AuditLog => (30.0, 2.0),
         }
     }
 }
@@ -195,6 +202,7 @@ mod tests {
             (ClientMsg::FetchAttachment { id: AttachmentId([0; 16]), offset: 0 }, Costly::File),
             (ClientMsg::StartSignIn, Costly::SignIn),
             (ClientMsg::StoreBackup { backup: Vec::new() }, Costly::SignIn),
+            (ClientMsg::FetchAuditLog { before: None, filter: Default::default() }, Costly::AuditLog),
         ];
         for (msg, kind) in paced {
             assert_eq!(Costly::of(&msg), Some(kind), "{msg:?}");

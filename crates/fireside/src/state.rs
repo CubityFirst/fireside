@@ -83,6 +83,8 @@ pub enum ServerTab {
     Members,
     /// Who is banned, and lifting it.
     Bans,
+    /// Who kicked or banned whom, and who changed which channels.
+    Audit,
     /// Which messages here alert you.
     Notifications,
     /// Per-server options that only affect this client.
@@ -164,6 +166,8 @@ pub struct Server {
     pub server_update: Option<Option<ServerUpdateState>>,
     /// Who's banned, while the Bans tab needs it.
     pub bans: crate::bans::BanList,
+    /// The audit log, while its tab needs it.
+    pub audit: crate::audit::AuditLog,
     /// You were kicked or banned, and haven't tried to connect since.
     pub removed: Option<crate::bans::Removed>,
     /// Your account at the server's provider, if it has one.
@@ -195,6 +199,7 @@ impl Server {
             (fireside_proto::attachment::SINCE, Permissions::ATTACH_FILES),
             (perms::MANAGE_SOUNDBOARD_SINCE, Permissions::MANAGE_SOUNDBOARD),
             (fireside_proto::integration::SINCE, Permissions::MANAGE_WEBHOOKS),
+            (fireside_proto::audit::SINCE, Permissions::VIEW_AUDIT_LOG),
         ]
         .into_iter()
         .filter(|&(since, _)| !self.supports(since))
@@ -263,6 +268,7 @@ impl Server {
             scheduled: Vec::new(),
             server_update: None,
             bans: Default::default(),
+            audit: Default::default(),
             removed: None,
             sign_in: Default::default(),
         }
@@ -349,6 +355,7 @@ impl Server {
             ServerTab::Roles,
             ServerTab::Members,
             ServerTab::Bans,
+            ServerTab::Audit,
             ServerTab::Emoji,
             ServerTab::Soundboard,
             ServerTab::Integrations,
@@ -378,6 +385,7 @@ impl Server {
             ServerTab::Roles => self.can(Permissions::MANAGE_ROLES) || self.is_mine(),
             ServerTab::Members => self.can(Permissions::ASSIGN_ROLES) || self.is_mine(),
             ServerTab::Bans => self.can(Permissions::BAN_MEMBERS) && self.supports(fireside_proto::bans::SINCE),
+            ServerTab::Audit => self.can(Permissions::VIEW_AUDIT_LOG) && self.supports(fireside_proto::audit::SINCE),
             ServerTab::Notifications | ServerTab::Local => true,
         }
     }
@@ -1552,6 +1560,10 @@ impl State {
                 self.fetch_bans(index, None);
             }
             self.sync_bans(index);
+            if tab == ServerTab::Audit && self.servers[index].audit.failed {
+                self.fetch_audit(index);
+            }
+            self.sync_audit(index);
         }
     }
 
@@ -3677,6 +3689,7 @@ impl State {
             let s = &mut self.servers[index];
             if let ServerEvent::Message(msg) = &event {
                 more_bans = s.bans.saw(msg);
+                s.audit.saw(msg);
             }
             match event {
                 ServerEvent::Connecting => s.status = Status::Connecting,
@@ -3689,6 +3702,7 @@ impl State {
                     s.pending_key = None;
                     s.removed = None;
                     s.bans = Default::default();
+                    s.audit = Default::default();
                     s.protocol = version;
                     s.retry.connected();
                     s.session = Some(session);
@@ -3976,6 +3990,7 @@ impl State {
             self.fetch_bans(index, more_bans);
         }
         self.sync_bans(index);
+        self.sync_audit(index);
         if save {
             self.save_bookmarks();
         }

@@ -35,6 +35,16 @@ pub enum Reacting {
 }
 pub use fireside_proto::ADMIN_GROUP;
 
+/// How [`Db::move_channel`] or [`Db::move_category`] went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moving {
+    Moved,
+    /// It was there already.
+    Stayed,
+    /// There's no such channel or category.
+    NotThere,
+}
+
 type ChannelRow = (i64, String, String, i64, String, i64, String, Option<i64>, i64);
 /// Select it with [`ROLES_QUERY`].
 type RoleRow = (i64, String, Option<i64>, i64, i64, i64, i64, Option<i64>, Option<Vec<u8>>, Option<i64>);
@@ -234,11 +244,11 @@ pub fn admin_key_role(roles: &[Role], without: Option<RoleId>) -> Option<&Role> 
     roles.iter().rev().filter(|r| !r.is_everyone() && Some(r.id) != without).find(admin)
 }
 
-fn kind_from_sql(kind: &str) -> ChannelKind {
+pub(crate) fn kind_from_sql(kind: &str) -> ChannelKind {
     if kind == "voice" { ChannelKind::Voice } else { ChannelKind::Text }
 }
 
-fn kind_to_sql(kind: ChannelKind) -> &'static str {
+pub(crate) fn kind_to_sql(kind: ChannelKind) -> &'static str {
     match kind {
         ChannelKind::Text => "text",
         ChannelKind::Voice => "voice",
@@ -538,23 +548,22 @@ impl Db {
         id: ChannelId,
         category: Option<CategoryId>,
         index: usize,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Moving> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let exists: Option<(i64,)> =
             sqlx::query_as("SELECT id FROM channels WHERE id = ?").bind(id).fetch_optional(&mut *tx).await?;
         if exists.is_none() {
-            return Ok(false);
+            return Ok(Moving::NotThere);
         }
-        let mut order: Vec<i64> = sqlx::query_as::<_, (i64,)>(
-            "SELECT id FROM channels WHERE category_id IS ? AND id != ? ORDER BY position, id",
-        )
-        .bind(category)
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?
-        .into_iter()
-        .map(|(id,)| id)
-        .collect();
+        let before: Vec<i64> =
+            sqlx::query_as::<_, (i64,)>("SELECT id FROM channels WHERE category_id IS ? ORDER BY position, id")
+                .bind(category)
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .map(|(id,)| id)
+                .collect();
+        let mut order: Vec<i64> = before.iter().copied().filter(|c| *c != id).collect();
         order.insert(index.min(order.len()), id);
         sqlx::query("UPDATE channels SET category_id = ? WHERE id = ?")
             .bind(category)
@@ -569,7 +578,8 @@ impl Db {
                 .await?;
         }
         tx.commit().await?;
-        Ok(true)
+        // Coming from another category, it wasn't in this one before.
+        Ok(if order == before { Moving::Stayed } else { Moving::Moved })
     }
 
     pub async fn categories(&self) -> anyhow::Result<Vec<Category>> {
@@ -622,7 +632,7 @@ impl Db {
     }
 
     /// Moves a category to `index` among the categories (clamped to the end).
-    pub async fn move_category(&self, id: CategoryId, index: usize) -> anyhow::Result<bool> {
+    pub async fn move_category(&self, id: CategoryId, index: usize) -> anyhow::Result<Moving> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut order: Vec<i64> = sqlx::query_as::<_, (i64,)>("SELECT id FROM categories ORDER BY position, id")
             .fetch_all(&mut *tx)
@@ -630,9 +640,10 @@ impl Db {
             .into_iter()
             .map(|(id,)| id)
             .collect();
-        let Some(from) = order.iter().position(|c| *c == id) else { return Ok(false) };
+        let Some(from) = order.iter().position(|c| *c == id) else { return Ok(Moving::NotThere) };
         order.remove(from);
-        order.insert(index.min(order.len()), id);
+        let to = index.min(order.len());
+        order.insert(to, id);
         for (position, category) in order.iter().enumerate() {
             sqlx::query("UPDATE categories SET position = ? WHERE id = ?")
                 .bind(position as i64)
@@ -641,7 +652,7 @@ impl Db {
                 .await?;
         }
         tx.commit().await?;
-        Ok(true)
+        Ok(if to == from { Moving::Stayed } else { Moving::Moved })
     }
 
     pub async fn has_image(&self, hash: &ImageHash) -> anyhow::Result<bool> {
@@ -1774,8 +1785,8 @@ mod tests {
                 (Some("Text channels".into()), names(&["general", "Gaming"])),
             ]
         );
-        assert!(!db.move_channel(12345, None, 0).await.unwrap());
-        assert!(!db.move_category(voice, 0).await.unwrap());
+        assert_eq!(db.move_channel(12345, None, 0).await.unwrap(), Moving::NotThere);
+        assert_eq!(db.move_category(voice, 0).await.unwrap(), Moving::NotThere);
     }
 
     async fn add_user(db: &Db, uid: &str) {
@@ -2006,8 +2017,11 @@ mod tests {
             db.prune_members(&old, now() + 1),
             db.sign_in("alice", "https://id.example", &account, &[], now() + 100),
         );
-        for changed in [set, channel, deleted, category, role] {
+        for changed in [set, deleted, role] {
             assert!(changed.unwrap());
+        }
+        for moved in [channel, category] {
+            assert_ne!(moved.unwrap(), Moving::NotThere);
         }
         assert_eq!(redeemed.unwrap().unwrap().role.map(|r| r.id), Some(mods));
         assert_eq!(pruned.unwrap(), old);
