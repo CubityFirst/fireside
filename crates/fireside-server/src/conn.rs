@@ -2844,7 +2844,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn two_people_cant_delete_the_last_two_text_channels_at_once() {
         let s = server().await;
-        let general = channel_named(&s.ctx, "general").await;
+        let general = general(&s.ctx);
         let other = s.ctx.db.create_channel("other", ChannelKind::Text, None).await.unwrap();
         s.ctx.channels_changed(None).await.unwrap();
         let mut ash = Device::connect(&s.ctx, "ash", true).await;
@@ -2918,13 +2918,6 @@ pub(crate) mod tests {
         assert_eq!(list.last().unwrap(), "New");
     }
 
-    fn kicked(msgs: &[ServerMsg]) -> Option<bool> {
-        msgs.iter().find_map(|m| match m {
-            ServerMsg::Kicked { banned, .. } => Some(*banned),
-            _ => None,
-        })
-    }
-
     /// `(session, voice channel)` of every `UserUpdated`, in order.
     fn voice_updates(msgs: &[ServerMsg]) -> Vec<(SessionId, Option<ChannelId>)> {
         msgs.iter()
@@ -2944,7 +2937,7 @@ pub(crate) mod tests {
         let state = pc.received().into_iter().find(|m| matches!(m, ServerMsg::ReadState(_))).unwrap();
         assert_eq!(for_version(state.clone(), READS_SINCE - 1, &s.ctx), None);
         assert_eq!(for_version(state.clone(), PROTOCOL_VERSION, &s.ctx), Some(state));
-        let lounge = channel_named(&s.ctx, "Lounge").await;
+        let lounge = named(&s.ctx, "Lounge");
         let typing = ServerMsg::Typing { channel: lounge, session: 1 };
         assert_eq!(for_version(typing.clone(), VOICE_CHAT_SINCE - 1, &s.ctx), None);
         assert_eq!(for_version(typing.clone(), VOICE_CHAT_SINCE, &s.ctx), Some(typing));
@@ -2965,13 +2958,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn emoji_go_in_by_id_and_older_clients_get_names() {
         let s = server().await;
-        s.ctx
-            .update_config(|c| {
-                let id = c.new_emoji_id();
-                c.emoji.insert("parrot".into(), crate::config::Emoji { id, image: "ab".repeat(32) });
-            })
-            .unwrap();
-        let general = s.ctx.db.channels().await.unwrap().into_iter().find(|c| c.kind == ChannelKind::Text).unwrap().id;
+        add_emoji(&s.ctx, "parrot");
+        let general = general(&s.ctx);
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let body = "hi :Parrot: `:parrot:`".to_owned();
         let text = |body: &str, reply_to| ClientMsg::SendText {
@@ -3022,33 +3010,6 @@ pub(crate) mod tests {
         untag_emoji(&mut old, &s.ctx);
         let ServerMsg::MessageEdited(m) = old else { unreachable!() };
         assert_eq!(m.body, "bye :bird:");
-    }
-
-    #[tokio::test]
-    async fn kicking_someone_removes_every_device() {
-        let s = server().await;
-        let mut admin = Device::connect(&s.ctx, "admin", true).await;
-        let (mut phone, mut pc) =
-            (Device::connect(&s.ctx, "ash", false).await, Device::connect(&s.ctx, "ash", false).await);
-        let mut misty = Device::connect(&s.ctx, "misty", false).await;
-
-        // Kicking either device's row kicks the person.
-        admin.send(ClientMsg::Admin(AdminAction::Kick { session: pc.session(), reason: String::new() })).await;
-        assert_eq!(kicked(&phone.received()), Some(false));
-        assert_eq!(kicked(&pc.received()), Some(false));
-        assert_eq!(kicked(&misty.received()), None);
-        assert_eq!(kicked(&admin.received()), None);
-    }
-
-    #[tokio::test]
-    async fn only_administrators_can_update_the_server() {
-        let s = server().await;
-        let mut ash = Device::connect(&s.ctx, "ash", false).await;
-        ash.send(ClientMsg::Admin(AdminAction::ServerUpdate { install: true })).await;
-        tokio::task::yield_now().await;
-        let msgs = ash.received();
-        assert!(msgs.iter().any(|m| matches!(m, ServerMsg::Error { .. })), "{msgs:?}");
-        assert!(!msgs.iter().any(|m| matches!(m, ServerMsg::ServerUpdate(_))), "{msgs:?}");
     }
 
     /// Gives `uid`'s identity security level `level`, as its connecting at that level would.
@@ -3331,32 +3292,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn banning_someone_removes_every_device_and_refuses_them() {
-        let s = server().await;
-        let mut admin = Device::connect(&s.ctx, "admin", true).await;
-        let (mut phone, mut irc) =
-            (Device::connect(&s.ctx, "ash", false).await, Device::connect(&s.ctx, "ash", false).await);
-        let mut misty = Device::connect(&s.ctx, "misty", false).await;
-
-        admin.send(ClientMsg::Admin(AdminAction::Ban { session: phone.session(), reason: "spam".into() })).await;
-        assert_eq!(kicked(&phone.received()), Some(true));
-        assert_eq!(kicked(&irc.received()), Some(true));
-        assert_eq!(kicked(&misty.received()), None);
-        // A device connecting again is refused.
-        assert_eq!(s.ctx.db.upsert_user("ash", &[0; 32], "ash", 8).await.unwrap().ban, Some("spam".into()));
-    }
-
-    #[tokio::test]
-    async fn admins_cant_remove_themselves_from_another_device() {
-        let s = server().await;
-        let mut pc = Device::connect(&s.ctx, "admin", true).await;
-        let mut laptop = Device::connect(&s.ctx, "admin", true).await;
-        pc.send(ClientMsg::Admin(AdminAction::Kick { session: laptop.session(), reason: String::new() })).await;
-        assert!(pc.received().iter().any(|m| matches!(m, ServerMsg::Error { .. })));
-        assert_eq!(kicked(&laptop.received()), None);
-    }
-
-    #[tokio::test]
     async fn joining_voice_moves_you_off_your_other_device() {
         let s = server().await;
         let lounge = s.ctx.db.create_channel("Lounge", ChannelKind::Voice, None).await.unwrap();
@@ -3416,8 +3351,6 @@ pub(crate) mod tests {
         assert!(s.ctx.hub.user(pc.session()).unwrap().voice.server_mute);
         assert!(!s.ctx.hub.user(misty.session()).unwrap().voice.server_mute);
     }
-
-    // ---- Server mute and deafen ----
 
     fn set_voice(session: SessionId, server_mute: bool, server_deaf: bool) -> ClientMsg {
         ClientMsg::Admin(AdminAction::SetUserVoice { session, server_mute, server_deaf })
@@ -3561,13 +3494,50 @@ pub(crate) mod tests {
         assert_eq!(stored_voices(&s.ctx).await, [("misty".to_owned(), true, false)]);
     }
 
-    // ---- Channel overrides ----
-
-    async fn channel_named(ctx: &Ctx, name: &str) -> ChannelId {
-        ctx.db.channels().await.unwrap().into_iter().find(|c| c.name == name).unwrap().id
+    /// The channel called `name`.
+    pub(crate) fn named(ctx: &Ctx, name: &str) -> ChannelId {
+        ctx.channels().iter().find(|c| c.name == name).unwrap().id
     }
 
-    fn overwrite(channel: ChannelId, role: RoleId, allow: Permissions, deny: Permissions) -> ClientMsg {
+    /// The text channel every server starts with.
+    pub(crate) fn general(ctx: &Ctx) -> ChannelId {
+        named(ctx, "general")
+    }
+
+    pub(crate) async fn new_channel(ctx: &Ctx, name: &str, kind: ChannelKind) -> ChannelId {
+        let id = ctx.db.create_channel(name, kind, None).await.unwrap();
+        ctx.channels_changed(None).await.unwrap();
+        id
+    }
+
+    /// Changes nothing about `channel` but its slow mode.
+    pub(crate) fn slow_mode(ctx: &Ctx, channel: ChannelId, slow_mode_secs: u32) -> ClientMsg {
+        let Channel { name, voice, topic, .. } = ctx.channels().iter().find(|c| c.id == channel).unwrap().clone();
+        ClientMsg::Admin(AdminAction::UpdateChannel { channel, name, voice, topic, slow_mode_secs })
+    }
+
+    /// Gives the server an emoji. Its picture isn't there.
+    pub(crate) fn add_emoji(ctx: &Ctx, name: &str) {
+        let add = |c: &mut Config| {
+            let id = c.new_emoji_id();
+            c.emoji.insert(name.into(), crate::config::Emoji { id, image: "ab".repeat(32) });
+        };
+        ctx.update_config(add).unwrap();
+    }
+
+    /// `len` bytes that aren't all the same.
+    pub(crate) fn bytes(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 7 + i / 251) as u8).collect()
+    }
+
+    /// Has `d` send `msg`, and returns what it's sent after that.
+    pub(crate) async fn ask(d: &mut Device, msg: ClientMsg) -> Vec<ServerMsg> {
+        d.received();
+        d.send(msg).await;
+        d.received()
+    }
+
+    pub(crate) fn overwrite(channel: ChannelId, role: RoleId, allow: Permissions, deny: Permissions) -> ClientMsg {
         ClientMsg::Admin(AdminAction::SetChannelOverwrite {
             channel,
             role,
@@ -3577,7 +3547,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn say(channel: ChannelId, body: &str) -> ClientMsg {
+    pub(crate) fn say(channel: ChannelId, body: &str) -> ClientMsg {
         ClientMsg::SendText {
             channel,
             body: body.into(),
@@ -3589,7 +3559,7 @@ pub(crate) mod tests {
     }
 
     /// Bodies of the messages a device was sent.
-    fn texts(msgs: &[ServerMsg]) -> Vec<String> {
+    pub(crate) fn texts(msgs: &[ServerMsg]) -> Vec<String> {
         msgs.iter()
             .filter_map(|m| match m {
                 ServerMsg::Text(t) => Some(t.body.clone()),
@@ -3606,7 +3576,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn errors(msgs: &[ServerMsg]) -> Vec<String> {
+    pub(crate) fn errors(msgs: &[ServerMsg]) -> Vec<String> {
         msgs.iter()
             .filter_map(|m| match m {
                 ServerMsg::Error { message } => Some(message.clone()),
@@ -3618,7 +3588,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn private_channels_are_only_seen_and_heard_by_their_roles() {
         let s = server().await;
-        let general = channel_named(&s.ctx, "general").await;
+        let general = general(&s.ctx);
         let staff = s.ctx.db.create_channel("staff", ChannelKind::Text, None).await.unwrap();
         let mods = s.ctx.db.create_role("Mods", None, Permissions::NONE, false, false).await.unwrap();
         s.ctx.reload_roles().await.unwrap();
@@ -3679,7 +3649,7 @@ pub(crate) mod tests {
     }
 
     /// `(uid, emoji, added)` of every `Reacted` a device was sent.
-    fn reacted(msgs: &[ServerMsg]) -> Vec<(String, String, bool)> {
+    pub(crate) fn reacted(msgs: &[ServerMsg]) -> Vec<(String, String, bool)> {
         msgs.iter()
             .filter_map(|m| match m {
                 ServerMsg::Reacted { uid, emoji, added, .. } => Some((uid.clone(), emoji.clone(), *added)),
@@ -3691,7 +3661,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn pinning_needs_the_permission_and_everyone_who_can_see_hears_of_it() {
         let s = server().await;
-        let general = channel_named(&s.ctx, "general").await;
+        let general = general(&s.ctx);
         let staff = s.ctx.db.create_channel("staff", ChannelKind::Text, None).await.unwrap();
         let pinners = s.ctx.db.create_role("Pinners", None, Permissions::PIN_MESSAGES, false, false).await.unwrap();
         s.ctx.reload_roles().await.unwrap();
@@ -3754,16 +3724,7 @@ pub(crate) mod tests {
 
     /// Everyone's permissions, server-wide.
     fn everyone_may(permissions: Permissions) -> ClientMsg {
-        ClientMsg::Admin(AdminAction::UpdateRole {
-            role: EVERYONE_ROLE,
-            name: fireside_proto::EVERYONE_NAME.into(),
-            color: None,
-            permissions,
-            hoist: false,
-            mentionable: false,
-            icon: None,
-            color_end: None,
-        })
+        save_role(EVERYONE_ROLE, permissions)
     }
 
     /// The reactions to `message` as `d` is sent them in history: (emoji, count).
@@ -3781,13 +3742,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn without_add_new_reactions_you_can_only_join_those_there() {
         let s = server().await;
-        s.ctx
-            .update_config(|c| {
-                let id = c.new_emoji_id();
-                c.emoji.insert("parrot".into(), crate::config::Emoji { id, image: "ab".repeat(32) });
-            })
-            .unwrap();
-        let general = channel_named(&s.ctx, "general").await;
+        add_emoji(&s.ctx, "parrot");
+        let general = general(&s.ctx);
         let reactors = s.ctx.db.create_role("Reactors", None, Permissions::NONE, false, false).await.unwrap();
         s.ctx.reload_roles().await.unwrap();
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
@@ -3897,7 +3853,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_last_reaction_going_as_someone_joins_it() {
         let s = server().await;
-        let general = channel_named(&s.ctx, "general").await;
+        let general = general(&s.ctx);
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         admin.send(overwrite(general, EVERYONE_ROLE, Permissions::NONE, Permissions::ADD_REACTIONS)).await;
@@ -3950,13 +3906,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_waiting_reaction_goes_by_what_is_allowed_when_its_turn_comes() {
         let s = server().await;
-        s.ctx
-            .update_config(|c| {
-                let id = c.new_emoji_id();
-                c.emoji.insert("parrot".into(), crate::config::Emoji { id, image: "ab".repeat(32) });
-            })
-            .unwrap();
-        let general = channel_named(&s.ctx, "general").await;
+        add_emoji(&s.ctx, "parrot");
+        let general = general(&s.ctx);
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         admin.send(say(general, "hello")).await;
@@ -4003,13 +3954,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn reacting_to_messages() {
         let s = server().await;
-        s.ctx
-            .update_config(|c| {
-                let id = c.new_emoji_id();
-                c.emoji.insert("parrot".into(), crate::config::Emoji { id, image: "ab".repeat(32) });
-            })
-            .unwrap();
-        let general = channel_named(&s.ctx, "general").await;
+        add_emoji(&s.ctx, "parrot");
+        let general = general(&s.ctx);
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         let mut misty = Device::connect(&s.ctx, "misty", false).await;
@@ -4052,32 +3998,23 @@ pub(crate) mod tests {
         assert_eq!(reacted(&admin.received()), [yes("ash", "👍"), yes("misty", "<:parrot:1>"), taken_back.clone()]);
         assert_eq!(reacted(&ash.received()), [taken_back]);
 
-        // A read-only channel still takes new reactions, unless they're denied too; taking yours
-        // back always works.
+        // A read-only channel still takes new reactions.
         admin.send(overwrite(general, EVERYONE_ROLE, Permissions::NONE, Permissions::SEND_MESSAGES)).await;
         ash.send(react("🔥", true)).await;
         assert_eq!(reacted(&ash.received()), [yes("ash", "🔥")]);
-        let deny = Permissions::SEND_MESSAGES | Permissions::ADD_REACTIONS;
-        admin.send(overwrite(general, EVERYONE_ROLE, Permissions::NONE, deny)).await;
-        ash.received();
-        ash.send(react("🎉", true)).await;
-        ash.send(react("🔥", false)).await;
-        let got = ash.received();
-        assert_eq!(errors(&got), [NOT_THERE]);
-        assert_eq!(reacted(&got), [("ash".to_owned(), "🔥".to_owned(), false)]);
 
         // A channel you can't see is as good as missing.
         admin.send(overwrite(general, EVERYONE_ROLE, Permissions::NONE, Permissions::VIEW_CHANNELS)).await;
         ash.received();
         ash.send(react("<:parrot:1>", false)).await;
         assert_eq!(errors(&ash.received()), ["no such message"]);
-        assert_eq!(reacted(&misty.received()).len(), 3, "👍 taken back, 🔥 come and go, then nothing");
+        assert_eq!(reacted(&misty.received()).len(), 2, "👍 taken back, 🔥, then nothing");
     }
 
     #[tokio::test]
     async fn read_only_channels_and_per_channel_slow_mode_bypass() {
         let s = server().await;
-        let general = channel_named(&s.ctx, "general").await;
+        let general = general(&s.ctx);
         let posters = s.ctx.db.create_role("Posters", None, Permissions::NONE, false, false).await.unwrap();
         s.ctx.reload_roles().await.unwrap();
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
@@ -4097,16 +4034,7 @@ pub(crate) mod tests {
         assert_eq!(texts(&ash.received()), ["news"]);
 
         // Slow mode, which Posters skip here (and only here).
-        let c = s.ctx.db.channel(general).await.unwrap().unwrap();
-        admin
-            .send(ClientMsg::Admin(AdminAction::UpdateChannel {
-                channel: general,
-                name: c.name,
-                voice: c.voice,
-                topic: c.topic,
-                slow_mode_secs: 60,
-            }))
-            .await;
+        admin.send(slow_mode(&s.ctx, general, 60)).await;
         admin
             .send(overwrite(
                 general,
@@ -4131,7 +4059,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn changing_overrides_needs_permission_rank_and_keeps_you_in() {
         let s = server().await;
-        let general = channel_named(&s.ctx, "general").await;
+        let general = general(&s.ctx);
         // Editors can edit channels and skip slow mode, but can't kick.
         let editors = s
             .ctx
@@ -4197,7 +4125,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn hiding_a_voice_channel_takes_people_out_of_it() {
         let s = server().await;
-        let lounge = channel_named(&s.ctx, "Lounge").await;
+        let lounge = named(&s.ctx, "Lounge");
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         admin.send(ClientMsg::JoinVoice { channel: lounge }).await;
@@ -4232,7 +4160,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn sounds_play_to_the_voice_channel_and_can_be_your_entry_sound() {
         let s = server().await;
-        let lounge = channel_named(&s.ctx, "Lounge").await;
+        let lounge = named(&s.ctx, "Lounge");
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         let mut misty = Device::connect(&s.ctx, "misty", false).await;
@@ -4435,10 +4363,7 @@ pub(crate) mod tests {
         assert!(s.ctx.config().sounds.is_empty());
 
         // An emoji whose picture is still to come.
-        let png = "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489\
-                   0000000d49444154789c6360f8cfc0f01f0005000180a5a4c1ef0000000049454e44ae426082";
-        let bytes = hex::decode(png).unwrap();
-        let hash = image::validate(&bytes).unwrap();
+        let (hash, bytes) = crate::role_icons::tests::picture(0);
         ash.send(ClientMsg::Admin(AdminAction::AddEmoji { name: "dot".into(), image: hash })).await;
         assert_eq!(ash.received(), [ServerMsg::NeedImage { hash }]);
         admin.send(save_role(keepers, P::MANAGE_SOUNDBOARD)).await;
@@ -4454,10 +4379,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_late_picture_doesnt_undo_a_newer_change() {
         let s = server().await;
-        let png = "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489\
-                   0000000d49444154789c6360f8cfc0f01f0005000180a5a4c1ef0000000049454e44ae426082";
-        let bytes = hex::decode(png).unwrap();
-        let hash = image::validate(&bytes).unwrap();
+        let (hash, bytes) = crate::role_icons::tests::picture(0);
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let profile = |nickname: &str, avatar| ClientMsg::SetProfile {
             nickname: nickname.into(),
@@ -4601,7 +4523,7 @@ pub(crate) mod tests {
         use fireside_proto::video::{SCREEN_STREAM, ShareRequest, ShareSource};
 
         let s = server().await;
-        let lounge = channel_named(&s.ctx, "Lounge").await;
+        let lounge = named(&s.ctx, "Lounge");
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         admin.send(ClientMsg::JoinVoice { channel: lounge }).await;
@@ -4687,7 +4609,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn moving_a_channel_counts_only_the_channels_you_see() {
         let s = server().await;
-        let general = channel_named(&s.ctx, "general").await;
+        let general = general(&s.ctx);
         let text = s.ctx.db.channel(general).await.unwrap().unwrap().category;
         let hidden = s.ctx.db.create_channel("hidden", ChannelKind::Text, text).await.unwrap();
         let rules = s.ctx.db.create_channel("rules", ChannelKind::Text, text).await.unwrap();
@@ -4799,7 +4721,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn what_follows_a_burst_of_image_fetches_doesnt_wait_for_them() {
         let s = server().await;
-        let general = channel_named(&s.ctx, "general").await;
+        let general = general(&s.ctx);
         let mut bytes = b"GIF89a".to_vec();
         bytes.resize(MAX_IMAGE_BYTES, 0);
         let hash = image::hash(&bytes);

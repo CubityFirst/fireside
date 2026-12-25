@@ -346,11 +346,7 @@ pub async fn purge_loop(ctx: Arc<Ctx>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct TempDb {
-        db: Db,
-        _guard: crate::test_db::TempDb,
-    }
+    use crate::test_db::TempDb;
 
     /// [`super::accept`] for a message without files.
     async fn accept(
@@ -362,11 +358,6 @@ mod tests {
         sealed: SealedDm,
     ) -> anyhow::Result<Result<Dm, DmRejectReason>> {
         super::accept(db, settings, limiters, sender, to, sealed, &[]).await
-    }
-
-    async fn temp_db() -> TempDb {
-        let (db, guard) = crate::test_db::TempDb::open().await;
-        TempDb { db, _guard: guard }
     }
 
     /// A registered user with a made-up key, as the handshake would leave them.
@@ -408,101 +399,98 @@ mod tests {
 
     #[tokio::test]
     async fn stores_delivers_and_deletes_on_ack() {
-        let t = temp_db().await;
-        let alice = user(&t.db, "alice").await;
-        let bob = user(&t.db, "bob").await;
+        let (db, _guard) = TempDb::open().await;
+        let alice = user(&db, "alice").await;
+        let bob = user(&db, "bob").await;
         let limiter = Limiters::default();
 
-        let dm = accept(&t.db, ON, &limiter, (&alice.0, alice.1), &bob.0, sealed(1)).await.unwrap().unwrap();
+        let dm = accept(&db, ON, &limiter, (&alice.0, alice.1), &bob.0, sealed(1)).await.unwrap().unwrap();
         assert_eq!(dm.from_uid, alice.0);
         assert_eq!(dm.from_public_key, alice.1);
-        accept(&t.db, ON, &limiter, (&alice.0, alice.1), &bob.0, sealed(2)).await.unwrap().unwrap();
+        accept(&db, ON, &limiter, (&alice.0, alice.1), &bob.0, sealed(2)).await.unwrap().unwrap();
 
         // What's delivered on connect matches what was pushed live, oldest first.
-        let pending = t.db.pending_dms(&bob.0).await.unwrap();
+        let pending = db.pending_dms(&bob.0).await.unwrap();
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[0], dm);
         assert_eq!(pending[1].sealed, sealed(2));
-        assert!(t.db.pending_dms(&alice.0).await.unwrap().is_empty());
+        assert!(db.pending_dms(&alice.0).await.unwrap().is_empty());
 
         // Only the recipient's acknowledgement deletes.
-        assert_eq!(t.db.ack_dms(&alice.0, &[pending[0].id]).await.unwrap(), 0);
-        assert_eq!(t.db.ack_dms(&bob.0, &[pending[0].id]).await.unwrap(), 1);
-        assert_eq!(t.db.pending_dms(&bob.0).await.unwrap(), vec![pending[1].clone()]);
+        assert_eq!(db.ack_dms(&alice.0, &[pending[0].id]).await.unwrap(), 0);
+        assert_eq!(db.ack_dms(&bob.0, &[pending[0].id]).await.unwrap(), 1);
+        assert_eq!(db.pending_dms(&bob.0).await.unwrap(), vec![pending[1].clone()]);
         // Acknowledging twice (the same DM through a second connection) is harmless.
-        assert_eq!(t.db.ack_dms(&bob.0, &[pending[0].id, pending[1].id]).await.unwrap(), 1);
-        assert_eq!(queued(&t.db, &bob.0).await, 0);
+        assert_eq!(db.ack_dms(&bob.0, &[pending[0].id, pending[1].id]).await.unwrap(), 1);
+        assert_eq!(queued(&db, &bob.0).await, 0);
     }
 
     #[tokio::test]
     async fn expired_messages_are_purged() {
-        let t = temp_db().await;
-        let alice = user(&t.db, "alice").await;
-        let bob = user(&t.db, "bob").await;
+        let (db, _guard) = TempDb::open().await;
+        let alice = user(&db, "alice").await;
+        let bob = user(&db, "bob").await;
         let day = 86_400;
         let t0 = now();
-        store(&t.db.pool, &alice.0, &bob.0, &sealed(1), t0 - 31 * day).await.unwrap();
-        store(&t.db.pool, &alice.0, &bob.0, &sealed(2), t0 - 29 * day).await.unwrap();
-        assert_eq!(t.db.purge_dms(t0 - 30 * day).await.unwrap(), 1);
-        let left = t.db.pending_dms(&bob.0).await.unwrap();
+        store(&db.pool, &alice.0, &bob.0, &sealed(1), t0 - 31 * day).await.unwrap();
+        store(&db.pool, &alice.0, &bob.0, &sealed(2), t0 - 29 * day).await.unwrap();
+        assert_eq!(db.purge_dms(t0 - 30 * day).await.unwrap(), 1);
+        let left = db.pending_dms(&bob.0).await.unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].sealed, sealed(2));
     }
 
     #[tokio::test]
     async fn refuses_what_it_should() {
-        let t = temp_db().await;
-        let alice = user(&t.db, "alice").await;
-        let bob = user(&t.db, "bob").await;
+        let (db, _guard) = TempDb::open().await;
+        let alice = user(&db, "alice").await;
+        let bob = user(&db, "bob").await;
         let a = (alice.0.as_str(), alice.1);
         let limiter = Limiters::default();
         let off = Settings { enabled: false, ..ON };
         let reject = |r: anyhow::Result<Result<Dm, DmRejectReason>>| r.unwrap().unwrap_err();
 
-        assert_eq!(reject(accept(&t.db, off, &limiter, a, &bob.0, sealed(1)).await), DmRejectReason::Disabled);
-        assert_eq!(reject(accept(&t.db, ON, &limiter, a, &alice.0, sealed(1)).await), DmRejectReason::Invalid);
+        assert_eq!(reject(accept(&db, off, &limiter, a, &bob.0, sealed(1)).await), DmRejectReason::Disabled);
+        assert_eq!(reject(accept(&db, ON, &limiter, a, &alice.0, sealed(1)).await), DmRejectReason::Invalid);
         let huge = SealedDm { ciphertext: vec![0; MAX_SEALED_DM + 1], ..sealed(1) };
-        assert_eq!(reject(accept(&t.db, ON, &limiter, a, &bob.0, huge).await), DmRejectReason::Invalid);
+        assert_eq!(reject(accept(&db, ON, &limiter, a, &bob.0, huge).await), DmRejectReason::Invalid);
         let stranger = fireside_identity::Identity::generate("stranger").unwrap().uid().to_string();
-        assert_eq!(
-            reject(accept(&t.db, ON, &limiter, a, &stranger, sealed(1)).await),
-            DmRejectReason::UnknownRecipient
-        );
-        t.db.ban(&bob.0, "spam").await.unwrap();
-        assert_eq!(reject(accept(&t.db, ON, &limiter, a, &bob.0, sealed(1)).await), DmRejectReason::UnknownRecipient);
-        assert!(t.db.pending_dms(&bob.0).await.unwrap().is_empty());
+        assert_eq!(reject(accept(&db, ON, &limiter, a, &stranger, sealed(1)).await), DmRejectReason::UnknownRecipient);
+        db.ban(&bob.0, "spam").await.unwrap();
+        assert_eq!(reject(accept(&db, ON, &limiter, a, &bob.0, sealed(1)).await), DmRejectReason::UnknownRecipient);
+        assert!(db.pending_dms(&bob.0).await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn caps_the_queue_per_recipient() {
-        let t = temp_db().await;
-        let alice = user(&t.db, "alice").await;
-        let bob = user(&t.db, "bob").await;
-        let carol = user(&t.db, "carol").await;
+        let (db, _guard) = TempDb::open().await;
+        let alice = user(&db, "alice").await;
+        let bob = user(&db, "bob").await;
+        let carol = user(&db, "carol").await;
         let small = Settings { max_queued: 3, ..ON };
         let limiter = Limiters::default();
         for i in 0..3 {
-            accept(&t.db, small, &limiter, (&alice.0, alice.1), &bob.0, sealed(i)).await.unwrap().unwrap();
+            accept(&db, small, &limiter, (&alice.0, alice.1), &bob.0, sealed(i)).await.unwrap().unwrap();
         }
-        let full = accept(&t.db, small, &limiter, (&alice.0, alice.1), &bob.0, sealed(9)).await.unwrap();
+        let full = accept(&db, small, &limiter, (&alice.0, alice.1), &bob.0, sealed(9)).await.unwrap();
         assert_eq!(full, Err(DmRejectReason::InboxFull));
         // Someone else's inbox is unaffected, and collecting makes room.
-        accept(&t.db, small, &limiter, (&alice.0, alice.1), &carol.0, sealed(1)).await.unwrap().unwrap();
-        let ids: Vec<i64> = t.db.pending_dms(&bob.0).await.unwrap().iter().map(|d| d.id).collect();
-        t.db.ack_dms(&bob.0, &ids).await.unwrap();
-        accept(&t.db, small, &limiter, (&alice.0, alice.1), &bob.0, sealed(9)).await.unwrap().unwrap();
+        accept(&db, small, &limiter, (&alice.0, alice.1), &carol.0, sealed(1)).await.unwrap().unwrap();
+        let ids: Vec<i64> = db.pending_dms(&bob.0).await.unwrap().iter().map(|d| d.id).collect();
+        db.ack_dms(&bob.0, &ids).await.unwrap();
+        accept(&db, small, &limiter, (&alice.0, alice.1), &bob.0, sealed(9)).await.unwrap().unwrap();
     }
 
     #[tokio::test]
     async fn caps_the_queue_per_sender() {
-        let t = temp_db().await;
-        let alice = user(&t.db, "alice").await;
-        let bob = user(&t.db, "bob").await;
-        let carol = user(&t.db, "carol").await;
+        let (db, _guard) = TempDb::open().await;
+        let alice = user(&db, "alice").await;
+        let bob = user(&db, "bob").await;
+        let carol = user(&db, "carol").await;
         let capped = Settings { max_queued: 5, max_per_sender: 2, ..ON };
         let limiter = Limiters::default();
         let send = async |from: &(String, [u8; 32]), to: &str, byte| {
-            accept(&t.db, capped, &limiter, (&from.0, from.1), to, sealed(byte)).await.unwrap()
+            accept(&db, capped, &limiter, (&from.0, from.1), to, sealed(byte)).await.unwrap()
         };
         send(&alice, &bob.0, 1).await.unwrap();
         send(&alice, &bob.0, 2).await.unwrap();
@@ -512,8 +500,8 @@ mod tests {
         send(&alice, &carol.0, 1).await.unwrap();
         // Bob collecting Alice's messages frees her share.
         let ids: Vec<i64> =
-            t.db.pending_dms(&bob.0).await.unwrap().iter().filter(|d| d.from_uid == alice.0).map(|d| d.id).collect();
-        t.db.ack_dms(&bob.0, &ids).await.unwrap();
+            db.pending_dms(&bob.0).await.unwrap().iter().filter(|d| d.from_uid == alice.0).map(|d| d.id).collect();
+        db.ack_dms(&bob.0, &ids).await.unwrap();
         send(&alice, &bob.0, 3).await.unwrap();
     }
 
@@ -616,28 +604,28 @@ mod tests {
     /// place, whether it's a sender's own or the inbox's.
     #[tokio::test]
     async fn sends_arriving_together_cannot_exceed_a_limit() {
-        let t = temp_db().await;
-        let bob = user(&t.db, "bob").await;
-        let carol = user(&t.db, "carol").await;
+        let (db, _guard) = TempDb::open().await;
+        let bob = user(&db, "bob").await;
+        let carol = user(&db, "carol").await;
         let mut senders = Vec::new();
         for i in 0..12 {
-            senders.push(user(&t.db, &format!("sender{i}")).await);
+            senders.push(user(&db, &format!("sender{i}")).await);
         }
         let guarded = Settings { newcomer_secs: 7 * DAY, max_per_newcomer: 2, max_from_newcomers: 4, ..ON };
         let limiter = Limiters::default();
         let stored = async |sends: Vec<(&(String, [u8; 32]), &str)>| {
             let sends =
-                sends.into_iter().map(|(from, to)| accept(&t.db, guarded, &limiter, (&from.0, from.1), to, sealed(1)));
+                sends.into_iter().map(|(from, to)| accept(&db, guarded, &limiter, (&from.0, from.1), to, sealed(1)));
             let answers = futures_util::future::join_all(sends).await;
             answers.into_iter().filter(|answer| answer.as_ref().unwrap().is_ok()).count()
         };
 
         // Twelve newcomers at once, for the four places newcomers have between them.
         assert_eq!(stored(senders.iter().map(|from| (from, bob.0.as_str())).collect()).await, 4);
-        assert_eq!(queued(&t.db, &bob.0).await, 4);
+        assert_eq!(queued(&db, &bob.0).await, 4);
         // One of them twelve times at once, for the two places they have.
         assert_eq!(stored(vec![(&senders[0], carol.0.as_str()); 12]).await, 2);
-        assert_eq!(queued(&t.db, &carol.0).await, 2);
+        assert_eq!(queued(&db, &carol.0).await, 2);
     }
 
     /// The newcomer limits as an owner sets them in `config.toml`, through a real connection.
@@ -717,14 +705,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_ban_drops_what_the_banned_sender_left() {
-        let t = temp_db().await;
-        let alice = user(&t.db, "alice").await;
-        let bob = user(&t.db, "bob").await;
-        let mallory = user(&t.db, "mallory").await;
+        let (db, _guard) = TempDb::open().await;
+        let alice = user(&db, "alice").await;
+        let bob = user(&db, "bob").await;
+        let mallory = user(&db, "mallory").await;
         let small = Settings { max_queued: 4, max_per_sender: 3, ..ON };
         let limiter = Limiters::default();
         let send = async |from: &(String, [u8; 32]), byte| {
-            accept(&t.db, small, &limiter, (&from.0, from.1), &bob.0, sealed(byte)).await.unwrap()
+            accept(&db, small, &limiter, (&from.0, from.1), &bob.0, sealed(byte)).await.unwrap()
         };
         // Mallory's messages leave room for one of Alice's.
         for i in 0..3 {
@@ -733,45 +721,45 @@ mod tests {
         send(&alice, 10).await.unwrap();
         assert_eq!(send(&alice, 11).await, Err(DmRejectReason::InboxFull));
 
-        t.db.ban(&mallory.0, "spam").await.unwrap();
+        db.ban(&mallory.0, "spam").await.unwrap();
         // They don't count against Bob's inbox any more, and aren't delivered.
-        assert_eq!(queued(&t.db, &bob.0).await, 1);
-        let pending = t.db.pending_dms(&bob.0).await.unwrap();
+        assert_eq!(queued(&db, &bob.0).await, 1);
+        let pending = db.pending_dms(&bob.0).await.unwrap();
         assert_eq!(pending.iter().map(|d| d.from_uid.as_str()).collect::<Vec<_>>(), vec![alice.0.as_str()]);
         send(&alice, 11).await.unwrap();
         // Nothing more is taken from a banned sender, in the moment before their sessions close.
         assert_eq!(send(&mallory, 4).await, Err(DmRejectReason::Invalid));
-        assert_eq!(queued(&t.db, &bob.0).await, 2);
+        assert_eq!(queued(&db, &bob.0).await, 2);
         // Lifting the ban brings nothing back.
-        assert!(t.db.unban(&mallory.0).await.unwrap());
-        assert_eq!(t.db.pending_dms(&bob.0).await.unwrap().len(), 2);
+        assert!(db.unban(&mallory.0).await.unwrap());
+        assert_eq!(db.pending_dms(&bob.0).await.unwrap().len(), 2);
 
         // A ban from before bans dropped messages: the sweep takes what it left, and only that.
         send(&mallory, 5).await.unwrap();
         sqlx::query("UPDATE users SET ban_reason = 'old' WHERE uid = ?")
             .bind(&mallory.0)
-            .execute(&t.db.pool)
+            .execute(&db.pool)
             .await
             .unwrap();
-        assert_eq!(queued(&t.db, &bob.0).await, 3);
-        assert_eq!(t.db.purge_dms(0).await.unwrap(), 1);
-        let pending = t.db.pending_dms(&bob.0).await.unwrap();
+        assert_eq!(queued(&db, &bob.0).await, 3);
+        assert_eq!(db.purge_dms(0).await.unwrap(), 1);
+        let pending = db.pending_dms(&bob.0).await.unwrap();
         assert!(pending.len() == 2 && pending.iter().all(|d| d.from_uid == alice.0));
     }
 
     #[tokio::test]
     async fn throwaway_identities_cannot_fill_an_inbox() {
-        let t = temp_db().await;
-        let bob = user(&t.db, "bob").await;
-        let alice = user(&t.db, "alice").await;
-        joined_days_ago(&t.db, &alice.0, 30).await;
+        let (db, _guard) = TempDb::open().await;
+        let bob = user(&db, "bob").await;
+        let alice = user(&db, "alice").await;
+        joined_days_ago(&db, &alice.0, 30).await;
         let mut throwaways = Vec::new();
         for i in 0..5 {
-            throwaways.push(user(&t.db, &format!("throwaway{i}")).await);
+            throwaways.push(user(&db, &format!("throwaway{i}")).await);
         }
         let limiter = Limiters::default();
         let send = async |settings: Settings, from: &(String, [u8; 32]), byte| {
-            accept(&t.db, settings, &limiter, (&from.0, from.1), &bob.0, sealed(byte)).await.unwrap()
+            accept(&db, settings, &limiter, (&from.0, from.1), &bob.0, sealed(byte)).await.unwrap()
         };
         let flood = async |settings: Settings| {
             let mut stored = 0;
@@ -783,8 +771,8 @@ mod tests {
             stored
         };
         let empty = async || {
-            let ids: Vec<i64> = t.db.pending_dms(&bob.0).await.unwrap().iter().map(|d| d.id).collect();
-            t.db.ack_dms(&bob.0, &ids).await.unwrap();
+            let ids: Vec<i64> = db.pending_dms(&bob.0).await.unwrap().iter().map(|d| d.id).collect();
+            db.ack_dms(&bob.0, &ids).await.unwrap();
         };
 
         // Treating everyone alike, five new identities fill the inbox and Alice is shut out.
@@ -801,7 +789,7 @@ mod tests {
         assert_eq!(flood(guarded).await, 2);
         assert_eq!(send(guarded, &throwaways[4], 203).await, Err(DmRejectReason::InboxFull));
         assert_eq!(
-            inbox(&t.db.pool, &bob.0, &alice.0, now() - 7 * DAY).await.unwrap(),
+            inbox(&db.pool, &bob.0, &alice.0, now() - 7 * DAY).await.unwrap(),
             Inbox { total: 4, from_sender: 0, from_newcomers: 4 }
         );
         // Alice, who has been here a month, still has her whole share.
@@ -811,12 +799,12 @@ mod tests {
         assert_eq!(send(guarded, &alice, 110).await, Err(DmRejectReason::TooManyFromYou));
 
         // A newcomer who stays stops being one, and what they left stops counting as a newcomer's.
-        joined_days_ago(&t.db, &throwaways[0].0, 8).await;
+        joined_days_ago(&db, &throwaways[0].0, 8).await;
         send(guarded, &throwaways[0], 204).await.unwrap();
         send(guarded, &throwaways[4], 205).await.unwrap();
         // The inbox itself is still only so big.
-        assert_eq!(queued(&t.db, &bob.0).await, 9);
-        joined_days_ago(&t.db, &throwaways[1].0, 8).await;
+        assert_eq!(queued(&db, &bob.0).await, 9);
+        joined_days_ago(&db, &throwaways[1].0, 8).await;
         send(guarded, &throwaways[1], 206).await.unwrap();
         assert_eq!(send(guarded, &throwaways[2], 207).await, Err(DmRejectReason::InboxFull));
     }

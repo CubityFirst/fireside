@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::conn::tests::{Device, Logged, Server, server};
+use crate::conn::tests::{Device, Logged, Server, general, server, slow_mode};
 
 // ---------------------------------------------------------------------------------------------
 // Helpers
@@ -61,10 +61,6 @@ async fn say(port: u16, url: &str, text: &str) -> u16 {
 
 fn path(url: &str) -> &str {
     &url[url.find("/api/").expect("a webhook URL")..]
-}
-
-async fn text_channel(ctx: &Ctx) -> ChannelId {
-    ctx.db.channels().await.unwrap().into_iter().find(|c| c.kind == ChannelKind::Text).unwrap().id
 }
 
 /// A text channel only people with `role` can see.
@@ -167,7 +163,7 @@ async fn until(d: &mut Device, done: impl Fn(&ServerMsg) -> bool) -> Vec<ServerM
 async fn a_webhook_posts_until_its_url_is_replaced_or_it_is_deleted() {
     let s = server().await;
     let port = serve(&s);
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let mut other_admin = Device::connect(&s.ctx, "birch", true).await;
     let mut ash = Device::connect(&s.ctx, "ash", false).await;
@@ -219,7 +215,7 @@ async fn a_webhook_posts_until_its_url_is_replaced_or_it_is_deleted() {
 #[tokio::test]
 async fn webhooks_outlast_a_restart_but_not_their_channel() {
     let mut s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let gone = s.ctx.db.create_channel("gone", ChannelKind::Text, None).await.unwrap();
     s.ctx.channels_changed(None).await.unwrap();
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
@@ -247,7 +243,7 @@ async fn webhooks_outlast_a_restart_but_not_their_channel() {
 #[tokio::test]
 async fn setting_up_webhooks_takes_the_permission_and_sight_of_the_channel() {
     let s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let bots = manager_role(&s.ctx).await;
     let ops = hidden_channel(&s.ctx, bots).await;
     let voice = s.ctx.channels().iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id;
@@ -299,7 +295,7 @@ async fn setting_up_webhooks_takes_the_permission_and_sight_of_the_channel() {
 async fn a_webhook_is_paused_while_its_owner_couldnt_make_it() {
     let s = server().await;
     let port = serve(&s);
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let bots = manager_role(&s.ctx).await;
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let mut misty = Device::with_roles(&s.ctx, "misty", &[bots]).await;
@@ -342,7 +338,7 @@ async fn a_webhook_is_paused_while_its_owner_couldnt_make_it() {
 #[tokio::test]
 async fn a_webhooks_picture_is_uploaded_first_and_everyone_who_sees_it_learns_of_it() {
     let s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let mut ash = Device::connect(&s.ctx, "ash", false).await;
     // A GIF of one pixel.
@@ -383,7 +379,7 @@ fn answers(d: &mut Device) -> Vec<(u32, bool)> {
 #[tokio::test]
 async fn every_change_is_answered_by_its_own_id() {
     let s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let mut ash = Device::connect(&s.ctx, "ash", false).await;
     let change = |id, name: &str, avatar| {
@@ -412,7 +408,7 @@ async fn every_change_is_answered_by_its_own_id() {
 async fn a_message_is_only_ever_posted_once() {
     let s = server().await;
     let port = serve(&s);
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let (_, url) = made(&mut admin, general, "CI").await;
     let broken = "CREATE TRIGGER broken BEFORE UPDATE OF last_used ON webhooks BEGIN SELECT RAISE(ABORT, 'full'); END";
@@ -446,7 +442,7 @@ async fn everyone_hears_when_the_last_webhook_goes_with_its_channel() {
 #[tokio::test]
 async fn a_webhook_cant_take_a_members_or_a_roles_name() {
     let s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     s.ctx.db.upsert_user("offline", &[0; 32], "Old Rowan", 8).await.unwrap();
     manager_role(&s.ctx).await;
@@ -469,7 +465,7 @@ async fn a_webhook_cant_take_a_members_or_a_roles_name() {
 async fn webhook_messages_ping_nobody() {
     let s = server().await;
     let port = serve(&s);
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let mut ash = Device::connect(&s.ctx, "ash", false).await;
     s.ctx.db.create_role("Crew", None, Permissions::NONE, false, true).await.unwrap();
@@ -499,7 +495,7 @@ async fn webhook_messages_ping_nobody() {
 async fn bad_requests_are_turned_away_and_the_url_isnt_logged() {
     let s = server().await;
     let port = serve(&s);
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let log = Logged::default();
     let _listening = log.listen();
@@ -571,7 +567,7 @@ async fn bad_requests_are_turned_away_and_the_url_isnt_logged() {
 async fn webhooks_have_a_limit_each_and_one_together() {
     let s = server().await;
     let port = serve(&s);
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     s.ctx.update_config(|c| (c.webhooks.per_minute, c.webhooks.server_per_minute) = (6, 9)).unwrap();
     let (id, one) = made(&mut admin, general, "One").await;
@@ -608,7 +604,7 @@ fn a_limit_refills() {
 async fn webhook_messages_are_ordinary_messages() {
     let s = server().await;
     let port = serve(&s);
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let mut ash = Device::connect(&s.ctx, "ash", false).await;
     let (_, url) = made(&mut admin, general, "CI bot").await;
@@ -646,7 +642,7 @@ async fn webhook_messages_are_ordinary_messages() {
 #[tokio::test]
 async fn webhook_and_app_messages_take_reactions_like_any_other() {
     let s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let deny =
         Overwrite { role: fireside_proto::EVERYONE_ROLE, allow: Permissions::NONE, deny: Permissions::ADD_REACTIONS };
     s.ctx.db.set_overwrite(general, deny).await.unwrap();
@@ -824,7 +820,7 @@ fn commands(msgs: &[ServerMsg]) -> Vec<(String, Vec<ChannelId>)> {
 #[tokio::test]
 async fn a_command_asks_the_app_and_posts_its_answer() {
     let s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let mut ash = Device::connect(&s.ctx, "ash_*b*", false).await;
     let (address, mut got) = app(|| reply(200, r#"{"text":"@everyone rolled **4**"}"#)).await;
@@ -880,7 +876,7 @@ fn a_signature_can_be_checked_anywhere() {
 #[tokio::test]
 async fn commands_work_only_where_they_are_set_up_for_people_who_may_post() {
     let mut s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let bots = manager_role(&s.ctx).await;
     let ops = hidden_channel(&s.ctx, bots).await;
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
@@ -935,7 +931,7 @@ async fn commands_work_only_where_they_are_set_up_for_people_who_may_post() {
 #[tokio::test]
 async fn voice_channels_take_neither_webhooks_nor_commands() {
     let s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let lounge = s.ctx.channels().iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id;
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let (address, mut got) = app(|| reply(204, "")).await;
@@ -969,7 +965,7 @@ async fn voice_channels_take_neither_webhooks_nor_commands() {
 #[tokio::test]
 async fn an_app_is_checked_when_its_saved() {
     let s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let bots = manager_role(&s.ctx).await;
     let other = s.ctx.db.create_channel("other", ChannelKind::Text, None).await.unwrap();
     let ops = hidden_channel(&s.ctx, 1).await;
@@ -1021,7 +1017,7 @@ async fn an_app_is_checked_when_its_saved() {
 #[tokio::test]
 async fn what_goes_wrong_with_an_app_is_told_only_to_whoever_asked() {
     let s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let mut ash = Device::connect(&s.ctx, "ash", false).await;
     let (elsewhere, mut reached) = app(|| reply(200, r#"{"text":"you followed it"}"#)).await;
@@ -1069,7 +1065,7 @@ async fn what_goes_wrong_with_an_app_is_told_only_to_whoever_asked() {
 #[tokio::test]
 async fn the_server_wont_call_its_own_network_unless_told_to() {
     let s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let (address, mut got) = app(|| reply(200, r#"{"text":"hi"}"#)).await;
     let port = address.port();
@@ -1114,7 +1110,7 @@ async fn an_https_app_needs_a_certificate_that_checks_out() {
 
     for trusted in [false, true] {
         let s = server().await;
-        let general = text_channel(&s.ctx).await;
+        let general = general(&s.ctx);
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         allow(&s.ctx, &[address]);
         if trusted {
@@ -1135,7 +1131,7 @@ async fn an_https_app_needs_a_certificate_that_checks_out() {
 #[tokio::test]
 async fn an_answer_that_comes_after_a_change_isnt_posted() {
     let s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let bots = manager_role(&s.ctx).await;
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let mut misty = Device::with_roles(&s.ctx, "misty", &[bots]).await;
@@ -1173,7 +1169,7 @@ async fn an_answer_that_comes_after_a_change_isnt_posted() {
 #[tokio::test]
 async fn commands_are_limited_and_wait_out_slow_mode() {
     let s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let mut ash = Device::connect(&s.ctx, "ash", false).await;
     let mut misty = Device::connect(&s.ctx, "misty", false).await;
@@ -1199,16 +1195,7 @@ async fn commands_are_limited_and_wait_out_slow_mode() {
     assert!(ran(&mut misty, run(general, id, "roll", "")).await.1.unwrap().contains("a lot of commands"));
 
     s.ctx.update_config(|c| c.apps.per_minute = 600).unwrap();
-    let channel = s.ctx.channels().iter().find(|c| c.id == general).unwrap().clone();
-    admin
-        .send(ClientMsg::Admin(AdminAction::UpdateChannel {
-            channel: general,
-            name: channel.name,
-            voice: channel.voice,
-            topic: channel.topic,
-            slow_mode_secs: 60,
-        }))
-        .await;
+    admin.send(slow_mode(&s.ctx, general, 60)).await;
     let mut rook = Device::connect(&s.ctx, "rook", false).await;
     assert!(!ran(&mut rook, run(general, id, "roll", "")).await.1.unwrap().contains("too soon"));
     assert!(ran(&mut rook, run(general, id, "roll", "")).await.1.unwrap().contains("too soon"));
@@ -1217,21 +1204,12 @@ async fn commands_are_limited_and_wait_out_slow_mode() {
 #[tokio::test]
 async fn slow_mode_remembers_commands_and_messages_across_a_restart() {
     let mut s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let (address, _got) = app(|| reply(200, r#"{"text":"4"}"#)).await;
     allow(&s.ctx, &[address]);
     let (id, _) = added(&mut admin, setup(&[general], &format!("http://{address}/"), &["roll"])).await;
-    let channel = s.ctx.channels().iter().find(|c| c.id == general).unwrap().clone();
-    admin
-        .send(ClientMsg::Admin(AdminAction::UpdateChannel {
-            channel: general,
-            name: channel.name,
-            voice: channel.voice,
-            topic: channel.topic,
-            slow_mode_secs: 3600,
-        }))
-        .await;
+    admin.send(slow_mode(&s.ctx, general, 3600)).await;
     let message = || ClientMsg::SendText {
         channel: general,
         body: "hi".into(),
@@ -1295,7 +1273,7 @@ fn unban(uid: &str) -> ClientMsg {
 async fn a_ban_pauses_what_someone_answers_for_until_its_lifted() {
     let s = server().await;
     let port = serve(&s);
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let bots = manager_role(&s.ctx).await;
     let (address, _got) = app(|| reply(200, r#"{"text":"9"}"#)).await;
     allow(&s.ctx, &[address]);
@@ -1353,7 +1331,7 @@ async fn a_ban_pauses_what_someone_answers_for_until_its_lifted() {
 #[tokio::test]
 async fn a_ban_while_an_app_is_thinking_keeps_its_answer_out() {
     let s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let bots = manager_role(&s.ctx).await;
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let mut misty = Device::with_roles(&s.ctx, "misty", &[bots]).await;
@@ -1404,7 +1382,7 @@ async fn a_ban_waits_for_whats_being_posted() {
 #[tokio::test]
 async fn a_webhook_cant_be_banned() {
     let s = server().await;
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let mut admin = Device::connect(&s.ctx, "admin", true).await;
     let mut misty = Device::with_roles(&s.ctx, "misty", &[manager_role(&s.ctx).await]).await;
     let (id, _) = made(&mut misty, general, "CI bot").await;
@@ -1423,7 +1401,7 @@ async fn a_webhook_cant_be_banned() {
 async fn webhooks_and_apps_link_to_channels_only_by_id() {
     let s = server().await;
     let port = serve(&s);
-    let general = text_channel(&s.ctx).await;
+    let general = general(&s.ctx);
     let bots = manager_role(&s.ctx).await;
     let ops = hidden_channel(&s.ctx, bots).await;
     let before = fireside_proto::channel_link::SINCE - 1;

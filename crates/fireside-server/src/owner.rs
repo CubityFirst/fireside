@@ -344,7 +344,7 @@ pub(crate) mod tests {
             AdminAction::MoveRole { role: ADMIN_ROLE, position: 1 },
             AdminAction::SetMemberRole { uid: "owner".into(), role: ADMIN_ROLE, granted: true },
             AdminAction::Kick { session: admin.session(), reason: String::new() },
-            AdminAction::ServerUpdate { install: false },
+            AdminAction::ServerUpdate { install: true },
         ];
         for action in refused {
             owner.send(ClientMsg::Admin(action.clone())).await;

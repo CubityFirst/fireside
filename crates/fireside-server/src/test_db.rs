@@ -5,6 +5,8 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
+use sqlx::SqlitePool;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use tokio::sync::OnceCell;
 
 use crate::db::Db;
@@ -41,6 +43,18 @@ impl TempDb {
         let temp = Self::empty();
         std::fs::write(&temp.path, new.await).unwrap();
         (Db::open_unflushed(&temp.path).await.unwrap(), temp)
+    }
+
+    /// A database as it was with only those migrations `keep` says, given their versions. Close it
+    /// before opening it as a [`Db`].
+    pub(crate) async fn older(keep: impl Fn(i64) -> bool) -> (SqlitePool, Self) {
+        let temp = Self::empty();
+        let options = SqliteConnectOptions::new().filename(&temp.path).create_if_missing(true);
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+        let mut before = crate::migrations::all();
+        before.migrations = before.migrations.iter().filter(|m| keep(m.version)).cloned().collect::<Vec<_>>().into();
+        before.run(&pool).await.unwrap();
+        (pool, temp)
     }
 
     pub(crate) fn path(&self) -> &Path {

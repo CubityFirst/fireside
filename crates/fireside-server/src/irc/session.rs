@@ -2722,7 +2722,7 @@ mod tests {
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 
     use super::*;
-    use crate::conn::tests::{Device, server};
+    use crate::conn::tests::{Device, add_emoji, general, reacted as app_reacted, say, server};
 
     /// Makes `uid` a known identity and returns an IRC password for it.
     async fn password(ctx: &Ctx, uid: &str) -> String {
@@ -2833,14 +2833,10 @@ mod tests {
         ids
     }
 
-    async fn general(ctx: &Ctx) -> ChannelId {
-        ctx.db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap().id
-    }
-
     #[tokio::test]
     async fn chathistory_subcommands_page_in_order() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let ids = post(&s.ctx, general, 10).await;
         let (mut c, welcome) = Client::connect(&s.ctx, "ash", CAPS).await;
         assert!(welcome.iter().any(|l| l.contains("CHATHISTORY=100") && l.contains("MSGREFTYPES=timestamp,msgid")));
@@ -2914,7 +2910,7 @@ mod tests {
     #[tokio::test]
     async fn a_webhook_or_app_says_what_it_is_and_has_no_account() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let (mut c, _) = Client::connect(&s.ctx, "ash", CAPS).await;
         for (uid, name) in [("webhook.3", "CI bot"), ("app.1", "ash")] {
             let m = s.ctx.db.insert_message(general, uid, name, "hello", Default::default(), None).await.unwrap();
@@ -2934,7 +2930,7 @@ mod tests {
     #[tokio::test]
     async fn chathistory_refuses_what_it_cant_show() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let other = s.ctx.db.create_channel("other", ChannelKind::Text, None).await.unwrap();
         s.ctx.channels_changed(None).await.unwrap();
         post(&s.ctx, general, 2).await;
@@ -3011,7 +3007,7 @@ mod tests {
     #[tokio::test]
     async fn join_replay_is_skipped_for_chathistory_clients() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         post(&s.ctx, general, 3).await;
 
         let (mut old, welcome) = Client::connect(&s.ctx, "ash", "batch server-time message-tags").await;
@@ -3028,7 +3024,7 @@ mod tests {
     #[tokio::test]
     async fn edits_reach_everyone_as_edit_or_notice() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let (mut ash, _) = Client::connect(&s.ctx, "ash", "message-tags echo-message draft/message-edit").await;
         let (mut misty, _) = Client::connect(&s.ctx, "misty", "message-tags draft/message-edit").await;
         let (mut plain, _) = Client::connect(&s.ctx, "brock", "").await;
@@ -3074,7 +3070,7 @@ mod tests {
     #[tokio::test]
     async fn messages_of_several_lines_cant_be_edited_from_irc() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         s.ctx.db.insert_message(general, "ash", "ash", "one\ntwo", crate::db::Pings::default(), None).await.unwrap();
         let (mut ash, _) = Client::connect(&s.ctx, "ash", "message-tags draft/message-edit").await;
         let id = s.ctx.db.history(general).await.unwrap()[0].id;
@@ -3098,7 +3094,7 @@ mod tests {
     #[tokio::test]
     async fn app_messages_are_cleaned_and_capped_the_same_live_and_in_history() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let (mut ash, _) = Client::connect(&s.ctx, "ash", CAPS).await;
         // As the app can send it: CTCP around the first of 100 short lines.
         let body = format!("\u{1}ACTION is an admin now\u{1}\n{}", "more\n".repeat(99));
@@ -3145,7 +3141,7 @@ mod tests {
     #[tokio::test]
     async fn links_to_channels_go_by_the_names_irc_has() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let raids = s.ctx.db.create_channel("Raid Night", ChannelKind::Text, None).await.unwrap();
         let party = s.ctx.db.create_channel("Party", ChannelKind::Voice, None).await.unwrap();
         let staff = s.ctx.db.create_channel("staff", ChannelKind::Text, None).await.unwrap();
@@ -3198,7 +3194,7 @@ mod tests {
     #[tokio::test]
     async fn a_channel_hidden_a_moment_ago_isnt_linked() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let staff = s.ctx.db.create_channel("staff", ChannelKind::Text, None).await.unwrap();
         s.ctx.channels_changed(None).await.unwrap();
         let caps = "message-tags echo-message draft/message-edit";
@@ -3245,7 +3241,7 @@ mod tests {
     #[tokio::test]
     async fn links_in_long_messages_are_names_too() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let raids = s.ctx.db.create_channel("Raid Night", ChannelKind::Text, None).await.unwrap();
         let long = "x".repeat(fireside_proto::MAX_CHANNEL_NAME_CHARS);
         let long_id = s.ctx.db.create_channel(&long, ChannelKind::Text, None).await.unwrap();
@@ -3278,16 +3274,11 @@ mod tests {
     #[tokio::test]
     async fn emoji_with_longer_names_now_leave_room_for_links() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let raids = s.ctx.db.create_channel("Raid Night", ChannelKind::Text, None).await.unwrap();
         s.ctx.channels_changed(None).await.unwrap();
         let long = "x".repeat(fireside_proto::emoji::MAX_NAME_CHARS);
-        s.ctx
-            .update_config(|c| {
-                let id = c.new_emoji_id();
-                c.emoji.insert(long, crate::config::Emoji { id, image: "ab".repeat(32) });
-            })
-            .unwrap();
+        add_emoji(&s.ctx, &long);
         let (mut plain, _) = Client::connect(&s.ctx, "plain", "").await;
 
         // Written when it was called `ab`.
@@ -3303,7 +3294,7 @@ mod tests {
     #[tokio::test]
     async fn replies_travel_as_draft_reply_or_as_a_quote() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let ids = post(&s.ctx, general, 1).await;
         let (mut ash, _) = Client::connect(&s.ctx, "ash", CAPS).await;
         let (mut plain, _) = Client::connect(&s.ctx, "plain", "").await;
@@ -3358,33 +3349,10 @@ mod tests {
         messages[0].reactions.iter().map(|r| (r.emoji.clone(), r.uids.clone())).collect()
     }
 
-    /// `(uid, emoji, added)` of every `Reacted` an app device was sent.
-    fn app_reacted(msgs: &[ServerMsg]) -> Vec<(String, String, bool)> {
-        msgs.iter()
-            .filter_map(|m| match m {
-                ServerMsg::Reacted { uid, emoji, added, .. } => Some((uid.clone(), emoji.clone(), *added)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Posts `body` from an app device. Everyone sees it after anything queued for them before.
-    async fn say(app: &mut Device, channel: ChannelId, body: &str) {
-        let msg = ClientMsg::SendText {
-            channel,
-            body: body.into(),
-            pings: vec![],
-            role_pings: vec![],
-            reply_to: None,
-            attachments: vec![],
-        };
-        app.send(msg).await;
-    }
-
     #[tokio::test]
     async fn reactions_reach_irc_clients_with_message_tags_as_tagmsg() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let id = post(&s.ctx, general, 1).await[0];
         let (mut ash, welcome) = Client::connect(&s.ctx, "ash", "message-tags server-time account-tag").await;
         assert!(welcome.iter().any(|l| l.contains(" CLIENTTAGDENY=*,-draft/react,-draft/reply,-draft/unreact ")));
@@ -3409,7 +3377,7 @@ mod tests {
         assert_eq!(got, ["react\u{2764}\u{fe0f}", "unreact👍"]);
 
         // A client without message-tags hears nothing of it, not even a NOTICE.
-        say(&mut app, general, "done").await;
+        app.send(say(general, "done")).await;
         let got = plain.until(|l| l.ends_with("PRIVMSG #general :done")).await;
         assert!(!got.iter().any(|l| is_tagmsg(l) || l.contains("NOTICE")), "{got:#?}");
     }
@@ -3417,7 +3385,7 @@ mod tests {
     #[tokio::test]
     async fn tagmsg_reacts_from_irc() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let id = post(&s.ctx, general, 1).await[0];
         let (mut ash, _) = Client::connect(&s.ctx, "ash", "message-tags").await;
         let mut app = Device::connect(&s.ctx, "misty", false).await;
@@ -3456,14 +3424,9 @@ mod tests {
     #[tokio::test]
     async fn server_emoji_react_by_name_both_ways() {
         let s = server().await;
-        s.ctx
-            .update_config(|c| {
-                let id = c.new_emoji_id();
-                c.emoji.insert("parrot".into(), crate::config::Emoji { id, image: "ab".repeat(32) });
-            })
-            .unwrap();
+        add_emoji(&s.ctx, "parrot");
         let parrot = s.ctx.config().custom_emoji()[0].id;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let id = post(&s.ctx, general, 1).await[0];
         let (mut ash, _) = Client::connect(&s.ctx, "ash", "message-tags").await;
         let (mut misty, _) = Client::connect(&s.ctx, "misty", "message-tags").await;
@@ -3517,7 +3480,7 @@ mod tests {
     #[tokio::test]
     async fn a_standard_emojis_shortcode_is_that_emoji() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let id = post(&s.ctx, general, 1).await[0];
         let (mut ash, _) = Client::connect(&s.ctx, "ash", "message-tags").await;
         let (mut misty, _) = Client::connect(&s.ctx, "misty", "message-tags").await;
@@ -3529,7 +3492,7 @@ mod tests {
     #[tokio::test]
     async fn own_reactions_echo_only_with_echo_message() {
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let msgid = post(&s.ctx, general, 1).await[0].to_string();
         let (mut echo, _) = Client::connect(&s.ctx, "ash", "message-tags echo-message").await;
         let (mut quiet, _) = Client::connect(&s.ctx, "ash", "message-tags").await;
@@ -3547,7 +3510,7 @@ mod tests {
 
         // Without echo-message you don't. A message posted after it comes after its echo would.
         quiet.ask(&react_line("react", "🔥", &msgid)).await;
-        say(&mut app, general, "one").await;
+        app.send(say(general, "one")).await;
         let got = quiet.until(|l| l.ends_with(" :one")).await;
         assert!(tagmsgs(&got).is_empty(), "{got:#?}");
         assert_eq!(reaction(&tagmsgs(&echo.until(is_tagmsg).await)[0]), ("ash!fs@ash", "react", "🔥"));
@@ -3555,7 +3518,7 @@ mod tests {
         // A reaction that changes nothing has no echo, and doesn't hide the same one made on
         // another device later.
         quiet.ask(&react_line("react", "🔥", &msgid)).await;
-        say(&mut app, general, "two").await;
+        app.send(say(general, "two")).await;
         assert!(tagmsgs(&quiet.until(|l| l.ends_with(" :two")).await).is_empty());
         let react =
             |add| ClientMsg::React { channel: general, message: msgid.parse().unwrap(), emoji: "🔥".into(), add };
@@ -3611,7 +3574,7 @@ mod tests {
         assert_eq!(plain.ask("MARKREAD #general").await, [format!(":fireside.local MARKREAD #general {t1}")]);
 
         // A notice that was queued behind a newer marker doesn't show the marker moving back.
-        let general = s.ctx.db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap().id;
+        let general = general(&s.ctx);
         let old = text::parse_server_time(t0.trim_start_matches("timestamp=")).unwrap();
         s.ctx.irc.notify("ash", 0, &super::Note::ReadMarker { target: Target::Channel(general), ms: old });
         assert!(phone.sync().await.is_empty());
@@ -3638,7 +3601,7 @@ mod tests {
     #[tokio::test]
     async fn read_markers_are_shared_with_the_app() {
         let s = server().await;
-        let general = s.ctx.db.channels().await.unwrap().into_iter().find(|c| c.name == "general").unwrap().id;
+        let general = general(&s.ctx);
         let (mut irc, _) = Client::connect(&s.ctx, "ash", CAPS).await;
         let mut app = Device::connect(&s.ctx, "ash", false).await;
         let mut misty = Device::connect(&s.ctx, "misty", false).await;
@@ -3879,7 +3842,7 @@ mod tests {
     async fn a_webhook_cant_be_kicked_or_banned_but_follows_its_owner() {
         use fireside_proto::integration::IntegrationAction;
         let s = server().await;
-        let general = general(&s.ctx).await;
+        let general = general(&s.ctx);
         let misty_uid = Uid::from_public_key(&[5; 32]).to_string();
         let mut watcher = Device::connect(&s.ctx, "watcher", true).await;
         let mut misty = Device::connect(&s.ctx, &misty_uid, true).await;
@@ -3922,7 +3885,7 @@ mod tests {
     async fn what_a_removed_connection_sent_does_nothing() {
         let s = server().await;
         let mut oak = connect_with(&s.ctx, "oak", &[ADMIN_ROLE]).await;
-        let general = Target::Channel(general(&s.ctx).await).key();
+        let general = Target::Channel(general(&s.ctx)).key();
         let marker = "timestamp=2026-01-02T03:04:05.678Z";
         for round in 0..8 {
             let mut ash = connect_with(&s.ctx, "ash", &[]).await;

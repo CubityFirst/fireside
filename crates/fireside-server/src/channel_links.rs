@@ -71,13 +71,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::conn::tests::{Device, Server, server};
-
-    async fn channel(s: &Server, name: &str, kind: ChannelKind) -> ChannelId {
-        let id = s.ctx.db.create_channel(name, kind, None).await.unwrap();
-        s.ctx.channels_changed(None).await.unwrap();
-        id
-    }
+    use crate::conn::tests::{Device, Server, ask, general, new_channel, say as text, server};
 
     /// Hides `channel` from everyone but administrators, or shows it again.
     async fn hide(s: &Server, channel: ChannelId, hidden: bool) {
@@ -87,30 +81,9 @@ mod tests {
         s.ctx.channels_changed(None).await.unwrap();
     }
 
-    fn general(s: &Server) -> ChannelId {
-        s.ctx.channels().iter().find(|c| c.name == "general").unwrap().id
-    }
-
-    fn text(channel: ChannelId, body: &str) -> ClientMsg {
-        ClientMsg::SendText {
-            channel,
-            body: body.into(),
-            pings: Vec::new(),
-            role_pings: Vec::new(),
-            reply_to: None,
-            attachments: Vec::new(),
-        }
-    }
-
     fn edit(m: &TextMessage, body: &str) -> ClientMsg {
         let body = body.into();
         ClientMsg::EditMessage { channel: m.channel, message: m.id, body, pings: Vec::new(), role_pings: Vec::new() }
-    }
-
-    async fn ask(d: &mut Device, msg: ClientMsg) -> Vec<ServerMsg> {
-        d.received();
-        d.send(msg).await;
-        d.received()
     }
 
     /// Sends it, and returns the message as `d` gets it back.
@@ -135,10 +108,10 @@ mod tests {
     #[tokio::test]
     async fn names_the_writer_can_see_go_in_by_id() {
         let s = server().await;
-        let general = general(&s);
-        let raids = channel(&s, "Raid Night", ChannelKind::Text).await;
-        let party = channel(&s, "Party", ChannelKind::Voice).await;
-        let staff = channel(&s, "staff", ChannelKind::Text).await;
+        let general = general(&s.ctx);
+        let raids = new_channel(&s.ctx, "Raid Night", ChannelKind::Text).await;
+        let party = new_channel(&s.ctx, "Party", ChannelKind::Voice).await;
+        let staff = new_channel(&s.ctx, "staff", ChannelKind::Text).await;
         hide(&s, staff, true).await;
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
@@ -155,10 +128,10 @@ mod tests {
     #[tokio::test]
     async fn older_clients_get_the_names_they_can_see() {
         let s = server().await;
-        let general = general(&s);
-        let raids = channel(&s, "raids", ChannelKind::Text).await;
-        let party = channel(&s, "Party", ChannelKind::Voice).await;
-        let staff = channel(&s, "staff", ChannelKind::Text).await;
+        let general = general(&s.ctx);
+        let raids = new_channel(&s.ctx, "raids", ChannelKind::Text).await;
+        let party = new_channel(&s.ctx, "Party", ChannelKind::Voice).await;
+        let staff = new_channel(&s.ctx, "staff", ChannelKind::Text).await;
         hide(&s, staff, true).await;
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let mut old = Device::connect(&s.ctx, "old", false).await.speaking(SINCE - 1);
@@ -215,18 +188,18 @@ mod tests {
     async fn a_new_channel_never_gets_a_deleted_ones_id() {
         let s = server().await;
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
-        let last = channel(&s, "old plans", ChannelKind::Text).await;
+        let last = new_channel(&s.ctx, "old plans", ChannelKind::Text).await;
         admin.send(ClientMsg::Admin(AdminAction::DeleteChannel { channel: last })).await;
         assert!(s.ctx.channels().iter().all(|c| c.id != last));
-        assert!(channel(&s, "new plans", ChannelKind::Text).await > last);
+        assert!(new_channel(&s.ctx, "new plans", ChannelKind::Text).await > last);
     }
 
     #[tokio::test]
     async fn edits_keep_what_older_clients_see_as_names() {
         let s = server().await;
-        let general = general(&s);
-        let raids = channel(&s, "raids", ChannelKind::Text).await;
-        let staff = channel(&s, "staff", ChannelKind::Text).await;
+        let general = general(&s.ctx);
+        let raids = new_channel(&s.ctx, "raids", ChannelKind::Text).await;
+        let staff = new_channel(&s.ctx, "staff", ChannelKind::Text).await;
         let mut now = Device::connect(&s.ctx, "ash", false).await;
         let mut old = Device::connect(&s.ctx, "ash", false).await.speaking(SINCE - 1);
         let sent = say(&mut now, text(general, "#raids and #staff")).await;
@@ -244,7 +217,7 @@ mod tests {
         // Text from before a channel had that name isn't an edit either, until it's changed.
         let plain = say(&mut now, text(general, "#later")).await;
         assert_eq!(plain.body, "#later");
-        let later = channel(&s, "later", ChannelKind::Text).await;
+        let later = new_channel(&s.ctx, "later", ChannelKind::Text).await;
         assert_eq!(bodies(ask(&mut now, edit(&plain, "#later")).await), Vec::<String>::new());
         assert_eq!(say(&mut now, edit(&plain, "#later!")).await.body, format!("#!{later}!"));
     }
@@ -253,8 +226,8 @@ mod tests {
     #[tokio::test]
     async fn an_older_clients_edit_is_checked_before_its_parsed() {
         let s = server().await;
-        let general = general(&s);
-        let raids = channel(&s, "raids", ChannelKind::Text).await;
+        let general = general(&s.ctx);
+        let raids = new_channel(&s.ctx, "raids", ChannelKind::Text).await;
         let mut ash = Device::connect(&s.ctx, "ash", false).await.speaking(SINCE - 1);
         let mut birch = Device::connect(&s.ctx, "birch", false).await.speaking(SINCE - 1);
         let sent = say(&mut ash, text(general, "#raids")).await;
@@ -281,8 +254,8 @@ mod tests {
     #[tokio::test]
     async fn a_channels_name_pings_nobody() {
         let s = server().await;
-        let general = general(&s);
-        let odd = channel(&s, "for @everyone and @ash", ChannelKind::Text).await;
+        let general = general(&s.ctx);
+        let odd = new_channel(&s.ctx, "for @everyone and @ash", ChannelKind::Text).await;
         s.ctx.db.upsert_user("ash", &[0; 32], "ash", 8).await.unwrap();
         let mut admin = Device::connect(&s.ctx, "admin", true).await;
         let pinging = |body: &str| {
@@ -301,9 +274,9 @@ mod tests {
     #[tokio::test]
     async fn length_is_what_is_stored() {
         let s = server().await;
-        let general = general(&s);
+        let general = general(&s.ctx);
         let name = "x".repeat(fireside_proto::MAX_CHANNEL_NAME_CHARS);
-        let long = channel(&s, &name, ChannelKind::Text).await;
+        let long = new_channel(&s.ctx, &name, ChannelKind::Text).await;
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         let mut old = Device::connect(&s.ctx, "old", false).await.speaking(SINCE - 1);
 
@@ -322,8 +295,8 @@ mod tests {
     #[tokio::test]
     async fn scheduled_messages_link_when_they_are_scheduled() {
         let s = server().await;
-        let general = general(&s);
-        let raids = channel(&s, "raids", ChannelKind::Text).await;
+        let general = general(&s.ctx);
+        let raids = new_channel(&s.ctx, "raids", ChannelKind::Text).await;
         let mut ash = Device::connect(&s.ctx, "ash", false).await;
         let mut old = Device::connect(&s.ctx, "ash", false).await.speaking(SINCE - 1);
         old.received();

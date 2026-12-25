@@ -77,13 +77,13 @@ pub(crate) mod tests {
     use fireside_identity::Identity;
     use fireside_proto::attachment::CHUNK;
     use fireside_proto::{
-        ALPN, AdminAction, AttachmentId, ChannelId, ChannelKind, EVERYONE_ROLE, PROTOCOL_VERSION, Permissions,
-        TLS_SERVER_NAME, UploadTarget, read_frame, write_frame,
+        ALPN, AdminAction, AttachmentId, ChannelId, EVERYONE_ROLE, PROTOCOL_VERSION, Permissions, TLS_SERVER_NAME,
+        UploadTarget, read_frame, write_frame,
     };
     use tokio::time::timeout;
 
     use super::*;
-    use crate::conn::tests::{Device, Server, server};
+    use crate::conn::tests::{Device, Server, bytes, general, server};
     use crate::link::Link;
 
     const SOON: Duration = Duration::from_secs(10);
@@ -201,14 +201,6 @@ pub(crate) mod tests {
         }
     }
 
-    fn bytes(len: usize) -> Vec<u8> {
-        (0..len).map(|i| (i * 7 + i / 251) as u8).collect()
-    }
-
-    async fn text_channel(s: &Server) -> ChannelId {
-        s.ctx.db.channels().await.unwrap().into_iter().find(|c| c.kind == ChannelKind::Text).unwrap().id
-    }
-
     fn start(id: AttachmentId, channel: ChannelId, size: usize) -> ClientMsg {
         let target = UploadTarget::Channel(channel);
         ClientMsg::StartUpload { id, target, name: "a.bin".into(), media_type: String::new(), size: size as u64 }
@@ -233,7 +225,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_client_before_bulk_streams_gets_everything_on_the_control_stream() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let (theirs, own) = (AttachmentId([1; 16]), AttachmentId([2; 16]));
         posted(&s, channel, theirs, b"file").await;
         let mut ash = Peer::join(&s, bulk::SINCE - 1).await;
@@ -250,7 +242,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn fetches_are_answered_in_order_apart_from_the_chat() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let id = AttachmentId([1; 16]);
         let file = bytes(CHUNK * 40 + 5);
         posted(&s, channel, id, &file).await;
@@ -285,7 +277,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn access_that_goes_while_pieces_wait_is_gone_for_those() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let id = AttachmentId([1; 16]);
         let pieces = 60;
         posted(&s, channel, id, &bytes(CHUNK * pieces)).await;
@@ -318,7 +310,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn uploads_come_in_and_can_start_over() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let id = AttachmentId([2; 16]);
         let file = bytes(CHUNK * 3 + 9);
         let mut ash = Peer::join(&s, PROTOCOL_VERSION).await;
@@ -359,7 +351,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_client_that_reads_nothing_is_still_cut_off() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let id = AttachmentId([1; 16]);
         posted(&s, channel, id, &bytes(CHUNK)).await;
         let mut ash = Peer::join(&s, PROTOCOL_VERSION).await;
@@ -384,7 +376,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn what_was_said_just_before_leaving_is_heard() {
         let s = server().await;
-        let channel = text_channel(&s).await;
+        let channel = general(&s.ctx);
         let id = AttachmentId([1; 16]);
         posted(&s, channel, id, &bytes(CHUNK * 8)).await;
         let mut misty = Device::connect(&s.ctx, "misty", false).await;
