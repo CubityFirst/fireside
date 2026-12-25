@@ -1,8 +1,8 @@
 //! "Leave server?": asked before a server is removed from the rail.
 
-use rune::{Color, El, Tx, col, el, row, spacer, text};
+use rune::{El, row, spacer, text};
 
-use super::widgets::{Kind, button};
+use super::widgets::{Kind, button, dialog, over_everything};
 use crate::state::State;
 use crate::theme::{self, Palette};
 
@@ -23,31 +23,11 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
             button("leave-dialog/confirm", "Leave server", Kind::Danger, p)
                 .on_press(move |s: &mut State| s.remove_server(id)),
         );
-    let card = col()
-        .key("leave-dialog")
-        .role("dialog")
-        .label(title.clone())
-        .modal_tx(true, |s: &mut State, tx: &mut Tx| {
-            tx.instant();
-            s.confirm_leave = None
-        })
-        .w(420.0)
-        .padding(22.0)
-        .gap(20.0)
-        .radius(12.0)
-        .fill(p.surface)
-        .border(1.0, p.separator)
-        .shadow(8.0, 28.0, Color::BLACK.alpha(0.35))
+    let card = dialog("leave-dialog", &title, 420.0, |s| s.confirm_leave = None, p)
         .child(text(title).font(theme::HEADING).color(p.text).w_full().wrap())
         .child(text(what).font(theme::BODY).color(p.muted).w_full().wrap())
         .child(buttons);
-    Some(
-        el().key("leave-dialog/scrim")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(Color::BLACK.alpha(0.5))
-            .center()
-            .child(card),
-    )
+    Some(over_everything("leave-dialog", card))
 }
 
 #[cfg(test)]

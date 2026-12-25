@@ -6,7 +6,7 @@ use fireside_proto::{Channel, ChannelId, ChannelKind};
 use rune::{El, Tx, col, el, icon, row, spacer, text};
 
 use super::settings::card;
-use super::widgets::{Kind, button, dropdown, field, icon_button, segment, segments, separator, toggle};
+use super::widgets::{Kind, button, dropdown, field, hint, icon_button, segment, segments, separator, toggle};
 use crate::icons;
 use crate::notify::{Change, level_label, summary};
 use crate::slow_mode::now_ms;
@@ -35,10 +35,6 @@ pub fn muted(s: &State, server: &Server, channel: ChannelId) -> bool {
 /// Server settings → Notifications.
 pub fn page(s: &State, server: &Server, p: &Palette) -> El {
     col().w_full().gap(16.0).child(whole_server(s, server, p)).child(channels(s, server, p))
-}
-
-fn hint(what: impl Into<String>, p: &Palette) -> El {
-    text(what.into()).font(theme::LABEL).color(p.faint).w_full().wrap()
 }
 
 fn whole_server(s: &State, server: &Server, p: &Palette) -> El {

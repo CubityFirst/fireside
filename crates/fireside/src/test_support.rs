@@ -2,12 +2,12 @@
 
 use std::path::PathBuf;
 
-use fireside_core::IdentitySummary;
 use fireside_core::store::Settings;
-use fireside_proto::{Channel, ChannelId, ChannelKind, Permissions, Role, RoleId, SessionId, UserInfo};
-use rune::{Key, KeyEvent, Mods, Runtime};
+use fireside_core::{Command, Event, IdentitySummary, ServerEvent};
+use fireside_proto::{Channel, ChannelId, ChannelKind, Permissions, Role, RoleId, ServerMsg, SessionId, UserInfo};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
-use crate::state::State;
+use crate::state::{RoleEditor, State};
 
 pub fn summary(uid: &str) -> IdentitySummary {
     IdentitySummary {
@@ -88,6 +88,40 @@ pub fn right_click(rt: &mut Runtime<State>, key: &str) {
 pub fn press(rt: &mut Runtime<State>, key: Key) {
     rt.key(KeyEvent { key, mods: Mods::default() });
     rt.frame(0.0);
+}
+
+/// The app on `scene`, and what it has asked the core for since it was last called.
+pub fn window(scene: impl FnOnce(&mut State), size: (f32, f32)) -> (Runtime<State>, impl FnMut() -> Vec<Command>) {
+    let mut s = crate::offline_state();
+    scene(&mut s);
+    let (core, mut commands) = fireside_core::CoreHandle::detached();
+    s.core = Some(core);
+    let mut rt = Runtime::new(s, crate::ui::view, size, Env::new(true, 1.0));
+    settle(&mut rt);
+    (rt, move || std::iter::from_fn(|| commands.try_recv().ok()).collect())
+}
+
+pub fn settle(rt: &mut Runtime<State>) {
+    for _ in 0..3 {
+        rt.frame(1.0);
+    }
+}
+
+/// The server on screen says `msg`.
+pub fn says(rt: &mut Runtime<State>, msg: ServerMsg) {
+    rt.update(|s, _| s.apply(Event::Server { server: 1, event: ServerEvent::Message(msg) }));
+    settle(rt);
+}
+
+pub fn roles_change(rt: &mut Runtime<State>, change: impl FnOnce(&mut Vec<Role>)) {
+    let mut roles = rt.state.servers[0].roles.clone();
+    change(&mut roles);
+    says(rt, ServerMsg::RolesUpdated(roles));
+}
+
+/// The role being edited in server settings.
+pub fn draft(rt: &Runtime<State>) -> &RoleEditor {
+    rt.state.server_form.as_ref().and_then(|f| f.role.as_ref()).unwrap()
 }
 
 /// An empty folder, removed at the end.

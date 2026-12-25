@@ -108,15 +108,18 @@ fn glyph(s: &State, server: &Server, emoji: &str, p: &Palette) -> El {
 
 #[cfg(test)]
 mod tests {
-    use fireside_core::{Command, CoreHandle};
+    use fireside_core::Command;
     use fireside_proto::{ClientMsg, ServerMsg};
-    use rune::{Env, Runtime};
+    use rune::Runtime;
 
     use super::*;
+    use crate::test_support::{click, window};
 
-    /// The reactions asked for by the commands `next` hands out: (message, emoji, add).
-    fn reacts(next: &mut dyn FnMut() -> Option<Command>) -> Vec<(i64, String, bool)> {
-        std::iter::from_fn(next)
+    const SIZE: (f32, f32) = (1240.0, 780.0);
+
+    /// The reactions asked for by the commands in `sent`: (message, emoji, add).
+    fn reacts(sent: Vec<Command>) -> Vec<(i64, String, bool)> {
+        sent.into_iter()
             .filter_map(|c| match c {
                 Command::Send { msg: ClientMsg::React { message, emoji, add, .. }, .. } => Some((message, emoji, add)),
                 _ => None,
@@ -128,51 +131,40 @@ mod tests {
     /// that message, and picking from it reacts.
     #[test]
     fn chips_and_the_picker_react() {
-        let mut s = crate::offline_state();
-        crate::reactions_chat(&mut s);
-        let (core, mut rx) = CoreHandle::detached();
-        let mut sent = move || rx.try_recv().ok();
-        s.core = Some(core);
-        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
-        rt.frame(0.0);
+        let (mut rt, mut sent) = window(crate::reactions_chat, SIZE);
 
-        rt.click(&chip_key(1, "🔥"));
-        rt.frame(0.0);
-        rt.click(&chip_key(1, "👀"));
-        rt.frame(0.0);
-        rt.click(&chip_key(1, "<:campfire:2>"));
-        rt.frame(0.0);
+        click(&mut rt, &chip_key(1, "🔥"));
+        click(&mut rt, &chip_key(1, "👀"));
+        click(&mut rt, &chip_key(1, "<:campfire:2>"));
         let want = [(1, "🔥".to_owned(), false), (1, "👀".to_owned(), true), (1, "<:campfire:2>".to_owned(), true)];
-        assert_eq!(reacts(&mut sent), want, "yours comes off, others' you join");
+        assert_eq!(reacts(sent()), want, "yours comes off, others' you join");
 
         rt.state.hovered_message = Some(3);
+        rt.invalidate();
         rt.frame(0.0);
-        rt.click(&crate::reactions::button_key(3));
-        rt.frame(0.0);
+        click(&mut rt, &crate::reactions::button_key(3));
         let react = rt.state.chat.picker.as_ref().and_then(|p| p.react.as_ref()).map(|r| r.message);
         assert_eq!(react, Some(3));
         assert!(rt.find("emoji-picker").is_some());
         // Still up with the pointer gone from the message, so the picker keeps its place.
         rt.state.hovered_message = None;
+        rt.invalidate();
         rt.frame(0.0);
         assert!(rt.find(&crate::reactions::button_key(3)).is_some());
-        rt.click("emoji-picker/:campfire:");
-        rt.frame(0.0);
+        click(&mut rt, "emoji-picker/:campfire:");
         assert!(rt.state.chat.picker.is_none(), "picking closes it");
-        assert_eq!(reacts(&mut sent), [(3, "<:campfire:2>".to_owned(), true)]);
+        assert_eq!(reacts(sent()), [(3, "<:campfire:2>".to_owned(), true)]);
         let recent = rt.state.settings.recent_emoji.first().map(|e| e.emoji.as_str());
         assert_eq!(recent, Some("campfire"), "a reaction counts as using the emoji");
 
         // One you've already used is left as it is.
         rt.state.hovered_message = Some(1);
+        rt.invalidate();
         rt.frame(0.0);
-        rt.click("msg-1/reaction-add");
-        rt.frame(0.0);
-        rt.click("emoji-picker/tab-server");
-        rt.frame(0.0);
-        rt.click("emoji-picker/:ember_blob:");
-        rt.frame(0.0);
-        assert_eq!(reacts(&mut sent), []);
+        click(&mut rt, "msg-1/reaction-add");
+        click(&mut rt, "emoji-picker/tab-server");
+        click(&mut rt, "emoji-picker/:ember_blob:");
+        assert_eq!(reacts(sent()), []);
     }
 
     /// Whether the message menu, opened on message `id`, has Add reaction.
@@ -188,15 +180,12 @@ mod tests {
     /// emoji: not the toolbar, the chip after the others, the menu, or a picker left open.
     #[test]
     fn without_the_permission_only_chips_react() {
-        let mut s = crate::offline_state();
-        crate::reactions_join_only(&mut s);
-        s.servers[0].protocol = reaction::JOIN_SINCE;
-        let (core, mut rx) = CoreHandle::detached();
-        let mut sent = move || rx.try_recv().ok();
-        s.core = Some(core);
-        s.hovered_message = Some(1);
-        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
-        rt.frame(0.0);
+        let scene = |s: &mut State| {
+            crate::reactions_join_only(s);
+            s.servers[0].protocol = reaction::JOIN_SINCE;
+            s.hovered_message = Some(1);
+        };
+        let (mut rt, mut sent) = window(scene, SIZE);
         let offered = |rt: &Runtime<State>| {
             let button = crate::reactions::button_key(1);
             (rt.find(&button).is_some(), rt.find("msg-1/reaction-add").is_some())
@@ -204,14 +193,11 @@ mod tests {
         assert_eq!(offered(&rt), (false, false));
         assert!(!menu_reacts(&mut rt, 1));
 
-        rt.click(&chip_key(1, "🔥"));
-        rt.frame(0.0);
-        rt.click(&chip_key(1, "👀"));
-        rt.frame(0.0);
-        rt.click(&chip_key(1, "<:campfire:2>"));
-        rt.frame(0.0);
+        click(&mut rt, &chip_key(1, "🔥"));
+        click(&mut rt, &chip_key(1, "👀"));
+        click(&mut rt, &chip_key(1, "<:campfire:2>"));
         let want = [(1, "🔥".to_owned(), false), (1, "👀".to_owned(), true), (1, "<:campfire:2>".to_owned(), true)];
-        assert_eq!(reacts(&mut sent), want);
+        assert_eq!(reacts(sent()), want);
 
         // Its last one goes just before the click: the chip goes, and the refusal shows.
         let from_server =
@@ -219,7 +205,7 @@ mod tests {
         let kestrel = rt.state.servers[0].message(1, 1).unwrap().reactions[4].uids[0].clone();
         let gone = ServerMsg::Reacted { channel: 1, message: 1, emoji: "😂".into(), uid: kestrel, added: false };
         rt.click(&chip_key(1, "😂"));
-        assert_eq!(reacts(&mut sent), [(1, "😂".to_owned(), true)]);
+        assert_eq!(reacts(sent()), [(1, "😂".to_owned(), true)]);
         rt.state.apply(from_server(gone));
         rt.state.apply(from_server(ServerMsg::Error { message: "that reaction isn't on the message now".into() }));
         rt.invalidate();
@@ -238,8 +224,7 @@ mod tests {
         rt.state.hovered_message = Some(1);
         rt.invalidate();
         rt.frame(0.0);
-        rt.click("msg-1/reaction-add");
-        rt.frame(0.0);
+        click(&mut rt, "msg-1/reaction-add");
         assert!(rt.find("emoji-picker").is_some());
         let deny = fireside_proto::Overwrite {
             role: fireside_proto::EVERYONE_ROLE,
@@ -255,45 +240,39 @@ mod tests {
             assert_eq!(rt.state.current().unwrap().can_react(1), may);
             assert!(rt.find("emoji-picker").is_none(), "may react: {may}");
         }
-        assert_eq!(reacts(&mut sent), []);
+        assert_eq!(reacts(sent()), []);
     }
 
     /// A server from before joining was free wants the permission for that too, so only your own
     /// chips can be pressed there.
     #[test]
     fn an_older_server_needs_the_permission_to_join() {
-        let mut s = crate::offline_state();
-        crate::reactions_join_only(&mut s);
-        s.servers[0].protocol = reaction::JOIN_SINCE - 1;
-        let (core, mut rx) = CoreHandle::detached();
-        s.core = Some(core);
-        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
-        rt.frame(0.0);
+        let scene = |s: &mut State| {
+            crate::reactions_join_only(s);
+            s.servers[0].protocol = reaction::JOIN_SINCE - 1;
+        };
+        let (mut rt, mut sent) = window(scene, SIZE);
         for emoji in ["👀", "<:campfire:2>", "🔥"] {
-            rt.click(&chip_key(1, emoji));
-            rt.frame(0.0);
+            click(&mut rt, &chip_key(1, emoji));
         }
-        assert_eq!(reacts(&mut || rx.try_recv().ok()), [(1, "🔥".to_owned(), false)]);
+        assert_eq!(reacts(sent()), [(1, "🔥".to_owned(), false)]);
     }
 
     /// Losing the connection leaves the chips under the messages, with nothing to press.
     #[test]
     fn chips_stay_while_offline() {
-        let mut s = crate::offline_state();
-        crate::reactions_chat(&mut s);
-        let (core, mut rx) = CoreHandle::detached();
-        s.core = Some(core);
-        let lost = fireside_core::ServerEvent::Disconnected { reason: "lost".into() };
-        s.apply(fireside_core::Event::Server { server: 1, event: lost });
-        s.hovered_message = Some(1);
-        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
-        rt.frame(0.0);
+        let scene = |s: &mut State| {
+            crate::reactions_chat(s);
+            let lost = fireside_core::ServerEvent::Disconnected { reason: "lost".into() };
+            s.apply(fireside_core::Event::Server { server: 1, event: lost });
+            s.hovered_message = Some(1);
+        };
+        let (mut rt, mut sent) = window(scene, SIZE);
         assert!(rt.find("msg-1/reaction-add").is_none());
         for emoji in ["🔥", "👀"] {
             assert!(rt.find(&chip_key(1, emoji)).is_some());
-            rt.click(&chip_key(1, emoji));
-            rt.frame(0.0);
+            click(&mut rt, &chip_key(1, emoji));
         }
-        assert_eq!(reacts(&mut || rx.try_recv().ok()), []);
+        assert_eq!(reacts(sent()), []);
     }
 }

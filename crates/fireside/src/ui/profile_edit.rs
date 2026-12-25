@@ -2,11 +2,11 @@
 
 use fireside_proto::profile::{self, MAX_BIO_CHARS, MAX_LINK_LABEL_CHARS, MAX_LINK_URL_LEN, MAX_LINKS};
 use fireside_proto::{ProfileLink, UserProfile};
-use rune::{Color, El, auto_grow, col, edit_access, el, icon, row, spacer, text, text_input};
+use rune::{Color, El, auto_grow, col, edit_access, el, icon, row, spacer, text};
 
 use super::profile_card::{CARD_WIDTH, CardData, card_body};
 use super::settings::card;
-use super::widgets::{Kind, button, field, icon_button, input, sentence};
+use super::widgets::{Kind, button, field, growing_input, icon_button, input, sentence};
 use crate::icons;
 use crate::profile::BANNER_SWATCHES;
 use crate::state::State;
@@ -17,15 +17,7 @@ pub fn details(s: &State, p: &Palette) -> El {
 
     let bio_chars = form.bio.text.trim().chars().count();
     let bio = auto_grow(
-        text_input(&form.bio, theme::BODY)
-            .key("profile/bio")
-            .label("About me")
-            .placeholder("A line or two about you", p.faint)
-            .color(p.text)
-            .w_full()
-            .padding(10.0)
-            .radius(8.0)
-            .fill(p.chrome)
+        growing_input(&form.bio, "profile/bio", "About me", "A line or two about you", p)
             .max_len(MAX_BIO_CHARS + 50)
             .return_inserts_newline(true)
             .on_edit(|s: &mut State| &mut s.profile_form.bio),

@@ -3,9 +3,9 @@
 
 use fireside_proto::ScheduledText;
 use jiff::Zoned;
-use rune::{Align, Color, Cx, El, ScrollSpec, Side, Tx, col, el, icon, row, spacer, text};
+use rune::{Align, Cx, El, ScrollSpec, Side, Tx, col, el, icon, row, spacer, text};
 
-use super::widgets::{self, Kind};
+use super::widgets::{self, Kind, compose_button, scrim};
 use crate::icons;
 use crate::schedule::{self, CUSTOM_FIELD, Custom};
 use crate::state::{Server, State, Status};
@@ -19,18 +19,8 @@ const PREVIEW_CHARS: usize = 140;
 /// The clock beside the emoji button.
 pub fn button(s: &State, enabled: bool, p: &Palette) -> El {
     let open = s.send_later_menu().is_some();
-    let b = el()
-        .key(BUTTON)
-        .role("button")
-        .label("Send later")
-        .help("Send later")
-        .size(38.0, 34.0)
-        .center()
-        .radius(8.0)
-        .fill(if open { p.selected } else { Color::TRANSPARENT })
-        .hover_fill(p.hover)
-        .layer_opacity(if enabled { 1.0 } else { 0.4 })
-        .child(icon(&icons::CLOCK, 22.0).color(if open { p.text } else { p.muted }));
+    let clock = icon(&icons::CLOCK, 22.0).color(if open { p.text } else { p.muted });
+    let b = compose_button(BUTTON, "Send later", 38.0, open, enabled, clock, p);
     if enabled { b.on_press(|s: &mut State, tx: &mut Tx| s.toggle_send_later(tx)) } else { b }
 }
 
@@ -144,11 +134,7 @@ pub fn menu(s: &State, p: &Palette) -> Vec<El> {
     );
 
     let panel = panel.anchored(BUTTON, Side::Top, Align::End, 8.0);
-    let scrim = el()
-        .key("send-later/scrim")
-        .size(8000.0, 8000.0)
-        .anchored_backdrop(BUTTON)
-        .on_press(|s: &mut State, tx: &mut Tx| s.close_send_later(tx));
+    let scrim = scrim("send-later/scrim", BUTTON).on_press(|s: &mut State, tx: &mut Tx| s.close_send_later(tx));
     vec![scrim, panel]
 }
 

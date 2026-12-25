@@ -15,7 +15,8 @@ use fireside_proto::gifs::GifSearch;
 use fireside_proto::{ChannelId, ClientMsg, ServerMsg};
 use rune::{Align, El, ImageCache, ScrollSpec, Side, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, spacer, text};
 
-use super::{embeds, widgets};
+use super::embeds;
+use super::widgets::{self, compose_button, scrim};
 use crate::state::{State, Status, UserTab};
 use crate::theme::{self, Palette};
 
@@ -345,18 +346,7 @@ pub fn button(s: &State, enabled: bool, p: &Palette) -> Option<El> {
         el().px(5.0).py(1.0).radius(4.0).border(1.5, if open { p.text } else { p.muted }).child(
             text("GIF").font(TextStyle::new(11.0, 800.0)).color(if open { p.text } else { p.muted }).single_line(),
         );
-    let b = el()
-        .key(BUTTON)
-        .role("button")
-        .label("GIFs")
-        .help("GIFs")
-        .size(38.0, 34.0)
-        .center()
-        .radius(8.0)
-        .fill(if open { p.selected } else { rune::Color::TRANSPARENT })
-        .hover_fill(p.hover)
-        .layer_opacity(if enabled { 1.0 } else { 0.4 })
-        .child(badge);
+    let b = compose_button(BUTTON, "GIFs", 38.0, open, enabled, badge, p);
     Some(if enabled { b.on_press(|s: &mut State, tx: &mut Tx| s.toggle_gif_picker(tx)) } else { b })
 }
 
@@ -404,11 +394,7 @@ pub fn picker(s: &State, p: &Palette, max_h: f32) -> Vec<El> {
         .child(el().w_full().h(1.0).fill(p.separator))
         .child(footer)
         .anchored(BUTTON, Side::Top, Align::End, 8.0);
-    let scrim = el()
-        .key("gif-picker/scrim")
-        .size(8000.0, 8000.0)
-        .anchored_backdrop(BUTTON)
-        .on_press(|s: &mut State, tx: &mut Tx| s.close_gif_picker(tx));
+    let scrim = scrim("gif-picker/scrim", BUTTON).on_press(|s: &mut State, tx: &mut Tx| s.close_gif_picker(tx));
     vec![scrim, panel]
 }
 

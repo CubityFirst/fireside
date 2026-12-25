@@ -2046,7 +2046,7 @@ fn profile_card_offline(s: &mut State) {
     demo(s);
     s.select_text_channel(1);
     let uid = rook_message(s);
-    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let now = state::unix_now();
     let known = fireside_proto::KnownUser {
         uid: uid.clone(),
         nickname: "Rook".into(),

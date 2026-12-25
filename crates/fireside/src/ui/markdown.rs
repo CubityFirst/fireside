@@ -213,7 +213,7 @@ fn inline(s: &str, style: Style, depth: u8, spoilers: &mut u16, out: &mut Vec<Ru
             }
             b'`' => {
                 let ticks = rest.len() - rest.trim_start_matches('`').len();
-                if let Some(end) = find_ticks(s, i + ticks, ticks) {
+                if let Some(end) = fireside_proto::emoji::find_ticks(s, i + ticks, ticks) {
                     flush(&mut buf, out);
                     let mut code = &s[i + ticks..end];
                     // `` ` x ` `` keeps "x": one space each side is padding.
@@ -380,24 +380,6 @@ fn find_emphasis(s: &str, open: usize) -> Option<usize> {
                 j += 1;
             }
             _ => j += 1,
-        }
-    }
-    None
-}
-
-/// Where a run of exactly `n` backticks starts at or after `from`.
-pub(super) fn find_ticks(s: &str, from: usize, n: usize) -> Option<usize> {
-    let b = s.as_bytes();
-    let mut j = from;
-    while j < b.len() {
-        if b[j] == b'`' {
-            let run = b[j..].iter().take_while(|&&c| c == b'`').count();
-            if run == n && j > from {
-                return Some(j);
-            }
-            j += run;
-        } else {
-            j += 1;
         }
     }
     None

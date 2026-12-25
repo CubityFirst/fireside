@@ -9,6 +9,7 @@
 //! platform, flags included.
 
 use emojis::{Emoji, Group, UnicodeVersion};
+use fireside_proto::emoji::find_ticks;
 use fireside_proto::{CustomEmoji, EmojiId};
 
 /// Picker categories in display order: the group, its tab label and the emoji on its tab.
@@ -111,7 +112,7 @@ pub fn replace_shortcodes(text: &str, is_custom: impl Fn(&str) -> bool) -> Strin
         if rest.starts_with('`') {
             let ticks = rest.len() - rest.trim_start_matches('`').len();
             let fence = &rest[..ticks];
-            if let Some(close) = super::markdown::find_ticks(rest, ticks, ticks) {
+            if let Some(close) = find_ticks(rest, ticks, ticks) {
                 let end = close + ticks;
                 out.push_str(&rest[..end]);
                 rest = &rest[end..];
@@ -212,7 +213,7 @@ fn is_literal(text: &str, at: usize) -> bool {
             continue;
         }
         let ticks = text[tick..].len() - text[tick..].trim_start_matches('`').len();
-        match super::markdown::find_ticks(&text[tick..], ticks, ticks) {
+        match find_ticks(&text[tick..], ticks, ticks) {
             Some(close) if tick + close < at => i = tick + close + ticks,
             _ => return true,
         }

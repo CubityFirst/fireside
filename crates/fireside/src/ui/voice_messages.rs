@@ -6,7 +6,7 @@ use fireside_proto::attachment::size_label;
 use rune::{Color, Drag, El, LineCap, Phase, Shape, Tx, col, el, icon, row, text};
 
 use super::embeds::MAX_W;
-use super::widgets::{Kind, button, icon_button};
+use super::widgets::{Kind, button, compose_button, icon_button};
 use crate::attach::{Item, Spot};
 use crate::icons;
 use crate::state::State;
@@ -44,17 +44,8 @@ pub fn record_button(s: &State, spot: &Spot, enabled: bool, p: &Palette) -> El {
         }
         Err(why) => why,
     };
-    let b = el()
-        .key("voice/record")
-        .role("button")
-        .label("Record a voice message")
-        .help(help)
-        .size(34.0, 34.0)
-        .center()
-        .radius(8.0)
-        .hover_fill(p.hover)
-        .layer_opacity(if on { 1.0 } else { 0.4 })
-        .child(icon(&icons::MIC, 21.0).color(p.muted));
+    let mic = icon(&icons::MIC, 21.0).color(p.muted);
+    let b = compose_button("voice/record", "Record a voice message", 34.0, false, on, mic, p).help(help);
     if on { b.focusable(true).on_press(|s: &mut State, tx: &mut Tx| s.record_pressed(tx)) } else { b.disabled(true) }
 }
 

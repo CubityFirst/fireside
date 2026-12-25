@@ -1,45 +1,17 @@
-use fireside_core::{Command, Event, ServerEvent};
+use fireside_core::Command;
 use fireside_proto::integration::AuthorKind;
 use fireside_proto::{AdminAction, ClientMsg, Role, RoleColor, RoleId, ServerMsg, role_color};
-use rune::{Env, Runtime};
+use rune::Runtime;
 
 use super::*;
-use crate::demo_role_gradients::{self as scenes, CYAN, PINK};
-use crate::state::{RoleEditor, State};
+use crate::demo_role_gradients::{self as scenes, CYAN, GOLD, PINK, VIOLET};
+use crate::state::State;
+use crate::test_support::{draft, roles_change, says, settle, window};
 use crate::{ADMIN, MEMBER, MODERATOR};
 
 type Rgb = [u8; 3];
 
-const GOLD: u32 = 0xFFC83D;
-const VIOLET: u32 = 0x9B6BFF;
 const GREEN: u32 = 0x4CC38A;
-
-fn window(scene: fn(&mut State), size: (f32, f32)) -> (Runtime<State>, impl FnMut() -> Vec<Command>) {
-    let mut s = crate::offline_state();
-    scene(&mut s);
-    let (core, mut commands) = fireside_core::CoreHandle::detached();
-    s.core = Some(core);
-    let mut rt = Runtime::new(s, crate::ui::view, size, Env::new(true, 1.0));
-    settle(&mut rt);
-    (rt, move || std::iter::from_fn(|| commands.try_recv().ok()).collect())
-}
-
-fn settle(rt: &mut Runtime<State>) {
-    for _ in 0..3 {
-        rt.frame(1.0);
-    }
-}
-
-fn says(rt: &mut Runtime<State>, msg: ServerMsg) {
-    rt.update(|s, _| s.apply(Event::Server { server: 1, event: ServerEvent::Message(msg) }));
-    settle(rt);
-}
-
-fn roles_change(rt: &mut Runtime<State>, change: impl FnOnce(&mut Vec<Role>)) {
-    let mut roles = rt.state.servers[0].roles.clone();
-    change(&mut roles);
-    says(rt, ServerMsg::RolesUpdated(roles));
-}
 
 fn recolor(rt: &mut Runtime<State>, id: RoleId, color: Option<RoleColor>, end: Option<RoleColor>) {
     roles_change(rt, |roles| {
@@ -332,10 +304,6 @@ fn a_gradient_name_can_be_pressed_and_is_read_out() {
 // Choosing one
 
 const PAGE: (f32, f32) = (1240.0, 1600.0);
-
-fn draft(rt: &Runtime<State>) -> &RoleEditor {
-    rt.state.server_form.as_ref().and_then(|f| f.role.as_ref()).unwrap()
-}
 
 fn click(rt: &mut Runtime<State>, key: &str) {
     assert!(rt.find(key).is_some(), "{key} is shown");

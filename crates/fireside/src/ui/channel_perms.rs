@@ -246,7 +246,7 @@ fn perm_row(
 ) -> El {
     let (label, description) = describe(server, channel, perm);
     // `@everyone`'s own bits, or the role's: what Inherit means for it.
-    let base = role.permissions.expand().has(perm) || role.permissions.has(Permissions::ADMINISTRATOR);
+    let base = role.permissions.expand().has(perm);
     let inherit = match (role.is_everyone(), base) {
         (true, true) => "Everyone has it server-wide.",
         (true, false) => "Nobody has it server-wide unless a role gives it.",

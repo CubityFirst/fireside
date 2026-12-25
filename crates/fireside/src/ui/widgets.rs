@@ -88,6 +88,26 @@ pub fn section(label: &str, p: &Palette) -> El {
     text(label.to_uppercase()).font(theme::SECTION).color(p.faint).pt(14.0).pb(4.0).px(8.0)
 }
 
+/// A button in a message box, `open` while what it opens is.
+pub fn compose_button(key: &str, label: &str, width: f32, open: bool, enabled: bool, child: El, p: &Palette) -> El {
+    el().key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .help(label.to_owned())
+        .size(width, 34.0)
+        .center()
+        .radius(8.0)
+        .fill(if open { p.selected } else { Color::TRANSPARENT })
+        .hover_fill(p.hover)
+        .layer_opacity(if enabled { 1.0 } else { 0.4 })
+        .child(child)
+}
+
+/// A transparent layer behind the popover on `anchor`, for closing it on an outside press.
+pub fn scrim(key: &str, anchor: impl Into<String>) -> El {
+    el().key(key.to_owned()).size(8000.0, 8000.0).anchored_backdrop(anchor.into())
+}
+
 /// A labelled block on a settings page.
 pub fn field(title: &str, hint: Option<&str>, control: El, p: &Palette) -> El {
     let mut c = col().w_full().gap(6.0).child(text(title.to_uppercase()).font(theme::SECTION).color(p.muted));
@@ -99,15 +119,24 @@ pub fn field(title: &str, hint: Option<&str>, control: El, p: &Palette) -> El {
     c
 }
 
+/// Small print, over as many lines as it takes.
+pub fn hint(what: impl Into<String>, p: &Palette) -> El {
+    text(what.into()).font(theme::LABEL).color(p.faint).w_full().wrap()
+}
+
 /// A single-line text field styled for this app.
 pub fn input(edit: &rune::TextEdit, key: &str, label: &str, placeholder: &str, p: &Palette) -> El {
+    growing_input(edit, key, label, placeholder, p).h(40.0)
+}
+
+/// The same for `auto_grow`, which gives it its height.
+pub fn growing_input(edit: &rune::TextEdit, key: &str, label: &str, placeholder: &str, p: &Palette) -> El {
     text_input(edit, theme::BODY)
         .key(key.to_owned())
         .label(label.to_owned())
         .placeholder(placeholder.to_owned(), p.faint)
         .color(p.text)
         .w_full()
-        .h(40.0)
         .padding(10.0)
         .radius(8.0)
         .fill(p.chrome)
@@ -155,7 +184,6 @@ pub fn segments(children: Vec<El>, p: &Palette) -> El {
     row().gap(2.0).padding(3.0).radius(8.0).fill(p.chrome).children(children)
 }
 
-/// `[ - ]  value  [ + ]`
 /// A select-style button showing the current choice; pressing it opens a menu anchored to `key`.
 pub fn dropdown(key: &str, value: &str, p: &Palette) -> El {
     row()
@@ -172,18 +200,22 @@ pub fn dropdown(key: &str, value: &str, p: &Palette) -> El {
         .child(icon(&icons::CHEVRON_DOWN, 18.0).color(p.muted))
 }
 
-/// A labelled horizontal slider for `value` in `0.0..=max`, with its percentage on the right.
-/// `on_change(state, value, done)` runs while dragging; `done` is set when the drag ends.
-pub fn slider(key: &str, title: &str, value: f32, max: f32, on_change: fn(&mut State, f32, bool), p: &Palette) -> El {
-    let fraction = (value / max).clamp(0.0, 1.0);
-    let track = row()
+/// A slider's line, filled up to `fraction` of it, and its knob.
+pub fn slider_track(fraction: f32, p: &Palette) -> El {
+    row()
         .w_full()
         .h(4.0)
         .center_y()
         .child(el().grow(fraction).h(4.0).radius(2.0).fill(p.accent))
         .child(el().size(14.0, 14.0).radius(7.0).fill(p.text))
-        .child(el().grow(1.0 - fraction).h(4.0).radius(2.0).fill(p.raised));
-    let control = row().key(key.to_owned()).w_full().h(24.0).center_y().child(track).on_drag(
+        .child(el().grow(1.0 - fraction).h(4.0).radius(2.0).fill(p.raised))
+}
+
+/// A labelled horizontal slider for `value` in `0.0..=max`, with its percentage on the right.
+/// `on_change(state, value, done)` runs while dragging; `done` is set when the drag ends.
+pub fn slider(key: &str, title: &str, value: f32, max: f32, on_change: fn(&mut State, f32, bool), p: &Palette) -> El {
+    let fraction = (value / max).clamp(0.0, 1.0);
+    let control = row().key(key.to_owned()).w_full().h(24.0).center_y().child(slider_track(fraction, p)).on_drag(
         move |s: &mut State, d: &mut Drag, _: &mut Tx| {
             on_change(s, max * (d.x / d.w.max(1.0)).clamp(0.0, 1.0), d.phase == Phase::Up);
         },
@@ -201,6 +233,7 @@ pub fn slider(key: &str, title: &str, value: f32, max: f32, on_change: fn(&mut S
         .child(control)
 }
 
+/// `[ - ]  value  [ + ]`
 pub fn stepper(key: &str, value: String, minus: El, plus: El, p: &Palette) -> El {
     row()
         .key(key.to_owned())
@@ -389,18 +422,7 @@ pub fn ping_badge(count: u32, p: &Palette) -> El {
 
 /// A calendar date like "12 Mar 2026" for a Unix timestamp, in UTC.
 pub fn date(unix: i64) -> String {
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    // Howard Hinnant's days-to-civil algorithm.
-    let z = unix.div_euclid(86_400) + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{day} {} {year}", MONTHS[(month - 1) as usize])
+    jiff::Timestamp::from_second(unix).unwrap_or(jiff::Timestamp::UNIX_EPOCH).strftime("%-d %b %Y").to_string()
 }
 
 #[cfg(test)]
@@ -470,6 +492,85 @@ mod switch_tests {
         rt.frame(0.0);
         assert_eq!(on(&rt, "members/select-page"), Some(Toggled::Mixed));
     }
+}
+
+/// The card of a dialog that asks something. Escape and pressing outside it run `close`.
+pub fn dialog(key: &str, title: &str, width: f32, close: fn(&mut State), p: &Palette) -> El {
+    col()
+        .key(key.to_owned())
+        .role("dialog")
+        .label(title.to_owned())
+        .modal_tx(true, move |s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            close(s)
+        })
+        .w(width)
+        .padding(DIALOG_PADDING)
+        .gap(20.0)
+        .radius(12.0)
+        .fill(p.surface)
+        .border(1.0, p.separator)
+        .shadow(8.0, 28.0, Color::BLACK.alpha(0.35))
+}
+
+pub const DIALOG_PADDING: f32 = 22.0;
+
+/// A [`dialog`] in the middle of the window, with everything else dimmed.
+pub fn over_everything(key: &str, dialog: El) -> El {
+    dimmed(&format!("{key}/scrim"), 0.5, dialog)
+}
+
+/// `child` in the middle of the window, over black that hides `alpha` of everything else.
+pub fn dimmed(key: &str, alpha: f32, child: El) -> El {
+    el().key(key.to_owned())
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(alpha))
+        .center()
+        .child(child)
+}
+
+/// The panel of a bigger dialog, such as a picker, for [`panel_header`] and what's under it.
+pub fn panel(key: &str, title: &str, width: f32, close: fn(&mut State), p: &Palette) -> El {
+    col()
+        .key(key.to_owned())
+        .role("dialog")
+        .label(title.to_owned())
+        .modal(true, close)
+        .w(width)
+        .padding(24.0)
+        .gap(16.0)
+        .radius(14.0)
+        .fill(p.sidebar)
+        .border(1.0, p.separator)
+        .shadow(8.0, 28.0, Color::BLACK.alpha(0.4))
+}
+
+/// `key` is the panel's.
+pub fn panel_header(key: &str, title: &str, subtitle: El, close: fn(&mut State), p: &Palette) -> El {
+    row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(2.0)
+                .child(text(title.to_owned()).font(theme::HEADING).color(p.text))
+                .child(subtitle.font(theme::LABEL).color(p.muted)),
+        )
+        .child(icon_button(&format!("{key}/close"), &icons::CLOSE, "Close", p.muted, p).on_press(close))
+}
+
+/// A [`panel`] in the middle of the window, with everything else dimmed.
+pub fn panel_over_everything(key: &str, panel: El) -> El {
+    el().key(format!("{key}/backdrop"))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::BLACK.alpha(0.55))
+        .child(panel)
 }
 
 /// A reason that's part of a sentence, as one of its own.
