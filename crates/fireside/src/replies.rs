@@ -67,6 +67,11 @@ pub fn row_key(id: MessageId) -> String {
     format!("msg-{id}")
 }
 
+/// The message whose row holds the element keyed `key`, if one does.
+pub fn row_message(key: &str) -> Option<MessageId> {
+    key.strip_prefix("msg-")?.split('/').next()?.parse().ok()
+}
+
 /// Key of a direct message's row.
 pub fn dm_row_key(id: &DmId) -> String {
     format!("dms/msg-{}", id.iter().map(|b| format!("{b:02x}")).collect::<String>())
@@ -262,6 +267,7 @@ impl State {
     /// Scrolls to a message a jump found, now that there's a `Tx` to do it with.
     pub fn reveal_pending(&mut self, tx: &mut Tx) {
         if let Some((area, key)) = self.replies.reveal.take() {
+            self.rows.aim(area, key.clone());
             tx.scroll_center_in(area, key);
         }
     }

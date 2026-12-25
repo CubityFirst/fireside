@@ -987,6 +987,8 @@ pub struct State {
     /// A new profile picture being framed before it's uploaded.
     pub cropper: Option<crate::ui::cropper::Cropper>,
     pub images: Pictures,
+    /// Which rows of the long lists are built.
+    pub rows: crate::ui::rows::Lists,
     pub improve: Option<ImproveStatus>,
     /// Shown next to the app name in the title bar (`FIRESIDE_LABEL`), to tell dev clients apart.
     pub label: Option<String>,
@@ -1290,6 +1292,7 @@ impl State {
             image_cache: None,
             cropper: None,
             images: Pictures::default(),
+            rows: Default::default(),
             improve: None,
             label: None,
             local_speaking: false,

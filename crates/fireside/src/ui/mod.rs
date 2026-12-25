@@ -32,6 +32,7 @@ mod recovery;
 mod reply;
 mod role_icon;
 mod roles;
+pub mod rows;
 mod schedule;
 #[cfg(not(target_arch = "wasm32"))]
 mod screen_share;
@@ -72,6 +73,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Pictures drawn from here on are the ones on screen, which aren't let go of.
     s.images.begin_view();
     s.attach.begin_view();
+    s.rows.begin_view(cx.system_text_scale());
     let p = palette();
     cx.caption_color(p.muted);
     let insets = cx.chrome_insets();
@@ -104,7 +106,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::CallStats => call_stats::page(s, cx.window_size().0, &p),
         Page::Dms => {
             flash_wake(s, cx);
-            dms::page(s, &p)
+            dms::page(s, cx.window_size().0, &p)
         }
     };
     let mut body = col().grow(1.0).shrink().h_full();

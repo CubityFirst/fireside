@@ -7,19 +7,21 @@
 use fireside_core::dm::{Conversation, DmMessage};
 use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, spacer, text, text_input};
 
+use super::rows::{self, List, Row};
 use super::server::user_panel;
 use super::widgets::{self, separator};
 use super::{attachments, reply};
 use crate::attach::{Item, Spot};
 use crate::icons;
+use crate::replies::{DM_SCROLL, dm_row_key};
 use crate::state::State;
 use crate::theme::{self, Palette};
 
 /// The message box.
 pub const COMPOSER: &str = "dms/composer";
 
-pub fn page(s: &State, p: &Palette) -> El {
-    row().w_full().h_full().child(sidebar(s, p)).child(chat(s, p))
+pub fn page(s: &State, window: f32, p: &Palette) -> El {
+    row().w_full().h_full().child(sidebar(s, p)).child(chat(s, window, p))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -146,7 +148,7 @@ pub fn unread_pill(count: u32, p: &Palette) -> El {
 // ---------------------------------------------------------------------------------------------
 // Chat
 
-fn chat(s: &State, p: &Palette) -> El {
+fn chat(s: &State, window: f32, p: &Palette) -> El {
     let Some(c) = s.dms.current() else {
         return col()
             .key("dms/chat")
@@ -214,9 +216,24 @@ fn chat(s: &State, p: &Palette) -> El {
     }
 
     let mut messages = col().w_full().gap(12.0).px(8.0).py(16.0).child(conversation_start(s, c, p));
-    let now = crate::slow_mode::now_ms();
-    for m in &c.messages {
-        messages = messages.child(message_row(s, c, m, now, p));
+    if !c.messages.is_empty() {
+        let now = crate::slow_mode::now_ms();
+        let of_message = |(i, m): (usize, &DmMessage)| Row {
+            id: u128::from_le_bytes(m.id),
+            gap: if i == 0 { 0.0 } else { 12.0 },
+            height: None,
+            look: rows::look((m.queued(), m.files_lost(), m.attachments.len())),
+            keep: s.replies.dm_hovered == Some(m.id),
+        };
+        let list =
+            List { name: DM_SCROLL, of: rows::look(&c.contact.uid), width: window, below: 16.0, from_bottom: true };
+        messages = messages.child(s.rows.rows(
+            list,
+            &c.messages.iter().enumerate().map(of_message).collect::<Vec<_>>(),
+            |i| c.messages[i].body.contains("://") || !c.messages[i].attachments.is_empty(),
+            |i| dm_row_key(&c.messages[i].id),
+            |i| message_row(s, c, &c.messages[i], now, p),
+        ));
     }
 
     let field = text_input(&s.dms.draft, theme::BODY)
@@ -246,17 +263,16 @@ fn chat(s: &State, p: &Palette) -> El {
         composer = col().grow(1.0).shrink().child(bar).child(composer.w_full().corners([0.0, 0.0, 10.0, 10.0]));
     }
 
+    let scroll = col()
+        .key(DM_SCROLL)
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .scroll(ScrollSpec { stick_bottom: true })
+        .scroll_edge_fade(16.0)
+        .child(messages);
     let body = body
-        .child(
-            col()
-                .key("dms/messages")
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .scroll(ScrollSpec { stick_bottom: true })
-                .scroll_edge_fade(16.0)
-                .child(messages),
-        )
+        .child(s.rows.watch(DM_SCROLL, scroll))
         .children(attachments::tray(s, &spot, p))
         .child(row().w_full().px(16.0).pb(16.0).child(composer));
     attachments::drop_target(body).children(attachments::drop_hint(s, &spot, &c.contact.nickname, p))
@@ -346,7 +362,7 @@ fn message_row(s: &State, c: &Conversation, m: &DmMessage, now: i64, p: &Palette
         );
     }
     let files = Item::of_dm(&c.contact.uid, m);
-    let row_key = crate::replies::dm_row_key(&m.id);
+    let row_key = dm_row_key(&m.id);
     content = content.children(attachments::under_message(s, &row_key, files, p));
     if m.files_lost() {
         content = content.child(

@@ -64,7 +64,9 @@ impl State {
         let field = server.links().field(&text);
         self.edit = Editing { target: Some((server.bookmark.id, channel, message)), field, opened: text };
         tx.focus(FIELD, false);
-        tx.scroll_into_view(format!("msg-{message}"));
+        let row = crate::replies::row_key(message);
+        self.rows.aim(crate::replies::CHAT_SCROLL, row.clone());
+        tx.scroll_into_view(row);
     }
 
     /// Up in the empty message box edits your latest message in the channel, if it's the last

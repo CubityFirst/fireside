@@ -14,6 +14,7 @@ use rune::{
     text_input,
 };
 
+use super::rows::{self, List, Row};
 use super::widgets::{
     self, Kind, button, icon_button, ping_badge, section, separator, user_picture, user_picture_presence, voice_badges,
 };
@@ -24,6 +25,7 @@ use crate::attach::Item;
 use crate::channel_admin::{CategoryDrag, ChannelDrag, DialogKind, Dragged, DropSlot};
 use crate::compose::{self, Target};
 use crate::icons;
+use crate::replies::CHAT_SCROLL;
 use crate::state::{Pick, Server, ServerTab, State, Status, UserTab, WhoPicker};
 use crate::theme::{self, Palette};
 use crate::voice_chat;
@@ -764,17 +766,51 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
     let now = crate::slow_mode::now_ms();
     match channel.and_then(|c| server.messages.get(&c.id)) {
         Some(list) if !list.is_empty() => {
-            // Runs of messages from one author stack under a single avatar and name: each run
-            // is a tight column, and the runs keep the wider spacing between them.
-            let mut group: Option<El> = None;
-            let mut prev: Option<&TextMessage> = None;
             // The picker reacting to a message keeps its controls up while the pointer is in it.
             let reacting_to = s.reacting_to();
             let line_above = super::mentions::line_above(s, list);
-            for m in list {
+            // A card opened from a message stays beside it.
+            let card = s.profile_card.as_ref().and_then(|c| crate::replies::row_message(&c.anchor));
+            // Runs of messages from one author stack under a single avatar and name, with wider
+            // spacing between the runs. The line above the first new message is a row too (`None`).
+            let mut shown: Vec<(Option<&TextMessage>, bool)> = Vec::with_capacity(list.len() + 1);
+            let mut rows = Vec::with_capacity(list.len() + 1);
+            for (i, m) in list.iter().enumerate() {
                 let new = line_above == Some(m.id);
-                let continues = !new && prev.is_some_and(|before| continues_group(before, m));
-                prev = Some(m);
+                let continues = !new && i > 0 && continues_group(&list[i - 1], m);
+                let gap = |rows: &[Row]| if rows.is_empty() { 0.0 } else { 12.0 };
+                if new {
+                    rows.push(Row { id: u128::MAX, gap: gap(&rows), height: None, look: 0, keep: false });
+                    shown.push((None, false));
+                }
+                let edits = s.is_editing(m.channel, m.id);
+                let reactions = m.reactions.iter().map(|r| (&r.emoji, r.count)).collect::<Vec<_>>();
+                let look = (continues, edits, m.edited_at, m.body.len(), m.attachments.len(), reactions);
+                rows.push(Row {
+                    id: m.id as u128,
+                    gap: if continues { 2.0 } else { gap(&rows) },
+                    height: None,
+                    look: rows::look(look),
+                    keep: edits || [s.hovered_message, reacting_to, card].contains(&Some(m.id)),
+                });
+                shown.push((Some(m), continues));
+            }
+            let list = List {
+                name: CHAT_SCROLL,
+                of: rows::look((server.bookmark.id, server.text_channel)),
+                width: room,
+                below: 0.0,
+                from_bottom: true,
+            };
+            // Links, spoilers and files.
+            let stop = |i: usize| {
+                shown[i].0.is_some_and(|m| {
+                    !m.attachments.is_empty() || ["://", "||", "#!"].iter().any(|link| m.body.contains(link))
+                })
+            };
+            let key = |i: usize| shown[i].0.map_or_else(String::new, |m| crate::replies::row_key(m.id));
+            let message = |i: usize| {
+                let (Some(m), continues) = shown[i] else { return super::mentions::line(p) };
                 let (pic, mut content) = if continues {
                     // Line the text up under the first message's, past the avatar's column; the
                     // time of day shows there while the pointer is on the message.
@@ -903,20 +939,9 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
                         message_actions(channel, id, [can_react, can_reply, can_edit, can_delete], pin, reacting, p);
                     msg = msg.child(actions.pin(None, Some(-14.0), Some(12.0), None));
                 }
-                if !continues {
-                    if let Some(done) = group.take() {
-                        messages = messages.child(done);
-                    }
-                    if new {
-                        messages = messages.child(super::mentions::line(p));
-                    }
-                    group = Some(col().key(format!("msg-group-{}", m.id)).w_full().gap(2.0));
-                }
-                group = group.map(|g| g.child(msg));
-            }
-            if let Some(done) = group {
-                messages = messages.child(done);
-            }
+                msg
+            };
+            messages = messages.child(s.rows.rows(list, &rows, stop, key, message));
         }
         Some(_) => messages = messages.child(text("No messages yet. Say hello.").font(theme::BODY).color(p.faint)),
         None if server.status == Status::Online => {
@@ -995,18 +1020,17 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
     if !beside_call {
         composer_row = composer_row.children(cooldown.take());
     }
+    let scroll = col()
+        .key(CHAT_SCROLL)
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .scroll(ScrollSpec { stick_bottom: true })
+        .scroll_edge_fade(16.0)
+        .child(messages);
     body = body
         .children(super::mentions::bar(s, p))
-        .child(
-            col()
-                .key("chat/messages")
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .scroll(ScrollSpec { stick_bottom: true })
-                .scroll_edge_fade(16.0)
-                .child(messages),
-        )
+        .child(s.rows.watch(CHAT_SCROLL, scroll))
         .children(super::search::detached_bar(s, p))
         .child(crate::typing::indicator(server, p))
         .children(super::schedule::list(s, server, p))
@@ -1400,8 +1424,8 @@ const MEMBERS_WIDTH: f32 = 232.0;
 
 /// One row per person, however many devices they're on (see [`Server::people`]).
 fn members(s: &State, server: &Server, p: &Palette) -> El {
-    let mut list = col()
-        .key("members")
+    let list = col()
+        .key(MEMBERS)
         .w(MEMBERS_WIDTH)
         .h_full()
         .fill(p.sidebar)
@@ -1409,6 +1433,10 @@ fn members(s: &State, server: &Server, p: &Palette) -> El {
         .py(8.0)
         .gap(1.0)
         .scroll(ScrollSpec::default());
+    let offline = server.offline_members();
+    let mut rows = MemberRows::default();
+    // Someone whose card is open stays beside it.
+    let card = s.profile_card.as_ref().and_then(|c| c.anchor.strip_prefix("member-"));
     // Discord-style: a section per hoisted role, highest first, then everyone else.
     let mut sections: Vec<(Option<RoleId>, String, Vec<&UserInfo>)> = server
         .sorted_roles()
@@ -1430,16 +1458,49 @@ fn members(s: &State, server: &Server, p: &Palette) -> El {
             continue;
         }
         users.sort_by_cached_key(|u| (u.nickname.to_lowercase(), u.session));
-        list = list.child(
-            section(&format!("{title} — {}", users.len()), p)
-                .key(format!("members/section-{}", id.map_or("online".into(), |id| id.to_string()))),
-        );
+        let count = users.len();
+        rows.push(id.unwrap_or(0) as u128, None, false, move || {
+            section(&format!("{title} — {count}"), p)
+                .key(format!("members/section-{}", id.map_or("online".into(), |id| id.to_string())))
+        });
+        let card = card.and_then(|session| session.parse().ok());
         for u in users {
-            list = list.child(member_row(s, server, u, p));
+            rows.push(0, Some(MEMBER_H), card == Some(u.session), move || member_row(s, server, u, p));
         }
     }
-    list = offline_members(s, server, list, p);
-    list.child(spacer())
+    offline_members(s, server, &offline, card, &mut rows, p);
+    let of = List {
+        name: MEMBERS,
+        of: server.bookmark.id,
+        width: MEMBERS_WIDTH,
+        // The gap before the spacer, and the padding.
+        below: 9.0,
+        from_bottom: false,
+    };
+    let rows = s.rows.rows(of, &rows.rows, |_| false, |_| String::new(), |i| rows.build[i]());
+    s.rows.watch(MEMBERS, list.child(rows).child(spacer()))
+}
+
+/// The member list's scrolling element.
+const MEMBERS: &str = "members";
+
+/// Height of a person in the member list.
+const MEMBER_H: f32 = 42.0;
+
+/// The member list from top to bottom, and how each row is built if it is.
+#[derive(Default)]
+struct MemberRows<'a> {
+    rows: Vec<Row>,
+    build: Vec<Box<dyn Fn() -> El + 'a>>,
+}
+
+impl<'a> MemberRows<'a> {
+    /// `id` tells apart the rows without a fixed height.
+    fn push(&mut self, id: u128, height: Option<f32>, keep: bool, build: impl Fn() -> El + 'a) {
+        let gap = if self.rows.is_empty() { 0.0 } else { 1.0 };
+        self.rows.push(Row { id, gap, height, look: 0, keep });
+        self.build.push(Box::new(build));
+    }
 }
 
 /// Most offline members the list draws; the rest are only counted.
@@ -1448,13 +1509,19 @@ const OFFLINE_SHOWN: usize = 200;
 /// Everyone who has connected before and shows as offline now, by name, under a header that
 /// folds. Nothing until the server has sent the list (older servers send it only to people who
 /// manage roles).
-fn offline_members(s: &State, server: &Server, mut list: El, p: &Palette) -> El {
-    let offline = server.offline_members();
+fn offline_members<'a>(
+    s: &'a State,
+    server: &'a Server,
+    offline: &'a [&'a Member],
+    card: Option<&str>,
+    rows: &mut MemberRows<'a>,
+    p: &'a Palette,
+) {
     if offline.is_empty() {
-        return list;
+        return;
     }
     let folded = server.offline_collapsed;
-    list = list.child(
+    rows.push(u128::MAX, None, false, move || {
         row()
             .key("members/section-offline")
             .role("button")
@@ -1473,25 +1540,25 @@ fn offline_members(s: &State, server: &Server, mut list: El, p: &Palette) -> El 
                     .shrink(),
             )
             .child(icon(&icons::CHEVRON_DOWN, 14.0).color(p.faint).rotate(if folded { -FRAC_PI_2 } else { 0.0 }))
-            .on_press(|s: &mut State| s.toggle_offline_members()),
-    );
+            .on_press(|s: &mut State| s.toggle_offline_members())
+    });
     if folded {
-        return list;
+        return;
     }
     let now = crate::state::unix_now();
+    let card = card.and_then(|uid| uid.strip_prefix("offline-"));
     for m in offline.iter().take(OFFLINE_SHOWN) {
-        list = list.child(offline_row(s, server, m, now, p));
+        rows.push(0, Some(MEMBER_H), card == Some(&m.uid), move || offline_row(s, server, m, now, p));
     }
     if offline.len() > OFFLINE_SHOWN {
-        list = list.child(
+        rows.push(u128::MAX - 1, None, false, move || {
             text(format!("and {} more", offline.len() - OFFLINE_SHOWN))
                 .font(theme::LABEL)
                 .color(p.faint)
                 .px(8.0)
-                .py(6.0),
-        );
+                .py(6.0)
+        });
     }
-    list
 }
 
 /// Someone offline: picture and name, faded, their card (what the server remembers) on click, and
@@ -1509,7 +1576,7 @@ fn offline_row(s: &State, server: &Server, m: &Member, now: i64, p: &Palette) ->
         .role("button")
         .label(format!("{}, offline", m.nickname))
         .w_full()
-        .h(42.0)
+        .h(MEMBER_H)
         .px(8.0)
         .gap(10.0)
         .center_y()
@@ -1532,7 +1599,7 @@ fn member_row(s: &State, server: &Server, u: &UserInfo, p: &Palette) -> El {
     let mut r = row()
         .key(format!("member-{}", u.session))
         .w_full()
-        .h(42.0)
+        .h(MEMBER_H)
         .px(8.0)
         .gap(10.0)
         .center_y()
