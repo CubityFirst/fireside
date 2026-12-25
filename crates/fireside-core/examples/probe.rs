@@ -9,8 +9,8 @@
 //! and disconnects.
 //!
 //! - `PROBE_AVATAR=pic.png` sets that profile picture first.
-//! - `PROBE_ADMIN=1` also renames the first voice channel, sets it to 96 kbps with a
-//!   topic, moves it above every category, creates a "Probed" category, server-mutes itself and
+//! - `PROBE_ADMIN=1` also renames the first voice channel, sets it to `PROBE_VOICE` kbps
+//!   (default 96) with a topic, moves it above every category, creates a "Probed" category, server-mutes itself and
 //!   lists the members (needs the matching permissions, e.g. the built-in administrator role).
 //! - `PROBE_STATS=5` stays in voice (self-muted) for 5 seconds printing call stats, then leaves.
 //!   With `PROBE_TALK=1` it isn't muted but holds push-to-talk instead, sending the microphone
@@ -29,7 +29,7 @@
 //!   `PROBE_RES` (`720p`, `1080p`, `1440p`, `source`; default 1080p) pick the settings. Prints how
 //!   many pictures the share's own preview got, and how many differed from the one before.
 //!   `PROBE_SOUND=1` sends sound with it: a generated tone for the pattern (monitors have none).
-//!   `PROBE_HARDWARE=0` keeps all encoding on the processor.
+//!   `PROBE_HARDWARE=0` keeps all encoding and decoding on the processor.
 //! - `PROBE_CAMERAS=2` also sends that many cameras (generated 1280x720 pictures, streams 1, 2,
 //!   ...); `PROBE_CAMERAS=device:0` turns on the first real camera instead.
 //! - `PROBE_WATCH=1` watches every stream others send in the voice channel and prints what each
@@ -77,9 +77,8 @@ fn main() -> anyhow::Result<()> {
 
     let stats_secs: Option<u64> = std::env::var("PROBE_STATS").ok().and_then(|s| s.parse().ok());
     let talk = stats_secs.is_some() && std::env::var_os("PROBE_TALK").is_some();
-    // `PROBE_VOICE=kbps` (the old `codec:kbps` still works; the codec follows the bitrate now).
     let voice = match std::env::var("PROBE_VOICE").ok() {
-        Some(v) => VoiceSettings::new(v.rsplit(':').next().unwrap_or_default().parse::<u32>()? * 1000),
+        Some(v) => VoiceSettings::new(v.parse::<u32>()? * 1000),
         None => VoiceSettings::new(96_000),
     };
     let share = std::env::var("PROBE_SHARE").ok();

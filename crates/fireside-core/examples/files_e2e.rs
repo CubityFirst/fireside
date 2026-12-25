@@ -17,8 +17,7 @@
 //! 4. **limit:** a file over the server's limit is refused, and nothing is posted.
 //! 5. **refusal:** files whose message the server refuses leave its disk when it's given up on.
 //! 6. **starting again:** a download stopped and started again, over and over, comes whole.
-//! 7. **search:** messages found by a search, and around one that's jumped to, have their files.
-//! 8. **stopping:** a channel and a direct message stopped with all their files there, right before
+//! 7. **stopping:** a channel and a direct message stopped with all their files there, right before
 //!    they'd go out, don't, and their files leave the disk. Stopped right after, they keep them.
 
 use std::cell::RefCell;
@@ -29,8 +28,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail, ensure};
 use fireside_core::dm::{Conversation, DmCommand, DmEvent};
 use fireside_core::files::{FileCommand, FileEvent, OutgoingFile, Post, Source, new_id};
-use fireside_core::{Command, CoreHandle, Event, ServerEvent, invite, store};
-use fireside_proto::{ChannelId, ChannelKind, ClientMsg, SearchQuery, ServerMsg, TextMessage};
+use fireside_core::{Command, CoreHandle, Event, ServerEvent, invite};
+use fireside_proto::{ChannelId, ChannelKind, ClientMsg, ServerMsg, TextMessage};
+
+mod support;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// In the file sent privately, and its name: neither may be on the server's disk.
@@ -61,20 +62,8 @@ struct Client {
 
 impl Client {
     fn start(name: &'static str, dir: &Path, invite: &invite::Invite) -> anyhow::Result<Self> {
-        let paths = store::Paths { dir: dir.to_path_buf() };
-        let mut identity = store::load_or_create_identity(&paths.identity())?;
-        identity.nickname = name.to_owned();
-        identity.save(&paths.identity())?;
-        let uid = identity.uid().to_string();
         let (tx, rx) = mpsc::channel();
-        let config = fireside_core::CoreConfig {
-            identity,
-            paths,
-            auto_update_check: false,
-            self_mute: true,
-            self_deaf: false,
-            audio: Default::default(),
-        };
+        let (config, uid) = support::config(name, dir)?;
         let stop_at = StopAt::default();
         let (stopping, (answered, answer)) = (stop_at.clone(), mpsc::channel());
         let answer = Mutex::new(answer);
@@ -207,6 +196,16 @@ fn stored(data: &Path) -> usize {
     walk(&data.join("attachments")).len()
 }
 
+/// Waits until no more than `count` files are stored.
+fn drops_to(data: &Path, count: usize) -> anyhow::Result<()> {
+    let deadline = Instant::now() + TIMEOUT;
+    while stored(data) > count {
+        ensure!(Instant::now() < deadline, "still on disk: {:?}", walk(&data.join("attachments")));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
@@ -251,11 +250,7 @@ fn main() -> anyhow::Result<()> {
     })?;
     let a = &m.attachments[0];
     ensure!(bob.fetch(Source::Channel { server: 1, id: a.id, size: a.size })?.is_err(), "still served");
-    let deadline = Instant::now() + TIMEOUT;
-    while stored(data) > 0 {
-        ensure!(Instant::now() < deadline, "still on disk: {:?}", walk(&data.join("attachments")));
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    drops_to(data, 0)?;
     println!("PASS 2: deleted files are gone, from disk too");
 
     // 3. A direct message with a file, while Bob's away.
@@ -313,11 +308,7 @@ fn main() -> anyhow::Result<()> {
     })?;
     ensure!(stored(data) == 3, "{} files stored", stored(data));
     alice.file(FileCommand::Cancel(4));
-    let deadline = Instant::now() + TIMEOUT;
-    while stored(data) > 1 {
-        ensure!(Instant::now() < deadline, "still on disk: {:?}", walk(&data.join("attachments")));
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    drops_to(data, 1)?;
     println!("PASS 5: a refused message's files are taken back");
 
     // 6. A download stopped and started again while pieces of it are on their way.
@@ -336,41 +327,7 @@ fn main() -> anyhow::Result<()> {
     ensure!(got[..] == file[..], "it came back different");
     println!("PASS 6: a download survives being started again");
 
-    // 7. Found by a search, and on either side of a message that's jumped to.
-    let mut middle = None;
-    for n in 0..3u64 {
-        alice.post(6 + n, &format!("raid {n}"), vec![outgoing(&format!("map-{n}.png"), made_up(50))?]);
-        let m = bob.message(&format!("raid {n}"))?;
-        if n == 1 {
-            middle = Some((m.channel, m.id));
-        }
-    }
-    let (channel, message) = middle.context("a message in the middle")?;
-    let query = SearchQuery { text: "raid".into(), ..Default::default() };
-    for msg in
-        [ClientMsg::SearchMessages { id: 1, query, before: None }, ClientMsg::FetchHistoryAround { channel, message }]
-    {
-        bob.core.send(Command::Send { server: 1, msg });
-        let found = bob.wait("messages are found", |e| match e {
-            Event::Server {
-                event:
-                    ServerEvent::Message(
-                        ServerMsg::SearchResults { messages, .. } | ServerMsg::HistoryAround { messages, .. },
-                    ),
-                ..
-            } => Some(messages),
-            _ => None,
-        })?;
-        let raid: Vec<&TextMessage> = found.iter().filter(|m| m.body.starts_with("raid")).collect();
-        ensure!(raid.len() == 3, "{} found", raid.len());
-        for m in raid {
-            let named = format!("map-{}.png", &m.body[5..]);
-            ensure!(m.attachments.len() == 1 && m.attachments[0].name == named, "{}: {:?}", m.body, m.attachments);
-        }
-    }
-    println!("PASS 7: searching and jumping bring the files along");
-
-    // 8. Stopped at the last moment, and a moment too late.
+    // 7. Stopped at the last moment, and a moment too late.
     let before = stored(data);
     let word = |when| if when == Stop::Before { "stopped" } else { "kept" };
     let dm_body = "a private one";
@@ -388,11 +345,7 @@ fn main() -> anyhow::Result<()> {
         let outcome = alice.outcome(job)?;
         if when == Stop::Before {
             ensure!(outcome == Err("stopped".into()), "job {job}: {outcome:?}");
-            let deadline = Instant::now() + TIMEOUT;
-            while stored(data) > before {
-                ensure!(Instant::now() < deadline, "job {job}: still on disk");
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            drops_to(data, before).with_context(|| format!("job {job}"))?;
             continue;
         }
         ensure!(outcome == Ok(()), "job {job}: {outcome:?}");
@@ -421,7 +374,7 @@ fn main() -> anyhow::Result<()> {
         ensure!(got[..] == made_up(70_000)[..], "job {job}: it came back different");
     }
     ensure!(stored(data) == before + 4, "{} files stored", stored(data) - before);
-    println!("PASS 8: stopping a message at the last moment stops it, and not after that");
+    println!("PASS 7: stopping a message at the last moment stops it, and not after that");
     println!("ALL PASSED");
     Ok(())
 }

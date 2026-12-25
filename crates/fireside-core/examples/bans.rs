@@ -12,124 +12,18 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as Process, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
-use fireside_core::{Command, CoreHandle, Event, ServerEvent, store};
+use fireside_core::{Command, CoreHandle, Event, ServerEvent};
 use fireside_proto::bans::{self, Ban};
 use fireside_proto::integration::IntegrationAction;
 use fireside_proto::video::{SCREEN_STREAM, ShareRequest, ShareSource};
 use fireside_proto::{AdminAction, ChannelId, ChannelKind, ClientMsg, Permissions, RejectReason, ServerMsg, SessionId};
 
-struct Server {
-    binary: PathBuf,
-    data: PathBuf,
-    port: u16,
-    irc: u16,
-    child: Option<Child>,
-}
-
-impl Server {
-    fn start(binary: &str, dir: &Path) -> anyhow::Result<Self> {
-        let data = dir.join("server");
-        std::fs::create_dir_all(&data)?;
-        let port = UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
-        let free = || anyhow::Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port());
-        let (irc, tls, site) = (free()?, free()?, free()?);
-        std::fs::write(
-            data.join("config.toml"),
-            format!(
-                "name = \"Bans\"\nbind = \"127.0.0.1:{port}\"\npublic_address = \"127.0.0.1:{port}\"\n\n[web]\nenabled = true\n\
-                 domain = \"localhost\"\nhttp_bind = \"127.0.0.1:{site}\"\n\n[irc]\n\
-                 enabled = true\ntls_bind = \"127.0.0.1:{tls}\"\nplain_bind = \"127.0.0.1:{irc}\"\n"
-            ),
-        )?;
-        let mut server = Self { binary: binary.into(), data, port, irc, child: None };
-        server.run()?;
-        Ok(server)
-    }
-
-    fn run(&mut self) -> anyhow::Result<()> {
-        let log = std::fs::File::options().create(true).append(true).open(self.data.join("server.log"))?;
-        let child = Process::new(&self.binary)
-            .arg("--data")
-            .arg(&self.data)
-            .stdout(log.try_clone()?)
-            .stderr(log)
-            .stdin(Stdio::null())
-            .spawn()?;
-        self.child = Some(child);
-        let end = Instant::now() + Duration::from_secs(20);
-        while TcpStream::connect(("127.0.0.1", self.irc)).is_err() {
-            ensure!(Instant::now() < end, "the server didn't start");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(())
-    }
-
-    fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-
-    /// Runs one of its commands and returns what it printed.
-    fn command(&self, args: &[&str]) -> anyhow::Result<String> {
-        let out = Process::new(&self.binary).arg("--data").arg(&self.data).args(args).output()?;
-        let said = String::from_utf8_lossy(&out.stdout).into_owned();
-        ensure!(out.status.success(), "{args:?} failed: {said}{}", String::from_utf8_lossy(&out.stderr));
-        Ok(said)
-    }
-
-    /// A one-time key for the Admin role.
-    fn admin_key(&self) -> anyhow::Result<String> {
-        Ok(self.command(&["token"])?.split_whitespace().last().context("no key")?.to_owned())
-    }
-
-    fn irc(&self, uid: &str) -> anyhow::Result<Irc> {
-        let said = self.command(&["irc", "password", uid])?;
-        let password = said.lines().find_map(|l| l.strip_prefix("    ")).context("no password")?;
-        let stream = TcpStream::connect(("127.0.0.1", self.irc))?;
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        let mut irc = Irc { reader: BufReader::new(stream.try_clone()?), stream };
-        irc.send(&format!("PASS {password}\r\nNICK me\r\nUSER me 0 * :me"))?;
-        Ok(irc)
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-struct Irc {
-    reader: BufReader<TcpStream>,
-    stream: TcpStream,
-}
-
-impl Irc {
-    fn send(&mut self, line: &str) -> anyhow::Result<()> {
-        Ok(self.stream.write_all(format!("{line}\r\n").as_bytes())?)
-    }
-
-    /// Reads until a line containing `needle`.
-    fn until(&mut self, needle: &str) -> anyhow::Result<String> {
-        loop {
-            let mut line = String::new();
-            ensure!(self.reader.read_line(&mut line)? > 0, "closed before {needle:?}");
-            if line.starts_with("PING") {
-                self.send(&line.replacen("PING", "PONG", 1))?;
-            }
-            if line.contains(needle) {
-                return Ok(line.trim_end().to_owned());
-            }
-        }
-    }
-}
+mod support;
+use support::Server;
 
 /// POSTs a message to a webhook on this machine, and returns the status.
 fn post(url: &str) -> anyhow::Result<u16> {
@@ -159,22 +53,7 @@ struct Client {
 impl Client {
     /// Signs in as whoever `dir` holds, or says why the server refused.
     fn connect(name: &str, dir: &Path, port: u16, key: Option<&str>) -> anyhow::Result<Result<Self, RejectReason>> {
-        let paths = store::Paths { dir: dir.to_path_buf() };
-        let mut identity = store::load_or_create_identity(&paths.identity())?;
-        identity.nickname = name.to_owned();
-        let uid = identity.uid().to_string();
-        let (tx, rx) = mpsc::channel();
-        let config = fireside_core::CoreConfig {
-            identity,
-            paths,
-            auto_update_check: false,
-            self_mute: true,
-            self_deaf: false,
-            audio: Default::default(),
-        };
-        let core = fireside_core::start(config, move |e| {
-            let _ = tx.send(e);
-        });
+        let (core, rx, uid) = support::client(name, dir)?;
         core.send(Command::Connect {
             server: 1,
             address: format!("127.0.0.1:{port}"),
@@ -276,8 +155,14 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [binary, dir] = args.as_slice() else { bail!("usage: bans <fireside-server> <empty scratch dir>") };
     let dir = Path::new(dir);
-    let mut server = Server::start(binary, dir)?;
-    let cast = Cast { dir: dir.to_path_buf(), port: server.port };
+    let port = UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
+    let free = || anyhow::Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port());
+    let (irc, tls, site) = (free()?, free()?, free()?);
+    let web = format!("\n[web]\nenabled = true\ndomain = \"localhost\"\nhttp_bind = \"127.0.0.1:{site}\"\n");
+    let config = support::config_for("Bans", port, irc, tls) + &web;
+    let mut server = Server::with_config(Path::new(binary), dir, irc, &config)?;
+    server.start()?;
+    let cast = Cast { dir: dir.to_path_buf(), port };
 
     let key = server.admin_key()?;
     let misty = cast.try_connect("misty", Some(&key))?.map_err(|r| anyhow::anyhow!("misty was refused: {r}"))?;
@@ -290,7 +175,7 @@ fn main() -> anyhow::Result<()> {
             std::fs::copy(entry.path(), dir.join("ash-phone").join(entry.file_name()))?;
         }
     }
-    let phone = Client::connect("ash", &dir.join("ash-phone"), server.port, None)?;
+    let phone = Client::connect("ash", &dir.join("ash-phone"), port, None)?;
     let phone = phone.map_err(|r| anyhow::anyhow!("the phone was refused: {r}"))?;
     ensure!(pc.uid == phone.uid && pc.session != phone.session);
 
@@ -309,9 +194,28 @@ fn main() -> anyhow::Result<()> {
     }
 
     println!("a kick ends every device, voice, the share and IRC, and they can come back");
-    let mut irc = server.irc(&pc.uid)?;
-    irc.until(" 001 ")?;
-    pc.send(ClientMsg::JoinVoice { channel: pc.voice.context("no voice channel")? });
+    let mut irc = server.irc(&pc.uid, "")?;
+    let names = irc.until(" 353 ")?;
+    let names: Vec<_> = names.rsplit(" :").next().unwrap_or_default().split(' ').collect();
+    ensure!(names.iter().filter(|n| n.trim_start_matches(['@', '+']) == "ash").count() == 1, "{names:?}");
+    // A new name on one device is the other's too. Connecting again puts the old one back.
+    pc.core.send(Command::SetNickname("ash k".into()));
+    phone.next("its own new name", |m| match m {
+        ServerMsg::UserUpdated(u) => (u.session == phone.session && u.nickname == "ash k").then_some(()),
+        _ => None,
+    })?;
+    irc.until(" NICK ")?;
+    let voice = pc.voice.context("no voice channel")?;
+    phone.send(ClientMsg::JoinVoice { channel: voice });
+    phone.next("the phone in voice", |m| match m {
+        ServerMsg::UserUpdated(u) => (u.session == phone.session && u.voice_channel == Some(voice)).then_some(()),
+        _ => None,
+    })?;
+    pc.send(ClientMsg::JoinVoice { channel: voice });
+    phone.next("voice moving to the PC", |m| match m {
+        ServerMsg::VoiceMovedElsewhere { session } => (*session == pc.session).then_some(()),
+        _ => None,
+    })?;
     let request =
         ShareRequest { source: ShareSource::Screen, width: 640, height: 360, fps: 5, sound: false, av1: false };
     pc.send(ClientMsg::StartVideo { stream: SCREEN_STREAM, request });
@@ -337,7 +241,7 @@ fn main() -> anyhow::Result<()> {
     cast.banned("brock", None, why)?;
     let key = server.admin_key()?;
     cast.banned("brock", Some(&key), why)?;
-    let refused = server.irc(&brock_uid)?.until("ERROR")?;
+    let refused = server.irc(&brock_uid, "")?.until("ERROR")?;
     ensure!(refused.ends_with(&format!("Banned: {why}")), "{refused}");
     // Trying didn't use the key up.
     let oak = cast.try_connect("oak", Some(&key))?.map_err(|r| anyhow::anyhow!("oak was refused: {r}"))?;
@@ -347,7 +251,7 @@ fn main() -> anyhow::Result<()> {
     misty.admin(AdminAction::Ban { session: ash.session, reason: String::new() });
     ensure!(ash.removed()? == (String::new(), true));
     server.stop();
-    server.run()?;
+    server.start()?;
     cast.banned("ash", None, "")?;
     cast.banned("brock", None, why)?;
     let misty = cast.connect("misty")?;
@@ -355,23 +259,21 @@ fn main() -> anyhow::Result<()> {
     ensure!(
         list.len() == 2 && list.iter().all(|b| b.at.is_some() && b.by.as_ref().is_some_and(|b| b.uid == misty.uid))
     );
-    let ash = cast.try_connect("ash", None)?;
-    ensure!(ash.is_err());
 
     println!("bans go both ways between the app and IRC");
-    let mut irc = server.irc(&misty.uid)?;
+    let mut irc = server.irc(&misty.uid, "")?;
     irc.until(" 001 ")?;
-    irc.send("MODE #general b")?;
+    irc.line("MODE #general b")?;
     let entry = irc.until(&brock_uid)?;
     ensure!(entry.ends_with(why), "{entry}");
-    irc.send(&format!("MODE #general -b *!*@{}", pc.uid))?;
+    irc.line(&format!("MODE #general -b *!*@{}", pc.uid))?;
     let lifted = misty.next("the ban lifted", |m| match m {
         ServerMsg::BanLifted { uid } => Some(uid.clone()),
         _ => None,
     })?;
     ensure!(lifted == pc.uid);
     let ash = cast.connect("ash")?;
-    irc.send(&format!("MODE #general +b *!*@{} :over IRC", pc.uid))?;
+    irc.line(&format!("MODE #general +b *!*@{} :over IRC", pc.uid))?;
     ensure!(ash.removed()? == ("over IRC".into(), true));
     let added = misty.next("the ban", |m| match m {
         ServerMsg::BanAdded(ban) => Some(ban.clone()),
@@ -407,7 +309,7 @@ fn main() -> anyhow::Result<()> {
     let url = url.context("no webhook was made")?;
     ensure!(post(&url)? == 200);
     misty.next("its message", |m| matches!(m, ServerMsg::Text(_)).then_some(()))?;
-    irc.send(&format!("MODE #general +b *!*@{}", ash.uid))?;
+    irc.line(&format!("MODE #general +b *!*@{}", ash.uid))?;
     ensure!(ash.removed()?.1);
     let paused = |paused: bool| {
         misty.next("word to look again", |m| matches!(m, ServerMsg::Available(_)).then_some(()))?;
@@ -433,8 +335,13 @@ fn main() -> anyhow::Result<()> {
         let said = misty.refusal()?;
         ensure!(said.contains("owns this server"), "{said}");
     }
-    irc.send(&format!("MODE #general +b *!*@{}", ash.uid))?;
+    irc.line(&format!("MODE #general +b *!*@{}", ash.uid))?;
     irc.until("owns this server")?;
+    // Told of it a few seconds later.
+    ash.next("the new owner", |m| match m {
+        ServerMsg::ServerOwner { uid } => (uid.as_ref() == Some(&ash.uid)).then_some(()),
+        _ => None,
+    })?;
     server.command(&["owner", "clear"])?;
     misty.admin(ban());
     ensure!(ash.removed()?.1);

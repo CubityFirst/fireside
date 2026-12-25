@@ -14,8 +14,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
-use fireside_core::{Command, CoreHandle, Event, ServerEvent, invite, store};
+use fireside_core::{Command, CoreHandle, Event, ServerEvent, invite};
 use fireside_proto::{Channel, ChannelKind, ClientMsg, ScheduledText, ServerMsg};
+
+mod support;
 
 struct Client {
     core: CoreHandle,
@@ -24,21 +26,7 @@ struct Client {
 
 impl Client {
     fn start(name: &str, dir: &Path, link: &str) -> anyhow::Result<Self> {
-        let paths = store::Paths { dir: dir.to_path_buf() };
-        let mut identity = store::load_or_create_identity(&paths.identity())?;
-        identity.nickname = name.to_owned();
-        let (tx, rx) = mpsc::channel();
-        let config = fireside_core::CoreConfig {
-            identity,
-            paths,
-            auto_update_check: false,
-            self_mute: true,
-            self_deaf: false,
-            audio: Default::default(),
-        };
-        let core = fireside_core::start(config, move |e| {
-            let _ = tx.send(e);
-        });
+        let (core, rx, _) = support::client(name, dir)?;
         let invite = invite::parse(link).map_err(anyhow::Error::msg)?;
         core.send(Command::Connect {
             server: 1,

@@ -111,7 +111,7 @@ fn pause(ms: u64) {
 
 /// Threads in this process.
 fn threads() -> usize {
-    // SAFETY: the entry says its size; the snapshot is only leaked, in a test.
+    // SAFETY: the entry says its size; the snapshot is closed below.
     unsafe {
         let all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap();
         let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
@@ -654,14 +654,7 @@ pub fn run(link: &str, key: &str, scratch: &Path) -> anyhow::Result<()> {
 
     println!("nothing left behind");
     let tone = Program::start(scratch, "made-up-app.exe", &["tone"])?;
-    let again = Sharer {
-        window: tone.window,
-        core: sharer.core,
-        status: sharer.status,
-        ended: sharer.ended,
-        session: sharer.session,
-        voice,
-    };
+    let again = Sharer { window: tone.window, ..sharer };
     let shared = || {
         let mark = now();
         again.share(true);

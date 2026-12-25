@@ -580,7 +580,7 @@ mod tests {
     use std::sync::{Mutex, RwLock};
 
     use fireside_identity::Identity;
-    use fireside_proto::{Presence, RejectReason};
+    use fireside_proto::{Presence, RejectReason, RoleIcon};
 
     use super::*;
     use crate::store::{ImageStore, Paths};
@@ -704,8 +704,17 @@ mod tests {
 
     /// Signs in to a server with these people on it. The connection ends when what this returns goes.
     async fn signed_in(shared: &Arc<Shared>, users: Vec<UserInfo>) -> ((VoiceGuard, LinkGuard), Internal) {
+        signed_in_with(shared, users, Vec::new()).await
+    }
+
+    /// [`signed_in`], where there are roles too.
+    async fn signed_in_with(
+        shared: &Arc<Shared>,
+        users: Vec<UserInfo>,
+        roles: Vec<Role>,
+    ) -> ((VoiceGuard, LinkGuard), Internal) {
         let uid = shared.identity.read().unwrap().uid();
-        let ServerMsg::Welcome { version, session, server: info, roles, channels, users, categories } = welcome(users)
+        let ServerMsg::Welcome { version, session, server: info, channels, users, categories, .. } = welcome(users)
         else {
             unreachable!()
         };
@@ -1026,6 +1035,33 @@ mod tests {
         assert!(!understood(&idle, PRESENCE_VERSION - 1) && !understood(&away, PRESENCE_VERSION - 1));
         assert!(understood(&idle, PRESENCE_VERSION) && understood(&away, PRESENCE_VERSION));
         assert!(understood(&leave, PRESENCE_VERSION - 1));
+    }
+
+    fn role_with(icon: RoleIcon) -> Role {
+        Role {
+            id: 7,
+            name: "Trainers".into(),
+            color: None,
+            color_end: None,
+            permissions: fireside_proto::Permissions::NONE,
+            position: 1,
+            hoist: false,
+            mentionable: false,
+            icon: Some(icon),
+        }
+    }
+
+    #[tokio::test]
+    async fn fetches_the_pictures_of_roles() {
+        let (shared, _events) = core("role-pictures");
+        let roles = |n: u8| vec![role_with(RoleIcon::Image([n; 32])), role_with(RoleIcon::Emoji(1))];
+        let (_guards, (_out, mut sent)) = signed_in_with(&shared, Vec::new(), roles(1)).await;
+        assert_eq!(sent.recv().await, Some(ClientMsg::FetchImage { hash: [1; 32] }), "there at sign-in");
+        let (out, mut sent) = mpsc::unbounded_channel();
+        want_pictures(&shared.images, &ServerMsg::RolesUpdated(roles(2)), &out);
+        assert_eq!(sent.try_recv().ok(), Some(ClientMsg::FetchImage { hash: [2; 32] }), "set later");
+        assert!(sent.try_recv().is_err(), "an emoji isn't fetched by its role");
+        let _ = std::fs::remove_dir_all(&shared.paths.dir);
     }
 
     #[test]
