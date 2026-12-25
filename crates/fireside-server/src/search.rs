@@ -33,12 +33,12 @@ const CHECK_EVERY: i32 = 10_000;
 
 /// The most messages [`among_few`] looks through.
 const FEW: i64 = 1000;
-/// What indexing a message costs [`among_few`], in matches gone through in the time (about half a
-/// microsecond each): this many, and one more for each `BYTES` of it.
-const EACH: i64 = 10;
+/// What it costs [`among_few`] to read and index a message, in matches gone through in the time (about
+/// half a microsecond each): this many, and one more for each `BYTES` of it.
+const EACH: i64 = 20;
 const BYTES: i64 = 40;
 /// So little to do, by the same measure, that finding out whether it's worth it takes as long.
-const LITTLE: i64 = 2000;
+const LITTLE: i64 = 2500;
 
 /// The connections searches run on. They can only read, but for a table each keeps in memory for
 /// [`among_few`], which nothing else can see.
@@ -234,23 +234,24 @@ async fn are_few(
     if query.author.is_none() && channels.len() != 1 {
         return Ok(false);
     }
-    let theirs = |select: &str| {
+    let theirs = |select: &str, limit: i64| {
         let mut sql = QueryBuilder::<Sqlite>::new(select);
         sql.push(" FROM messages m WHERE m.id >= ").push_bind(ids.start).push(" AND m.id < ").push_bind(ids.end);
         push_about(&mut sql, "", query, channels);
-        sql.push(" LIMIT ").push_bind(FEW + 1).push(")");
+        sql.push(" ORDER BY m.id DESC LIMIT ").push_bind(limit).push(")");
         sql
     };
-    let mut sql = theirs("SELECT COUNT(*), (SELECT MAX(id) FROM messages) FROM (SELECT 1");
+    let mut sql = theirs("SELECT COUNT(*), (SELECT MAX(id) FROM messages) FROM (SELECT 1", FEW + 1);
     let (count, all): (i64, Option<i64>) = sql.build_query_as().fetch_one(&mut *conn).await?;
     // The fewer of all messages are theirs, the more of other people's are passed to fill a page.
     let passed = SEARCH_PAGE as i64 * all.unwrap_or(0) / count.max(1);
     if count > FEW || count * EACH > passed {
         return Ok(false);
     }
-    let mut sql = theirs("SELECT COALESCE(SUM(bytes), 0) FROM (SELECT octet_length(m.body) AS bytes");
-    let (bytes,): (i64,) = sql.build_query_as().fetch_one(&mut *conn).await?;
-    let work = count * EACH + bytes / BYTES;
+    // How long they are, going by the latest few.
+    let mut sql = theirs("SELECT AVG(bytes) FROM (SELECT octet_length(m.body) AS bytes", 20);
+    let (bytes,): (Option<f64>,) = sql.build_query_as().fetch_one(&mut *conn).await?;
+    let work = count * (EACH + bytes.unwrap_or(0.0) as i64 / BYTES);
     if work > passed || work <= LITTLE {
         return Ok(work <= passed);
     }
