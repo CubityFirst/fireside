@@ -7,10 +7,12 @@
 
 use std::collections::HashMap;
 
+use fireside_proto::audit::{AuditEntry, AuditKind};
 use fireside_proto::bans::{self, Ban, BannedBy};
-use fireside_proto::{Hierarchy, Permissions, Role, RoleId, ServerMsg, SessionId};
+use fireside_proto::{Hierarchy, Permissions, Role, RoleId, ServerMsg, SessionId, UserInfo};
 
 use crate::Ctx;
+use crate::audit::{entry, person, subject};
 use crate::conn::close_soon;
 use crate::db::{Db, Without, now};
 
@@ -188,7 +190,10 @@ impl Ctx {
         }
         let reason = bans::clean_reason(reason);
         if !ban {
-            self.expel(uid, &reason, false);
+            if !self.expel(uid, &reason, false) {
+                return Ok(Err("They've already left.".into()));
+            }
+            self.log_removal(&me, AuditKind::Kick, uid, &name, reason).await;
             return Ok(Ok(name));
         }
         let without = Without { member: Some(uid), ..Default::default() };
@@ -208,6 +213,7 @@ impl Ctx {
         drop(posting);
         // What they sent people privately goes, as the messages do.
         self.attachments.sweep_soon();
+        self.log_removal(&me, AuditKind::Ban, uid, &name, reason).await;
         self.announce_ban_change(uid).await?;
         Ok(Ok(name))
     }
@@ -220,9 +226,8 @@ impl Ctx {
     /// hand powers back that they couldn't give out themselves.
     pub async fn lift_ban(&self, by: SessionId, uid: &str) -> anyhow::Result<Result<Option<String>, String>> {
         let roles = self.roles();
-        let Some(rank) = self.hub.user(by).map(|u| u.hierarchy(&roles)) else {
-            return Ok(Err("You're no longer connected.".into()));
-        };
+        let Some(me) = self.hub.user(by) else { return Ok(Err("You're no longer connected.".into())) };
+        let rank = me.hierarchy(&roles);
         if !rank.perms.has(Permissions::BAN_MEMBERS) {
             return Ok(Err("You need the Ban members permission to lift a ban.".into()));
         }
@@ -230,16 +235,26 @@ impl Ctx {
         if let Some(why) = outranked(&rank, &roles, &member.roles, &member.nickname, "lift their ban") {
             return Ok(Err(why));
         }
-        self.db.unban(uid).await?;
+        if !self.db.unban(uid).await? {
+            return Ok(Ok(None));
+        }
+        self.log_removal(&me, AuditKind::Unban, uid, &member.nickname, String::new()).await;
         self.announce_ban_change(uid).await?;
         Ok(Ok(Some(member.nickname)))
     }
 
+    /// Notes in the audit log that `me` kicked, banned or unbanned someone.
+    async fn log_removal(&self, me: &UserInfo, kind: AuditKind, uid: &str, name: &str, reason: String) {
+        let _guard = self.audit_lock.lock().await;
+        self.log_action(AuditEntry { reason, ..entry(person(me), kind, subject(uid, name)) }).await;
+    }
+
     /// Ends every session of `uid`, telling each why. They're out at once: gone from the member
     /// list, voice and their streams, and anything they still send does nothing. The connections
-    /// close a moment later, so they hear it.
-    fn expel(&self, uid: &str, reason: &str, banned: bool) {
+    /// close a moment later, so they hear it. False if they had none.
+    fn expel(&self, uid: &str, reason: &str, banned: bool) -> bool {
         let sessions = self.hub.sessions_of(uid);
+        let any = !sessions.is_empty();
         // All told first: another of their devices leaving isn't news to them.
         for s in &sessions {
             let _ = s.tx.send(ServerMsg::Kicked { reason: reason.to_owned(), banned });
@@ -254,6 +269,7 @@ impl Ctx {
             self.video.moved(self, s.session, None);
             close_soon(s.conn, b"removed by an admin");
         }
+        any
     }
 
     /// Tells everyone's member lists that `uid` was just banned or may come back, and people who

@@ -414,6 +414,7 @@ Over IRC:
   follow the app's rules
 - `KICK #channel nick :reason` and `MODE #channel +b <mask> :reason` give the person a reason, and
   `MODE #channel b` lists the bans with who made each, when and why
+- kicks, bans and topics set from IRC are in the server's audit log, which only the app shows
 - `nick: hi` and `@nick` ping that person in the app, and `@Role` pings a role, as they would
   from the app
 - markdown becomes IRC formatting and back; images are links. Control characters typed in the app
@@ -962,9 +963,25 @@ ranked level with or above you, and the last person with the Administrator permi
 banned. Webhooks and apps can't be kicked or banned; those of someone banned are paused until the ban
 is lifted. People with the Ban members permission get Server settings → Bans, which lists who is
 banned, why, when and by whom, and lifts bans. Lifting one takes outranking the person, because they
-get back the roles they had. Nobody else but the person themselves is told why someone was banned.
+get back the roles they had. Besides the person themselves, only people with the Ban members or View
+audit log permission are told why someone was banned.
 A ban made before protocol 46 is listed without when and by whom. Servers before then have no ban
 list in the app, and there it can only ban people who are connected.
+
+**Server settings → Audit log** lists who did what, newest first: kicks, bans and lifted bans with
+their reasons; channels created, deleted, moved or edited (name, topic, slow mode and bitrate, before
+and after); changes to a channel's permissions; and categories created, renamed, deleted or moved.
+What's done over IRC is in it too. It can show everything, only kicks and bans, or only channels.
+
+- **Who can see it:** people with the View audit log permission. It covers every channel, including
+  ones they can't see themselves, and the reasons for kicks and bans, so give it to people you'd
+  trust with both. Administrators have it already, and so does any role with the whole Server
+  management group.
+- **How long it's kept:** 90 days, or the newest 100,000 entries if that's less, in the server's
+  database. Nobody can edit or delete entries from the app. Names are as they were at the time, so an
+  entry still reads once the person or channel is gone.
+- **Older versions:** it starts when the server is updated to protocol 57; nothing from before is in
+  it. Older apps don't show it, and leave the permission as it is when they edit a role.
 
 While someone types in a channel, everyone else viewing it sees "Juniper is typing…" above
 the message box, until their message arrives or eight seconds after their last keystroke.

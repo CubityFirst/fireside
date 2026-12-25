@@ -14,6 +14,7 @@
 use fireside_deps as _;
 
 mod attachments;
+mod audit;
 mod bans;
 mod bulk;
 mod channel_links;
@@ -130,6 +131,10 @@ pub struct Ctx {
     roles: RwLock<Arc<Vec<Role>>>,
     /// Held across a role change, from its checks to the reload, so changes don't interleave.
     pub role_lock: tokio::sync::Mutex<()>,
+    /// Held across a change to channels or categories, from reading how they were until the audit
+    /// log says what changed, and while anything else is logged (see [`audit`]). Taken after
+    /// `role_lock` and before `channel_lock`.
+    pub audit_lock: tokio::sync::Mutex<()>,
     /// The owner clients were last told of (see [`owner`]). Only for telling them of changes:
     /// checks go through [`Ctx::is_owner`].
     pub announced_owner: std::sync::Mutex<Option<String>>,
@@ -186,6 +191,7 @@ impl Ctx {
             config_path,
             roles: RwLock::new(Arc::new(db.roles().await?)),
             role_lock: Default::default(),
+            audit_lock: Default::default(),
             announced_owner: std::sync::Mutex::new(db.owner().await?),
             channels: RwLock::new(Arc::new(channels)),
             channel_lock: Default::default(),
@@ -502,6 +508,7 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
     attachments::start(&ctx).await;
     irc::start(&ctx, &data).await?;
     tokio::spawn(dm::purge_loop(ctx.clone()));
+    tokio::spawn(audit::purge_loop(ctx.clone()));
     tokio::spawn(attachments::run(ctx.clone()));
     tokio::spawn(clean_up::run(ctx.clone()));
     if let Some(web) = &web {

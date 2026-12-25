@@ -19,6 +19,7 @@
 use fireside_deps as _;
 
 mod attach;
+mod audit;
 mod bans;
 #[cfg(not(target_arch = "wasm32"))]
 mod camera;
@@ -68,6 +69,7 @@ use std::collections::HashMap;
 
 use fireside_core::store::{self, Bookmark, Settings};
 use fireside_core::{IdentitySummary, ImproveEvent, ServerEvent};
+use fireside_proto::audit::AuditFilter;
 use fireside_proto::{
     Category, Channel, ChannelKind, EVERYONE_NAME, EVERYONE_ROLE, Permissions, Presence, ProfileLink, Role, RoleId,
     ServerInfo, ServerMsg, TextMessage, UserInfo, UserProfile, VoiceSettings, VoiceState,
@@ -304,6 +306,13 @@ const SCENES: &[Scene] = &[
     ("bans-loading", ban_list_loading),
     ("bans-many", ban_list_many),
     ("bans-no-match", ban_list_no_match),
+    ("audit", audit_log),
+    ("audit-more", audit_log_more),
+    ("audit-more-failed", audit_log_more_failed),
+    ("audit-channels", audit_log_channels),
+    ("audit-empty", audit_log_empty),
+    ("audit-loading", audit_log_loading),
+    ("audit-failed", audit_log_failed),
     ("kicked", kicked),
     ("banned", banned),
     ("banned-long", banned_long),
@@ -1401,6 +1410,145 @@ fn ban_list_no_match(s: &mut State) {
 fn unban_dialog(s: &mut State) {
     ban_list(s);
     s.open_moderation(bans::Action::Unban, &demo_uid("Shrike of the Unreasonably Long Name"));
+}
+
+/// Server settings → Audit log: every kind of entry, the longest that fit, and ones from a newer
+/// server.
+fn demo_audit() -> Vec<fireside_proto::audit::AuditEntry> {
+    use fireside_proto::audit::{ALLOW, AuditChange, AuditEntry, AuditField, AuditKind, AuditSubject, DENY, INHERIT};
+    let now = state::unix_now();
+    let person = |nick: &str| AuditSubject { id: demo_uid(nick), name: nick.into() };
+    let thing = |name: &str| AuditSubject { id: "7".into(), name: name.into() };
+    let change = |field, old: &str, new: &str| AuditChange {
+        field,
+        permission: Permissions::NONE,
+        old: old.into(),
+        new: new.into(),
+    };
+    let allow =
+        |permission, old: &str, new: &str| AuditChange { permission, ..change(AuditField::Permission, old, new) };
+    let entry = |by: &str, kind, target| AuditEntry {
+        id: 0,
+        at: now,
+        by: person(by),
+        kind,
+        target,
+        channel: None,
+        role: None,
+        reason: String::new(),
+        changes: Vec::new(),
+    };
+    let channel = |by: &str, kind, name: &str, changes| AuditEntry {
+        channel: Some(ChannelKind::Text),
+        changes,
+        ..entry(by, kind, thing(name))
+    };
+    let voice = |e: AuditEntry| AuditEntry { channel: Some(ChannelKind::Voice), ..e };
+    let long = "Shrike of the Unreasonably Long";
+    let topic = "Plans for the weekend, what to bring, and who drives. Ask before you add to the list. ".repeat(3);
+    let solid = "W".repeat(fireside_proto::MAX_CHANNEL_NAME_CHARS);
+    let reason =
+        "Posted **the same link** in every channel after being asked to stop, then pinged @everyone. ".repeat(2);
+    use AuditField::{Bitrate, Category, Name, SlowMode, Topic};
+    let entries = vec![
+        AuditEntry { reason: "Spam".into(), ..entry("Juniper", AuditKind::Ban, person("Rook")) },
+        channel("Juniper", AuditKind::ChannelUpdated, "lobby", vec![change(Name, "general", "lobby")]),
+        channel("ember", AuditKind::ChannelUpdated, "lobby", vec![change(Topic, "", "Say hi when you join")]),
+        channel("Juniper", AuditKind::ChannelMoved, "raids", vec![change(Category, "Games", "Archive")]),
+        AuditEntry {
+            role: Some(thing("Members")),
+            ..channel(
+                "Juniper",
+                AuditKind::ChannelPermissions,
+                "staff",
+                vec![
+                    allow(Permissions::VIEW_CHANNELS, INHERIT, DENY),
+                    allow(Permissions::SEND_MESSAGES, ALLOW, INHERIT),
+                    allow(Permissions(1 << 63), DENY, ALLOW),
+                ],
+            )
+        },
+        AuditEntry {
+            role: Some(thing("@everyone")),
+            ..voice(channel(
+                "ember",
+                AuditKind::ChannelPermissions,
+                "Lounge",
+                vec![allow(Permissions::SPEAK, INHERIT, DENY)],
+            ))
+        },
+        AuditEntry { reason, ..entry(long, AuditKind::Kick, person("Elderberry Wintersong of the Nor")) },
+        channel(
+            long,
+            AuditKind::ChannelUpdated,
+            &solid,
+            vec![change(Name, "weekend", &solid), change(Topic, &topic, &"w".repeat(300)), change(SlowMode, "0", "90")],
+        ),
+        entry("Wren", AuditKind::Unban, person("Magpie")),
+        voice(channel("Wren", AuditKind::ChannelCreated, "Late night", Vec::new())),
+        voice(channel("Wren", AuditKind::ChannelUpdated, "Lounge", vec![change(Bitrate, "64000", "96000")])),
+        channel("Wren", AuditKind::ChannelUpdated, "lobby", vec![change(SlowMode, "30", "0")]),
+        channel("Wren", AuditKind::ChannelDeleted, "old-stuff", Vec::new()),
+        channel("Wren", AuditKind::ChannelMoved, "lobby", Vec::new()),
+        entry("Hazel", AuditKind::CategoryCreated, thing("Games")),
+        AuditEntry {
+            changes: vec![change(Name, "Games", "Play")],
+            ..entry("Hazel", AuditKind::CategoryRenamed, thing("Play"))
+        },
+        entry("Hazel", AuditKind::CategoryDeleted, thing("Archive")),
+        entry("Hazel", AuditKind::CategoryMoved, thing("Play")),
+        channel("Hazel", AuditKind::ChannelUpdated, "lobby", vec![change(AuditField::Unknown, "1", "2")]),
+        entry("Hazel", AuditKind::Unknown, thing("")),
+        channel("", AuditKind::ChannelDeleted, "", Vec::new()),
+    ];
+    let newest = entries.len() as i64;
+    let numbered = (0..).zip(entries);
+    numbered.map(|(i, e)| AuditEntry { id: newest - i, at: now - 40 - i * i * 2_500, ..e }).collect()
+}
+
+/// The open Audit log tab, before its first page.
+fn audit_log_loading(s: &mut State) {
+    members_offline(s);
+    s.open_server_settings(ServerTab::Audit);
+}
+
+fn show_audit(s: &mut State, filter: AuditFilter, entries: Vec<fireside_proto::audit::AuditEntry>, next: Option<i64>) {
+    audit_log_loading(s);
+    s.filter_audit(filter);
+    demo_says(s, ServerMsg::AuditLog { before: None, filter, entries, next });
+}
+
+fn audit_log(s: &mut State) {
+    show_audit(s, AuditFilter::All, demo_audit(), None);
+}
+
+/// Older entries wait to be asked for.
+fn audit_log_more(s: &mut State) {
+    let mut entries = demo_audit();
+    entries.truncate(4);
+    let next = entries.last().map(|e| e.id);
+    show_audit(s, AuditFilter::All, entries, next);
+}
+
+fn audit_log_more_failed(s: &mut State) {
+    audit_log_more(s);
+    s.fetch_audit(0);
+    demo_says(s, ServerMsg::Error { message: "You're asking for pages too quickly.".into() });
+}
+
+fn audit_log_channels(s: &mut State) {
+    let mut entries = demo_audit();
+    entries.retain(|e| AuditFilter::Channels.includes(e.kind));
+    show_audit(s, AuditFilter::Channels, entries, None);
+}
+
+fn audit_log_empty(s: &mut State) {
+    show_audit(s, AuditFilter::All, Vec::new(), None);
+}
+
+fn audit_log_failed(s: &mut State) {
+    audit_log_loading(s);
+    demo_says(s, ServerMsg::Error { message: "You're asking for pages too quickly.".into() });
 }
 
 fn demo_disconnects(s: &mut State) {

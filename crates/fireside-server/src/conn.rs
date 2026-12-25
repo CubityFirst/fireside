@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use fireside_identity::PublicIdentity;
+use fireside_proto::audit::{self, AuditChange, AuditEntry, AuditField, AuditKind};
 use fireside_proto::bans::{BANS_PAGE, SINCE as BANS_SINCE};
 use fireside_proto::perms::{MANAGE_SOUNDBOARD_SINCE, OWNER_SINCE, permission_info};
 use fireside_proto::sign_in::SINCE as SIGN_IN_SINCE;
@@ -25,8 +26,9 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::Ctx;
+use crate::audit::{change, person, subject};
 use crate::bans;
-use crate::db::{Pings, Reacting, Redeemed, Without};
+use crate::db::{Moving, Pings, Reacting, Redeemed, Without};
 use crate::integrations::Refusal;
 use crate::link::{Link, Sparing};
 use crate::outbox::{self, Sender};
@@ -932,6 +934,15 @@ impl Client {
                     self.send(ServerMsg::Bans { after, bans, next });
                 }
             }
+            ClientMsg::FetchAuditLog { before, filter } => {
+                // Roles change and people are removed under this lock, so nobody gets a page they
+                // just lost the right to. Anything logged after it's read, they're told of.
+                let _guard = ctx.role_lock.lock().await;
+                if self.require(Permissions::VIEW_AUDIT_LOG) {
+                    let (entries, next) = ctx.db.audit_page(before, filter).await?;
+                    self.send(ServerMsg::AuditLog { before, filter, entries, next });
+                }
+            }
             ClientMsg::FetchMembers => {
                 // Anyone may list members (the sidebar shows who's offline); how each joined is
                 // for those who manage roles, since it names privilege keys.
@@ -1256,8 +1267,25 @@ impl Client {
                 | AdminAction::TransferOwnership { .. }
         );
         let _guard = if role_change { Some(ctx.role_lock.lock().await) } else { None };
+        // Changes to channels and categories run one at a time as well, so the audit log says what
+        // each one really changed.
+        let channel_change = matches!(
+            action,
+            AdminAction::CreateChannel { .. }
+                | AdminAction::UpdateChannel { .. }
+                | AdminAction::DeleteChannel { .. }
+                | AdminAction::MoveChannel { .. }
+                | AdminAction::SetChannelOverwrite { .. }
+                | AdminAction::CreateCategory { .. }
+                | AdminAction::RenameCategory { .. }
+                | AdminAction::DeleteCategory { .. }
+                | AdminAction::MoveCategory { .. }
+        );
+        let _channels = if channel_change { Some(ctx.audit_lock.lock().await) } else { None };
         let roles = ctx.roles();
-        let Some(rank) = self.me().map(|u| u.hierarchy(&roles)) else { return Ok(()) };
+        let Some(me) = self.me() else { return Ok(()) };
+        let rank = me.hierarchy(&roles);
+        let entry = |kind, target| crate::audit::entry(person(&me), kind, target);
         // Bails out of the action (the client has been told why) unless the check passed.
         macro_rules! check {
             ($ok:expr) => {
@@ -1301,7 +1329,9 @@ impl Client {
                     return Ok(());
                 }
                 check!(self.category_ok(category).await?);
-                ctx.db.create_channel(&name, kind, category).await?;
+                let id = ctx.db.create_channel(&name, kind, category).await?;
+                let made = entry(AuditKind::ChannelCreated, subject(id, &name));
+                ctx.log_action(AuditEntry { channel: Some(kind), ..made }).await;
                 ctx.channels_changed(None).await?;
             }
             AdminAction::UpdateChannel { channel, name, voice, topic, slow_mode_secs } => {
@@ -1321,16 +1351,22 @@ impl Client {
                 // It has no slow mode setting for voice channels, and sends what it last knew.
                 let keeps_slow_mode = current.kind == ChannelKind::Voice && self.version < VOICE_CHAT_SINCE;
                 let slow_mode_secs = if keeps_slow_mode { current.slow_mode_secs } else { slow_mode_secs };
-                let edits = name != current.name
-                    || voice.clamped() != current.voice
-                    || slow_mode_secs != current.slow_mode_secs;
-                let retopics = topic != current.topic;
+                // As it will be stored.
+                let slow_mode_secs = fireside_proto::slow_mode::clamp(slow_mode_secs);
+                let new = Channel { name, voice: voice.clamped(), topic, slow_mode_secs, ..current.clone() };
+                let edits = new.name != current.name
+                    || new.voice != current.voice
+                    || new.slow_mode_secs != current.slow_mode_secs;
+                let retopics = new.topic != current.topic;
                 check!(!edits || self.need(&rank, Permissions::EDIT_CHANNELS));
                 check!(!retopics || self.need(&rank, Permissions::SET_TOPICS));
                 if !edits && !retopics {
                     return Ok(());
                 }
-                if ctx.db.update_channel(channel, &name, voice, &topic, slow_mode_secs).await? {
+                if ctx.db.update_channel(channel, &new.name, new.voice, &new.topic, new.slow_mode_secs).await? {
+                    let changes = crate::audit::channel_changes(&current, &new);
+                    let updated = entry(AuditKind::ChannelUpdated, subject(channel, &current.name));
+                    ctx.log_action(AuditEntry { channel: Some(current.kind), changes, ..updated }).await;
                     ctx.channels_changed(None).await?;
                 } else {
                     self.error("no such channel");
@@ -1353,6 +1389,8 @@ impl Client {
                     return Ok(());
                 }
                 ctx.delete_channel(channel).await?;
+                let deleted = entry(AuditKind::ChannelDeleted, subject(channel, &target.name));
+                ctx.log_action(AuditEntry { channel: Some(target.kind), ..deleted }).await;
             }
             // Server mute and deafen are the person's, so another device doesn't get around them,
             // and they're stored, so neither does connecting again or a restart.
@@ -1392,7 +1430,8 @@ impl Client {
                     self.error("this server has the most categories it can have");
                     return Ok(());
                 }
-                ctx.db.create_category(&name).await?;
+                let id = ctx.db.create_category(&name).await?;
+                ctx.log_action(entry(AuditKind::CategoryCreated, subject(id, &name))).await;
                 self.broadcast_categories().await?;
             }
             AdminAction::RenameCategory { category, name } => {
@@ -1401,7 +1440,12 @@ impl Client {
                     self.error("category name is empty or too long");
                     return Ok(());
                 };
+                let old = self.category_name(Some(category)).await?;
                 if ctx.db.rename_category(category, &name).await? {
+                    if let Some(change) = change(AuditField::Name, &old, &name) {
+                        let renamed = entry(AuditKind::CategoryRenamed, subject(category, &old));
+                        ctx.log_action(AuditEntry { changes: vec![change], ..renamed }).await;
+                    }
                     self.broadcast_categories().await?;
                 } else {
                     self.error("no such category");
@@ -1409,7 +1453,9 @@ impl Client {
             }
             AdminAction::DeleteCategory { category } => {
                 check!(self.need(&rank, Permissions::MANAGE_CATEGORIES));
+                let name = self.category_name(Some(category)).await?;
                 if ctx.db.delete_category(category).await? {
+                    ctx.log_action(entry(AuditKind::CategoryDeleted, subject(category, &name))).await;
                     self.broadcast_categories().await?;
                     ctx.channels_changed(None).await?;
                 } else {
@@ -1418,25 +1464,42 @@ impl Client {
             }
             AdminAction::MoveChannel { channel, category, index } => {
                 check!(self.need(&rank, Permissions::ARRANGE_CHANNELS));
-                if self.channel_access(channel).is_none() {
+                let Some((c, _)) = self.channel_access(channel) else {
+                    self.error("no such channel");
+                    return Ok(());
+                };
+                check!(self.category_ok(category).await?);
+                let index = self.index_among_all(channel, category, index as usize);
+                // Two categories can have the same name, so whether it changed goes by their ids.
+                let changes = if c.category == category {
+                    Vec::new()
+                } else {
+                    let (old, new) = (self.category_name(c.category).await?, self.category_name(category).await?);
+                    vec![AuditChange { field: AuditField::Category, permission: Permissions::NONE, old, new }]
+                };
+                let moving = ctx.db.move_channel(channel, category, index).await?;
+                if moving == Moving::NotThere {
                     self.error("no such channel");
                     return Ok(());
                 }
-                check!(self.category_ok(category).await?);
-                let index = self.index_among_all(channel, category, index as usize);
-                if ctx.db.move_channel(channel, category, index).await? {
-                    ctx.channels_changed(None).await?;
-                } else {
-                    self.error("no such channel");
+                if moving == Moving::Moved {
+                    let moved = entry(AuditKind::ChannelMoved, subject(channel, &c.name));
+                    ctx.log_action(AuditEntry { channel: Some(c.kind), changes, ..moved }).await;
                 }
+                ctx.channels_changed(None).await?;
             }
             AdminAction::MoveCategory { category, index } => {
                 check!(self.need(&rank, Permissions::ARRANGE_CHANNELS));
-                if ctx.db.move_category(category, index as usize).await? {
-                    self.broadcast_categories().await?;
-                } else {
+                let name = self.category_name(Some(category)).await?;
+                let moving = ctx.db.move_category(category, index as usize).await?;
+                if moving == Moving::NotThere {
                     self.error("no such category");
+                    return Ok(());
                 }
+                if moving == Moving::Moved {
+                    ctx.log_action(entry(AuditKind::CategoryMoved, subject(category, &name))).await;
+                }
+                self.broadcast_categories().await?;
             }
             AdminAction::DisconnectVoice { session } => {
                 check!(self.need(&rank, Permissions::DISCONNECT_MEMBERS));
@@ -1827,7 +1890,6 @@ impl Client {
                     self.error(format!("you can't change {} here because you don't have it", p.label));
                     return Ok(());
                 }
-                let Some(me) = self.me() else { return Ok(()) };
                 let mut after = c.clone();
                 after.overwrites.retain(|o| o.role != role);
                 after.overwrites.push(new);
@@ -1846,6 +1908,14 @@ impl Client {
                         new.allow.0,
                         new.deny.0
                     );
+                    let changed = entry(AuditKind::ChannelPermissions, subject(channel, &c.name));
+                    ctx.log_action(AuditEntry {
+                        channel: Some(c.kind),
+                        role: Some(subject(role, &role_info.name)),
+                        changes: crate::audit::override_changes(old, new),
+                        ..changed
+                    })
+                    .await;
                     ctx.channels_changed(None).await?;
                 } else {
                     self.error("no such channel");
@@ -2060,6 +2130,7 @@ impl Client {
         for (since, permission) in [
             (MANAGE_SOUNDBOARD_SINCE, Permissions::MANAGE_SOUNDBOARD),
             (integration::SINCE, Permissions::MANAGE_WEBHOOKS),
+            (audit::SINCE, Permissions::VIEW_AUDIT_LOG),
         ] {
             if self.version < since {
                 known = known.difference(permission);
@@ -2236,6 +2307,12 @@ impl Client {
             }
             _ => Ok(true),
         }
+    }
+
+    /// What `category` is called, for the audit log. Empty for none.
+    async fn category_name(&self, category: Option<CategoryId>) -> anyhow::Result<String> {
+        let categories = self.ctx.db.categories().await?;
+        Ok(categories.into_iter().find(|c| Some(c.id) == category).map(|c| c.name).unwrap_or_default())
     }
 
     /// Kicks or bans whoever is on session `target`: the person, so every session they have.
@@ -2655,6 +2732,7 @@ fn for_version(mut msg: ServerMsg, version: u32, ctx: &Ctx) -> Option<ServerMsg>
         || version < READS_SINCE && matches!(msg, ServerMsg::ReadState(_))
         || version < OWNER_SINCE && matches!(msg, ServerMsg::ServerOwner { .. })
         || version < BANS_SINCE && matches!(msg, ServerMsg::BanAdded(_) | ServerMsg::BanLifted { .. })
+        || version < audit::SINCE && matches!(msg, ServerMsg::AuditLog { .. } | ServerMsg::AuditLogged(_))
         || version < role_icon::SINCE && matches!(msg, ServerMsg::RoleUpdateDone { .. })
         || version < SIGN_IN_SINCE && matches!(msg, ServerMsg::SignIn(_));
     if unknown {

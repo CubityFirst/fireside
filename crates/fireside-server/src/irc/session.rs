@@ -1148,6 +1148,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             | ServerMsg::Bans { .. }
             | ServerMsg::BanAdded(_)
             | ServerMsg::BanLifted { .. }
+            // Only the app shows the audit log.
+            | ServerMsg::AuditLog { .. }
+            | ServerMsg::AuditLogged(_)
             | ServerMsg::RoleUpdateDone { .. }
             // Browsers only.
             | ServerMsg::Challenge { .. }
@@ -4047,6 +4050,48 @@ mod tests {
         let heard = admin.received();
         assert!(heard.contains(&ServerMsg::BanLifted { uid: meowth.clone() }));
         assert!(heard.iter().any(|m| matches!(m, ServerMsg::MemberUpdated(m) if m.uid == meowth && !m.banned)));
+    }
+
+    /// What's done from IRC is in the audit log as from the app. IRC itself doesn't show it.
+    #[tokio::test]
+    async fn the_audit_log_has_what_was_done_over_irc() {
+        use fireside_proto::audit::{AuditEntry, AuditField, AuditKind};
+        let s = server().await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut oak = connect_with(&s.ctx, "oak", &[ADMIN_ROLE]).await;
+        let mut ash = connect_with(&s.ctx, "ash", &[]).await;
+        oak.until(|l| l.contains("JOIN")).await;
+        admin.received();
+
+        let mut lines = oak.ask("TOPIC #general :Be nice").await;
+        // The same again changes nothing, and someone without the permission is refused.
+        lines.extend(oak.ask("TOPIC #general :Be nice").await);
+        ash.ask("TOPIC #general :mine").await;
+        ash.ask("KICK #general oak :mine").await;
+        oak.send("KICK #general ash :mind the language").await;
+        lines.extend(oak.until(|l| l.contains("Kicked ash (ash).")).await);
+        oak.send("MODE #general +b *!*@ash :spam").await;
+        lines.extend(oak.until(|l| l.contains("Banned ash (ash).")).await);
+        let meowth = banned(&s.ctx, "meowth", &[]).await;
+        lines.extend(oak.ask(&format!("MODE #general -b *!*@{meowth}")).await);
+
+        let entry = |m| if let ServerMsg::AuditLogged(entry) = m { Some(entry) } else { None };
+        let logged: Vec<AuditEntry> = admin.received().into_iter().filter_map(entry).collect();
+        let what: Vec<_> =
+            logged.iter().map(|e| (e.kind, e.by.id.as_str(), e.target.id.as_str(), e.reason.as_str())).collect();
+        let general = general(&s.ctx).to_string();
+        assert_eq!(
+            what,
+            [
+                (AuditKind::ChannelUpdated, "oak", general.as_str(), ""),
+                (AuditKind::Kick, "oak", "ash", "mind the language"),
+                (AuditKind::Ban, "oak", "ash", "spam"),
+                (AuditKind::Unban, "oak", meowth.as_str(), ""),
+            ]
+        );
+        let [topic] = logged[0].changes.as_slice() else { panic!("{:?}", logged[0]) };
+        assert_eq!((topic.field, topic.old.as_str(), topic.new.as_str()), (AuditField::Topic, "", "Be nice"));
+        assert!(!lines.iter().any(|l| l.to_lowercase().contains("audit")), "{lines:#?}");
     }
 
     /// A ban landing anywhere in someone's sign-in leaves them out.
