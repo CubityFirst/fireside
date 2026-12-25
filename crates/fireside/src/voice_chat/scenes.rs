@@ -1,23 +1,19 @@
 //! Headless scenes of voice channels' chats, with made-up people and generated pictures.
 
 use fireside_core::notifications::Level;
-use fireside_core::{Event, ServerEvent};
 use fireside_proto::{Channel, ChannelId, Permissions, ServerMsg, TextMessage};
 use rune::{TextEdit, Tx};
 
+use crate::demo_says;
 use crate::notify::Change;
 use crate::state::{ServerTab, State};
 
 const LOUNGE: ChannelId = 3;
 
-fn apply(s: &mut State, msg: ServerMsg) {
-    s.apply(Event::Server { server: 1, event: ServerEvent::Message(msg) });
-}
-
 pub(super) fn edit_channel(s: &mut State, id: ChannelId, edit: impl FnOnce(&mut Channel)) {
     let mut channels = s.servers[0].channels.clone();
     edit(channels.iter_mut().find(|c| c.id == id).expect("demo channel"));
-    apply(s, ServerMsg::ChannelsUpdated(channels));
+    demo_says(s, ServerMsg::ChannelsUpdated(channels));
 }
 
 fn messages() -> Vec<TextMessage> {
@@ -39,7 +35,6 @@ fn messages() -> Vec<TextMessage> {
 
 /// A server with voice chats, on which Lounge has some messages.
 fn with_messages(s: &mut State) {
-    s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
     s.servers[0].messages.insert(LOUNGE, messages());
 }
 
@@ -133,7 +128,7 @@ pub fn pins(s: &mut State) {
     for m in &mut pinned {
         m.pinned = Some(fireside_proto::Pin { by_uid: String::new(), by_nickname: "Juniper".into(), at: m.sent_at });
     }
-    apply(s, ServerMsg::Pins { channel: LOUNGE, messages: pinned });
+    demo_says(s, ServerMsg::Pins { channel: LOUNGE, messages: pinned });
 }
 
 /// The GIF picker from the call's chat.

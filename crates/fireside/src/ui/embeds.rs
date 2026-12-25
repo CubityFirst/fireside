@@ -351,35 +351,12 @@ mod tests {
 
     #[test]
     fn turning_it_off_keeps_only_clicked_images() {
-        use fireside_core::IdentitySummary;
-        use fireside_core::store::{Bookmark, Settings};
+        use fireside_core::store::Bookmark;
 
-        let me = IdentitySummary {
-            uid: "u".into(),
-            nickname: "me".into(),
-            security_level: 0,
-            avatar: None,
-            profile: Default::default(),
-        };
-        let mut s = State::new(me, Vec::new(), Settings::default(), None, None, None);
+        let mut s = crate::test_support::state();
         let bookmark = Bookmark { id: 1, name: "s".into(), address: "a".into(), fingerprint: None };
         s.servers.push(crate::state::Server::new(bookmark));
-        let message = |id, body: &str| fireside_proto::TextMessage {
-            id,
-            channel: 1,
-            author_uid: "x".into(),
-            author_nickname: "x".into(),
-            body: body.into(),
-            sent_at: 0,
-            pings: Vec::new(),
-            mass: None,
-            role_pings: Vec::new(),
-            reply: None,
-            edited_at: None,
-            pinned: None,
-            reactions: Vec::new(),
-            attachments: Vec::new(),
-        };
+        let message = |id, body: &str| crate::chat_message(id, "x", 0, body, None);
         s.servers[0]
             .messages
             .insert(1, vec![message(1, "https://a.test/auto.png"), message(2, "https://a.test/click.png")]);

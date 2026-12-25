@@ -15,7 +15,6 @@ const WIDE: ChannelId = 21;
 /// The demo server with some more channels, and `lines` in #general.
 fn chat(s: &mut State, lines: &[(&str, &str)]) {
     crate::demo(s);
-    s.servers[0].protocol = fireside_proto::PROTOCOL_VERSION;
     let mut channels = s.servers[0].channels.clone();
     let more = |id, name: &str, kind| Channel { id, name: name.into(), kind, position: 9, ..channels[2].clone() };
     let more = [
