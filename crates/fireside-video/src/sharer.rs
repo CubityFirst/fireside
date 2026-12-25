@@ -393,7 +393,7 @@ fn run(
     let mut av1_runs = false;
     let mut av1_failed = false;
     let mut lanes: [Lane; 2] = Default::default();
-    let mut scaled = Vec::new();
+    let mut scratch = Vec::new();
     let mut i420 = Vec::new();
     // The last converted picture: its size and when it was captured. While the screen is still
     // (capture only delivers frames when something changes) it's encoded again if the encoder
@@ -547,13 +547,8 @@ fn run(
                 }
             }
             (ow, oh) = size.expect("there's a frame");
-            if (ow, oh) == (frame.width, frame.height) {
-                convert::bgra_to_i420(&frame.bgra, ow, oh, frame.stride, &mut i420);
-            } else {
-                debug_assert_eq!(frame.stride, frame.width as usize * 4, "captured rows are packed");
-                convert::scale(&frame.bgra, frame.width, frame.height, ow, oh, &mut scaled);
-                convert::bgra_to_i420(&scaled, ow, oh, ow as usize * 4, &mut i420);
-            }
+            let from = (frame.width, frame.height);
+            convert::bgra_to_scaled_i420(&frame.bgra, from, frame.stride, (ow, oh), &mut scratch, &mut i420);
             captured_us = frame.captured_us;
             stats.source_width = frame.width;
             stats.source_height = frame.height;
