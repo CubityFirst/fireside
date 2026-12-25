@@ -521,6 +521,32 @@ impl Link {
     fn has_online(&self, uid: &str) -> bool {
         self.online.values().any(|p| p.uid == uid)
     }
+
+    /// Whether a message to `contact` should go to this server, `id`, right now.
+    fn reaches(&self, id: ServerId, contact: &Contact) -> bool {
+        self.enabled && (contact.seen_on.contains(&id) || self.has_online(&contact.uid))
+    }
+}
+
+/// Whose place in [`Inner::reachable`] may have changed since it was last worked out. Whatever
+/// changes `links`, who's online on one, `conversations` or a contact's `seen_on` says so here.
+#[derive(Default)]
+enum Unsure {
+    #[default]
+    Nobody,
+    These(Vec<String>),
+    /// A server came, went, or started or stopped taking direct messages.
+    Everybody,
+}
+
+impl Unsure {
+    fn add(&mut self, uid: &str) {
+        match self {
+            Self::Nobody => *self = Self::These(vec![uid.to_owned()]),
+            Self::These(uids) => uids.push(uid.to_owned()),
+            Self::Everybody => {}
+        }
+    }
 }
 
 #[derive(Default)]
@@ -536,7 +562,10 @@ struct Inner {
     /// old ones. Kept in memory only, so after a restart a message some server has stored isn't
     /// offered to the rest.
     owed: HashMap<MessageId, BTreeSet<ServerId>>,
+    /// Contacts a message could go to right now. Working it out looks at everyone on every server,
+    /// so [`Inner::update_reachable`] only does so for whoever is `unsure`.
     reachable: BTreeSet<String>,
+    unsure: Unsure,
     /// People who sent something only a newer version can read, which you've been told once.
     ahead: HashSet<String>,
     /// What to say about loading the conversations, once the UI has them.
@@ -586,27 +615,60 @@ fn short(uid: &str) -> String {
 impl Inner {
     /// Servers a message to `contact` should go to right now.
     fn targets(&self, contact: &Contact) -> Vec<ServerId> {
-        let mut out: Vec<ServerId> = self
-            .links
-            .iter()
-            .filter(|(id, link)| link.enabled && (link.has_online(&contact.uid) || contact.seen_on.contains(id)))
-            .map(|(id, _)| *id)
-            .collect();
+        let mut out: Vec<ServerId> =
+            self.links.iter().filter(|(id, link)| link.reaches(**id, contact)).map(|(id, _)| *id).collect();
         out.sort_unstable();
         out
     }
 
+    fn is_reachable(&self, contact: &Contact) -> bool {
+        self.links.iter().any(|(id, link)| link.reaches(*id, contact))
+    }
+
+    /// Brings `reachable` up to date, and tells the UI if it changed.
     fn update_reachable(&mut self, out: &mut Out) {
-        let reachable: BTreeSet<String> = self
-            .conversations
-            .values()
-            .filter(|c| !self.targets(&c.data.contact).is_empty())
-            .map(|c| c.data.contact.uid.clone())
-            .collect();
-        if reachable != self.reachable {
-            self.reachable = reachable.clone();
-            out.push(DmEvent::Reachable(reachable));
+        let changed = match std::mem::take(&mut self.unsure) {
+            Unsure::Nobody => false,
+            Unsure::These(uids) => uids.into_iter().fold(false, |changed, uid| {
+                let conv = self.conversations.get(&uid);
+                let reachable = conv.is_some_and(|c| self.is_reachable(&c.data.contact));
+                changed | if reachable { self.reachable.insert(uid) } else { self.reachable.remove(&uid) }
+            }),
+            Unsure::Everybody => {
+                let contacts = self.conversations.values().map(|c| &c.data.contact);
+                let reachable = contacts.filter(|c| self.is_reachable(c)).map(|c| c.uid.clone()).collect();
+                std::mem::replace(&mut self.reachable, reachable) != self.reachable
+            }
+        };
+        if changed {
+            out.push(DmEvent::Reachable(self.reachable.clone()));
         }
+    }
+
+    /// `session` on `server` is `peer` from now on, or nobody.
+    fn set_online(&mut self, server: ServerId, session: SessionId, peer: Option<Peer>) {
+        let Some(link) = self.links.get_mut(&server) else { return };
+        if let Some(peer) = &peer {
+            self.unsure.add(&peer.uid);
+        }
+        let before = match peer {
+            Some(peer) => link.online.insert(session, peer),
+            None => link.online.remove(&session),
+        };
+        if let Some(before) = before {
+            self.unsure.add(&before.uid);
+        }
+    }
+
+    /// Whether `server` takes direct messages from now on. Returns whether it only now does.
+    fn set_enabled(&mut self, server: ServerId, enabled: bool) -> bool {
+        let Some(link) = self.links.get_mut(&server) else { return false };
+        if link.enabled == enabled {
+            return false;
+        }
+        link.enabled = enabled;
+        self.unsure = Unsure::Everybody;
+        enabled
     }
 
     /// Connected servers where `uid` is online right now.
@@ -769,6 +831,8 @@ impl Dms {
         *self.dir.lock().unwrap() = dir;
         let mut out = Vec::new();
         self.read_again(&mut inner, &mut out);
+        // Not connected to a server yet, so nobody can be reached.
+        inner.unsure = Unsure::Nobody;
         out.retain(|event| !matches!(event, DmEvent::Conversation(_)));
         inner.loaded = out;
     }
@@ -857,6 +921,7 @@ impl Dms {
             }
             Ok(())
         };
+        inner.unsure.add(&uid);
         inner.conversations.insert(uid, conv);
         read
     }
@@ -1010,6 +1075,7 @@ impl Dms {
             self.read_again(&mut inner, &mut out);
             inner.inflight.retain(|(s, _), _| *s != server);
             inner.links.insert(server, Link { conn, tx, enabled: info.direct_messages, online: HashMap::new() });
+            inner.unsure = Unsure::Everybody;
             for user in users {
                 self.saw(&mut inner, server, user, &mut out);
             }
@@ -1027,6 +1093,7 @@ impl Dms {
                 return;
             }
             inner.links.remove(&server);
+            inner.unsure = Unsure::Everybody;
             // Unanswered sends stay queued and go out again later.
             inner.inflight.retain(|(s, _), _| *s != server);
             inner.update_reachable(&mut out);
@@ -1037,22 +1104,22 @@ impl Dms {
     /// Records someone seen on `server`, if their key checks out, and refreshes a contact's
     /// nickname, avatar and servers.
     fn saw(&self, inner: &mut Inner, server: ServerId, user: &UserInfo, out: &mut Out) {
-        let Some(link) = inner.links.get_mut(&server) else { return };
+        if !inner.links.contains_key(&server) {
+            return;
+        }
         let valid = Uid::parse(&user.uid).is_some_and(|uid| verify_key(&uid, &user.public_key).is_ok());
         if !valid {
             tracing::warn!(server, uid = %user.uid, "server sent a key that doesn't match the UID; ignoring it");
-            link.online.remove(&user.session);
+            inner.set_online(server, user.session, None);
             return;
         }
-        link.online.insert(
-            user.session,
-            Peer {
-                uid: user.uid.clone(),
-                public_key: user.public_key,
-                nickname: user.nickname.clone(),
-                avatar: user.avatar,
-            },
-        );
+        let peer = Peer {
+            uid: user.uid.clone(),
+            public_key: user.public_key,
+            nickname: user.nickname.clone(),
+            avatar: user.avatar,
+        };
+        inner.set_online(server, user.session, Some(peer));
         let Some(conv) = inner.conversations.get_mut(&user.uid) else { return };
         let contact = &mut conv.data.contact;
         let changed =
@@ -1074,10 +1141,8 @@ impl Dms {
             let pass = match msg {
                 ServerMsg::UserJoined(ref user) | ServerMsg::UserUpdated(ref user) => {
                     let here = |inner: &Inner| {
-                        inner
-                            .conversations
-                            .get(&user.uid)
-                            .is_some_and(|c| inner.targets(&c.data.contact).contains(&server))
+                        let (conv, link) = (inner.conversations.get(&user.uid), inner.links.get(&server));
+                        conv.zip(link).is_some_and(|(c, link)| link.reaches(server, &c.data.contact))
                     };
                     let before = here(&inner);
                     self.saw(&mut inner, server, user, &mut out);
@@ -1089,18 +1154,11 @@ impl Dms {
                     Some(msg)
                 }
                 ServerMsg::UserLeft { session } => {
-                    if let Some(link) = inner.links.get_mut(&server) {
-                        link.online.remove(&session);
-                    }
+                    inner.set_online(server, session, None);
                     Some(msg)
                 }
                 ServerMsg::ServerUpdated(ref info) => {
-                    let mut newly = false;
-                    if let Some(link) = inner.links.get_mut(&server) {
-                        newly = info.direct_messages && !link.enabled;
-                        link.enabled = info.direct_messages;
-                    }
-                    if newly {
+                    if inner.set_enabled(server, info.direct_messages) {
                         inner.flush_all(identity, Some(server));
                     }
                     Some(msg)
@@ -1142,9 +1200,7 @@ impl Dms {
         let Some((peer, id)) = inner.inflight.remove(&(server, nonce)) else { return };
         match reason {
             DmRejectReason::Disabled => {
-                if let Some(link) = inner.links.get_mut(&server) {
-                    link.enabled = false;
-                }
+                inner.set_enabled(server, false);
             }
             DmRejectReason::UnknownRecipient => {
                 let online = inner.links.get(&server).is_some_and(|l| l.has_online(&peer));
@@ -1152,6 +1208,7 @@ impl Dms {
                     && !online
                     && conv.data.contact.seen_on.remove(&server)
                 {
+                    inner.unsure.add(&peer);
                     self.commit(&conv.data, out);
                 }
             }
@@ -1275,6 +1332,9 @@ impl Dms {
         }
         for (peer, arrival) in arrivals {
             let Some(conv) = inner.conversations.get_mut(&peer) else { continue };
+            if arrival.rewrite {
+                inner.unsure.add(&peer);
+            }
             if arrival.held > 0 {
                 tracing::warn!(server, from = %peer, "left {} DMs with the server: they came too fast", arrival.held);
             }
@@ -1358,6 +1418,7 @@ impl Dms {
         });
         self.commit(&conv.data, out);
         inner.conversations.insert(uid.clone(), conv);
+        inner.unsure.add(&uid);
         out.push(DmEvent::Opened(uid));
     }
 
@@ -1653,6 +1714,185 @@ mod tests {
             name: format!("private-{n}.png"),
             media_type: "image/png".into(),
             size: 99,
+        }
+    }
+
+    /// [`Inner::update_reachable`] as it was: every contact against everyone on every server.
+    fn all_reachable(inner: &Inner) -> BTreeSet<String> {
+        let reached = |c: &Contact| {
+            inner.links.iter().any(|(id, link)| {
+                link.enabled && (link.online.values().any(|p| p.uid == c.uid) || c.seen_on.contains(id))
+            })
+        };
+        inner.conversations.values().map(|c| &c.data.contact).filter(|c| reached(c)).map(|c| c.uid.clone()).collect()
+    }
+
+    /// Everything that can change who's reachable, in any order: after each step, what the UI was
+    /// told is what looking at everything again gives.
+    #[test]
+    fn whos_reachable_is_never_out_of_date() {
+        let everyone: Vec<Identity> = (0..6).map(|n| Identity::generate(format!("user {n}")).unwrap()).collect();
+        let me = Identity::generate("me").unwrap();
+        let mut changes = 0;
+        for seed in 1..=60u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut pick = |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as usize % n
+            };
+            let mine = side("me");
+            let other_dir = temp_dir();
+            let mut dirs = [mine.dir.clone(), other_dir.clone()];
+            let mut told = BTreeSet::new();
+            let mut sent = HashMap::new();
+            let mut next_id = 0;
+            for step in 0..150 {
+                let server = pick(3) as ServerId + 1;
+                let session = pick(4) as SessionId + 1;
+                let who = &everyone[pick(everyone.len())];
+                let peer = who.uid().to_string();
+                let dm_info = ServerInfo { direct_messages: pick(4) > 0, ..server_info() };
+                // Sometimes under a key that isn't theirs, which counts as nobody.
+                let mut user = info(who, session);
+                user.nickname = format!("called {}", pick(3));
+                if pick(8) == 0 {
+                    user.public_key = [1; 32];
+                }
+                let observe = |msg| mine.dms.observe(server, msg, &me);
+                match pick(14) {
+                    // Also in place of a connection that's still there.
+                    0 | 1 => {
+                        let users: Vec<UserInfo> =
+                            (0..pick(4)).map(|n| info(&everyone[pick(everyone.len())], n as SessionId + 1)).collect();
+                        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                        mine.dms.connected(server, pick(2), &dm_info, &users, tx, &me);
+                        sent.insert(server, rx);
+                    }
+                    // Or one that was replaced already, which changes nothing.
+                    2 => mine.dms.disconnected(server, pick(2)),
+                    3 => drop(observe(ServerMsg::UserJoined(user))),
+                    4 => drop(observe(ServerMsg::UserUpdated(user))),
+                    5 => drop(observe(ServerMsg::UserLeft { session })),
+                    6 => drop(observe(ServerMsg::ServerUpdated(dm_info))),
+                    7 => {
+                        next_id += 1;
+                        let dm = dm_from(who, &me, next_id, "hello");
+                        observe(ServerMsg::DirectMessages(vec![dm]));
+                    }
+                    8 => mine.dms.command(DmCommand::Open { server, uid: peer }, &me),
+                    9 | 10 => mine.dms.command(DmCommand::Send { peer, body: "hi".into(), reply: None }, &me),
+                    11 => mine.dms.command(DmCommand::MarkRead { peer }, &me),
+                    12 => {
+                        let asked = sent.get_mut(&server).and_then(|rx| {
+                            std::iter::from_fn(|| rx.try_recv().ok()).find_map(|m| match m {
+                                ClientMsg::SendDm { to, sealed, .. } => Some((to, sealed.nonce)),
+                                _ => None,
+                            })
+                        });
+                        let Some((to, nonce)) = asked else { continue };
+                        observe(match pick(4) {
+                            0 => ServerMsg::DmStored { to, nonce },
+                            1 => ServerMsg::DmRejected { to, nonce, reason: DmRejectReason::Disabled },
+                            _ => ServerMsg::DmRejected { to, nonce, reason: DmRejectReason::UnknownRecipient },
+                        });
+                    }
+                    // Another identity and its conversations, now and then.
+                    _ if pick(4) == 0 => {
+                        dirs.reverse();
+                        mine.dms.switch(dirs[0].clone());
+                        mine.dms.emit(vec![DmEvent::Reachable(BTreeSet::new())]);
+                    }
+                    _ => {}
+                }
+                let inner = mine.dms.inner.lock().unwrap();
+                let mut news = 0;
+                for event in mine.events.lock().unwrap().drain(..) {
+                    if let DmEvent::Reachable(now) = event {
+                        news += usize::from(now != told);
+                        told = now;
+                    }
+                }
+                assert!(news <= 1);
+                changes += news;
+                assert_eq!(told, all_reachable(&inner), "seed {seed}, step {step}");
+                assert_eq!(told, inner.reachable);
+                assert!(matches!(inner.unsure, Unsure::Nobody));
+            }
+            let _ = std::fs::remove_dir_all(&other_dir);
+        }
+        assert!(changes > 500, "only {changes} changes, which tests little");
+    }
+
+    /// A conversation that couldn't be read at first, and is once a server is connected.
+    #[test]
+    fn someone_whose_conversation_is_read_later_can_be_reached() {
+        let (alice, bob, _rx) = two_servers();
+        let peer = bob.identity.uid().to_string();
+        let path = alice.dms.path_for(&peer).unwrap();
+        {
+            let mut inner = alice.dms.inner.lock().unwrap();
+            inner.conversations.remove(&peer).unwrap();
+            assert!(inner.reachable.remove(&peer));
+            alice.dms.unreadable.lock().unwrap().insert(path, Unreadable::default());
+        }
+        alice.events.lock().unwrap().clear();
+        alice.dms.observe(1, ServerMsg::Typing { channel: 1, session: 1 }, &alice.identity);
+        let inner = alice.dms.inner.lock().unwrap();
+        assert!(inner.conversations.contains_key(&peer));
+        assert_eq!(inner.reachable, all_reachable(&inner));
+        let told = |e: &DmEvent| matches!(e, DmEvent::Reachable(now) if now.contains(&peer));
+        assert!(alice.events.lock().unwrap().iter().any(told));
+    }
+
+    /// What a message that has nothing to do with direct messages costs, such as someone typing.
+    #[test]
+    #[ignore = "a timing"]
+    fn time_any_other_message() {
+        let me = Identity::generate("me").unwrap();
+        let person = |n: usize| {
+            use sha2::{Digest, Sha256};
+            let public_key: [u8; 32] = Sha256::digest(n.to_le_bytes()).into();
+            let uid = Uid::from_public_key(&public_key).to_string();
+            UserInfo { session: n as SessionId, uid, public_key, ..info(&me, 0) }
+        };
+        for (contacts, servers, online) in [(5, 1, 20), (20, 3, 50), (100, 5, 500), (500, 20, 500)] {
+            let mine = side("me");
+            for n in 0..contacts {
+                let UserInfo { uid, public_key, nickname, .. } = person(n);
+                let seen_on = [(n % servers) as ServerId].into();
+                let contact = Contact { uid: uid.clone(), public_key, nickname, avatar: None, seen_on };
+                let conv = Conv::new(Conversation { contact, messages: Vec::new(), unread: 0 });
+                mine.dms.inner.lock().unwrap().conversations.insert(uid, conv);
+            }
+            let mut open = Vec::new();
+            let start = Instant::now();
+            for server in 0..servers {
+                // One contact, and strangers.
+                let users: Vec<UserInfo> =
+                    (0..online).map(|n| person(if n == 0 { server } else { 1000 * (server + 1) + n })).collect();
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                open.push(rx);
+                mine.dms.connected(server as ServerId, 1, &server_info(), &users, tx, &me);
+            }
+            println!(
+                "{contacts} contacts, {servers} servers of {online}: connecting to them all {:?}",
+                start.elapsed()
+            );
+            let typing = ServerMsg::Typing { channel: 1, session: 1 };
+            for (what, msg) in [("someone typing", typing), ("a contact muting", ServerMsg::UserUpdated(person(0)))] {
+                let mut took: Vec<Duration> = (0..200)
+                    .map(|_| {
+                        let msg = msg.clone();
+                        let start = Instant::now();
+                        std::hint::black_box(mine.dms.observe(0, msg, &me));
+                        start.elapsed()
+                    })
+                    .collect();
+                took.sort_unstable();
+                println!("  {what}: median {:?}, worst {:?}", took[100], took[199]);
+            }
         }
     }
 
