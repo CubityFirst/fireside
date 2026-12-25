@@ -1,12 +1,13 @@
-//! The audit log: who kicked, banned or unbanned whom, and who changed which channels and
-//! categories.
+//! The audit log: who kicked, banned or unbanned whom, who changed which channels and categories, and
+//! what was decided about messages [AutoMod](crate::automod) held.
 //!
 //! The server writes an entry once a change has happened, whichever way it was asked for (the app
 //! or IRC), and keeps it for [`KEPT_DAYS`]. Nobody can edit or delete entries. Names are as they
 //! were at the time, so an entry still reads once the person or channel is gone.
 //!
 //! Only people with [`VIEW_AUDIT_LOG`] can read it. It holds the reasons for kicks and bans, and
-//! the names, topics and overrides of every channel, including ones the reader can't see.
+//! the names, topics and overrides of every channel, including ones the reader can't see. It has the
+//! words AutoMod found in a message, but never the message.
 //!
 //! Entries are flat rather than an enum with fields, and [`AuditKind`] and [`AuditField`] have an
 //! `Unknown` variant, so later versions can log more without older apps losing the page it's on.
@@ -47,6 +48,15 @@ pub enum AuditKind {
     CategoryRenamed,
     CategoryDeleted,
     CategoryMoved,
+    /// A message AutoMod held from [`AuditEntry::target`] was let into [`AuditEntry::place`]. It has
+    /// the words it was held for. These four are from [`crate::automod::SINCE`] on.
+    HeldApproved,
+    /// The same, but it was deleted.
+    HeldDeclined,
+    /// Its author deleted it before anyone decided.
+    HeldWithdrawn,
+    /// Words were put on AutoMod's list or taken off it.
+    AutomodWords,
     /// Something a newer server logs.
     #[serde(other)]
     Unknown,
@@ -54,7 +64,7 @@ pub enum AuditKind {
 
 impl AuditKind {
     /// Every kind this version knows.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 16] = [
         Self::Kick,
         Self::Ban,
         Self::Unban,
@@ -67,6 +77,10 @@ impl AuditKind {
         Self::CategoryRenamed,
         Self::CategoryDeleted,
         Self::CategoryMoved,
+        Self::HeldApproved,
+        Self::HeldDeclined,
+        Self::HeldWithdrawn,
+        Self::AutomodWords,
     ];
 
     /// Stable machine name, for the database.
@@ -84,6 +98,10 @@ impl AuditKind {
             Self::CategoryRenamed => "category_renamed",
             Self::CategoryDeleted => "category_deleted",
             Self::CategoryMoved => "category_moved",
+            Self::HeldApproved => "held_approved",
+            Self::HeldDeclined => "held_declined",
+            Self::HeldWithdrawn => "held_withdrawn",
+            Self::AutomodWords => "automod_words",
             Self::Unknown => "unknown",
         }
     }
@@ -101,6 +119,9 @@ pub enum AuditFilter {
     Members,
     /// Channels and categories.
     Channels,
+    /// Decisions about messages AutoMod held, and changes to its list. A server from before
+    /// [`crate::automod::SINCE`] takes it for [`Self::All`].
+    Automod,
     /// Everything. Also what a server makes of a filter it doesn't know.
     #[default]
     #[serde(other)]
@@ -109,12 +130,23 @@ pub enum AuditFilter {
 
 impl AuditFilter {
     pub fn includes(self, kind: AuditKind) -> bool {
-        let member = matches!(kind, AuditKind::Kick | AuditKind::Ban | AuditKind::Unban);
-        match self {
-            Self::All => true,
-            Self::Members => member,
-            Self::Channels => !member && kind != AuditKind::Unknown,
-        }
+        let of = match kind {
+            AuditKind::Kick | AuditKind::Ban | AuditKind::Unban => Self::Members,
+            AuditKind::ChannelCreated
+            | AuditKind::ChannelUpdated
+            | AuditKind::ChannelDeleted
+            | AuditKind::ChannelMoved
+            | AuditKind::ChannelPermissions
+            | AuditKind::CategoryCreated
+            | AuditKind::CategoryRenamed
+            | AuditKind::CategoryDeleted
+            | AuditKind::CategoryMoved => Self::Channels,
+            AuditKind::HeldApproved | AuditKind::HeldDeclined | AuditKind::HeldWithdrawn | AuditKind::AutomodWords => {
+                Self::Automod
+            }
+            AuditKind::Unknown => Self::All,
+        };
+        self == Self::All || self == of
     }
 }
 
@@ -143,11 +175,18 @@ pub enum AuditField {
     /// Whether [`AuditEntry::role`] has [`AuditChange::permission`] there. The values are
     /// [`ALLOW`], [`DENY`] or [`INHERIT`].
     Permission,
+    /// A word or phrase on AutoMod's list: `new` if it was added or found in a message, `old` if it
+    /// was taken off. At most [`MAX_WORDS`] of each.
+    Word,
+    /// How many more words than those there were, in decimal: `old` and `new` as for [`Self::Word`].
+    MoreWords,
     /// Something a newer server logs.
     #[serde(other)]
     Unknown,
 }
 
+/// Most words an entry lists as added, and as taken off. It only counts the rest.
+pub const MAX_WORDS: usize = 20;
 /// An override allows the permission.
 pub const ALLOW: &str = "allow";
 /// An override denies the permission.
@@ -176,9 +215,12 @@ pub struct AuditEntry {
     pub kind: AuditKind,
     /// The person, channel or category it was done to.
     pub target: AuditSubject,
-    /// What kind of channel `target` is, if it's one.
+    /// What kind of channel `target` is, or `place`, if either is one.
     #[serde(default)]
     pub channel: Option<ChannelKind>,
+    /// The channel a message AutoMod held was sent in.
+    #[serde(default)]
+    pub place: Option<AuditSubject>,
     /// Whose override changed, for [`AuditKind::ChannelPermissions`].
     #[serde(default)]
     pub role: Option<AuditSubject>,
@@ -211,7 +253,8 @@ mod tests {
     fn every_kind_is_in_one_filter() {
         for kind in AuditKind::ALL {
             assert!(AuditFilter::All.includes(kind));
-            assert_ne!(AuditFilter::Members.includes(kind), AuditFilter::Channels.includes(kind), "{kind:?}");
+            let some = [AuditFilter::Members, AuditFilter::Channels, AuditFilter::Automod];
+            assert_eq!(some.iter().filter(|f| f.includes(kind)).count(), 1, "{kind:?}");
         }
     }
 
@@ -220,7 +263,7 @@ mod tests {
         assert_eq!(read::<AuditKind>(&"MoonLanding"), AuditKind::Unknown);
         assert_eq!(read::<AuditField>(&"Gravity"), AuditField::Unknown);
         assert_eq!(read::<AuditFilter>(&"Moons"), AuditFilter::All);
-        for filter in [AuditFilter::All, AuditFilter::Members, AuditFilter::Channels] {
+        for filter in [AuditFilter::All, AuditFilter::Members, AuditFilter::Channels, AuditFilter::Automod] {
             assert_eq!(read::<AuditFilter>(&filter), filter);
         }
     }
@@ -239,6 +282,9 @@ mod tests {
             change(AuditField::Category, crate::MAX_CATEGORY_NAME_CHARS),
         ];
         changes.extend(crate::perms::CHANNEL_PERMISSIONS.iter().map(|_| change(AuditField::Permission, 7)));
+        // Each has only one side.
+        let word = AuditChange { old: String::new(), ..change(AuditField::Word, crate::automod::MAX_WORD_CHARS) };
+        let words = vec![word; 2 * MAX_WORDS + 1];
         let entry = AuditEntry {
             id: i64::MAX,
             at: i64::MAX,
@@ -246,16 +292,19 @@ mod tests {
             kind: AuditKind::ChannelPermissions,
             target: subject(crate::MAX_CHANNEL_NAME_CHARS),
             channel: Some(ChannelKind::Voice),
+            place: Some(subject(crate::MAX_CHANNEL_NAME_CHARS)),
             role: Some(subject(crate::perms::MAX_ROLE_NAME_CHARS)),
             reason: long(crate::bans::MAX_REASON_CHARS),
             changes,
         };
-        let page = crate::ServerMsg::AuditLog {
-            before: Some(i64::MAX),
-            filter: AuditFilter::Channels,
-            entries: vec![entry; PAGE],
-            next: Some(i64::MAX),
-        };
-        assert!(crate::frame_len(&page) < crate::MAX_FRAME, "{}", crate::frame_len(&page));
+        for entry in [AuditEntry { changes: words, ..entry.clone() }, entry] {
+            let page = crate::ServerMsg::AuditLog {
+                before: Some(i64::MAX),
+                filter: AuditFilter::Channels,
+                entries: vec![entry; PAGE],
+                next: Some(i64::MAX),
+            };
+            assert!(crate::frame_len(&page) < crate::MAX_FRAME, "{}", crate::frame_len(&page));
+        }
     }
 }

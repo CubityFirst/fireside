@@ -15,6 +15,7 @@ use fireside_deps as _;
 
 mod attachments;
 mod audit;
+mod automod;
 mod bans;
 mod bulk;
 mod channel_links;
@@ -147,6 +148,10 @@ pub struct Ctx {
     /// Held across changing a reaction and telling people, so they hear of changes in the order
     /// they were made, and of the last one taken back before anyone is refused for joining it.
     pub reaction_lock: tokio::sync::Mutex<()>,
+    /// Held while the messages waiting for a moderator change or are read (see [`automod`]).
+    pub held_lock: tokio::sync::Mutex<()>,
+    /// AutoMod's list, kept ready to look for its words.
+    pub automod: RwLock<Arc<automod::Filter>>,
     pub db: Db,
     pub hub: Hub,
     /// Last-post times and flood buckets for text messages, in memory.
@@ -196,6 +201,8 @@ impl Ctx {
             channels: RwLock::new(Arc::new(channels)),
             channel_lock: Default::default(),
             reaction_lock: Default::default(),
+            held_lock: Default::default(),
+            automod: Default::default(),
             db,
             hub: Hub::default(),
             slow_mode,
@@ -212,6 +219,7 @@ impl Ctx {
         ctx.settle_sign_ins().await?;
         ctx.sync_access();
         ctx.integrations.reload(&ctx.db).await?;
+        ctx.reload_automod().await?;
         // Server mutes and deafens outlast a restart: the hub puts them on whoever connects.
         for (uid, mute, deaf) in ctx.db.server_voices().await? {
             ctx.hub.set_server_voice(&uid, mute, deaf);

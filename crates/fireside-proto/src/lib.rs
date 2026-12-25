@@ -65,6 +65,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod attachment;
 pub mod audit;
+pub mod automod;
 pub mod av1;
 pub mod bans;
 pub mod bulk;
@@ -94,7 +95,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = audit::SINCE;
+pub const PROTOCOL_VERSION: u32 = automod::SINCE;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -941,6 +942,20 @@ pub enum ClientMsg {
         #[serde(default)]
         filter: audit::AuditFilter,
     },
+    /// Ask which messages are waiting for a moderator (see [`automod`]): your own, and with
+    /// `DELETE_MESSAGES` everyone's in the channels you can see. Answered with
+    /// [`ServerMsg::HeldMessages`]. Since [`automod::SINCE`], like the next two.
+    FetchHeld,
+    /// Send a held message to its channel (`approve`), or delete it. Needs `DELETE_MESSAGES` and
+    /// seeing the channel. You can take back your own without. Answered to whoever could see it
+    /// waiting with [`ServerMsg::HeldReviewed`].
+    ReviewHeld {
+        message: MessageId,
+        approve: bool,
+    },
+    /// Ask for AutoMod's list of words. Needs `EDIT_SERVER`. Answered with
+    /// [`ServerMsg::AutomodWords`].
+    FetchAutomodWords,
     /// Ask to sign in with the server's provider (see [`sign_in`]). Answered with
     /// [`ServerMsg::SignInStarted`]. Since [`sign_in::SINCE`], like the next three.
     StartSignIn,
@@ -1206,6 +1221,15 @@ pub enum AdminAction {
         /// Any number, to tell which answer goes with which change.
         id: u32,
         action: integration::IntegrationAction,
+    },
+    /// Take words off AutoMod's list, then put others on it (see [`automod::clean_word`]). Needs
+    /// `EDIT_SERVER`. Everyone with that gets the list as it is then
+    /// ([`ServerMsg::AutomodWords`]). Since [`automod::SINCE`].
+    ChangeAutomodWords {
+        #[serde(default)]
+        add: Vec<String>,
+        #[serde(default)]
+        remove: Vec<String>,
     },
 }
 
@@ -1618,6 +1642,17 @@ pub enum ServerMsg {
     /// Something was just logged. Only for people with `VIEW_AUDIT_LOG`, from [`audit::SINCE`].
     /// One that happens while a page is on its way may be in both.
     AuditLogged(audit::AuditEntry),
+    /// Answer to [`ClientMsg::FetchHeld`]: every message you may see waiting, oldest first. Since
+    /// [`automod::SINCE`], like the next three.
+    HeldMessages(Vec<automod::HeldMessage>),
+    /// A message was held for a moderator instead of being sent. For its author and the moderators.
+    MessageHeld(automod::HeldMessage),
+    /// One isn't waiting any more. For the same people. If it was approved, its
+    /// [`ServerMsg::Text`] is next.
+    HeldReviewed(automod::HeldReview),
+    /// AutoMod's list, in order. Answer to [`ClientMsg::FetchAutomodWords`], and to everyone with
+    /// `EDIT_SERVER` when it changes.
+    AutomodWords(Vec<String>),
     /// How signing in stands for you: after the welcome if the server offers it, and to all your
     /// devices when it changes. Since [`sign_in::SINCE`], like the next five.
     SignIn(sign_in::SignIn),

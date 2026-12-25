@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use fireside_proto::audit::{
     ALLOW, AuditChange, AuditEntry, AuditField, AuditFilter, AuditKind, AuditSubject, DENY, INHERIT, KEPT_DAYS,
-    MAX_ENTRIES, PAGE,
+    MAX_ENTRIES, MAX_WORDS, PAGE,
 };
 use fireside_proto::{Channel, Overwrite, Permissions, ServerMsg, UserInfo};
 use sqlx::{FromRow, QueryBuilder, Row, Sqlite};
@@ -24,18 +24,32 @@ use crate::db::{Db, kind_from_sql, kind_to_sql, now};
 /// How often old entries are dropped.
 const PURGE_EVERY: Duration = Duration::from_secs(60 * 60);
 
-/// id, at, by uid, by nickname, kind, target id, target name, channel kind, role id, role name,
-/// reason, changes.
-type AuditRow =
-    (i64, i64, String, String, String, String, String, Option<String>, Option<String>, Option<String>, String, String);
+/// id, at, by uid, by nickname, kind, target id, target name, channel kind, place id, place
+/// name, role id, role name, reason, changes.
+type AuditRow = (
+    i64,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+);
 
 impl Db {
     /// Stores `entry` and returns the id it got.
     async fn add_audit_entry(&self, entry: &AuditEntry) -> anyhow::Result<i64> {
         let done = sqlx::query(
-            "INSERT INTO audit_log (at, by_uid, by_nickname, kind, target_id, target_name, channel_kind, role_id,
-                                    role_name, reason, changes)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO audit_log (at, by_uid, by_nickname, kind, target_id, target_name, channel_kind, place_id,
+                                    place_name, role_id, role_name, reason, changes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(entry.at)
         .bind(&entry.by.id)
@@ -44,6 +58,8 @@ impl Db {
         .bind(&entry.target.id)
         .bind(&entry.target.name)
         .bind(entry.channel.map(kind_to_sql))
+        .bind(entry.place.as_ref().map(|p| &p.id))
+        .bind(entry.place.as_ref().map(|p| &p.name))
         .bind(entry.role.as_ref().map(|r| &r.id))
         .bind(entry.role.as_ref().map(|r| &r.name))
         .bind(&entry.reason)
@@ -89,13 +105,13 @@ impl Db {
 
 fn page_query(before: Option<i64>, filter: AuditFilter) -> QueryBuilder<Sqlite> {
     let mut query = QueryBuilder::new(
-        "SELECT id, at, by_uid, by_nickname, kind, target_id, target_name, channel_kind, role_id, role_name, reason,
-                changes
+        "SELECT id, at, by_uid, by_nickname, kind, target_id, target_name, channel_kind, place_id, place_name,
+                role_id, role_name, reason, changes
          FROM audit_log WHERE id < ",
     );
     query.push_bind(before.unwrap_or(i64::MAX));
     if filter != AuditFilter::All {
-        // Written out, not bound: that's what lets it use the index for kicks and bans.
+        // Written out, not bound: that's what lets it use the indexes for the kinds that can be few.
         let kinds = AuditKind::ALL.into_iter().filter(|k| filter.includes(*k));
         let kinds: Vec<String> = kinds.map(|k| format!("'{}'", k.key())).collect();
         query.push(format_args!(" AND kind IN ({})", kinds.join(", ")));
@@ -105,7 +121,22 @@ fn page_query(before: Option<i64>, filter: AuditFilter) -> QueryBuilder<Sqlite> 
 }
 
 fn entry_from_row(row: AuditRow) -> AuditEntry {
-    let (id, at, by, by_nickname, kind, target, target_name, channel, role, role_name, reason, changes) = row;
+    let (
+        id,
+        at,
+        by,
+        by_nickname,
+        kind,
+        target,
+        target_name,
+        channel,
+        place,
+        place_name,
+        role,
+        role_name,
+        reason,
+        changes,
+    ) = row;
     AuditEntry {
         id,
         at,
@@ -113,6 +144,7 @@ fn entry_from_row(row: AuditRow) -> AuditEntry {
         kind: AuditKind::from_key(&kind),
         target: subject(target, &target_name),
         channel: channel.map(|kind| kind_from_sql(&kind)),
+        place: place.map(|id| subject(id, &place_name.unwrap_or_default())),
         role: role.map(|id| subject(id, &role_name.unwrap_or_default())),
         reason,
         // Who did what to whom still counts if these can't be read.
@@ -138,6 +170,7 @@ pub fn entry(by: AuditSubject, kind: AuditKind, target: AuditSubject) -> AuditEn
         kind,
         target,
         channel: None,
+        place: None,
         role: None,
         reason: String::new(),
         changes: Vec::new(),
@@ -181,6 +214,21 @@ pub fn override_changes(old: Overwrite, new: Overwrite) -> Vec<AuditChange> {
             Some(AuditChange { permission: p.perm, ..changed })
         })
         .collect()
+}
+
+/// The words AutoMod's list lost and gained, or `gained` alone for those found in a message.
+pub fn word_changes(lost: &[String], gained: &[String]) -> Vec<AuditChange> {
+    let word = |old: &str, new: &str| change(AuditField::Word, old, new);
+    let more = |words: &[String]| words.len().saturating_sub(MAX_WORDS);
+    let lost_words = lost.iter().take(MAX_WORDS).filter_map(|w| word(w, ""));
+    let gained_words = gained.iter().take(MAX_WORDS).filter_map(|w| word("", w));
+    let rest = (more(lost) + more(gained) > 0).then(|| AuditChange {
+        field: AuditField::MoreWords,
+        permission: Permissions::NONE,
+        old: more(lost).to_string(),
+        new: more(gained).to_string(),
+    });
+    lost_words.chain(gained_words).chain(rest).collect()
 }
 
 impl Ctx {
@@ -676,20 +724,24 @@ mod tests {
         assert_eq!((page.iter().map(|e| e.id).collect::<Vec<_>>(), next), (vec![2, 1], None));
     }
 
-    /// Kicks and bans are found by their index, however many channel changes there are.
+    /// The kinds that can be few are found by their index, however many channel changes there are.
     #[tokio::test]
-    async fn the_members_page_uses_its_index() {
+    async fn the_members_and_automod_pages_use_their_index() {
         let s = server().await;
-        let query = page_query(None, AuditFilter::Members).sql().as_str().to_owned();
-        let plan: Vec<(i64, i64, i64, String)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")))
-                .bind(i64::MAX)
-                .bind(PAGE as i64)
-                .fetch_all(&s.ctx.db.pool)
-                .await
-                .unwrap();
-        let steps: Vec<&str> = plan.iter().map(|(.., step)| step.as_str()).collect();
-        assert!(steps.len() == 1 && steps[0].contains("INDEX audit_log_members"), "{steps:?}");
+        for (filter, index) in
+            [(AuditFilter::Members, "INDEX audit_log_members"), (AuditFilter::Automod, "INDEX audit_log_automod")]
+        {
+            let query = page_query(None, filter).sql().as_str().to_owned();
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")))
+                    .bind(i64::MAX)
+                    .bind(PAGE as i64)
+                    .fetch_all(&s.ctx.db.pool)
+                    .await
+                    .unwrap();
+            let steps: Vec<&str> = plan.iter().map(|(.., step)| step.as_str()).collect();
+            assert!(steps.len() == 1 && steps[0].contains(index), "{steps:?}");
+        }
     }
 
     #[tokio::test]

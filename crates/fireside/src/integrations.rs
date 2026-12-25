@@ -1553,7 +1553,7 @@ mod tests {
 
             // Then the same click works, once, and its answer closes the form.
             update(&mut rt, reconnect);
-            assert!(matches!(sent().as_slice(), [ClientMsg::FetchIntegrations]));
+            assert!(matches!(sent().as_slice(), [ClientMsg::FetchIntegrations, ClientMsg::FetchHeld]));
             assert_eq!(rt.state.integration_form().name.text, "Pager");
             assert_eq!(says(&rt), "");
             click(&mut rt, "integrations/save");
@@ -1626,7 +1626,7 @@ mod tests {
         assert!(rt.state.integrations.form.is_some(), "an answer from the old connection");
         update(&mut rt, reconnect);
         assert_eq!(says(&rt), "The connection dropped, so that may not have been saved.");
-        assert!(matches!(sent().as_slice(), [ClientMsg::FetchIntegrations]), "not sent again");
+        assert!(matches!(sent().as_slice(), [ClientMsg::FetchIntegrations, ClientMsg::FetchHeld]), "not sent again");
         assert!(!off(&rt, "integrations/save"));
 
         // Why one was refused is still said while reconnecting.
@@ -1659,7 +1659,7 @@ mod tests {
         });
         assert!(sent().is_empty());
         update(&mut rt, reconnect);
-        assert!(matches!(sent().as_slice(), [ClientMsg::FetchIntegrations]));
+        assert!(matches!(sent().as_slice(), [ClientMsg::FetchIntegrations, ClientMsg::FetchHeld]));
 
         // A command, now or later: it stays in the message box, and runs once.
         let available = {

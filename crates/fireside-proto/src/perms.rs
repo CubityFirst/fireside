@@ -102,7 +102,8 @@ impl Permissions {
     pub const MANAGE_WEBHOOKS: Self = Self(1 << 21);
 
     // Text management.
-    /// Delete other people's messages. Anyone may delete their own.
+    /// Delete other people's messages. Anyone may delete their own. Also decides on the ones
+    /// [`crate::automod`] holds back, and its own aren't held.
     pub const DELETE_MESSAGES: Self = Self(1 << 24);
     /// Change a channel's topic.
     pub const SET_TOPICS: Self = Self(1 << 25);
@@ -388,7 +389,7 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
         P::DELETE_MESSAGES,
         "delete_messages",
         "Delete messages",
-        "Delete other people's messages. Everyone can delete their own.",
+        "Delete other people's messages, and approve or decline the ones AutoMod holds. Everyone can delete their own.",
         Some(P::TEXT_MANAGEMENT),
         false,
     ),

@@ -22,7 +22,7 @@ pub enum Costly {
     Image,
     /// What the server remembers about one identity.
     User,
-    /// The whole member list, or a page of the ban list.
+    /// The whole member list, a page of the ban list, or AutoMod's words.
     Members,
     /// A change to your scheduled messages, answered with the whole list.
     Scheduled,
@@ -30,7 +30,8 @@ pub enum Costly {
     Search,
     /// Starting to send a file, or a piece of one you're fetching.
     File,
-    /// What you've read, marking more as read, or a page of your mentions.
+    /// What you've read, marking more as read, a page of your mentions, or what's held for a
+    /// moderator.
     Reads,
     /// Signing in or out, or a sealed copy of your identity.
     SignIn,
@@ -63,11 +64,15 @@ impl Costly {
             | ClientMsg::FetchPins { .. } => Self::History,
             ClientMsg::FetchImage { .. } | ClientMsg::FetchSound { .. } => Self::Image,
             ClientMsg::FetchUser { .. } => Self::User,
-            ClientMsg::FetchMembers | ClientMsg::FetchBans { .. } => Self::Members,
+            ClientMsg::FetchMembers | ClientMsg::FetchBans { .. } | ClientMsg::FetchAutomodWords => Self::Members,
             ClientMsg::ScheduleText { .. } | ClientMsg::CancelScheduled { .. } => Self::Scheduled,
             ClientMsg::SearchMessages { .. } => Self::Search,
             ClientMsg::StartUpload { .. } | ClientMsg::FetchAttachment { .. } => Self::File,
-            ClientMsg::FetchReadState | ClientMsg::MarkRead { .. } | ClientMsg::FetchMentions { .. } => Self::Reads,
+            ClientMsg::FetchReadState
+            | ClientMsg::MarkRead { .. }
+            | ClientMsg::FetchMentions { .. }
+            | ClientMsg::FetchHeld
+            | ClientMsg::ReviewHeld { .. } => Self::Reads,
             ClientMsg::StartSignIn
             | ClientMsg::FinishSignIn(_)
             | ClientMsg::SignOut
@@ -104,7 +109,8 @@ impl Costly {
             Self::File => (256.0, 256.0),
             // The app asks once when it connects and when its channels or roles change, marks
             // what's read as channels are opened and every couple of seconds while messages come
-            // in, and pages through mentions one press at a time.
+            // in, and pages through mentions one press at a time. Likewise for held messages, which
+            // are decided about one press at a time.
             Self::Reads => (60.0, 5.0),
             // A press at a time, each but the last with a trip through the browser in between.
             Self::SignIn => (10.0, 0.5),

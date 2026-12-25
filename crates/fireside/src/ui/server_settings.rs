@@ -26,6 +26,7 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
         (ServerTab::Members, "Members"),
         (ServerTab::Bans, "Bans"),
         (ServerTab::Audit, "Audit log"),
+        (ServerTab::Automod, "AutoMod"),
         (ServerTab::Notifications, "Notifications"),
         (ServerTab::Local, "This device"),
     ];
@@ -57,6 +58,7 @@ pub fn page(s: &State, tab: ServerTab, p: &Palette) -> El {
         }
         ServerTab::Bans => ("Bans", super::bans::page(s, server, form, p)),
         ServerTab::Audit => ("Audit log", super::audit::page(s, server, p)),
+        ServerTab::Automod => ("AutoMod", super::automod::page(server, form, p)),
         ServerTab::Notifications => ("Notifications", super::notifications::page(s, server, p)),
         ServerTab::Local => (
             "This device",

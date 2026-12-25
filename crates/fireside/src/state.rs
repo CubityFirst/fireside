@@ -12,6 +12,7 @@ use fireside_core::{
     AudioDevice, Command, CoreHandle, Event, IdentitySummary, ImproveEvent, ServerEvent, UpdateEvent, VoiceStats,
     invite,
 };
+use fireside_proto::automod::HeldOutcome;
 use fireside_proto::mention;
 use fireside_proto::perms::{self, Hierarchy};
 use fireside_proto::{
@@ -85,6 +86,8 @@ pub enum ServerTab {
     Bans,
     /// Who kicked or banned whom, and who changed which channels.
     Audit,
+    /// Words that hold a message for a moderator.
+    Automod,
     /// Which messages here alert you.
     Notifications,
     /// Per-server options that only affect this client.
@@ -168,6 +171,8 @@ pub struct Server {
     pub bans: crate::bans::BanList,
     /// The audit log, while its tab needs it.
     pub audit: crate::audit::AuditLog,
+    /// Messages waiting for a moderator, and the words they're held for.
+    pub automod: crate::automod::Automod,
     /// You were kicked or banned, and haven't tried to connect since.
     pub removed: Option<crate::bans::Removed>,
     /// Your account at the server's provider, if it has one.
@@ -269,6 +274,7 @@ impl Server {
             server_update: None,
             bans: Default::default(),
             audit: Default::default(),
+            automod: Default::default(),
             removed: None,
             sign_in: Default::default(),
         }
@@ -356,6 +362,7 @@ impl Server {
             ServerTab::Members,
             ServerTab::Bans,
             ServerTab::Audit,
+            ServerTab::Automod,
             ServerTab::Emoji,
             ServerTab::Soundboard,
             ServerTab::Integrations,
@@ -386,6 +393,7 @@ impl Server {
             ServerTab::Members => self.can(Permissions::ASSIGN_ROLES) || self.is_mine(),
             ServerTab::Bans => self.can(Permissions::BAN_MEMBERS) && self.supports(fireside_proto::bans::SINCE),
             ServerTab::Audit => self.can(Permissions::VIEW_AUDIT_LOG) && self.supports(fireside_proto::audit::SINCE),
+            ServerTab::Automod => self.can(Permissions::EDIT_SERVER) && self.supports(fireside_proto::automod::SINCE),
             ServerTab::Notifications | ServerTab::Local => true,
         }
     }
@@ -686,6 +694,8 @@ pub struct ServerForm {
     /// The Bans tab's search box, and how many rows it draws.
     pub ban_filter: TextEdit,
     pub bans_shown: usize,
+    /// What's being added to AutoMod's list.
+    pub automod_word: TextEdit,
     /// Why the server refused the last change made on this page, until dismissed.
     pub notice: Option<String>,
     /// That unsaved role edits can't be saved now, when the role editor isn't there to say it
@@ -965,6 +975,7 @@ impl ServerForm {
             member_selection: HashSet::new(),
             ban_filter: TextEdit::new(""),
             bans_shown: crate::bans::BANS_SHOWN,
+            automod_word: TextEdit::new(""),
             notice: None,
             lost_edits: None,
         }
@@ -1564,6 +1575,10 @@ impl State {
                 self.fetch_audit(index);
             }
             self.sync_audit(index);
+            if tab == ServerTab::Automod && self.servers[index].automod.words.failed {
+                self.fetch_words(index);
+            }
+            self.sync_words(index);
         }
     }
 
@@ -3690,6 +3705,13 @@ impl State {
             if let ServerEvent::Message(msg) = &event {
                 more_bans = s.bans.saw(msg);
                 s.audit.saw(msg);
+                if let Some(review) = s.automod.saw(msg)
+                    && review.outcome == HeldOutcome::Declined
+                    && s.is_my_uid(&review.author_uid)
+                {
+                    let place = s.channel(review.channel).map(voice_chat::name).unwrap_or_default();
+                    s.notice = Some(format!("A moderator declined your message in {place}."));
+                }
             }
             match event {
                 ServerEvent::Connecting => s.status = Status::Connecting,
@@ -3703,6 +3725,7 @@ impl State {
                     s.removed = None;
                     s.bans = Default::default();
                     s.audit = Default::default();
+                    s.automod = Default::default();
                     s.protocol = version;
                     s.retry.connected();
                     s.session = Some(session);
@@ -3991,6 +4014,11 @@ impl State {
         }
         self.sync_bans(index);
         self.sync_audit(index);
+        self.sync_words(index);
+        // Who sees which channels comes again after every change to roles, too.
+        if connected || channels_changed {
+            self.fetch_held(index);
+        }
         if save {
             self.save_bookmarks();
         }

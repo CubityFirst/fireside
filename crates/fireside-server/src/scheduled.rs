@@ -16,6 +16,8 @@ use crate::db::{Db, Pings, now};
 const MAX_SLEEP: Duration = Duration::from_secs(60);
 /// Most due messages posted in one pass; the rest go on the next, straight after.
 const BATCH: i64 = 100;
+/// How long one waits if a moderator has to see it and has too many already.
+const HELD_FULL_SECS: i64 = 60;
 
 /// id, channel, body, pings, role pings, send_at, failure.
 type Row = (i64, i64, String, String, String, i64, Option<String>);
@@ -122,11 +124,7 @@ impl Db {
         pings: Pings,
     ) -> anyhow::Result<Option<TextMessage>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let done = sqlx::query("DELETE FROM scheduled_messages WHERE id = ? AND failure IS NULL")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        if done.rows_affected() == 0 {
+        if !take_scheduled(&mut tx, id).await? {
             return Ok(None);
         }
         let message = Self::store_message(&mut tx, channel, author, body, pings, None).await?;
@@ -208,6 +206,13 @@ pub async fn post_due(ctx: &Ctx) -> anyhow::Result<()> {
     result
 }
 
+/// Takes a waiting message off the schedule, as part of `tx`. False if it's gone already.
+pub(crate) async fn take_scheduled(tx: &mut sqlx::SqliteConnection, id: ScheduledId) -> anyhow::Result<bool> {
+    let done =
+        sqlx::query("DELETE FROM scheduled_messages WHERE id = ? AND failure IS NULL").bind(id).execute(tx).await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// Checks one due message against its author's permissions now, and posts it if it may go.
 async fn post(ctx: &Ctx, uid: &str, s: ScheduledText) -> anyhow::Result<()> {
     if ctx.db.ban_reason(uid).await?.is_some() {
@@ -241,12 +246,26 @@ async fn post(ctx: &Ctx, uid: &str, s: ScheduledText) -> anyhow::Result<()> {
         roles: crate::conn::checked_role_pings(&s.body, s.role_pings, &roles, everyone),
         here: crate::reads::here(ctx, s.channel, uid, mass),
     };
+    let words = ctx.held_for(perms, &s.body);
     let nickname = match ctx.hub.user_by_uid(uid) {
         Some(user) => user.nickname,
         None => ctx.db.member(uid).await?.map_or_else(|| uid.to_owned(), |m| m.nickname),
     };
     // The server's emoji go in by id, as they do when sent straight away.
     let body = fireside_proto::emoji::tag(&s.body, &ctx.config().custom_emoji());
+    if !words.is_empty() {
+        let (channel, nickname, body, words) = (s.channel, nickname.as_str(), body.as_str(), words.as_slice());
+        let scheduled = Some(s.id);
+        let new =
+            crate::automod::New { channel, uid, nickname, body, pings, reply_to: None, files: &[], words, scheduled };
+        if ctx.hold(new).await?.is_err() {
+            // There's no room, so it stays where it is for now. It hasn't been sent, so it's not
+            // what they have to wait after.
+            ctx.slow_mode.forget(uid, channel);
+            ctx.db.postpone_scheduled(s.id, now() + HELD_FULL_SECS).await?;
+        }
+        return Ok(());
+    }
     let Some(message) = ctx.db.post_scheduled(s.id, s.channel, (uid, &nickname), &body, pings).await? else {
         return Ok(());
     };

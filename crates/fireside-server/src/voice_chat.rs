@@ -72,6 +72,11 @@ pub fn for_older_client(mut msg: ServerMsg, channels: &[Channel]) -> Option<Serv
         // Likewise for people who may read the audit log, from version 57.
         | ServerMsg::AuditLog { .. }
         | ServerMsg::AuditLogged(_)
+        // Only sent to version 58.
+        | ServerMsg::HeldMessages(_)
+        | ServerMsg::MessageHeld(_)
+        | ServerMsg::HeldReviewed(_)
+        | ServerMsg::AutomodWords(_)
         | ServerMsg::RolesUpdated(_)
         | ServerMsg::RoleUpdateDone { .. }
         | ServerMsg::ServerUpdated(_)

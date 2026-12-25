@@ -27,6 +27,7 @@ use tokio::time::timeout;
 
 use crate::Ctx;
 use crate::audit::{change, person, subject};
+use crate::automod;
 use crate::bans;
 use crate::db::{Moving, Pings, Reacting, Redeemed, Without};
 use crate::integrations::Refusal;
@@ -766,9 +767,37 @@ impl Client {
                         pings.people.push(uid);
                     }
                     pings.here = crate::reads::here(&ctx, channel, &self.uid, pings.mass);
+                    let words = ctx.held_for(me.permissions(&ctx.roles()), body);
                     // The server's emoji go in by id, so renaming one doesn't lose it from here.
                     let body = emoji::tag(body, &ctx.config().custom_emoji());
                     let author = (self.uid.as_str(), me.nickname.as_str());
+                    if !words.is_empty() {
+                        let (uid, nickname) = author;
+                        let (body, reply_to) = (body.as_str(), reply.map(|r| r.to));
+                        let (files, words) = (attachments.as_slice(), words.as_slice());
+                        let new = automod::New {
+                            channel,
+                            uid,
+                            nickname,
+                            body,
+                            pings,
+                            reply_to,
+                            files,
+                            words,
+                            scheduled: None,
+                        };
+                        match ctx.hold(new).await? {
+                            // Approved, it comes back as one of ours.
+                            Ok(id) => {
+                                self.sent_text(id);
+                                if self.version < fireside_proto::automod::SINCE {
+                                    self.error(automod::HELD);
+                                }
+                            }
+                            Err(why) => self.error(why),
+                        }
+                        return Ok(());
+                    }
                     match ctx.db.insert_message_with(channel, author, &body, pings, reply, &attachments).await? {
                         Some(message) => {
                             self.sent_text(message.id);
@@ -943,6 +972,21 @@ impl Client {
                     self.send(ServerMsg::AuditLog { before, filter, entries, next });
                 }
             }
+            ClientMsg::FetchHeld => ctx.send_held(self.session).await?,
+            ClientMsg::ReviewHeld { message, approve } => {
+                if let Err(why) = ctx.review_held(self.session, message, approve).await? {
+                    self.error(why);
+                    // They were shown something that's out of date.
+                    ctx.send_held(self.session).await?;
+                }
+            }
+            ClientMsg::FetchAutomodWords => {
+                // As FetchAuditLog, and the list only changes under this lock.
+                let _guard = ctx.role_lock.lock().await;
+                if self.require(Permissions::EDIT_SERVER) {
+                    self.send(ServerMsg::AutomodWords(ctx.automod_list()));
+                }
+            }
             ClientMsg::FetchMembers => {
                 // Anyone may list members (the sidebar shows who's offline); how each joined is
                 // for those who manage roles, since it names privilege keys.
@@ -1061,6 +1105,15 @@ impl Client {
                 // Nor is it one if a name in it has become a channel's since.
                 if same(&tagged) || same(&emoji::tag(&typed, &list)) {
                     return Ok(());
+                }
+                // It had none, or a moderator has seen the ones it had.
+                if let Some(me) = self.me() {
+                    let perms = me.permissions(&ctx.roles());
+                    let before = ctx.held_for(perms, &current.body);
+                    if ctx.held_for(perms, body).iter().any(|w| !before.contains(w)) {
+                        self.error(automod::NOT_IN_AN_EDIT);
+                        return Ok(());
+                    }
                 }
                 // Not TextTooSoon: clients take that as the answer to a message they sent.
                 if let Err(wait) = ctx.slow_mode.flood(&self.uid, std::time::Instant::now()) {
@@ -1263,6 +1316,7 @@ impl Client {
                 | AdminAction::DeleteSound { .. }
                 // Two at once mustn't each count the other's as the text channel that's left.
                 | AdminAction::DeleteChannel { .. }
+                | AdminAction::ChangeAutomodWords { .. }
                 // Role edits check who the owner is.
                 | AdminAction::TransferOwnership { .. }
         );
@@ -1317,6 +1371,10 @@ impl Client {
                     c.min_security_level = min_security_level;
                 })?;
                 ctx.hub.broadcast(&ServerMsg::ServerUpdated(info));
+            }
+            AdminAction::ChangeAutomodWords { add, remove } => {
+                check!(self.need(&rank, Permissions::EDIT_SERVER));
+                self.settle(ctx.change_automod_words(&me, add, remove).await?);
             }
             AdminAction::CreateChannel { name, kind, category } => {
                 check!(self.need(&rank, Permissions::CREATE_CHANNELS));
@@ -2478,6 +2536,9 @@ fn admin_summary(action: &AdminAction) -> String {
         AdminAction::DeleteSound { sound } => format!("delete-sound sound={sound}"),
         AdminAction::TransferOwnership { uid } => format!("transfer-ownership uid={}", id_or_len(uid)),
         AdminAction::Integration { action, .. } => crate::integrations::summary(action),
+        AdminAction::ChangeAutomodWords { add, remove } => {
+            format!("change-automod-words add={} remove={}", add.len(), remove.len())
+        }
     }
 }
 
@@ -2733,6 +2794,14 @@ fn for_version(mut msg: ServerMsg, version: u32, ctx: &Ctx) -> Option<ServerMsg>
         || version < OWNER_SINCE && matches!(msg, ServerMsg::ServerOwner { .. })
         || version < BANS_SINCE && matches!(msg, ServerMsg::BanAdded(_) | ServerMsg::BanLifted { .. })
         || version < audit::SINCE && matches!(msg, ServerMsg::AuditLog { .. } | ServerMsg::AuditLogged(_))
+        || version < fireside_proto::automod::SINCE
+            && matches!(
+                msg,
+                ServerMsg::HeldMessages(_)
+                    | ServerMsg::MessageHeld(_)
+                    | ServerMsg::HeldReviewed(_)
+                    | ServerMsg::AutomodWords(_)
+            )
         || version < role_icon::SINCE && matches!(msg, ServerMsg::RoleUpdateDone { .. })
         || version < SIGN_IN_SINCE && matches!(msg, ServerMsg::SignIn(_));
     if unknown {
