@@ -12,6 +12,10 @@
 //! messages it's many times quicker to only note there that they're gone, and then have the index
 //! rewritten without them, which also goes in steps. Until that's done the database's `user_version`,
 //! which nothing else uses, says so ([`TO_PURGE`]).
+//!
+//! SQLite overwrites what's deleted, but not the copies it leaves where it moves the rows next to
+//! that. So messages are blanked first, and only deleted once those after them are blank too. Copies
+//! it left when a message was changed or deleted earlier can't be found, and stay until it writes there.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,10 +31,14 @@ use crate::db::Db;
 const FEW: i64 = 20;
 /// What goes with a channel straight away: whatever refers to one, but for messages and attachments.
 const BELONGINGS: [&str; 5] = ["app_channels", "channel_overwrites", "last_commands", "read_positions", "webhooks"];
-/// Files, or messages that are only noted as gone in the index, deleted in one step.
+/// Files or blank messages deleted in one step, or messages blanked that are only noted as gone in
+/// the index.
 const BATCH: i64 = 100;
-/// Messages deleted in one step along with their words.
+/// Messages blanked in one step along with their words in the index.
 const SECURE_BATCH: i64 = 10;
+/// How many messages after those being deleted have to be blank: more than fit in the two pages from
+/// which SQLite may move some.
+const AHEAD: i64 = 200;
 /// Deleting a message's words takes about as long as rewriting the index for this many messages.
 const REWRITTEN: i64 = 300;
 /// Pages of the index written in one step. Tests have little to index, and are to see several steps.
@@ -42,6 +50,9 @@ const RETRY: Duration = Duration::from_secs(60);
 const TO_PURGE: i64 = 1;
 /// `user_version` while it's being rewritten without them.
 const PURGING: i64 = 2;
+
+/// Blanks the messages that `WHERE` picks where they are, which takes their words out of the index.
+const BLANK: &str = "UPDATE messages SET body = printf('%*s', octet_length(body), '') WHERE";
 
 /// The lowest id of a channel that's gone but has messages or files. Goes from one channel to the
 /// next in the indexes, so it takes no longer for there being many messages.
@@ -68,6 +79,10 @@ impl Db {
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         for table in BELONGINGS {
             let sql = format!("DELETE FROM {table} WHERE channel_id = ?");
+            sqlx::query(sqlx::AssertSqlSafe(sql)).bind(id).execute(&mut *tx).await?;
+        }
+        if messages <= FEW {
+            let sql = format!("{BLANK} channel_id = ?");
             sqlx::query(sqlx::AssertSqlSafe(sql)).bind(id).execute(&mut *tx).await?;
         }
         let done = sqlx::query("DELETE FROM channels WHERE id = ?").bind(id).execute(&mut *tx).await?;
@@ -148,11 +163,20 @@ async fn step(ctx: &Ctx, conn: &mut SqliteConnection) -> anyhow::Result<bool> {
     if rewrite {
         secure_delete(&mut tx, false).await?;
     }
-    sqlx::query("DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE channel_id = ? LIMIT ?)")
+    let sql = format!(
+        "{BLANK} id IN (SELECT id FROM (SELECT id, body FROM messages WHERE channel_id = ? ORDER BY id LIMIT ?)
+                        WHERE trim(body) <> '' LIMIT ?)"
+    );
+    let blanked = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(channel)
+        .bind(BATCH + AHEAD)
         .bind(if rewrite { BATCH } else { SECURE_BATCH })
         .execute(&mut *tx)
         .await?;
+    if blanked.rows_affected() == 0 {
+        let sql = "DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE channel_id = ? ORDER BY id LIMIT ?)";
+        sqlx::query(sql).bind(channel).bind(BATCH).execute(&mut *tx).await?;
+    }
     if rewrite {
         // Only ever off within a transaction, so never for anyone else.
         secure_delete(&mut tx, true).await?;
@@ -272,18 +296,21 @@ mod tests {
         sqlx::query_scalar(sql).fetch_one(&db.pool).await.unwrap()
     }
 
-    /// Stores `count` messages by misty in `channel`, all at once, each `word` and some of its own.
-    async fn post_many(db: &Db, channel: ChannelId, count: i64, word: &str) {
+    /// Stores `count` messages by misty in each of `channels`, taking turns. Each has the channel's
+    /// word one or more times, and some of its own.
+    async fn post_many(db: &Db, count: i64, channels: &[(ChannelId, &str)]) {
+        let channels: Vec<String> = channels.iter().map(|(id, word)| format!("[{id}, \"{word}\"]")).collect();
         sqlx::query(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
              INSERT INTO messages (channel_id, author_uid, author_nickname, body, sent_at, sent_ms, pings)
-             SELECT ?2, 'misty', 'misty', ?3 || ' ' || hex(randomblob(4)) || ' ' || hex(randomblob(4)), ?4, i, 'ash'
-             FROM n",
+             SELECT value ->> 0, 'misty', 'misty',
+                    replace(hex(zeroblob(1 + abs(random() % 8))), '00', (value ->> 1) || ' ') || hex(randomblob(4))
+                        || ' ' || hex(randomblob(4)), ?2, i, 'ash'
+             FROM n CROSS JOIN json_each(?3)",
         )
         .bind(count)
-        .bind(channel)
-        .bind(word)
         .bind(crate::db::now())
+        .bind(format!("[{}]", channels.join(",")))
         .execute(&db.pool)
         .await
         .unwrap();
@@ -305,19 +332,18 @@ mod tests {
             ],
         )
         .await;
-        post_many(db, 100, messages, WORD).await;
-        post_many(db, 101, messages, "keeper").await;
+        post_many(db, messages, &[(100, WORD), (101, "keeper")]).await;
         run_sql(
             db,
             &[
-                "UPDATE messages SET reply_to = id - 1, pinned_at = 1, pinned_by_uid = 'ash' WHERE id % 50 = 1",
-                "UPDATE messages SET mass_mention = 'here' WHERE id % 50 = 2",
+                "UPDATE messages SET reply_to = id - 2, pinned_at = 1, pinned_by_uid = 'ash' WHERE id / 2 % 25 = 1",
+                "UPDATE messages SET mass_mention = 'here' WHERE id / 2 % 25 = 2",
                 "INSERT INTO here_pings SELECT id, 'ash' FROM messages WHERE mass_mention = 'here'",
                 "INSERT INTO reactions (message_id, uid, emoji) SELECT id, 'ash', 'x' FROM messages WHERE id % 3 = 0",
                 "INSERT INTO attachments (id, file, uploader, channel_id, message_id, claimed, name, media_type, size,
                                           created_at)
                  SELECT randomblob(16), 'sent-' || id, 'ash', channel_id, id, 1, 'a', '', 5000, 1 FROM messages
-                 WHERE id % 2 = 0",
+                 WHERE id / 2 % 2 = 0",
                 "INSERT INTO attachments (id, file, uploader, channel_id, name, media_type, size, created_at)
                  SELECT randomblob(16), 'unsent-' || id, 'ash', id, 'a', '', 5000, 1 FROM channels WHERE id >= 100",
                 "INSERT INTO channel_overwrites SELECT id, 0, 0, 0 FROM channels WHERE id >= 100",
@@ -392,7 +418,7 @@ mod tests {
                 assert_eq!(new.get(table), Some(rows), "{table}");
             }
             assert_eq!(new.len(), old.len());
-            assert!(new["messages"].len() as i64 == messages && new["words"].len() as i64 == messages * 3);
+            assert!(new["messages"].len() as i64 == messages && new["words"].len() as i64 >= messages * 3);
             no_trace(&s).await;
         }
     }
@@ -422,8 +448,7 @@ mod tests {
             ClientMsg::FetchHistory { channel: 100 },
             ClientMsg::FetchPins { channel: 100 },
             ClientMsg::FetchReadState,
-            // Before the other channel's, which are all newer.
-            ClientMsg::FetchMentions { id: 1, before: Some(5001), unread_only: false },
+            ClientMsg::FetchMentions { id: 1, before: None, unread_only: false },
             ClientMsg::SearchMessages { id: 2, query, before: None },
         ] {
             ash.send(ask).await;
@@ -474,7 +499,10 @@ mod tests {
     async fn others_carry_on_meanwhile() {
         let s = busy(1500).await;
         run_sql(&s.ctx.db, &["INSERT INTO channels (id, name, kind) VALUES (102, 'small', 'text')"]).await;
-        post_many(&s.ctx.db, 102, FEW + 5, WORD).await;
+        post_many(&s.ctx.db, FEW + 5, &[(102, WORD)]).await;
+        // What's said now is far from it in the file. SQLite may move the messages next to one that's
+        // changed or deleted, which leaves copies that nothing clears.
+        post_many(&s.ctx.db, 200, &[(101, "keeper")]).await;
         s.ctx.channels_changed(None).await.unwrap();
         let worker = tokio::spawn(run(s.ctx.clone()));
         let talk = |n: usize| {
@@ -517,7 +545,7 @@ mod tests {
         }
         worker.abort();
         let _ = worker.await;
-        assert_eq!(count(&s.ctx.db, "SELECT COUNT(*) FROM messages").await, 1500 + kept);
+        assert_eq!(count(&s.ctx.db, "SELECT COUNT(*) FROM messages").await, 1700 + kept);
         no_trace(&s).await;
     }
 
@@ -540,9 +568,7 @@ mod tests {
                 &["INSERT OR IGNORE INTO channels (id, name, kind) VALUES (100, 'a', 'text'), (101, 'b', 'text')"],
             )
             .await;
-            for channel in [101, 100, 101, 100] {
-                post_many(db, channel, FEW, if channel == 100 { WORD } else { "keeper" }).await;
-            }
+            post_many(db, 2 * FEW, &[(101, "keeper"), (100, WORD)]).await;
             s.ctx.channels_changed(None).await.unwrap();
         }
     }
