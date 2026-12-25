@@ -39,6 +39,15 @@ pub fn spawn(future: impl Future<Output = ()> + MaybeSend + 'static) -> Task {
     Task(handle)
 }
 
+/// Runs `work`, which may wait for the disk, where it holds nothing else up. A browser has no such
+/// place, nor a disk to wait for: there it runs right away.
+pub fn spawn_blocking(work: impl FnOnce() + MaybeSend + 'static) {
+    #[cfg(not(web))]
+    drop(tokio::task::spawn_blocking(work));
+    #[cfg(web)]
+    work();
+}
+
 pub async fn sleep(duration: Duration) {
     #[cfg(not(web))]
     tokio::time::sleep(duration).await;
