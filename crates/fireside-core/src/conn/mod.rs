@@ -11,7 +11,7 @@ mod quic;
 #[cfg(web)]
 pub(crate) mod web;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -261,10 +261,10 @@ impl Welcome {
     ) -> anyhow::Result<((VoiceGuard, LinkGuard), Internal)> {
         let Welcome { version, session, info, roles, channels, users, categories } = self;
         let (internal_tx, internal_rx) = mpsc::unbounded_channel::<ClientMsg>();
-        let hashes = server_images(&info).chain(role_images(&roles)).chain(users.iter().filter_map(|u| u.avatar));
-        let mut fetches: Vec<ClientMsg> = hashes.filter_map(|h| shared.images.want(h, &internal_tx)).collect();
+        let pictures: Vec<_> =
+            server_images(&info).chain(role_images(&roles)).chain(users.iter().filter_map(|u| u.avatar)).collect();
         // Soundboard clips up front, so a sound plays as soon as someone plays it.
-        fetches.extend(shared.audio.fetch_sounds(&info.sounds));
+        let fetches = shared.audio.fetch_sounds(&info.sounds);
         let welcomed = (info.clone(), users.clone(), roles.clone(), channels.clone());
         let event = ServerEvent::Connected { version, session, info, roles, channels, users, categories };
         let conn = crate::voice::link_id(&link);
@@ -272,6 +272,7 @@ impl Welcome {
         // Ready for files by the time the UI hears, as it may ask for some at once.
         let files = || shared.files.connected(server, conn, version, info, internal_tx.clone(), uploads.clone());
         anyhow::ensure!(report_after(shared, uid, stage, server, event, files), "closed while signing in");
+        want_all(shared, pictures, &internal_tx);
         // Unregisters from files and direct messages, also if the rest of this fails.
         let links = LinkGuard { shared: shared.clone(), server, conn };
         // Not before: one that's no longer wanted would take voice from the one that replaced it.
@@ -540,6 +541,30 @@ fn want_pictures(images: &Images, msg: &ServerMsg, out: &mpsc::UnboundedSender<C
     }
 }
 
+/// Fetches these pictures, unless they're here already, without anything waiting for it: reading
+/// the cached ones takes a while when there are thousands, or the disk is slow. Stops when the
+/// connection behind `out` ends.
+fn want_all(
+    shared: &Arc<Shared>,
+    mut pictures: Vec<fireside_proto::ImageHash>,
+    out: &mpsc::UnboundedSender<ClientMsg>,
+) {
+    // Each once: the answer for the first may be here, and be a refusal, before the second's turn.
+    let mut seen = HashSet::new();
+    pictures.retain(|hash| seen.insert(*hash));
+    let (shared, out) = (shared.clone(), out.clone());
+    rt::spawn_blocking(move || {
+        for hash in pictures {
+            if out.is_closed() {
+                break;
+            }
+            if let Some(fetch) = shared.images.want(hash, &out) {
+                let _ = out.send(fetch);
+            }
+        }
+    });
+}
+
 /// The server icon and custom emoji.
 fn server_images(info: &fireside_proto::ServerInfo) -> impl Iterator<Item = fireside_proto::ImageHash> + '_ {
     info.icon.into_iter().chain(info.emoji.iter().map(|e| e.image))
@@ -626,6 +651,153 @@ mod tests {
         };
         let (roles, channels, categories) = Default::default();
         ServerMsg::Welcome { version: PROTOCOL_VERSION, session: 1, server, roles, channels, users, categories }
+    }
+
+    /// People with pictures of `size` bytes or so, the first `cached` of which are in the cache.
+    fn pictured(shared: &Shared, people: usize, cached: usize, size: usize) -> Vec<UserInfo> {
+        let store = ImageStore::new(shared.paths.images());
+        let person = |n: usize| {
+            // A GIF of one pixel, then a comment to make it as long and different from the others.
+            let mut gif = b"GIF89a\x01\0\x01\0\0\0\0".to_vec();
+            for block in 0..=size / 255 {
+                gif.extend(b"\x21\xfe\xff");
+                gif.extend((0..255).map(|i| (n.wrapping_mul(31) >> (i % 24)) as u8 ^ (block * 7 + i) as u8));
+                gif.push(0);
+            }
+            gif.extend(b",\0\0\0\0\x01\0\x01\0\0\x02\x01\0\0;");
+            let hash = fireside_proto::image::validate(&gif).unwrap();
+            if n < cached {
+                store.put(&gif).unwrap();
+            }
+            UserInfo {
+                session: n as SessionId + 10,
+                uid: format!("person {n}"),
+                nickname: format!("person {n}"),
+                avatar: Some(hash),
+                roles: Vec::new(),
+                first_seen: 0,
+                voice_channel: None,
+                voice: Default::default(),
+                security_level: 8,
+                profile: Default::default(),
+                public_key: [0; 32],
+                presence: Default::default(),
+                idle: false,
+                entry_sound: None,
+            }
+        };
+        (0..people).map(person).collect()
+    }
+
+    /// The core's state with pictures in `store`, and everything it tells the UI, with when.
+    fn core_with(name: &str, store: fn(std::path::PathBuf) -> ImageStore) -> (Arc<Shared>, Told) {
+        let (shared, _) = core(name);
+        let mut shared = Arc::into_inner(shared).unwrap();
+        let (tx, told) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        shared.sink = Arc::new(move |event| drop(tx.lock().unwrap().send((rt::Instant::now(), event))));
+        shared.images = crate::Images::new(store(shared.paths.images()), shared.sink.clone());
+        (Arc::new(shared), told)
+    }
+
+    type Told = std::sync::mpsc::Receiver<(rt::Instant, Event)>;
+
+    /// Signs in to a server with these people on it. The connection ends when what this returns goes.
+    async fn signed_in(shared: &Arc<Shared>, users: Vec<UserInfo>) -> ((VoiceGuard, LinkGuard), Internal) {
+        let uid = shared.identity.read().unwrap().uid();
+        let ServerMsg::Welcome { version, session, server: info, roles, channels, users, categories } = welcome(users)
+        else {
+            unreachable!()
+        };
+        let welcome = Welcome { version, session, info, roles, channels, users, categories };
+        let (link, _endpoints) = crate::voice::tests::link().await;
+        welcome.start(&mut Vec::new(), shared, 1, link, uid, &Stage::default(), None).await.unwrap()
+    }
+
+    /// The pictures the UI was sent, in order, until none has come for a while.
+    fn shown(told: &Told) -> Vec<fireside_proto::ImageHash> {
+        std::iter::from_fn(|| told.recv_timeout(Duration::from_millis(500)).ok())
+            .filter_map(|(_, event)| if let Event::ImageReady { hash, .. } = event { Some(hash) } else { None })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn signing_in_doesnt_wait_for_pictures() {
+        let (shared, told) = core_with("slow-pictures", ImageStore::slow);
+        let mut users = pictured(&shared, 70, 60, 100);
+        // Some are shared, both cached ones and not.
+        users.extend(users.clone().into_iter().step_by(7));
+        let (guards, (out, mut sent)) = signed_in(&shared, users.clone()).await;
+        let first = told.recv().unwrap().1;
+        assert!(matches!(first, Event::Server { event: ServerEvent::Connected { .. }, .. }));
+        // Each of the others is shown or fetched, once.
+        let mut shown = shown(&told);
+        let mut fetched: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok())
+            .map(|msg| if let ClientMsg::FetchImage { hash } = msg { hash } else { panic!("{msg:?}") })
+            .collect();
+        assert_eq!((shown.len(), fetched.len()), (60, 10));
+        shown.append(&mut fetched);
+        let all: HashSet<_> = shown.into_iter().collect();
+        assert_eq!(all, users.iter().filter_map(|u| u.avatar).collect());
+        drop((guards, out));
+        let _ = std::fs::remove_dir_all(&shared.paths.dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pictures_stop_being_read_when_the_connection_ends() {
+        let (shared, told) = core_with("pictures-stop", ImageStore::slow);
+        let users = pictured(&shared, 60, 60, 100);
+        let connection = signed_in(&shared, users.clone()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(connection);
+        let mut before = shown(&told);
+        assert!(before.len() < 40, "read on after it ended: {}", before.len());
+        // The next one has the rest, and none twice.
+        let connection = signed_in(&shared, users).await;
+        before.extend(shown(&told));
+        assert_eq!(before.len(), 60);
+        assert_eq!(before.iter().collect::<HashSet<_>>().len(), 60);
+        drop(connection);
+        let _ = std::fs::remove_dir_all(&shared.paths.dir);
+    }
+
+    /// From the server's `Welcome` until the UI hears of it, and until it has everyone's picture.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a timing"]
+    async fn time_signing_in_with_cached_pictures() {
+        type Store = fn(std::path::PathBuf) -> ImageStore;
+        let disks: [(&str, Store, usize); 4] = [
+            ("", ImageStore::new, 50),
+            ("", ImageStore::new, 1_000),
+            ("", ImageStore::new, 2_500),
+            (" on a slow disk", ImageStore::slow, 200),
+        ];
+        for (disk, store, people) in disks {
+            for run in 1..=3 {
+                let (shared, told) = core_with("time-pictures", store);
+                let users = pictured(&shared, people, people, 20_000);
+                let start = rt::Instant::now();
+                let connection = signed_in(&shared, users).await;
+                let returned = start.elapsed();
+                let (mut connected, mut pictures) = (Duration::ZERO, Duration::ZERO);
+                let mut left = people + 1;
+                while left > 0 {
+                    let (at, event) = told.recv().unwrap();
+                    match event {
+                        Event::ImageReady { .. } => pictures = pictures.max(at - start),
+                        Event::Server { event: ServerEvent::Connected { .. }, .. } => connected = at - start,
+                        _ => continue,
+                    }
+                    left -= 1;
+                }
+                println!(
+                    "{people} pictures{disk}, run {run}: signed in {connected:?}, reading messages {returned:?}, \
+                     every picture {pictures:?}"
+                );
+                drop(connection);
+                let _ = std::fs::remove_dir_all(&shared.paths.dir);
+            }
+        }
     }
 
     /// It's saved with what the server had of it, so that connecting as it doesn't clear that.

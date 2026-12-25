@@ -71,11 +71,16 @@ impl Images {
         (self.sink)(Event::ImageReady { hash, bytes: Arc::from(bytes) });
     }
 
+    /// Whether there's nothing to fetch: the UI has been sent `hash`, or it's no good.
+    fn settled(&self, hash: &ImageHash) -> bool {
+        self.announced.lock().unwrap().contains(hash) || self.refused.lock().unwrap().contains(hash)
+    }
+
     /// Notes that `hash` is being asked of `connection`. False if a connection that's still
-    /// open has been asked already, so its answer is on the way.
+    /// open has been asked already, so its answer is on the way, or if that has just arrived.
     fn ask(&self, hash: ImageHash, connection: &mpsc::UnboundedSender<ClientMsg>) -> bool {
         let mut requested = self.requested.lock().unwrap();
-        if requested.get(&hash).is_some_and(|asked| !asked.is_closed()) {
+        if requested.get(&hash).is_some_and(|asked| !asked.is_closed()) || self.settled(&hash) {
             return false;
         }
         make_room(&mut requested);
@@ -112,7 +117,7 @@ impl Images {
             make_room(&mut sources);
             sources.insert(hash, connection.clone());
         }
-        if self.announced.lock().unwrap().contains(&hash) || self.refused.lock().unwrap().contains(&hash) {
+        if self.settled(&hash) {
             return None;
         }
         if let Some(bytes) = self.store.get(&hash) {
@@ -141,24 +146,33 @@ impl Images {
         }
     }
 
-    /// Whether `hash` was asked of the server on `connection` and not answered yet. Takes the
-    /// answer: the next one for it isn't one.
-    fn answered(&self, hash: ImageHash, connection: &mpsc::UnboundedSender<ClientMsg>) -> bool {
+    /// Whether `hash` was asked of the server on `connection` and not answered yet.
+    fn awaited(&self, hash: ImageHash, connection: &mpsc::UnboundedSender<ClientMsg>) -> bool {
+        self.requested.lock().unwrap().get(&hash).is_some_and(|asked| asked.same_channel(connection))
+    }
+
+    /// Takes the answer of the server on `connection` for `hash`: the next one for it isn't one.
+    fn answered(&self, hash: ImageHash, connection: &mpsc::UnboundedSender<ClientMsg>) {
         let mut requested = self.requested.lock().unwrap();
-        let asked = requested.get(&hash).is_some_and(|asked| asked.same_channel(connection));
-        if asked {
+        if requested.get(&hash).is_some_and(|asked| asked.same_channel(connection)) {
             requested.remove(&hash);
         }
-        asked
     }
 
     /// The server on `connection` sent image bytes. Kept only if this client asked that server
     /// for that hash, the bytes match it, and they're an image within the limits.
     pub fn received(&self, hash: ImageHash, bytes: &[u8], connection: &mpsc::UnboundedSender<ClientMsg>) {
-        if !self.answered(hash, connection) {
+        if !self.awaited(hash, connection) {
             tracing::warn!("server sent an image it wasn't asked for: {}", image::to_hex(&hash));
             return;
         }
+        self.take_in(hash, bytes);
+        // Not before: until it's in the cache and with the UI, another thread that wants it would
+        // ask for it again.
+        self.answered(hash, connection);
+    }
+
+    fn take_in(&self, hash: ImageHash, bytes: &[u8]) {
         if image::validate(bytes) != Ok(hash) {
             tracing::warn!("server sent a bad image for {}", image::to_hex(&hash));
             if image::hash(bytes) == hash {
@@ -173,7 +187,8 @@ impl Images {
         if let Err(e) = self.store.put(bytes) {
             tracing::warn!("caching image: {e:#}");
         }
-        self.send(hash, bytes);
+        // Another thread that wants it may have found it in the cache by now, and sent it.
+        self.announce(hash, bytes);
     }
 
     /// The server on `connection` doesn't have an image it was asked for.
@@ -362,6 +377,25 @@ mod tests {
         assert_eq!(f.images.want(hash, &other), None);
         f.images.received(hash, &bytes, &other);
         assert_eq!(f.announced(), [hash]);
+    }
+
+    /// Pictures are wanted on one thread while they arrive on another.
+    #[test]
+    fn one_that_is_arriving_isnt_asked_for_again() {
+        let f = Fixture::new("arriving");
+        let (other, _other_sent) = mpsc::unbounded_channel();
+        for n in 0..200 {
+            let bytes = gif(n);
+            let hash = image::hash(&bytes);
+            assert!(f.images.want(hash, &f.connection).is_some());
+            std::thread::scope(|s| {
+                s.spawn(|| f.images.received(hash, &bytes, &f.connection));
+                while f.events.lock().unwrap().is_empty() {
+                    assert_eq!(f.images.want(hash, &other), None, "asked again for {n}");
+                }
+            });
+            assert_eq!(f.announced(), [hash]);
+        }
     }
 
     #[test]

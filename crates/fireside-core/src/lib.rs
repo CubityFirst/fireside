@@ -1081,7 +1081,10 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                     sink(Event::Error(format!("couldn't use that picture: {e:#}")));
                 }
             }
-            Command::WantImages(hashes) => hashes.into_iter().for_each(|hash| shared.images.reload(hash)),
+            Command::WantImages(hashes) => {
+                let shared = shared.clone();
+                rt::spawn_blocking(move || hashes.into_iter().for_each(|hash| shared.images.reload(hash)));
+            }
             Command::SetVoiceState { self_mute, self_deaf } => {
                 // Stop transmitting first: the end-of-burst datagram must reach the server
                 // before the mute, or the server drops it and speaking indicators linger.

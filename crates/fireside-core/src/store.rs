@@ -448,6 +448,16 @@ impl ImageStore {
         Self { check: fireside_proto::sound::validate, ..Self::with_limit(dir, u64::MAX) }
     }
 
+    /// A cache on a slow disk: each image takes 10 ms or so.
+    #[cfg(test)]
+    pub fn slow(dir: PathBuf) -> Self {
+        let check = |bytes: &[u8]| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            image::validate(bytes)
+        };
+        Self { check, ..Self::new(dir) }
+    }
+
     fn path(&self, hash: &ImageHash) -> PathBuf {
         self.dir.join(image::to_hex(hash))
     }
