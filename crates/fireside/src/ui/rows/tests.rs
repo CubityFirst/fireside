@@ -451,3 +451,31 @@ fn the_member_list() {
     t.same_after("smaller window", 1);
     t.wheel(900.0, -1e6);
 }
+
+/// What a redraw of a long chat costs, with the near rows built and with every row:
+/// `cargo test --release -p fireside --bins -- --ignored --nocapture redraw_time`.
+#[test]
+#[ignore = "timing"]
+fn redraw_time() {
+    while rune::thread_cpu_ns().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let mut twins = Twins::new(CHAT_SCROLL, "msg-", |s| {
+        crate::demo(s);
+        s.select_text_channel(1);
+        s.apply(says(ServerMsg::History { channel: 1, messages: (1..=2000).map(message).collect() }));
+    });
+    for (app, what) in [(NEAR, "near rows"), (ALL, "every row")] {
+        let mut took: Vec<f64> = (0..15)
+            .map(|_| {
+                twins.at += 1.0 / 60.0;
+                let start = rune::thread_cpu_ns().unwrap();
+                twins.apps[app].invalidate();
+                twins.apps[app].frame(twins.at);
+                (rune::thread_cpu_ns().unwrap() - start) / 1e6
+            })
+            .collect();
+        took.sort_by(f64::total_cmp);
+        println!("2,000 messages, {what}: {:.2} ms", took[took.len() / 2]);
+    }
+}
