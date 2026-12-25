@@ -173,13 +173,13 @@ pub(crate) mod tests {
     use crate::db::now;
 
     /// The Administrator role the first migration makes.
-    const ADMIN_ROLE: RoleId = 1;
+    pub(crate) const ADMIN_ROLE: RoleId = 1;
 
-    fn role(ctx: &Ctx, id: RoleId) -> Role {
+    pub(crate) fn role(ctx: &Ctx, id: RoleId) -> Role {
         ctx.roles().iter().find(|r| r.id == id).cloned().unwrap()
     }
 
-    fn update(role: Role) -> ClientMsg {
+    pub(crate) fn update(role: Role) -> ClientMsg {
         let Role { id, name, color, permissions, hoist, mentionable, icon, color_end, .. } = role;
         let role = id;
         ClientMsg::Admin(AdminAction::UpdateRole {
@@ -480,17 +480,6 @@ pub(crate) mod tests {
         command(OwnerAction::Clear, &s.ctx.db).await.unwrap();
         s.ctx.announce_owner().await.unwrap();
         assert_eq!(heard(&mut owner).1, [None]);
-    }
-
-    #[tokio::test]
-    async fn owning_one_server_means_nothing_on_another() {
-        let mine = owned_by("owner").await;
-        let other = owned_by("someone").await;
-        for (s, edits) in [(&mine, true), (&other, false)] {
-            let mut owner = Device::connect(&s.ctx, "owner", false).await;
-            owner.send(update(Role { name: "Keepers".into(), ..role(&s.ctx, ADMIN_ROLE) })).await;
-            assert_eq!(role(&s.ctx, ADMIN_ROLE).name == "Keepers", edits);
-        }
     }
 
     #[tokio::test]

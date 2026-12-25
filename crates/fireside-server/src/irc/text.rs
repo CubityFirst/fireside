@@ -1,6 +1,8 @@
 //! Message text between Fireside (markdown-ish, multi-line, up to 4000 bytes) and IRC (one line
 //! of about 400 bytes, with control-code formatting).
 
+use time::{Date, Month, OffsetDateTime};
+
 const BOLD: char = '\u{2}';
 const COLOR: char = '\u{3}';
 const HEX_COLOR: char = '\u{4}';
@@ -343,18 +345,9 @@ pub fn server_time(secs: i64) -> String {
 /// Unix milliseconds as an IRCv3 `server-time` timestamp.
 pub fn server_time_ms(ms: i64) -> String {
     let (secs, millis) = (ms.div_euclid(1000), ms.rem_euclid(1000));
-    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+    let at = OffsetDateTime::from_unix_timestamp(secs).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    let (year, month, day) = (at.year(), u8::from(at.month()), at.day());
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z", at.hour(), at.minute(), at.second())
 }
 
 /// Parses an IRCv3 timestamp (`YYYY-MM-DDThh:mm:ss[.sss]Z`) into Unix milliseconds.
@@ -366,7 +359,7 @@ pub fn parse_server_time(s: &str) -> Option<i64> {
     let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
     let mut hms = hms.splitn(3, ':').map(|p| p.parse::<i64>().ok().filter(|_| p.bytes().all(|b| b.is_ascii_digit())));
     let (hour, minute, second) = (hms.next()??, hms.next()??, hms.next()??);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
     if frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
@@ -374,15 +367,9 @@ pub fn parse_server_time(s: &str) -> Option<i64> {
     }
     // Milliseconds: the first three digits of the fraction.
     let millis = format!("{frac:0<3}")[..3].parse::<i64>().ok()?;
-    // Howard Hinnant's days_from_civil.
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(((days * 86_400) + hour * 3600 + minute * 60 + second) * 1000 + millis)
+    let month = Month::try_from(u8::try_from(month).ok()?).ok()?;
+    let month = Date::from_calendar_date(i32::try_from(year).ok()?, month, 1).ok()?.midnight().assume_utc();
+    Some((month.unix_timestamp() + (day - 1) * 86_400 + hour * 3600 + minute * 60 + second) * 1000 + millis)
 }
 
 #[cfg(test)]

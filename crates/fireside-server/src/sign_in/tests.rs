@@ -13,6 +13,7 @@ use fireside_proto::sign_in::{CODE_PARAM, Code, DENIED, ERROR_PARAM, Found, PORT
 use fireside_proto::{
     ClientMsg, PROTOCOL_VERSION, Permissions, RejectReason, RoleId, ServerMsg, read_frame, sign_in, write_frame,
 };
+use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -178,22 +179,15 @@ impl Provider {
                 .sign(&CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256, signed.as_bytes())
                 .unwrap(),
             // What anyone who has the secret can sign, and what nobody has to.
-            "HS256" => hmac_sha256(SECRET.as_bytes(), signed.as_bytes()),
+            "HS256" => {
+                let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+                mac.update(signed.as_bytes());
+                mac.finalize().into_bytes().to_vec()
+            }
             _ => Vec::new(),
         };
         format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature))
     }
-}
-
-/// HMAC-SHA256.
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
-    let pad = |with: u8| -> Vec<u8> {
-        let mut block = [with; 64];
-        block.iter_mut().zip(key).for_each(|(b, k)| *b ^= k);
-        block.to_vec()
-    };
-    let inner = Sha256::digest([pad(0x36), msg.to_vec()].concat());
-    Sha256::digest([pad(0x5c), inner.to_vec()].concat()).to_vec()
 }
 
 /// A Fireside server that signs people in with a [`Provider`].
@@ -327,9 +321,7 @@ impl World {
     /// Signs `device` in with `claims`, and returns what it heard.
     async fn signs_in(&self, device: &mut Device, uid: &str, claims: Value) -> Vec<ServerMsg> {
         let code = self.code(uid, claims).await;
-        device.received();
-        device.send(ClientMsg::FinishSignIn(Code { code, as_new: false })).await;
-        device.received()
+        self.hand_in(device, &code, false).await
     }
 
     /// Who `uid` can sign in as with `code`.
@@ -369,10 +361,6 @@ impl World {
 
     /// Connects as `identity` for real, and returns its first message with those that came right after.
     async fn knock(&self, identity: &Identity, version: u32, code: Option<String>) -> Vec<ServerMsg> {
-        self.knock_with(identity, version, code.map(|code| Code { code, as_new: false })).await
-    }
-
-    async fn knock_with(&self, identity: &Identity, version: u32, code: Option<Code>) -> Vec<ServerMsg> {
         let (theirs, ours, _endpoints) = crate::bulk::tests::connection().await;
         let keying = b"what the signature covers";
         let hello = ClientMsg::Hello {
@@ -384,7 +372,7 @@ impl World {
             signature: identity.sign_session(keying).to_vec(),
             privilege_key: None,
             profile: Default::default(),
-            sign_in: code,
+            sign_in: code.map(|code| Code { code, as_new: false }),
         };
         let (mut send, mut recv) = ours.open_bi().await.unwrap();
         write_frame(&mut send, &hello).await.unwrap();
@@ -672,7 +660,7 @@ async fn an_unreachable_provider_says_so() {
     Arc::get_mut(&mut w.s.ctx).unwrap().sign_in = Some(sign_in(&issuer, &Settings::default()));
     let page = w.get(&w.sign_in().start("ash"), None).await;
     assert_eq!(page.status, StatusCode::BAD_GATEWAY);
-    assert!(page.text.contains("Example can&#39;t be reached") || page.text.contains("Example can't be reached"));
+    assert!(page.text.contains("Example can&#39;t be reached"), "{}", page.text);
 }
 
 #[test]
@@ -1089,15 +1077,6 @@ async fn the_proof_of_work_comes_back_too() {
 }
 
 impl World {
-    async fn stored(&self, uid: &str) -> Option<Vec<u8>> {
-        let row: Option<(Vec<u8>,)> = sqlx::query_as("SELECT backup FROM identity_backups WHERE uid = ?")
-            .bind(uid)
-            .fetch_optional(&self.s.ctx.db.pool)
-            .await
-            .unwrap();
-        row.map(|(backup,)| backup)
-    }
-
     async fn account_of_backup(&self, uid: &str) -> String {
         let row: (String,) = sqlx::query_as("SELECT sub FROM identity_backups WHERE uid = ?")
             .bind(uid)
@@ -1119,8 +1098,8 @@ async fn only_your_own_sealed_copy_is_taken() {
         device.send(ClientMsg::StoreBackup { backup: bad }).await;
         assert!(complaint(&device.received()).is_some());
     }
-    assert_eq!(w.stored(&ash.uid).await.unwrap(), ash.backup.as_bytes());
-    assert_eq!(w.stored(&misty.uid).await, None);
+    assert_eq!(w.s.ctx.db.backup(&ash.uid).await.unwrap().unwrap(), ash.backup.as_bytes());
+    assert_eq!(w.s.ctx.db.backup(&misty.uid).await.unwrap(), None);
 }
 
 #[tokio::test]

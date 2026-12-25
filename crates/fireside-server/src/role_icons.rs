@@ -22,7 +22,7 @@ impl Db {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use fireside_proto::role_icon::{MAX_ICON_BYTES, SINCE};
     use fireside_proto::{
         AdminAction, ClientMsg, EVERYONE_ROLE, ImageHash, Permissions, Role, RoleIcon, RoleId, ServerMsg, image,
@@ -30,27 +30,7 @@ mod tests {
 
     use crate::Ctx;
     use crate::conn::tests::{Device, Server, server};
-
-    const ADMIN_ROLE: RoleId = 1;
-
-    fn role(ctx: &Ctx, id: RoleId) -> Role {
-        ctx.roles().iter().find(|r| r.id == id).cloned().unwrap()
-    }
-
-    fn update(role: Role) -> ClientMsg {
-        let Role { id, name, color, permissions, hoist, mentionable, icon, color_end, .. } = role;
-        let role = id;
-        ClientMsg::Admin(AdminAction::UpdateRole {
-            role,
-            name,
-            color,
-            permissions,
-            hoist,
-            mentionable,
-            icon,
-            color_end,
-        })
-    }
+    use crate::owner::tests::{ADMIN_ROLE, role, update};
 
     /// `role` as it is now, given `icon`.
     fn with_icon(ctx: &Ctx, id: RoleId, icon: Option<RoleIcon>) -> ClientMsg {
@@ -95,7 +75,7 @@ mod tests {
     }
 
     /// A server with a role called Crew, and its administrator.
-    async fn with_crew() -> (Server, RoleId, Device) {
+    pub(crate) async fn with_crew() -> (Server, RoleId, Device) {
         let s = server().await;
         let crew = s.ctx.db.create_role("Crew", Some(0x112233), Permissions::NONE, true, false).await.unwrap();
         s.ctx.reload_roles().await.unwrap();

@@ -52,7 +52,7 @@ impl Failure {
     }
 }
 
-/// HTTPS against the usual public certificate authorities.
+/// HTTPS that trusts `roots`.
 pub fn tls(roots: RootCertStore) -> Arc<ClientConfig> {
     let config = ClientConfig::builder_with_provider(crate::tls::provider())
         .with_safe_default_protocol_versions()

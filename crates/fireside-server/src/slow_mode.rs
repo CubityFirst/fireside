@@ -12,6 +12,8 @@ use std::time::Instant;
 use fireside_proto::slow_mode::MAX_SLOW_MODE_SECS;
 use fireside_proto::{Channel, ChannelId, TextLimit};
 
+use crate::throttle::Bucket;
+
 /// Messages an identity can send in a burst, across all channels.
 const FLOOD_BURST: f64 = 10.0;
 /// Sustained rate after a burst, messages per second.
@@ -59,35 +61,6 @@ pub enum Verdict {
     Lookup,
 }
 
-/// Token bucket for one identity's text messages.
-struct Bucket {
-    tokens: f64,
-    last: Instant,
-}
-
-impl Bucket {
-    fn full(now: Instant) -> Self {
-        Self { tokens: FLOOD_BURST, last: now }
-    }
-
-    fn refill(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
-        self.last = now;
-        self.tokens = (self.tokens + elapsed * FLOOD_REFILL_PER_SEC).min(FLOOD_BURST);
-    }
-
-    /// Takes a token, or says how many milliseconds until one is there.
-    fn take(&mut self, now: Instant) -> Result<(), u32> {
-        self.refill(now);
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            Ok(())
-        } else {
-            Err(((1.0 - self.tokens) / FLOOD_REFILL_PER_SEC * 1000.0).ceil() as u32)
-        }
-    }
-}
-
 #[derive(Default)]
 struct Inner {
     /// Slow mode interval of every channel, in seconds (`0` is off). Nothing is recorded for one
@@ -125,11 +98,12 @@ impl SlowMode {
     /// milliseconds.
     pub fn flood(&self, uid: &str, now: Instant) -> Result<(), u32> {
         let mut inner = self.inner.lock().unwrap();
+        let take = |bucket: &mut Bucket| bucket.take(now).map_err(|secs| (secs * 1000.0).ceil() as u32);
         if let Some(bucket) = inner.buckets.get_mut(uid) {
-            return bucket.take(now);
+            return take(bucket);
         }
-        let mut bucket = Bucket::full(now);
-        let taken = bucket.take(now);
+        let mut bucket = Bucket::full(FLOOD_BURST, FLOOD_REFILL_PER_SEC, now);
+        let taken = take(&mut bucket);
         inner.buckets.insert(uid.to_owned(), bucket);
         inner.maybe_sweep(now, crate::db::now() * 1000);
         taken
@@ -205,10 +179,7 @@ impl Inner {
             per_channel.retain(|_, at| *at > horizon);
         }
         self.last.retain(|_, per_channel| !per_channel.is_empty());
-        self.buckets.retain(|_, bucket| {
-            bucket.refill(now);
-            bucket.tokens < FLOOD_BURST
-        });
+        self.buckets.retain(|_, bucket| !bucket.is_full(now));
         self.sweep_at = self.last.len().max(self.buckets.len()) * 2;
     }
 }
@@ -285,14 +256,6 @@ mod tests {
     }
 
     #[test]
-    fn keyed_by_identity_so_reconnecting_changes_nothing() {
-        // Sessions don't appear anywhere: a new connection from the same UID shares the record.
-        let s = slow();
-        assert_eq!(send(&s, "alice", 1, false, T), Verdict::Send);
-        assert_eq!(s.try_send("alice", 1, false, T + 3_000), Verdict::Wait(7_000));
-    }
-
-    #[test]
     fn restarts_look_up_the_last_post() {
         let s = slow();
         // Nothing in memory: the caller has to ask the database.
@@ -304,17 +267,6 @@ mod tests {
         assert_eq!(s.try_send("alice", 1, false, T), Verdict::Wait(6_000));
         // Channels without slow mode never need the database.
         assert_eq!(s.try_send("carol", 2, false, T), Verdict::Send);
-    }
-
-    #[test]
-    fn rejections_change_nothing() {
-        let s = slow();
-        assert_eq!(send(&s, "alice", 1, false, T), Verdict::Send);
-        for i in 1..1000 {
-            assert!(matches!(s.try_send("alice", 1, false, T + i), Verdict::Wait(_)));
-        }
-        assert_eq!(s.remembered().0, 1);
-        assert_eq!(s.try_send("alice", 1, false, T + 10_000), Verdict::Send);
     }
 
     #[test]

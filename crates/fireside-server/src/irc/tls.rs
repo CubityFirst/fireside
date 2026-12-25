@@ -31,9 +31,7 @@ pub fn acceptor(config: &IrcConfig, data: &Path, host: Option<String>) -> anyhow
         .map_err(|e| anyhow::anyhow!("reading {}: {e:?}", key_path.display()))?;
     tracing::info!("IRC certificate SHA-256 fingerprint: {}", hex::encode(Sha256::digest(first)));
 
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls = rustls::ServerConfig::builder_with_provider(provider)
+    let tls = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)

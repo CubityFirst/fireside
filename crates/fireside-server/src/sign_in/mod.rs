@@ -172,10 +172,6 @@ impl SignIn {
         &self.name
     }
 
-    pub fn required(&self) -> bool {
-        self.required
-    }
-
     /// For the log at startup.
     pub fn describe(&self) -> String {
         let who = if self.required { "everyone has to" } else { "people can" };
@@ -343,16 +339,13 @@ impl Ctx {
 
     /// Ends `uid`'s sign-in, if they have one, and tells everyone it concerns.
     async fn end_sign_in(&self, uid: &str) -> anyhow::Result<Option<String>> {
-        let before = self.db.member_roles(uid).await?;
-        let id_token = self.db.end_sign_in(uid).await?;
-        if id_token.is_some() {
-            tracing::info!(%uid, "signed out");
-            if self.db.member_roles(uid).await? != before {
-                self.sign_in_changed_roles(uid).await?;
-            }
-            self.tell_sign_in(uid).await?;
+        let Some((id_token, changed)) = self.db.end_sign_in(uid).await? else { return Ok(None) };
+        tracing::info!(%uid, "signed out");
+        if changed {
+            self.sign_in_changed_roles(uid).await?;
         }
-        Ok(id_token)
+        self.tell_sign_in(uid).await?;
+        Ok(Some(id_token))
     }
 
     async fn tell_sign_in(&self, uid: &str) -> anyhow::Result<()> {

@@ -64,7 +64,7 @@ mod tests {
         let offer = config.gifs.offer().expect("on");
         assert_eq!(offer.app_key.as_str(), KEY, "surrounding spaces are trimmed");
         assert_eq!(offer.content_filter, Some(ContentFilter::Medium));
-        assert!(config.gifs.describe().contains("on"));
+        assert_eq!(config.gifs.describe(), "GIF search (KLIPY) is on");
         assert!(!config.gifs.describe().contains(KEY));
         assert!(!format!("{config:?}").contains(KEY), "Debug output hides the key");
     }

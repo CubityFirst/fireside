@@ -23,6 +23,10 @@ impl Message {
     pub fn param(&self, i: usize) -> Option<&str> {
         self.params.get(i).map(String::as_str)
     }
+
+    pub fn tag(&self, key: &str) -> Option<&str> {
+        self.tags.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
 }
 
 /// Parses one line (without its line ending). `None` for an empty or malformed line.
@@ -158,15 +162,11 @@ impl Line {
     pub fn text(mut self, text: &str) -> String {
         self.body.push_str(" :");
         push_clean(&mut self.body, text);
-        self.finish()
+        self.done()
     }
 
     /// Finishes a line whose last parameter was given with [`Line::arg`].
     pub fn done(self) -> String {
-        self.finish()
-    }
-
-    fn finish(self) -> String {
         if self.tags.is_empty() { self.body } else { format!("{} {}", self.tags, self.body) }
     }
 }

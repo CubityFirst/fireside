@@ -35,6 +35,7 @@ use tokio::sync::Notify;
 
 use crate::Ctx;
 use crate::db::{Db, now};
+use crate::dm::member_since;
 
 /// What the names of files still being uploaded start with.
 const UNFINISHED: &str = "fireside-upload-";
@@ -250,7 +251,7 @@ struct Upload {
     media_type: String,
     size: u64,
     received: u64,
-    out: Option<fs::File>,
+    out: fs::File,
     partial: Partial,
     _room: Reservation,
 }
@@ -350,7 +351,7 @@ impl Uploads {
             }
         };
         let partial = Partial { path, file, keep: false };
-        let upload = Upload { target, name, media_type, size, received: 0, out: Some(out), partial, _room: room };
+        let upload = Upload { target, name, media_type, size, received: 0, out, partial, _room: room };
         self.open.insert(id, upload);
         if size == 0 { self.finish(ctx, me, id).await } else { Ok(Ok(0)) }
     }
@@ -372,11 +373,7 @@ impl Uploads {
             self.open.remove(&id);
             return refuse("the file didn't arrive in one piece");
         }
-        let written = match &mut upload.out {
-            Some(out) => out.write_all(data).await,
-            None => Ok(()),
-        };
-        if let Err(e) = written {
+        if let Err(e) = upload.out.write_all(data).await {
             tracing::error!("writing {}: {e}", upload.partial.path.display());
             self.open.remove(&id);
             return refuse("the server couldn't save the file");
@@ -400,16 +397,14 @@ impl Uploads {
             return Ok(Err(why));
         }
         let saved = async {
-            if let Some(mut out) = upload.out.take() {
-                out.flush().await?;
-                out.sync_all().await?;
-            }
-            std::io::Result::Ok(())
+            upload.out.flush().await?;
+            upload.out.sync_all().await
         };
         if let Err(e) = saved.await {
             tracing::error!("writing {}: {e}", upload.partial.path.display());
             return Ok(Err("the server couldn't save the file".into()));
         }
+        drop(upload.out);
         let stored = Stored {
             file: upload.partial.file.clone(),
             uploader: me.uid.clone(),
@@ -431,7 +426,7 @@ impl Uploads {
         }
         upload.partial.keep = true;
         // Gives its room back, now that it's counted as stored.
-        drop(upload);
+        drop(upload._room);
         Ok(Ok(stored.size))
     }
 
@@ -459,7 +454,7 @@ async fn may_upload(ctx: &Ctx, me: &UserInfo, target: &UploadTarget) -> anyhow::
             if !ctx.config().direct_messages {
                 return Ok(Err("direct messages are turned off on this server".into()));
             }
-            let someone = *to != me.uid && Uid::parse(to).is_some() && ctx.db.is_member(to).await?;
+            let someone = *to != me.uid && Uid::parse(to).is_some() && member_since(&ctx.db.pool, to).await?.is_some();
             Ok(if someone { Ok(()) } else { Err("they've never been on this server".into()) })
         }
     }
@@ -572,15 +567,6 @@ pub(crate) async fn claim_for_dm(
 }
 
 impl Db {
-    /// Whether `uid` has connected here and isn't banned.
-    async fn is_member(&self, uid: &str) -> anyhow::Result<bool> {
-        let row: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM users WHERE uid = ? AND ban_reason IS NULL")
-            .bind(uid)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.is_some())
-    }
-
     async fn attachment(&self, id: AttachmentId) -> anyhow::Result<Option<Stored>> {
         type Row = (String, String, Option<i64>, Option<String>, i64, bool);
         let row: Option<Row> =

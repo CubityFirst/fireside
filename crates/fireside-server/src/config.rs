@@ -18,7 +18,8 @@ pub struct Config {
     pub motd: String,
     /// UDP address to listen on.
     pub bind: SocketAddr,
-    /// `host:port` other people use to reach this server. Only used to print the invite link.
+    /// `host:port` other people use to reach this server: for the invite link, the IRC server's name
+    /// and self-signed certificate, and where browsers connect unless `web.webtransport_address` is set.
     pub public_address: String,
     /// Minimum identity security level. Each level doubles the work needed to make an identity.
     pub min_security_level: u8,
