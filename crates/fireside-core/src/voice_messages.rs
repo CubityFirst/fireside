@@ -4,10 +4,8 @@
 
 use std::sync::Arc;
 
+use fireside_audio::Audio;
 use fireside_audio::voice_message::{End, Progress, Recording, VoiceMessage};
-use fireside_audio::{Audio, AudioEvent};
-
-use crate::Event;
 
 /// Numbers a recording, or a time something was played, to tell news of an older one apart. The
 /// UI picks it.
@@ -39,11 +37,11 @@ pub enum VoiceMessageCommand {
 
 #[derive(Debug, Clone)]
 pub enum VoiceMessageEvent {
-    /// About 16 times a second. A microphone that can't be used is an [`Event::MicError`].
+    /// About 16 times a second. A microphone that can't be used is an [`crate::Event::MicError`].
     Recording(Progress),
     /// A recording ended, asked to or because there was no room for more.
     Recorded(Recording),
-    /// About 10 times a second. Speakers that can't be used are an [`Event::AudioError`].
+    /// About 10 times a second. Speakers that can't be used are an [`crate::Event::AudioError`].
     Playing { run: RunId, ms: u32 },
     /// One stopped playing by itself.
     Ended { run: RunId, end: End },
@@ -58,15 +56,4 @@ pub(crate) fn run(command: VoiceMessageCommand, audio: &Audio) {
         VoiceMessageCommand::Play { run, message, from_ms } => audio.play_message(run, message, from_ms),
         VoiceMessageCommand::Stop => audio.stop_message(),
     }
-}
-
-/// What the audio engine says about voice messages, or anything else it says.
-pub(crate) fn event(event: AudioEvent) -> Result<Event, AudioEvent> {
-    Ok(Event::VoiceMessage(match event {
-        AudioEvent::Recording(progress) => VoiceMessageEvent::Recording(progress),
-        AudioEvent::Recorded(recording) => VoiceMessageEvent::Recorded(recording),
-        AudioEvent::MessagePlaying { run, ms } => VoiceMessageEvent::Playing { run, ms },
-        AudioEvent::MessageEnded { run, end } => VoiceMessageEvent::Ended { run, end },
-        other => return Err(other),
-    }))
 }

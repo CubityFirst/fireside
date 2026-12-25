@@ -179,21 +179,18 @@ impl Reorder {
         ready
     }
 
-    /// Call regularly: a gap that didn't fill in time means waiting for a keyframe.
-    pub fn tick(&mut self, now: Instant) -> Ready {
-        let mut ready = Ready::default();
+    /// Call regularly: a gap that didn't fill in time means waiting for a keyframe. Returns whether
+    /// to ask for one now.
+    pub fn tick(&mut self, now: Instant) -> bool {
         if self.gap_since.is_some_and(|t| now.duration_since(t) >= GAP_TIMEOUT) {
             self.lose();
         }
-        ready.request_keyframe = self.should_request(now);
-        ready
+        self.should_request(now)
     }
 
     /// The decoder lost track: wait for a keyframe. Returns whether to ask for one now.
     pub fn decoder_failed(&mut self, now: Instant) -> bool {
-        self.waiting_key = true;
-        self.pending.clear();
-        self.gap_since = None;
+        self.lose();
         self.should_request(now)
     }
 

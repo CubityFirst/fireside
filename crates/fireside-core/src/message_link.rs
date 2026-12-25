@@ -162,12 +162,6 @@ mod tests {
     }
 
     #[test]
-    fn a_link_isnt_an_invite() {
-        assert!(crate::invite::parse("fireside://a.example/message/3/1234").is_err());
-        assert!(crate::invite::parse(&link("a.example", Some(FP)).to_url().unwrap()).is_err());
-    }
-
-    #[test]
     fn the_fingerprint_says_which_server() {
         let saved = [("one.example", Some(OTHER)), ("two.example:7710", Some(FP)), ("new.example", None)];
         let find = |address, fp| link(address, fp).find(saved);

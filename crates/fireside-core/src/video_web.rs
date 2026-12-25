@@ -341,13 +341,7 @@ impl Video {
                 let sound = w.view.sound.is_some();
                 let _ = s.control.send(ClientMsg::WatchVideo { session, stream, sound, av1 });
             }
-            let request = if w.view.lost_track.take() {
-                w.reorder.decoder_failed(now)
-            } else {
-                let ready = w.reorder.tick(now);
-                w.play(ready.frames);
-                ready.request_keyframe
-            };
+            let request = if w.view.lost_track.take() { w.reorder.decoder_failed(now) } else { w.reorder.tick(now) };
             if request {
                 w.keyframe_requests += 1;
                 let _ = s.control.send(ClientMsg::RequestKeyframe { session, stream });

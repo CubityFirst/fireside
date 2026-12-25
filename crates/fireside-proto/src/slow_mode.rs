@@ -2,7 +2,7 @@
 //!
 //! The server enforces it. A [`ClientMsg::SendText`](crate::ClientMsg::SendText) that comes too
 //! soon gets [`ServerMsg::TextTooSoon`](crate::ServerMsg::TextTooSoon) with the wait, and nothing
-//! is stored. Admins are exempt.
+//! is stored. Whoever has `BYPASS_SLOW_MODE` in the channel is exempt.
 
 use serde::{Deserialize, Serialize};
 

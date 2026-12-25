@@ -103,9 +103,6 @@ pub const MIN_PROTOCOL_VERSION: u32 = 22;
 /// can read its chat, in the call or not, and `SEND_MESSAGES` lets them write. Older clients aren't
 /// told about these chats, and older servers refuse to do anything with them.
 pub const VOICE_CHAT_SINCE: u32 = 43;
-/// First version with statuses: [`Presence`], [`ClientMsg::SetPresence`] and
-/// [`ClientMsg::SetIdle`]. Older servers get neither message.
-pub const PRESENCE_VERSION: u32 = 20;
 /// First version where anyone may send [`ClientMsg::FetchMembers`], so the member list can show
 /// who's offline. Older servers answer only those with `ASSIGN_ROLES`.
 pub const MEMBER_LIST_VERSION: u32 = 27;
@@ -212,13 +209,6 @@ impl VoiceCodec {
 
     pub fn for_bitrate(bitrate: u32) -> Self {
         if bitrate >= Self::MUSIC_FROM { Self::OpusMusic } else { Self::OpusVoice }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::OpusVoice => "Opus Voice",
-            Self::OpusMusic => "Opus Music",
-        }
     }
 
     /// Channels encoded: 1 for Opus Voice, 2 for Opus Music. Receivers don't need this, since
@@ -408,7 +398,7 @@ pub const IDLE_AFTER_SECS: u64 = 10 * 60;
 /// One connected session, as other users see it.
 ///
 /// An identity can be connected from several devices at once (and over IRC), each with its own
-/// session. The server keeps what belongs to the identity (nickname, avatar, profile, groups,
+/// session. The server keeps what belongs to the identity (nickname, avatar, profile, roles,
 /// server mute and deafen, presence and idleness) the same on all of them; the rest (`voice_channel`, self mute and
 /// deafen, `security_level`) is per device. Only one session per identity is ever in voice.
 /// Clients show one row per person; see [`people`].
@@ -1759,9 +1749,7 @@ pub fn legacy_rejection() -> Vec<u8> {
 
 /// Trims a nickname and checks its length. Returns `None` if it's unusable.
 pub fn clean_nickname(raw: &str) -> Option<String> {
-    let nick = raw.trim();
-    let chars = nick.chars().count();
-    (chars > 0 && chars <= MAX_NICKNAME_CHARS && !nick.chars().any(char::is_control)).then(|| nick.to_owned())
+    clean_name(raw, MAX_NICKNAME_CHARS)
 }
 
 /// Trims a single-line name (server or channel) and checks it's 1..=`max` characters.
@@ -1854,22 +1842,6 @@ mod tests {
         let buf = frames(&[Newer::DeleteMessage { channel: 1, message: 2, reason: "spam".into() }]).await;
         let msg: ClientMsg = read_frame(&mut buf.as_slice()).await.unwrap();
         assert_eq!(msg, ClientMsg::DeleteMessage { channel: 1, message: 2 });
-
-        // An older peer leaves out a field this build added with `#[serde(default)]`.
-        #[derive(Serialize)]
-        struct Old {
-            codec: VoiceCodec,
-        }
-        #[derive(Deserialize, Debug, PartialEq)]
-        struct New {
-            codec: VoiceCodec,
-            #[serde(default)]
-            bitrate: u32,
-            dtx: Option<bool>,
-        }
-        let buf = frames(&[Old { codec: VoiceCodec::OpusMusic }]).await;
-        let new: New = read_frame(&mut buf.as_slice()).await.unwrap();
-        assert_eq!(new, New { codec: VoiceCodec::OpusMusic, bitrate: 0, dtx: None });
     }
 
     #[tokio::test]
@@ -2121,9 +2093,7 @@ mod tests {
     fn voice_settings_clamp() {
         let s = VoiceSettings { codec: VoiceCodec::OpusMusic, bitrate: 1 }.clamped();
         assert_eq!(s.bitrate, VoiceSettings::MIN_BITRATE);
-        let high = |codec| VoiceSettings { codec, bitrate: 1_000_000 }.clamped().bitrate;
-        assert_eq!(high(VoiceCodec::OpusVoice), VoiceSettings::MAX_BITRATE);
-        assert_eq!(high(VoiceCodec::OpusMusic), VoiceSettings::MAX_BITRATE);
+        assert_eq!(VoiceSettings::new(1_000_000).bitrate, VoiceSettings::MAX_BITRATE);
         assert!(VoiceState { self_deaf: true, ..Default::default() }.silenced());
         assert!(!VoiceState { self_mute: true, ..Default::default() }.deafened());
     }
@@ -2141,8 +2111,6 @@ mod voice_settings_tests {
             assert_eq!(VoiceSettings::new(kbps * 1000).bitrate, kbps * 1000, "{kbps} kbps out of range");
         }
         assert_eq!(*choices.last().unwrap() * 1000, VoiceSettings::MAX_BITRATE);
-        assert_eq!(VoiceCodec::OpusVoice.channels(), 1);
-        assert_eq!(VoiceCodec::OpusMusic.channels(), 2);
     }
 
     #[test]

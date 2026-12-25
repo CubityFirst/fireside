@@ -25,8 +25,8 @@ fn main() {
     let voice_settings = VoiceSettings::new(kbps * 1000);
     let codec = voice_settings.codec;
     println!(
-        "{} at {} kbps, {} ch, {} ms packets",
-        codec.label(),
+        "{:?} at {} kbps, {} ch, {} ms packets",
+        codec,
         voice_settings.bitrate / 1000,
         codec.channels(),
         voice_settings.frame_ms()

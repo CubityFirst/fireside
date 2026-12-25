@@ -381,8 +381,8 @@ pub(crate) mod tests {
             }
             let ms = settings.frame_ms();
             println!(
-                "{:<10} {kbps:>3} kbps  {ms:>2} ms  {}ch  max {max:>4} B  avg {:>4} B",
-                codec.label(),
+                "{:<10?} {kbps:>3} kbps  {ms:>2} ms  {}ch  max {max:>4} B  avg {:>4} B",
+                codec,
                 codec.channels(),
                 total / count
             );

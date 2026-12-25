@@ -127,15 +127,9 @@ pub struct VideoLimits {
 }
 
 impl VideoLimits {
-    /// Fits `(width, height)` inside the limits, keeping the aspect ratio, never upscaling, and
-    /// rounding down to even numbers (H.264 4:2:0 wants even sizes).
-    pub fn fit(&self, width: u32, height: u32) -> (u32, u32) {
-        fit_within(width, height, self.max_width, self.max_height)
-    }
-
     /// Clamps a request to these limits.
     pub fn clamp(&self, request: ShareRequest) -> ShareRequest {
-        let (width, height) = self.fit(request.width, request.height);
+        let (width, height) = fit_within(request.width, request.height, self.max_width, self.max_height);
         ShareRequest { width, height, fps: request.fps.clamp(1, self.max_fps.max(1)), ..request }
     }
 }
@@ -181,7 +175,7 @@ impl Default for Limits {
 }
 
 /// Scales `(width, height)` down to fit a `max_w` x `max_h` box, keeping the aspect ratio. Never
-/// upscales. Results are even and at least [`MIN_DIMENSION`].
+/// upscales. Results are even (H.264 4:2:0 wants that) and at least [`MIN_DIMENSION`].
 pub fn fit_within(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let (width, height) = (width.max(1) as u64, height.max(1) as u64);
     let (max_w, max_h) = (max_w.max(MIN_DIMENSION) as u64, max_h.max(MIN_DIMENSION) as u64);

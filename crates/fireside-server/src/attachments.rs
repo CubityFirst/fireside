@@ -897,7 +897,7 @@ mod tests {
         bo.send(reply).await;
         let live = posted(&mut bo).unwrap();
         let original = live.reply.as_ref().unwrap().original.as_ref().unwrap();
-        assert!(original.attachment_only() && original.images == 2);
+        assert_eq!((original.snippet.as_str(), original.images), ("", 2));
         assert_eq!(s.ctx.db.history(channel).await.unwrap().pop().unwrap().reply, live.reply);
     }
 

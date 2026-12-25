@@ -269,7 +269,6 @@ async fn session(
     let frames: ReadableStreamDefaultReader =
         transport.0.incoming_unidirectional_streams().get_reader().unchecked_into();
     let video_rx = super::AbortOnDrop(rt::spawn(receive_video(frames, shared.clone(), server)));
-    // Voice packets: played by the audio engine, and they drive the speaking indicators.
     let reader: ReadableStreamDefaultReader = datagrams.datagrams_readable().get_reader().unchecked_into();
     let next = move || {
         let read = JsFuture::from(reader.read());

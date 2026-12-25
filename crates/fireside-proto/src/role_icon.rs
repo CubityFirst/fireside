@@ -60,17 +60,7 @@ mod tests {
     use crate::{AdminAction, ClientMsg, Permissions, RoleColor, ServerMsg, read_frame, write_frame};
 
     fn role(id: RoleId, color: Option<RoleColor>, icon: Option<RoleIcon>) -> Role {
-        Role {
-            id,
-            name: format!("r{id}"),
-            color,
-            permissions: Permissions::NONE,
-            position: id as i32,
-            hoist: false,
-            mentionable: false,
-            icon,
-            color_end: None,
-        }
+        Role { color, icon, ..crate::perms::tests::role(id, id as i32, Permissions::NONE) }
     }
 
     #[test]
