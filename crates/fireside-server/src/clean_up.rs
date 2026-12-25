@@ -252,6 +252,7 @@ mod tests {
     use super::*;
     use crate::conn::tests::{Device, Server, server};
     use crate::db::Pings;
+    use crate::test_db::TempDb;
 
     /// In every message of the channel to delete, and nowhere else. The index leaves out what a word
     /// has in common with the one before, so [`TRACE`] is what to look for.
@@ -373,10 +374,10 @@ mod tests {
     async fn leaves_what_deleting_it_all_at_once_does() {
         for messages in [FEW, 150] {
             let s = busy(messages).await;
-            let copy = Server { ctx: s.ctx.clone(), path: s.path.with_extension("copy.db") };
-            let into = format!("VACUUM INTO '{}'", copy.path.display());
+            let copy = TempDb::empty();
+            let into = format!("VACUUM INTO '{}'", copy.path().display());
             sqlx::query(sqlx::AssertSqlSafe(into)).execute(&s.ctx.db.pool).await.unwrap();
-            let old = Db::open(&copy.path).await.unwrap();
+            let old = Db::open(copy.path()).await.unwrap();
             run_sql(&old, &["DELETE FROM channels WHERE id = 100"]).await;
 
             assert!(traces(&s).await > 0);
