@@ -2,7 +2,7 @@
 //! pings.
 
 use fireside_proto::audit::{AuditEntry, AuditFilter, AuditKind, KEPT_DAYS};
-use fireside_proto::{ImageHash, bans};
+use fireside_proto::{ImageHash, automod, bans};
 use rune::{El, InlineIcon, Span, col, rich, row, text};
 
 use super::settings::card;
@@ -14,16 +14,18 @@ use crate::theme::{self, Palette};
 
 pub fn page(s: &State, server: &Server, p: &Palette) -> El {
     let log = &server.audit;
-    let filters =
-        [(AuditFilter::All, "All"), (AuditFilter::Members, "Kicks and bans"), (AuditFilter::Channels, "Channels")].map(
-            |(filter, label)| {
-                segment(format!("audit/filter-{filter:?}"), label, log.filter == filter, p)
-                    .role("radio")
-                    .checked(log.filter == filter)
-                    .on_press(move |s: &mut State| s.filter_audit(filter))
-            },
-        );
-    let top = row().w_full().gap(14.0).center_y().child(segments(filters.into(), p)).child(
+    let mut filters =
+        vec![(AuditFilter::All, "All"), (AuditFilter::Members, "Kicks and bans"), (AuditFilter::Channels, "Channels")];
+    if server.supports(automod::SINCE) {
+        filters.push((AuditFilter::Automod, "AutoMod"));
+    }
+    let filters = filters.into_iter().map(|(filter, label)| {
+        segment(format!("audit/filter-{filter:?}"), label, log.filter == filter, p)
+            .role("radio")
+            .checked(log.filter == filter)
+            .on_press(move |s: &mut State| s.filter_audit(filter))
+    });
+    let top = row().w_full().gap(14.0).center_y().child(segments(filters.collect(), p)).child(
         text(format!("Entries are kept for {KEPT_DAYS} days."))
             .font(theme::LABEL)
             .color(p.faint)
@@ -52,6 +54,7 @@ pub fn page(s: &State, server: &Server, p: &Palette) -> El {
             AuditFilter::All => "Nothing has been logged yet.",
             AuditFilter::Members => "No kicks or bans have been logged.",
             AuditFilter::Channels => "No changes to channels have been logged.",
+            AuditFilter::Automod => "No messages AutoMod held have been decided on, and its list hasn't changed.",
         };
         content = content.child(note(nothing).key("audit/empty"));
     }
@@ -96,7 +99,11 @@ fn entry_row(s: &State, server: &Server, e: &AuditEntry, last: bool, p: &Palette
     }
     // Names can be anyone's, so the tooltip has the UIDs.
     let mut exact = format!("{} by {} ({})", super::timestamp::full(e.at), e.by.name, e.by.id);
-    if matches!(e.kind, AuditKind::Kick | AuditKind::Ban | AuditKind::Unban) {
+    let to_someone = matches!(
+        e.kind,
+        AuditKind::Kick | AuditKind::Ban | AuditKind::Unban | AuditKind::HeldApproved | AuditKind::HeldDeclined
+    );
+    if to_someone {
         exact += &format!(", to {} ({})", e.target.name, e.target.id);
     }
     let ago = super::members::ago(unix_now().saturating_sub(e.at));

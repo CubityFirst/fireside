@@ -30,7 +30,8 @@ use crate::db::Db;
 /// With no more messages than this, a channel is deleted with everything in it in one go.
 const FEW: i64 = 20;
 /// What goes with a channel straight away: whatever refers to one, but for messages and attachments.
-const BELONGINGS: [&str; 5] = ["app_channels", "channel_overwrites", "last_commands", "read_positions", "webhooks"];
+const BELONGINGS: [&str; 6] =
+    ["app_channels", "channel_overwrites", "held_messages", "last_commands", "read_positions", "webhooks"];
 /// Files or blank messages deleted in one step, or messages blanked that are only noted as gone in
 /// the index.
 const BATCH: i64 = 100;

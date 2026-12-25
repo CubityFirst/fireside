@@ -20,6 +20,7 @@ use fireside_deps as _;
 
 mod attach;
 mod audit;
+mod automod;
 mod bans;
 #[cfg(not(target_arch = "wasm32"))]
 mod camera;
@@ -311,8 +312,16 @@ const SCENES: &[Scene] = &[
     ("audit-more-failed", audit_log_more_failed),
     ("audit-channels", audit_log_channels),
     ("audit-empty", audit_log_empty),
+    ("audit-automod", audit_log_automod),
     ("audit-loading", audit_log_loading),
     ("audit-failed", audit_log_failed),
+    ("automod", automod_held),
+    ("automod-author", automod_author),
+    ("automod-bar", automod_bar),
+    ("automod-words", automod_words),
+    ("automod-words-empty", automod_words_empty),
+    ("automod-words-loading", automod_words_loading),
+    ("automod-words-failed", automod_words_failed),
     ("kicked", kicked),
     ("banned", banned),
     ("banned-long", banned_long),
@@ -1434,6 +1443,7 @@ fn demo_audit() -> Vec<fireside_proto::audit::AuditEntry> {
         kind,
         target,
         channel: None,
+        place: None,
         role: None,
         reason: String::new(),
         changes: Vec::new(),
@@ -1542,6 +1552,49 @@ fn audit_log_channels(s: &mut State) {
     show_audit(s, AuditFilter::Channels, entries, None);
 }
 
+/// What was decided about messages AutoMod held, and changes to its list.
+fn audit_log_automod(s: &mut State) {
+    use fireside_proto::audit::{AuditChange, AuditEntry, AuditField, AuditKind, AuditSubject};
+    let person = |nick: &str| AuditSubject { id: demo_uid(nick), name: nick.into() };
+    let word = |old: &str, new: &str| AuditChange {
+        field: AuditField::Word,
+        permission: Permissions::NONE,
+        old: old.into(),
+        new: new.into(),
+    };
+    let blank = demo_audit().remove(0);
+    let entry = |by: &str, kind, target: &str, changes| AuditEntry {
+        by: person(by),
+        kind,
+        target: person(target),
+        channel: Some(ChannelKind::Text),
+        place: Some(AuditSubject { id: "1".into(), name: "general".into() }),
+        reason: String::new(),
+        changes,
+        ..blank.clone()
+    };
+    let more = AuditChange { field: AuditField::MoreWords, ..word("0", "14") };
+    let entries = vec![
+        entry("Juniper", AuditKind::HeldDeclined, "Fennel", vec![word("", "free money"), word("", "casino*")]),
+        entry("Wren", AuditKind::HeldApproved, "Moss", vec![word("", "crypto")]),
+        AuditEntry {
+            channel: Some(ChannelKind::Voice),
+            place: Some(AuditSubject { id: "3".into(), name: "Lounge".into() }),
+            ..entry("Bramble", AuditKind::HeldWithdrawn, "Bramble", vec![word("", "giveaway")])
+        },
+        entry("ember", AuditKind::AutomodWords, "", vec![word("", "crypto")]),
+        entry(
+            "ember",
+            AuditKind::AutomodWords,
+            "",
+            vec![word("nft", ""), word("", "casino*"), word("", "giveaway"), more],
+        ),
+    ];
+    let numbered = (0..).zip(entries);
+    let entries = numbered.map(|(i, e)| AuditEntry { id: 90 - i, at: blank.at - i * i * 3_000, ..e }).collect();
+    show_audit(s, AuditFilter::Automod, entries, None);
+}
+
 fn audit_log_empty(s: &mut State) {
     show_audit(s, AuditFilter::All, Vec::new(), None);
 }
@@ -1549,6 +1602,82 @@ fn audit_log_empty(s: &mut State) {
 fn audit_log_failed(s: &mut State) {
     audit_log_loading(s);
     demo_says(s, ServerMsg::Error { message: "You're asking for pages too quickly.".into() });
+}
+
+/// #general with room between its messages, for one that's waiting.
+fn automod_chat(s: &mut State) {
+    members_offline(s);
+    for m in s.servers[0].messages.get_mut(&1).into_iter().flatten() {
+        (m.id, m.sent_at) = (m.id * 10, m.id * 300);
+    }
+}
+
+fn demo_held(id: i64, nick: &str, body: &str, words: &[&str]) -> fireside_proto::automod::HeldMessage {
+    let words = words.iter().map(|w| w.to_string()).collect();
+    fireside_proto::automod::HeldMessage { message: chat_message(id, nick, id * 30, body, None), words }
+}
+
+/// Messages waiting for you to decide: one between others, one last with a file, and one in
+/// another channel.
+fn automod_held(s: &mut State) {
+    automod_chat(s);
+    let middle = demo_held(25, "Fennel", "get your **free money** at totally-real.example", &["free money"]);
+    let words = ["free money", "casino*", "giveaway", "crypto"];
+    let long = "Giveaway! Free money from the casinos, paid in crypto. ".repeat(4);
+    let mut last = demo_held(55, "Moss", &long, &words);
+    last.message.attachments = vec![demo_attachment(3, "winners.zip", "application/zip", 21_400)];
+    let mut elsewhere = demo_held(56, "Fennel", "free money", &["free money"]);
+    elsewhere.message.channel = 2;
+    demo_says(s, ServerMsg::HeldMessages(vec![middle, last, elsewhere]));
+}
+
+/// Your own, when you aren't a moderator, and another that was declined.
+fn automod_author(s: &mut State) {
+    automod_chat(s);
+    set_roles(s, demo_roles(), &[MEMBER]);
+    let declined = demo_held(54, "ember", "giveaway", &[]);
+    demo_says(s, ServerMsg::MessageHeld(declined.clone()));
+    demo_says(s, ServerMsg::MessageHeld(demo_held(55, "ember", "anyone want this giveaway code?", &[])));
+    demo_says(
+        s,
+        ServerMsg::HeldReviewed(fireside_proto::automod::HeldReview {
+            channel: 1,
+            message: 54,
+            author_uid: declined.message.author_uid,
+            outcome: fireside_proto::automod::HeldOutcome::Declined,
+        }),
+    );
+}
+
+/// Waiting further back than what's on screen.
+fn automod_bar(s: &mut State) {
+    automod_chat(s);
+    let page = (100..160).map(|id| chat_message(id, "Juniper", id * 30, "still here", None)).collect();
+    s.servers[0].messages.insert(1, page);
+    let held = |id| demo_held(id, "Fennel", "free money", &["free money"]);
+    demo_says(s, ServerMsg::HeldMessages(vec![held(25), held(26)]));
+}
+
+fn automod_words_loading(s: &mut State) {
+    members_offline(s);
+    s.open_server_settings(ServerTab::Automod);
+}
+
+fn automod_words(s: &mut State) {
+    automod_words_loading(s);
+    let long = "a phrase that is as long as a server will take, sixty chars";
+    let words = ["casino*", "crypto", "free money", "giveaway", long];
+    demo_says(s, ServerMsg::AutomodWords(words.map(str::to_owned).to_vec()));
+}
+
+fn automod_words_empty(s: &mut State) {
+    automod_words_loading(s);
+    demo_says(s, ServerMsg::AutomodWords(Vec::new()));
+}
+
+fn automod_words_failed(s: &mut State) {
+    automod_words_loading(s);
+    demo_says(s, ServerMsg::Error { message: "You're doing that too quickly.".into() });
 }
 
 fn demo_disconnects(s: &mut State) {

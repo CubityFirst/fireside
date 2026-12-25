@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use fireside_proto::automod::HeldOutcome;
 use fireside_proto::integration::author_kind;
 use fireside_proto::{
     AdminAction, Channel, ChannelId, ChannelKind, ClientMsg, IDLE_AFTER_SECS, MAX_NICKNAME_CHARS, MAX_TEXT_LEN,
@@ -197,10 +198,10 @@ struct Irc<S> {
     /// Text channels this connection has left. Everyone is in every channel otherwise.
     parted: HashSet<ChannelId>,
     next_batch: u32,
-    /// The range of message ids replayed per channel (the channel's latest ones, so contiguous
-    /// there). Live copies of those still in the queue are
-    /// skipped, so nothing shows twice.
-    replayed: HashMap<ChannelId, (i64, i64)>,
+    /// The ids of the messages replayed per channel. Live copies of those still in the queue are
+    /// skipped, so nothing shows twice. Not just the first and last: one a moderator approves later
+    /// can belong between them.
+    replayed: HashMap<ChannelId, HashSet<i64>>,
     /// What this identity's other IRC connections tell this one.
     notes: Option<mpsc::UnboundedReceiver<Note>>,
 
@@ -1095,6 +1096,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
                 return Ok(Flow::Quit);
             }
             ServerMsg::Error { message } => self.notice(&message),
+            // Moderators decide in the app. Whoever sent it from here hears what became of it.
+            ServerMsg::MessageHeld(held) => {
+                if self.own_sent.contains(&held.message.id) {
+                    self.held_notice(held.message.channel, "is waiting for a moderator to approve it");
+                }
+            }
+            ServerMsg::HeldReviewed(review) => {
+                let mine = self.own_sent.contains(&review.message);
+                if review.outcome != HeldOutcome::Approved {
+                    self.own_sent.remove(&review.message);
+                }
+                match review.outcome {
+                    HeldOutcome::Approved if mine => self.held_notice(review.channel, "was approved"),
+                    HeldOutcome::Declined if mine => self.held_notice(review.channel, "was declined by a moderator"),
+                    _ => {}
+                }
+            }
             ServerMsg::TextTooSoon { channel, retry_after_ms, reason } => {
                 let chan = self.chan_names.get(&channel).cloned().unwrap_or_else(|| "*".to_owned());
                 let secs = retry_after_ms.div_ceil(1000).max(1);
@@ -1151,6 +1169,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
             // Only the app shows the audit log.
             | ServerMsg::AuditLog { .. }
             | ServerMsg::AuditLogged(_)
+            // So are held messages, and AutoMod's words.
+            | ServerMsg::HeldMessages(_)
+            | ServerMsg::AutomodWords(_)
             | ServerMsg::RoleUpdateDone { .. }
             // Browsers only.
             | ServerMsg::Challenge { .. }
@@ -1418,8 +1439,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
         if !self.sees(id) {
             return Ok(());
         }
-        let (Some(oldest), Some(newest)) = (messages.first(), messages.last()) else { return Ok(()) };
-        self.replayed.insert(id, (oldest.message.id, newest.message.id));
+        if messages.is_empty() {
+            return Ok(());
+        }
+        self.replayed.insert(id, messages.iter().map(|m| m.message.id).collect());
         let chan = self.chan_names.get(&id).cloned().unwrap_or_default();
         let batch = self.open_batch("chathistory", &chan);
         for stored in &messages {
@@ -1468,13 +1491,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Irc<S> {
     }
 
     /// A message as it's posted, from the event queue.
+    /// Says what became of a message AutoMod held.
+    fn held_notice(&mut self, channel: ChannelId, what: &str) {
+        let chan = self.chan_names.get(&channel).cloned().unwrap_or_else(|| "a channel".into());
+        self.notice(&format!("Your message in {chan} {what}."));
+    }
+
     async fn live_text(&mut self, message: &TextMessage) -> anyhow::Result<()> {
         if !self.chan_names.contains_key(&message.channel) || self.parted.contains(&message.channel) {
             return Ok(());
         }
         // Already shown by the replay on JOIN.
-        if self.replayed.get(&message.channel).is_some_and(|&(oldest, newest)| (oldest..=newest).contains(&message.id))
-        {
+        if self.replayed.get(&message.channel).is_some_and(|ids| ids.contains(&message.id)) {
             return Ok(());
         }
         // Our own messages come back only as an echo, if the client wants one. Messages from our
@@ -4050,6 +4078,43 @@ mod tests {
         let heard = admin.received();
         assert!(heard.contains(&ServerMsg::BanLifted { uid: meowth.clone() }));
         assert!(heard.iter().any(|m| matches!(m, ServerMsg::MemberUpdated(m) if m.uid == meowth && !m.banned)));
+    }
+
+    /// Whoever sent it hears what becomes of it, and an approved one reaches everyone, even those who
+    /// joined since and were shown what's around it.
+    #[tokio::test]
+    async fn a_held_message_from_irc_is_answered_and_arrives_once_approved() {
+        let s = server().await;
+        let general = general(&s.ctx);
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let words = fireside_proto::AdminAction::ChangeAutomodWords { add: vec!["bad".into()], remove: Vec::new() };
+        admin.send(ClientMsg::Admin(words)).await;
+        let (mut ash, _) = Client::connect(&s.ctx, "ash", "").await;
+        ash.ask("PRIVMSG #general :before").await;
+        ash.send("PRIVMSG #general :bad").await;
+        ash.until(|l| l.contains("NOTICE") && l.contains("#general is waiting")).await;
+        ash.ask("PRIVMSG #general :bad too").await;
+        ash.ask("PRIVMSG #general :after").await;
+        let (mut misty, welcome) = Client::connect(&s.ctx, "misty", "server-time").await;
+        let shown = [welcome, misty.sync().await].concat();
+        assert!(shown.iter().any(|l| l.ends_with(":before")) && shown.iter().any(|l| l.ends_with(":after")));
+        assert!(!shown.iter().any(|l| l.contains(":bad")), "{shown:#?}");
+
+        let held: Vec<i64> = admin
+            .received()
+            .iter()
+            .filter_map(|m| if let ServerMsg::MessageHeld(h) = m { Some(h.message.id) } else { None })
+            .collect();
+        admin.send(ClientMsg::ReviewHeld { message: held[0], approve: true }).await;
+        admin.send(ClientMsg::ReviewHeld { message: held[1], approve: false }).await;
+        let got = misty.until(|l| l.contains("PRIVMSG #general :bad")).await;
+        assert_eq!(got.iter().filter(|l| l.contains("PRIVMSG #general :bad")).count(), 1, "{got:#?}");
+        // It's theirs, so like the rest of what they send it isn't echoed.
+        let got = ash.until(|l| l.contains("was declined")).await;
+        assert!(!got.iter().any(|l| l.contains("PRIVMSG")), "{got:#?}");
+        assert!(got.iter().any(|l| l.contains("was approved")), "{got:#?}");
+        let history = s.ctx.db.history(general).await.unwrap();
+        assert_eq!(history.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["before", "bad", "after"]);
     }
 
     /// What's done from IRC is in the audit log as from the app. IRC itself doesn't show it.

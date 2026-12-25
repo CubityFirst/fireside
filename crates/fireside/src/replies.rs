@@ -264,6 +264,13 @@ impl State {
         self.replies.reveal = Some((area, key));
     }
 
+    /// Goes to a message that's waiting for a moderator, which is on screen.
+    pub(crate) fn flash_held(&mut self, message: MessageId, tx: &mut Tx) {
+        self.replies.jump = None;
+        self.flash_row(CHAT_SCROLL, crate::ui::automod::row_key(message));
+        self.reveal_pending(tx);
+    }
+
     /// Scrolls to a message a jump found, now that there's a `Tx` to do it with.
     pub fn reveal_pending(&mut self, tx: &mut Tx) {
         if let Some((area, key)) = self.replies.reveal.take() {
@@ -469,7 +476,9 @@ impl State {
         if newer {
             self.replies.newer = None;
         }
-        let found = self.landing(messages, message, start).filter(|_| jump);
+        // With nothing after it, the last one is as near as it gets.
+        let last = messages.last().filter(|_| self.replies.near && end).map(|m| m.id);
+        let found = self.landing(messages, message, start).or(last).filter(|_| jump);
         if jump && found.is_none() {
             // What was on screen stays.
             return self.jump_failed(id);

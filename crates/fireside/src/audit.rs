@@ -90,6 +90,16 @@ impl State {
         self.command(fireside_core::Command::Send { server, msg });
     }
 
+    /// The history of AutoMod: what was decided about messages it held, and changes to its list.
+    pub fn open_automod_history(&mut self) {
+        let Some(index) = self.selected else { return };
+        let audit = &mut self.servers[index].audit;
+        if audit.filter != AuditFilter::Automod {
+            *audit = AuditLog::of(AuditFilter::Automod);
+        }
+        self.open_server_settings(ServerTab::Audit);
+    }
+
     pub fn filter_audit(&mut self, filter: AuditFilter) {
         let Some(index) = self.selected.filter(|i| self.servers[*i].audit.filter != filter) else { return };
         self.servers[index].audit = AuditLog::of(filter);
@@ -158,6 +168,7 @@ pub fn sentence(e: &AuditEntry) -> Sentence {
     let by = Sentence::default().name_or(&e.by.name, "Someone");
     let target = e.target.name.as_str();
     let person = |s: Sentence| s.name_or(target, "someone");
+    let place = |s: Sentence| s.channel(e.place.as_ref().map_or("", |p| p.name.as_str()), e.channel);
     match e.kind {
         AuditKind::Kick => person(by.say(" kicked ")),
         AuditKind::Ban => person(by.say(" banned ")),
@@ -184,7 +195,47 @@ pub fn sentence(e: &AuditEntry) -> Sentence {
         },
         AuditKind::CategoryDeleted => by.say(" deleted ").category(target),
         AuditKind::CategoryMoved => by.say(" moved ").category(target).say(ELSEWHERE),
+        AuditKind::HeldApproved => place(person(by.say(" approved a message from ")).say(" in ")),
+        AuditKind::HeldDeclined => place(person(by.say(" declined a message from ")).say(" in ")),
+        AuditKind::HeldWithdrawn => place(by.say(" deleted their message, which was waiting for approval in ")),
+        AuditKind::AutomodWords => match (words(e, |c| &c.old), words(e, |c| &c.new)) {
+            ((_, 0), (_, 0)) | ((_, 1..), (_, 1..)) => by.say(" changed AutoMod's list"),
+            ((_, 0), (list, count)) => by.say(&format!(" added {} to AutoMod's list", one_or_count(&list, count))),
+            ((list, count), _) => by.say(&format!(" took {} off AutoMod's list", one_or_count(&list, count))),
+        },
         AuditKind::Unknown => by.say(" did something this version of Fireside doesn't know about. Update to see it."),
+    }
+}
+
+/// The words an entry has on one side of its changes, and how many there were with those it doesn't
+/// list.
+fn words(e: &AuditEntry, side: fn(&AuditChange) -> &str) -> (Vec<&str>, usize) {
+    let of = |field| e.changes.iter().filter(move |c| c.field == field).map(side);
+    let list: Vec<&str> = of(AuditField::Word).filter(|w| !w.trim().is_empty()).collect();
+    let more: usize = of(AuditField::MoreWords).filter_map(|n| n.parse::<usize>().ok()).fold(0, usize::saturating_add);
+    let count = list.len().saturating_add(more);
+    (list, count)
+}
+
+fn quoted(word: &str) -> String {
+    format!("\u{201c}{word}\u{201d}")
+}
+
+fn one_or_count(list: &[&str], count: usize) -> String {
+    match list {
+        [word] if count == 1 => quoted(word),
+        _ if count == 1 => "1 word".to_owned(),
+        _ => format!("{count} words"),
+    }
+}
+
+/// `list` in quotes, and how many of `count` that leaves out. `None` if there's nothing to list.
+fn listed((list, count): (Vec<&str>, usize)) -> Option<String> {
+    let shown: Vec<String> = list.iter().map(|w| quoted(w)).collect();
+    match count - list.len() {
+        _ if list.is_empty() => None,
+        0 => Some(shown.join(", ")),
+        more => Some(format!("{} and {more} more", shown.join(", "))),
     }
 }
 
@@ -223,12 +274,26 @@ fn noun(field: AuditField) -> Option<&'static str> {
         AuditField::Bitrate => "bitrate",
         AuditField::Category => "category",
         AuditField::Permission => "permissions",
-        AuditField::Unknown => return None,
+        AuditField::Word | AuditField::MoreWords | AuditField::Unknown => return None,
     })
 }
 
 /// One line for each change, old → new, but for those the sentence has already said in full.
 pub fn details(e: &AuditEntry) -> Vec<String> {
+    match e.kind {
+        AuditKind::HeldApproved | AuditKind::HeldDeclined | AuditKind::HeldWithdrawn => {
+            return listed(words(e, |c| &c.new)).map(|words| format!("Held for {words}")).into_iter().collect();
+        }
+        AuditKind::AutomodWords => {
+            let (off, on) = (words(e, |c| &c.old), words(e, |c| &c.new));
+            if off.1 + on.1 == 1 {
+                return Vec::new();
+            }
+            let on = listed(on).map(|words| format!("Added: {words}"));
+            return on.into_iter().chain(listed(off).map(|words| format!("Taken off: {words}"))).collect();
+        }
+        _ => {}
+    }
     let said = |c: &AuditChange| match (e.kind, c.field) {
         // Nothing's known of what these are about.
         (AuditKind::Unknown, _) => true,
@@ -251,7 +316,9 @@ fn detail(c: &AuditChange) -> String {
         AuditField::Permission => permission_info(c.permission)
             .map_or("A permission this version of Fireside doesn't know about", |info| info.label),
         // Nor would its values mean anything.
-        AuditField::Unknown => return "Something this version of Fireside doesn't know about".to_owned(),
+        AuditField::Word | AuditField::MoreWords | AuditField::Unknown => {
+            return "Something this version of Fireside doesn't know about".to_owned();
+        }
     };
     format!("{what}: {} → {}", value(c.field, &c.old), value(c.field, &c.new))
 }
@@ -349,7 +416,12 @@ mod tests {
 
     fn entry(id: i64, kind: AuditKind) -> AuditEntry {
         let target = match kind {
-            AuditKind::Kick | AuditKind::Ban | AuditKind::Unban => "Rook",
+            AuditKind::Kick
+            | AuditKind::Ban
+            | AuditKind::Unban
+            | AuditKind::HeldApproved
+            | AuditKind::HeldDeclined
+            | AuditKind::HeldWithdrawn => "Rook",
             AuditKind::CategoryCreated
             | AuditKind::CategoryRenamed
             | AuditKind::CategoryDeleted
@@ -363,6 +435,7 @@ mod tests {
             kind,
             target: subject(target),
             channel: Some(ChannelKind::Text),
+            place: None,
             role: None,
             reason: String::new(),
             changes: Vec::new(),
@@ -589,6 +662,10 @@ mod tests {
             K::CategoryRenamed => "Juniper renamed the category Games",
             K::CategoryDeleted => "Juniper deleted the category Games",
             K::CategoryMoved => "Juniper moved the category Games to another place in the list",
+            K::HeldApproved => "Juniper approved a message from Rook in an unnamed channel",
+            K::HeldDeclined => "Juniper declined a message from Rook in an unnamed channel",
+            K::HeldWithdrawn => "Juniper deleted their message, which was waiting for approval in an unnamed channel",
+            K::AutomodWords => "Juniper changed AutoMod's list",
             K::Unknown => "Juniper did something this version of Fireside doesn't know about. Update to see it.",
         };
         // Whatever's missing or odd, there's a sentence, and the names in it are where they're said to be.
@@ -600,6 +677,8 @@ mod tests {
             AuditField::Bitrate,
             AuditField::Category,
             AuditField::Permission,
+            AuditField::Word,
+            AuditField::MoreWords,
             AuditField::Unknown,
         ];
         for kind in K::ALL.into_iter().chain([K::Unknown]) {
@@ -610,6 +689,7 @@ mod tests {
                         let mut e = changed(kind, &[(field, name, ""), (field, "", name)]);
                         e.channel = channel;
                         (e.by, e.target, e.role) = (subject(name), subject(name), Some(subject(name)));
+                        e.place = Some(subject(name));
                         for some in [2, 1, 0] {
                             e.changes.truncate(some);
                             let said = sentence(&e);
@@ -659,6 +739,69 @@ mod tests {
         ];
         for (changes, says, listed) in cases {
             assert_eq!(update(changes), (format!("Juniper {says}"), listed.to_owned()));
+        }
+    }
+
+    #[test]
+    fn automod_entries_name_the_channel_and_the_words() {
+        use AuditField::{MoreWords, Word};
+        let says = |kind, changes: &[_]| {
+            let e = AuditEntry { place: Some(subject("general")), ..changed(kind, changes) };
+            (sentence(&e).text, details(&e).join("; "))
+        };
+        let (text, why) = says(AuditKind::HeldDeclined, &[(Word, "", "bad*"), (Word, "", "free money")]);
+        assert_eq!(text, "Juniper declined a message from Rook in #general");
+        assert_eq!(why, "Held for \u{201c}bad*\u{201d}, \u{201c}free money\u{201d}");
+        let cases: [(&[_], &str, &str); 5] = [
+            (&[(Word, "", "bad")], "added \u{201c}bad\u{201d} to AutoMod's list", ""),
+            (&[(Word, "bad", "")], "took \u{201c}bad\u{201d} off AutoMod's list", ""),
+            (
+                &[(Word, "", "a"), (Word, "", "b"), (MoreWords, "0", "30")],
+                "added 32 words to AutoMod's list",
+                "Added: \u{201c}a\u{201d}, \u{201c}b\u{201d} and 30 more",
+            ),
+            (
+                &[(Word, "a", ""), (Word, "b", "")],
+                "took 2 words off AutoMod's list",
+                "Taken off: \u{201c}a\u{201d}, \u{201c}b\u{201d}",
+            ),
+            (
+                &[(Word, "a", ""), (Word, "", "b")],
+                "changed AutoMod's list",
+                "Added: \u{201c}b\u{201d}; Taken off: \u{201c}a\u{201d}",
+            ),
+        ];
+        for (changes, text, listed) in cases {
+            assert_eq!(says(AuditKind::AutomodWords, changes), (format!("Juniper {text}"), listed.to_owned()));
+        }
+    }
+
+    #[test]
+    fn automod_has_its_history_a_click_away() {
+        let (mut rt, mut asked) = window(PROTOCOL_VERSION);
+        open(&mut rt, ServerTab::Audit);
+        asked();
+        open(&mut rt, ServerTab::Automod);
+        says(&mut rt, ServerMsg::AutomodWords(Vec::new()));
+        click(&mut rt, "automod/history");
+        assert_eq!(asked(), [(None, AuditFilter::Automod)], "and not everything first");
+        page(&mut rt, None, AuditFilter::Automod, Vec::new(), None);
+        assert!(rt.find("audit/empty").is_some());
+        says(&mut rt, ServerMsg::AuditLogged(kick(3)));
+        says(&mut rt, ServerMsg::AuditLogged(entry(4, AuditKind::HeldDeclined)));
+        assert_eq!(ids(&rt), [4]);
+        // It takes the permission for the log.
+        open(&mut rt, ServerTab::Automod);
+        roles(&mut rt, |admin| admin.permissions = Permissions::EDIT_SERVER);
+        assert!(rt.find("automod/word").is_some() && rt.find("automod/history").is_none());
+    }
+
+    #[test]
+    fn servers_without_automod_have_no_filter_for_it() {
+        for (version, there) in [(fireside_proto::automod::SINCE, true), (audit::SINCE, false)] {
+            let (mut rt, _asked) = window(version);
+            open(&mut rt, ServerTab::Audit);
+            assert_eq!(rt.find("audit/filter-Automod").is_some(), there, "{version}");
         }
     }
 

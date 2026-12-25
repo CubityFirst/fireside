@@ -6,7 +6,8 @@
 //!   else in the folder is touched, in case it's shared with something else.
 //! - **Who may fetch one** is decided on every chunk: for a channel's file whoever can see the
 //!   channel at that moment, for a direct message's its two people, and before a message has
-//!   claimed it only the uploader. Anyone else hears what they'd hear about a file that doesn't
+//!   claimed it only the uploader, along with the moderators while the message is held for them
+//!   (see [`crate::automod`]). Anyone else hears what they'd hear about a file that doesn't
 //!   exist.
 //! - **Space** is bounded per file, per member and in total ([`Config`]), counting uploads still
 //!   on their way at their full size, so many at once can't slip past together. A full server
@@ -411,6 +412,7 @@ impl Uploads {
             target: upload.target.clone(),
             size: upload.size,
             claimed: false,
+            held: false,
         };
         let _gate = ctx.attachments.gate.lock().await;
         // `false`: another connection got there first with the same id.
@@ -471,6 +473,7 @@ pub async fn fetch(ctx: &Ctx, viewer: Option<&UserInfo>, id: AttachmentId, offse
     let theirs = stored.uploader == viewer.uid;
     let allowed = match &stored.target {
         _ if !stored.claimed => theirs,
+        UploadTarget::Channel(channel) if stored.held => theirs || ctx.moderates(viewer, *channel),
         UploadTarget::Channel(channel) => ctx.can_view(viewer, *channel),
         UploadTarget::Dm(to) => theirs || *to == viewer.uid,
     };
@@ -507,26 +510,40 @@ pub struct Stored {
     size: u64,
     /// A message has it.
     claimed: bool,
+    /// That message is waiting for a moderator (see [`crate::automod`]).
+    held: bool,
 }
 
 /// Why a message's files can't go with it.
 pub const FILES_MISSING: &str = "a file you attached isn't on the server any more; attach it again";
 
-/// Claims `ids`, in that order, for message `message` in `channel`. False if any isn't an
+/// The message that gets a file.
+pub(crate) enum Holder {
+    Message(MessageId),
+    /// One that's waiting for a moderator.
+    Held(MessageId),
+}
+
+/// Claims `ids`, in that order, for a message in `channel`. False if any isn't an
 /// unclaimed file of `uid`'s for that channel; then nothing in the transaction should be kept.
-pub(crate) async fn claim_for_message(
+pub(crate) async fn claim(
     tx: &mut sqlx::SqliteConnection,
     ids: &[AttachmentId],
     uid: &str,
     channel: ChannelId,
-    message: MessageId,
+    holder: Holder,
 ) -> anyhow::Result<bool> {
+    let (message, held) = match holder {
+        Holder::Message(id) => (Some(id), None),
+        Holder::Held(id) => (None, Some(id)),
+    };
     for (position, id) in ids.iter().enumerate() {
         let done = sqlx::query(
-            "UPDATE attachments SET claimed = 1, message_id = ?, position = ?, created_at = ?
+            "UPDATE attachments SET claimed = 1, message_id = ?, held_id = ?, position = ?, created_at = ?
              WHERE id = ? AND uploader = ? AND channel_id = ? AND claimed = 0",
         )
         .bind(message)
+        .bind(held)
         .bind(position as i64)
         .bind(now())
         .bind(&id.0[..])
@@ -568,15 +585,17 @@ pub(crate) async fn claim_for_dm(
 
 impl Db {
     async fn attachment(&self, id: AttachmentId) -> anyhow::Result<Option<Stored>> {
-        type Row = (String, String, Option<i64>, Option<String>, i64, bool);
-        let row: Option<Row> =
-            sqlx::query_as("SELECT file, uploader, channel_id, dm_to, size, claimed FROM attachments WHERE id = ?")
-                .bind(&id.0[..])
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(row.and_then(|(file, uploader, channel, dm_to, size, claimed)| {
+        type Row = (String, String, Option<i64>, Option<String>, i64, bool, bool);
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT file, uploader, channel_id, dm_to, size, claimed, held_id IS NOT NULL FROM attachments
+             WHERE id = ?",
+        )
+        .bind(&id.0[..])
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.and_then(|(file, uploader, channel, dm_to, size, claimed, held)| {
             let target = channel.map(UploadTarget::Channel).or(dm_to.map(UploadTarget::Dm))?;
-            Some(Stored { file, uploader, target, size: size as u64, claimed })
+            Some(Stored { file, uploader, target, size: size as u64, claimed, held })
         }))
     }
 

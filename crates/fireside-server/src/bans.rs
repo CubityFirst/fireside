@@ -211,6 +211,7 @@ impl Ctx {
         // Before anything that can fail: from here on they're banned.
         self.expel(uid, &reason, true);
         drop(posting);
+        self.drop_held_of(uid).await?;
         // What they sent people privately goes, as the messages do.
         self.attachments.sweep_soon();
         self.log_removal(&me, AuditKind::Ban, uid, &name, reason).await;

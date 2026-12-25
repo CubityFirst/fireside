@@ -971,7 +971,9 @@ list in the app, and there it can only ban people who are connected.
 **Server settings → Audit log** lists who did what, newest first: kicks, bans and lifted bans with
 their reasons; channels created, deleted, moved or edited (name, topic, slow mode and bitrate, before
 and after); changes to a channel's permissions; and categories created, renamed, deleted or moved.
-What's done over IRC is in it too. It can show everything, only kicks and bans, or only channels.
+What's done over IRC is in it too. It also has AutoMod's history: who approved, declined or
+took back which person's message, in which channel and for which words, and what was added to the list
+or taken off it. It can show everything, only kicks and bans, only channels, or only AutoMod.
 
 - **Who can see it:** people with the View audit log permission. It covers every channel, including
   ones they can't see themselves, and the reasons for kicks and bans, so give it to people you'd
@@ -982,6 +984,30 @@ What's done over IRC is in it too. It can show everything, only kicks and bans, 
   entry still reads once the person or channel is gone.
 - **Older versions:** it starts when the server is updated to protocol 57; nothing from before is in
   it. Older apps don't show it, and leave the permission as it is when they edit a role.
+
+**Server settings → AutoMod** is a list of words and phrases that hold a message back until a
+moderator has looked at it. A held message shows in the chat only to its author and to people who can
+delete other people's messages in channels they can see, who get **Approve** and **Decline** under it
+and a count beside the channel's name. Approved, it appears for everyone where it would have been,
+with the time it was sent. Declined, it's deleted and its author is told.
+
+- **What matches:** whole words, in any case and through formatting like `**bold**`. A `*` at the
+  start or end matches part of a word: `bad*` also holds "badly". Different spellings (`b4d`, accents)
+  aren't caught unless they're on the list too. Up to 500 words and phrases of 60 characters.
+- **What's checked:** what people write in channels and voice channels' chats, from the app or IRC,
+  sent now or scheduled. Editing a listed word into a message is refused. Not checked: people who can
+  delete messages, webhooks and apps, the names of files, and direct messages, which the server can't
+  read.
+- **Who changes the list:** people with the Edit server permission; only they can see it. Moderators
+  are shown which words held a message, and its author isn't.
+- **Limits:** 10 messages waiting per person and 100 on a server; more are refused. They wait until
+  someone decides, their author deletes them or is banned, or the channel is deleted.
+- **History:** **View history** opens the audit log at what was decided, for people with the View
+  audit log permission. It doesn't have what the messages said, so a declined one is really gone.
+  Messages that went because their author was banned or the channel was deleted aren't listed one by
+  one.
+- **Older versions:** it needs protocol 58. On older apps and over IRC, the author gets a notice that
+  the message is waiting, and nobody can approve or decline.
 
 While someone types in a channel, everyone else viewing it sees "Juniper is typing…" above
 the message box, until their message arrives or eight seconds after their last keystroke.

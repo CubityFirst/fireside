@@ -51,7 +51,7 @@ type RoleRow = (i64, String, Option<i64>, i64, i64, i64, i64, Option<i64>, Optio
 /// id, author uid, author nickname, body, sent at, pings (space-separated UIDs), mass mention,
 /// role pings (space-separated ids), edited at, [`PinColumns`], then [`ReplyColumns`]. Select it
 /// with `message_columns!`.
-type MessageRow = (
+pub(crate) type MessageRow = (
     i64,
     String,
     String,
@@ -99,6 +99,39 @@ macro_rules! message_query {
     };
 }
 
+/// The `sent_ms` for a message to channel `?1` at `?2`. They're unique and increasing per channel
+/// (see migration 0008), counting the held ones too, which may go in later. It's also after
+/// everyone's read markers for the channel: an IRC client may mark it read up to this very
+/// millisecond, or the clock may have been set back since, and nobody has read what hasn't been
+/// sent.
+macro_rules! next_ms {
+    () => {
+        "MAX(?2, COALESCE((SELECT MAX(sent_ms) FROM messages WHERE channel_id = ?1), 0) + 1, \
+         COALESCE((SELECT MAX(sent_ms) FROM held_messages WHERE channel_id = ?1), 0) + 1, \
+         COALESCE((SELECT MAX(read_ms) FROM read_markers WHERE target = 'c:' || ?1), 0) + 1)"
+    };
+}
+pub(crate) use next_ms;
+
+/// Notes who the `@here` in message `id` reached.
+pub(crate) async fn add_here_pings(
+    tx: &mut sqlx::SqliteConnection,
+    id: MessageId,
+    here: &[String],
+) -> anyhow::Result<()> {
+    if !here.is_empty() {
+        sqlx::query(
+            "INSERT INTO here_pings (message_id, uid)
+             SELECT ?, uid FROM users WHERE uid IN (SELECT value FROM json_each(?))",
+        )
+        .bind(id)
+        .bind(serde_json::to_string(here)?)
+        .execute(tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// The [`Reply`] for a message's [`ReplyColumns`].
 pub(crate) fn reply_from((to, uid, nickname, body): ReplyColumns) -> Option<Reply> {
     let original = match (uid, nickname, body) {
@@ -113,7 +146,7 @@ fn pin_from((at, by_uid, by_nickname): PinColumns) -> Option<Pin> {
     Some(Pin { at: at?, by_uid: by_uid?, by_nickname: by_nickname.unwrap_or_default() })
 }
 
-fn message_from_row(channel: ChannelId, row: MessageRow) -> TextMessage {
+pub(crate) fn message_from_row(channel: ChannelId, row: MessageRow) -> TextMessage {
     let (
         id,
         author_uid,
@@ -1264,7 +1297,15 @@ impl Db {
     ) -> anyhow::Result<Option<TextMessage>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut message = Self::store_message(&mut tx, channel, author, body, pings, reply).await?;
-        if !crate::attachments::claim_for_message(&mut tx, files, author.0, channel, message.id).await? {
+        if !crate::attachments::claim(
+            &mut tx,
+            files,
+            author.0,
+            channel,
+            crate::attachments::Holder::Message(message.id),
+        )
+        .await?
+        {
             return Ok(None);
         }
         tx.commit().await?;
@@ -1287,40 +1328,28 @@ impl Db {
         reply: Option<Reply>,
     ) -> anyhow::Result<TextMessage> {
         let Pings { people: pings, mass, roles: role_pings, here } = pings;
-        // `sent_ms` is unique and increasing per channel (see migration 0008); `sent_at` is its
-        // second. It's also after everyone's read markers for the channel: an IRC client may mark
-        // it read up to this very millisecond, or the clock may have been set back since, and
-        // nobody has read what hasn't been sent.
-        let (id, sent_at): (i64, i64) = sqlx::query_as(
+        // `sent_at` is the second of `sent_ms`.
+        let (id, sent_at): (i64, i64) = sqlx::query_as(concat!(
             "INSERT INTO messages
                  (channel_id, author_uid, author_nickname, body, sent_at, sent_ms, pings, mass_mention, role_pings,
                   reply_to)
-             SELECT ?1, ?2, ?3, ?4, t / 1000, t, ?6, ?7, ?8, ?9 FROM (
-                 SELECT MAX(?5, COALESCE((SELECT MAX(sent_ms) FROM messages WHERE channel_id = ?1), 0) + 1,
-                     COALESCE((SELECT MAX(read_ms) FROM read_markers WHERE target = 'c:' || ?1), 0) + 1) AS t
-             )
-             RETURNING id, sent_at",
-        )
+             SELECT ?1, ?3, ?4, ?5, t / 1000, t, ?6, ?7, ?8, ?9 FROM (SELECT ",
+            next_ms!(),
+            " AS t) RETURNING id, sent_at"
+        ))
         .bind(channel)
+        .bind(now_ms())
         .bind(uid)
         .bind(nickname)
         .bind(body)
-        .bind(now_ms())
         .bind(pings.join(" "))
         .bind(mass.map(MassMention::word))
         .bind(role_pings.iter().map(i64::to_string).collect::<Vec<_>>().join(" "))
         .bind(reply.as_ref().map(|r| r.to))
         .fetch_one(&mut *tx)
         .await?;
-        if mass == Some(MassMention::Here) && !here.is_empty() {
-            sqlx::query(
-                "INSERT INTO here_pings (message_id, uid)
-                 SELECT ?, uid FROM users WHERE uid IN (SELECT value FROM json_each(?))",
-            )
-            .bind(id)
-            .bind(serde_json::to_string(&here)?)
-            .execute(&mut *tx)
-            .await?;
+        if mass == Some(MassMention::Here) {
+            add_here_pings(&mut *tx, id, &here).await?;
         }
         Ok(TextMessage {
             id,

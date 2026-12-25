@@ -3,6 +3,7 @@
 mod add;
 mod attachments;
 mod audit;
+pub(crate) mod automod;
 mod bans;
 pub mod call;
 mod call_stats;
@@ -332,6 +333,7 @@ fn breadcrumbs(s: &State) -> Vec<(String, Option<Crumb>)> {
                 ServerTab::Members => "Members",
                 ServerTab::Bans => "Bans",
                 ServerTab::Audit => "Audit log",
+                ServerTab::Automod => "AutoMod",
                 ServerTab::Notifications => "Notifications",
                 ServerTab::Local => "This device",
             }));

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
+use fireside_proto::automod::HeldMessage;
 use fireside_proto::perms::hoisted_role;
 use fireside_proto::{
     Category, CategoryId, Channel, ChannelId, ChannelKind, MassMention, Member, MessageId, Permissions, Presence,
@@ -19,7 +20,8 @@ use super::widgets::{
     self, Kind, button, icon_button, ping_badge, section, separator, user_picture, user_picture_presence, voice_badges,
 };
 use super::{
-    attachments, channel_links, emoji, emoji_picker, gif_picker, integrations, markdown, names, reply, role_icon,
+    attachments, automod, channel_links, emoji, emoji_picker, gif_picker, integrations, markdown, names, reply,
+    role_icon,
 };
 use crate::attach::Item;
 use crate::channel_admin::{CategoryDrag, ChannelDrag, DialogKind, Dragged, DropSlot};
@@ -274,7 +276,7 @@ fn channel_list(s: &State, mut list: El, server: &Server, p: &Palette) -> El {
             let is_dragged = Some(c.id) == dragged_channel;
             let shown = !collapsed || server.text_channel == Some(c.id) || server.my_voice_channel() == Some(c.id);
             // One with something new shows even in a folded category.
-            let shown = shown || server.reads.is_unread(c.id);
+            let shown = shown || server.reads.is_unread(c.id) || server.to_review(c.id) > 0;
             if shown {
                 if !is_dragged && channel_line(index) {
                     block = block.child(drop_line(p));
@@ -401,6 +403,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
                 p,
             )
             .label(label)
+            .children(automod::badge(server, c, p))
             .on_press(move |s: &mut State| s.select_text_channel(id))
         }
         ChannelKind::Voice => {
@@ -418,6 +421,7 @@ fn channel_item(s: &State, server: &Server, c: &Channel, arrange: bool, p: &Pale
                 .label(label)
                 .help(format!("{} kbps. {action}", c.voice.bitrate / 1000))
                 .on_press(move |s: &mut State| s.toggle_voice(id))
+                .children(automod::badge(server, c, p))
                 .children(super::voice_chat::row_button(server, c, p))
         }
     };
@@ -678,6 +682,52 @@ fn chat_room(s: &State, server: &Server, window: f32) -> f32 {
     window - BESIDE - beside
 }
 
+/// Who wrote message `m`, for above it: their picture, and their name with when they sent it.
+/// `author` is them, if they're online: that shows their live avatar.
+pub(super) fn author(s: &State, server: &Server, m: &TextMessage, author: Option<&UserInfo>, p: &Palette) -> (El, El) {
+    let mut pic = match author {
+        Some(u) => user_picture(s, u, 38.0, false, p),
+        None => integrations::author_picture(s, server, &m.author_uid, &m.author_nickname, 38.0, p),
+    };
+    let name = text(author.map_or(m.author_nickname.clone(), |u| u.nickname.clone())).font(theme::TITLE);
+    let mut name = names::colored(name, author.and_then(|u| server.name_color(&u.roles)), p.text)
+        .single_line()
+        .truncate_fade()
+        .shrink();
+    // Authors open their card; offline ones show what the server remembers.
+    let session = author.map(|u| u.session);
+    let (pic_key, name_key) = (format!("msg-{}/avatar", m.id), format!("msg-{}/author", m.id));
+    let badge = integrations::badge(&m.author_uid, p);
+    if badge.is_none() {
+        pic = pic.key(pic_key.clone()).role("button").on_press(on_author(session, m, pic_key));
+        name = name.key(name_key.clone()).role("button").on_press(on_author(session, m, name_key));
+    } else {
+        // Webhooks and apps have no card. The badge stays in sight past a long name.
+        name = name.truncate_fade().shrink();
+    }
+    let sent = text(super::timestamp::header(m.sent_at))
+        .font(theme::LABEL)
+        .color(p.faint)
+        .single_line()
+        .help(super::timestamp::full(m.sent_at));
+    // Goes by what they hold now, like the name's colour: neither shows for someone offline.
+    let icon = author
+        .and_then(|u| role_icon::of(s, server, &u.roles, role_icon::CHAT_SIZE, format!("msg-{}/role-icon", m.id)));
+    let name = role_icon::after(name, icon);
+    (pic, row().w_full().gap(8.0).center_y().child(name).children(badge).child(sent))
+}
+
+/// A row among a channel's messages.
+#[derive(Clone, Copy)]
+enum ChatRow<'a> {
+    /// Above the first new message.
+    NewLine,
+    /// And whether it carries on the run of the one before it.
+    Message(&'a TextMessage, bool),
+    /// Waiting for a moderator.
+    Held(&'a HeldMessage),
+}
+
 /// The open channel's messages and message box: in the main area, or beside the call they belong
 /// to. `room` is how wide that is, and how high the window is.
 fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -> El {
@@ -764,24 +814,40 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
     let online = server.status == Status::Online && channel.is_some();
     let may_send = channel.is_some_and(|c| server.can_in(c.id, Permissions::SEND_MESSAGES));
     let now = crate::slow_mode::now_ms();
+    let waiting = channel.map(|c| s.held_shown(server, c.id)).unwrap_or_default();
     match channel.and_then(|c| server.messages.get(&c.id)) {
-        Some(list) if !list.is_empty() => {
+        Some(list) if !list.is_empty() || !waiting.is_empty() => {
             // The picker reacting to a message keeps its controls up while the pointer is in it.
             let reacting_to = s.reacting_to();
             let line_above = super::mentions::line_above(s, list);
             // A card opened from a message stays beside it.
             let card = s.profile_card.as_ref().and_then(|c| crate::replies::row_message(&c.anchor));
             // Runs of messages from one author stack under a single avatar and name, with wider
-            // spacing between the runs. The line above the first new message is a row too (`None`).
-            let mut shown: Vec<(Option<&TextMessage>, bool)> = Vec::with_capacity(list.len() + 1);
-            let mut rows = Vec::with_capacity(list.len() + 1);
+            // spacing between the runs. Messages waiting for a moderator go where they would be, and
+            // end a run. The line above the first new message is a row too.
+            let mut shown: Vec<ChatRow> = Vec::with_capacity(list.len() + waiting.len() + 1);
+            let mut rows = Vec::with_capacity(list.len() + waiting.len() + 1);
+            let gap = |rows: &[Row]| if rows.is_empty() { 0.0 } else { 12.0 };
+            // It and the message it becomes are never both there, so they can have the same id.
+            let held_row = |h: &HeldMessage, rows: &[Row]| Row {
+                id: h.message.id as u128,
+                gap: gap(rows),
+                height: None,
+                look: rows::look(("held", server.moderates(h.message.channel), h.words.len())),
+                keep: card == Some(h.message.id),
+            };
+            let mut waiting = waiting.into_iter().peekable();
             for (i, m) in list.iter().enumerate() {
+                while let Some(h) = waiting.next_if(|h| h.message.id < m.id) {
+                    rows.push(held_row(h, &rows));
+                    shown.push(ChatRow::Held(h));
+                }
                 let new = line_above == Some(m.id);
-                let continues = !new && i > 0 && continues_group(&list[i - 1], m);
-                let gap = |rows: &[Row]| if rows.is_empty() { 0.0 } else { 12.0 };
+                let after_held = matches!(shown.last(), Some(ChatRow::Held(_)));
+                let continues = !new && !after_held && i > 0 && continues_group(&list[i - 1], m);
                 if new {
                     rows.push(Row { id: u128::MAX, gap: gap(&rows), height: None, look: 0, keep: false });
-                    shown.push((None, false));
+                    shown.push(ChatRow::NewLine);
                 }
                 let edits = s.is_editing(m.channel, m.id);
                 let reactions = m.reactions.iter().map(|r| (&r.emoji, r.count)).collect::<Vec<_>>();
@@ -793,7 +859,11 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
                     look: rows::look(look),
                     keep: edits || [s.hovered_message, reacting_to, card].contains(&Some(m.id)),
                 });
-                shown.push((Some(m), continues));
+                shown.push(ChatRow::Message(m, continues));
+            }
+            for h in waiting {
+                rows.push(held_row(h, &rows));
+                shown.push(ChatRow::Held(h));
             }
             let list = List {
                 name: CHAT_SCROLL,
@@ -802,15 +872,28 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
                 below: 0.0,
                 from_bottom: true,
             };
-            // Links, spoilers and files.
-            let stop = |i: usize| {
-                shown[i].0.is_some_and(|m| {
+            // Links, spoilers, files and what to do about a held one.
+            let stop = |i: usize| match shown[i] {
+                ChatRow::NewLine => false,
+                ChatRow::Held(_) => true,
+                ChatRow::Message(m, _) => {
                     !m.attachments.is_empty() || ["://", "||", "#!"].iter().any(|link| m.body.contains(link))
-                })
+                }
             };
-            let key = |i: usize| shown[i].0.map_or_else(String::new, |m| crate::replies::row_key(m.id));
+            let key = |i: usize| match shown[i] {
+                ChatRow::NewLine => String::new(),
+                ChatRow::Held(h) => automod::row_key(h.message.id),
+                ChatRow::Message(m, _) => crate::replies::row_key(m.id),
+            };
             let message = |i: usize| {
-                let (Some(m), continues) = shown[i] else { return super::mentions::line(p) };
+                let (m, continues) = match shown[i] {
+                    ChatRow::NewLine => return super::mentions::line(p),
+                    ChatRow::Held(h) => {
+                        let author = authors.get(h.message.author_uid.as_str()).copied();
+                        return automod::held(s, server, h, author, &nicknames, p);
+                    }
+                    ChatRow::Message(m, continues) => (m, continues),
+                };
                 let (pic, mut content) = if continues {
                     // Line the text up under the first message's, past the avatar's column; the
                     // time of day shows there while the pointer is on the message.
@@ -826,40 +909,7 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
                     }
                     (gutter, col().grow(1.0).shrink().gap(3.0))
                 } else {
-                    // Show the live avatar when the author is online.
-                    let author = authors.get(m.author_uid.as_str()).copied();
-                    let mut pic = match author {
-                        Some(u) => user_picture(s, u, 38.0, false, p),
-                        None => integrations::author_picture(s, server, &m.author_uid, &m.author_nickname, 38.0, p),
-                    };
-                    let name =
-                        text(author.map_or(m.author_nickname.clone(), |u| u.nickname.clone())).font(theme::TITLE);
-                    let mut name = names::colored(name, author.and_then(|u| server.name_color(&u.roles)), p.text)
-                        .single_line()
-                        .truncate_fade()
-                        .shrink();
-                    // Authors open their card; offline ones show what the server remembers.
-                    let session = author.map(|u| u.session);
-                    let (pic_key, name_key) = (format!("msg-{}/avatar", m.id), format!("msg-{}/author", m.id));
-                    let badge = integrations::badge(&m.author_uid, p);
-                    if badge.is_none() {
-                        pic = pic.key(pic_key.clone()).role("button").on_press(on_author(session, m, pic_key));
-                        name = name.key(name_key.clone()).role("button").on_press(on_author(session, m, name_key));
-                    } else {
-                        // Webhooks and apps have no card. The badge stays in sight past a long name.
-                        name = name.truncate_fade().shrink();
-                    }
-                    let sent = text(super::timestamp::header(m.sent_at))
-                        .font(theme::LABEL)
-                        .color(p.faint)
-                        .single_line()
-                        .help(super::timestamp::full(m.sent_at));
-                    // Goes by what they hold now, like the name's colour: neither shows for someone offline.
-                    let icon = author.and_then(|u| {
-                        role_icon::of(s, server, &u.roles, role_icon::CHAT_SIZE, format!("msg-{}/role-icon", m.id))
-                    });
-                    let name = role_icon::after(name, icon);
-                    let heading = row().w_full().gap(8.0).center_y().child(name).children(badge).child(sent);
+                    let (pic, heading) = author(s, server, m, authors.get(m.author_uid.as_str()).copied(), p);
                     (pic, col().grow(1.0).shrink().gap(3.0).child(heading))
                 };
                 // Markdown, or big emoji when that's all the message is.
@@ -1030,6 +1080,7 @@ fn chat(s: &State, server: &Server, (room, window_h): (f32, f32), p: &Palette) -
         .child(messages);
     body = body
         .children(super::mentions::bar(s, p))
+        .children(automod::bar(s, server, p))
         .child(s.rows.watch(CHAT_SCROLL, scroll))
         .children(super::search::detached_bar(s, p))
         .child(crate::typing::indicator(server, p))

@@ -10,6 +10,7 @@ use web_time::{SystemTime, UNIX_EPOCH};
 
 use fireside_core::ServerEvent;
 use fireside_core::files::JobId;
+use fireside_proto::automod::HeldMessage;
 use fireside_proto::slow_mode::PRESETS;
 use fireside_proto::{ChannelId, Permissions, ServerMsg, TextLimit};
 use rune::{PopupItem, PopupMenu, Tx};
@@ -176,7 +177,12 @@ impl State {
             _ => return,
         };
         match msg {
-            ServerMsg::Text(m) if m.author_uid == self.me.uid => {
+            // One a moderator just approved was answered when it was held.
+            ServerMsg::Text(m) if self.servers[index].automod.was_held(m.id) => {}
+            // Held or not, it's the answer to what was sent.
+            ServerMsg::Text(m) | ServerMsg::MessageHeld(HeldMessage { message: m, .. })
+                if m.author_uid == self.me.uid =>
+            {
                 let job = self.attach.job_of(server, m);
                 self.slow_mode.echoed((server, m.channel), job, now);
             }

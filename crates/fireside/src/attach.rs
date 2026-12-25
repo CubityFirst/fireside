@@ -20,6 +20,7 @@ use fireside_core::{Command, ServerEvent};
 use fireside_proto::attachment::{
     self, MAX_FILE_BYTES, MAX_NAME, MAX_PER_MESSAGE, UNKNOWN_TYPE, clean_media_type, clean_name, is_picture, size_label,
 };
+use fireside_proto::automod::{HeldOutcome, HeldReview};
 use fireside_proto::image::{ImageFormat, sniff};
 use fireside_proto::{ChannelId, Permissions, RoleId, ServerMsg, TextMessage};
 use rune::{ClipboardContent, FileDialogOptions, FileHandle, SurfaceFit, TextEdit, Tx};
@@ -787,6 +788,8 @@ impl State {
         let server = self.servers[index].bookmark.id;
         let messages: &[TextMessage] = match event {
             ServerEvent::Message(ServerMsg::Text(m)) => std::slice::from_ref(m),
+            // Taken, though not everyone sees it yet.
+            ServerEvent::Message(ServerMsg::MessageHeld(held)) => std::slice::from_ref(&held.message),
             ServerEvent::Message(
                 ServerMsg::History { messages, .. }
                 | ServerMsg::HistoryBefore { messages, .. }
@@ -848,7 +851,10 @@ impl State {
                 ServerMsg::MessageDeleted { .. }
                 | ServerMsg::ChannelsUpdated(_)
                 | ServerMsg::History { .. }
-                | ServerMsg::HistoryAround { .. },
+                | ServerMsg::HistoryAround { .. }
+                | ServerMsg::HeldMessages(_)
+                // One that was approved is a message next, with the same files.
+                | ServerMsg::HeldReviewed(HeldReview { outcome: HeldOutcome::Declined | HeldOutcome::Removed, .. }),
             ) => Some(false),
             _ => None,
         }
@@ -880,8 +886,7 @@ impl State {
         let a = &mut self.attach;
         let on_messages: HashSet<_> = s
             .into_iter()
-            .flat_map(|s| s.messages.values().chain(s.pins.values()))
-            .flatten()
+            .flat_map(|s| s.messages.values().chain(s.pins.values()).flatten().chain(s.automod.messages()))
             .flat_map(|m| &m.attachments)
             .map(|a| a.id)
             .collect();
