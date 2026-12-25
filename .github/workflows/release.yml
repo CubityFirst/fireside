@@ -187,13 +187,24 @@ jobs:
         with:
           key: web
 
-      # The build needs the CLI at exactly the version of the wasm-bindgen crate in Cargo.lock.
+      # The build needs the CLI at exactly the version of the wasm-bindgen crate in Cargo.lock. Its own
+      # release has it built already; compiling it takes over a minute, so that's only if it's missing.
       - name: Install the wasm-bindgen CLI
         run: |
           VERSION=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "wasm-bindgen"))')
           if [ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $VERSION" ]; then
-            cargo install wasm-bindgen-cli --version "$VERSION" --locked --force
+            NAME="wasm-bindgen-$VERSION-$(uname -m)-unknown-linux-musl"
+            URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$VERSION/$NAME.tar.gz"
+            cd "$RUNNER_TEMP"
+            if curl -fsSL --retry 3 --remote-name-all "$URL" "$URL.sha256sum"; then
+              sha256sum --check "$NAME.tar.gz.sha256sum"
+              tar -xzf "$NAME.tar.gz"
+              install "$NAME/wasm-bindgen" "$HOME/.cargo/bin/"
+            else
+              cargo install wasm-bindgen-cli --version "$VERSION" --locked --force
+            fi
           fi
+          [ "$(wasm-bindgen --version)" = "wasm-bindgen $VERSION" ]
 
       # For the compressed copies the server sends (see tools/compress-web.py).
       - name: Install Brotli
