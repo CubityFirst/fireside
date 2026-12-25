@@ -104,8 +104,14 @@ impl Saved {
         if self.db.get().is_some() && !held() {
             return None;
         }
-        // Waits for the database to open.
-        let _permit = self.reads.acquire().await.ok()?;
+        // Waits for the database to open. Not for ever, whatever became of that.
+        let Some(permit) = in_time(self.reads.acquire()).await else {
+            if self.db.get().is_none() {
+                self.give_up("it never opened");
+            }
+            return None;
+        };
+        let _permit = permit.ok()?;
         let db = self.db.get().filter(|_| held())?;
         let read = async {
             let files = transaction(db, IdbTransactionMode::Readonly)?.object_store(FILES)?;
