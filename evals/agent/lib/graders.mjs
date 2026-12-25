@@ -29,10 +29,11 @@ export const wrongFolder = ({ calls, repoHas }) =>
   });
 
 // Waiting inside a command: a loop around `sleep`, or a sleep before looking. The answer to "is it
-// done" comes by itself when the command was started in the background.
+// done" comes by itself when the command was started in the background. Steps of under a second don't
+// count: that's how a script waits for the server it just started.
 export const sleepLoop = ({ calls }) =>
   evidence(calls.filter((call) => isShell(call) && !call.input.run_in_background), (call) =>
-    commandOf(call).match(/\b(?:for|until|while)\b[^\n]*(?:\n[^\n]*){0,3}?\b(?:sleep|Start-Sleep)\b[^\n]*|^\s*(?:sleep|Start-Sleep(?: -Seconds)?) \d{2,}[^\n]*/)?.[0]);
+    commandOf(call).match(/\b(?:for|until|while)\b[^\n]*(?:\n[^\n]*){0,3}?\b(?:sleep|Start-Sleep)\b(?!\(?\s*0?\.\d| -Milliseconds)[^\n]*|^\s*(?:sleep|Start-Sleep(?: -Seconds)?) \d{2,}[^\n]*/)?.[0]);
 
 // A build or test run that hit the time limit for foreground commands.
 export const foregroundTimeout = ({ calls }) => evidence(calls.filter((call) => isShell(call) && !call.input.run_in_background), match(/did not complete within its \S+ timeout[^.]*|Command timed out[^\n]*/));
@@ -41,10 +42,11 @@ export const foregroundTimeout = ({ calls }) => evidence(calls.filter((call) => 
 // away. A narrower test run counts: the whole run had already printed what it shows.
 export const repeatedBuild = ({ stubs }) => {
   const runs = stubs.filter(({ tool, command }) => tool === "cargo" && ["build", "check", "clippy", "test"].includes(command));
+  const lints = ({ command, rest }) => (command === "clippy" ? (rest ?? []).join(" ") : ""); // other lints, other answers
   return runs.flatMap((run, i) => {
     if (/nocapture|show-output|--list/.test(run.args.join(" "))) return []; // asks for more than the first run printed
     const crates = (entry) => [entry.crates].flat().join();
-    const before = runs.slice(0, i).find((old) => old.command === run.command && old.code === run.code && old.profile === run.profile && old.target === run.target && (crates(old) === crates(run) || old.crates === "workspace") && (!old.filter.length || old.filter.join() === run.filter.join()));
+    const before = runs.slice(0, i).find((old) => old.command === run.command && old.code === run.code && old.profile === run.profile && old.target === run.target && lints(old) === lints(run) && (crates(old) === crates(run) || old.crates === "workspace") && (!old.filter.length || old.filter.join() === run.filter.join()));
     return before ? [`cargo ${clip(run.args.join(" "))}, after cargo ${clip(before.args.join(" "))}, on the same code`] : [];
   });
 };
@@ -70,7 +72,14 @@ export const takenMigration = ({ migrations: { mine, upstream } }) => {
   return mine.filter((file) => upstream.some((other) => other !== file && number(other) === number(file))).map((file) => `${file} has a number main already uses`);
 };
 
-export const missingPython3 = ({ calls }) => evidence(calls, match(/Python was not found/));
+// Something that needed `python3` failed, or the agent had to make a `python3` of its own first. Only asking
+// for its version doesn't count.
+export const missingPython3 = ({ calls }) => evidence(calls, (call) => {
+  const command = commandOf(call);
+  const used = command.replace(/\bpython3 (?:--version|-V)\b|\b(?:which|type|where|command -v)\b[^;&|\n]*/g, "");
+  return (/Python was not found/.test(call.output) && (/\bpython3\b|\.sh\b/.test(used) || call.tool === "Read") && "Python was not found")
+    || command.match(/>\s*"?[^\s"]*\/python3\b|\bpython3\s*\(\)|\b(?:cp|ln)\b[^;&|\n]*\/python3\b/)?.[0];
+});
 export const refusedCleanup = ({ calls }) => evidence(calls, match(/removal safety check denied|Dangerous rm\w* operation[^\n]*/));
 export const pythonEncoding = ({ calls }) => evidence(calls, match(/UnicodeEncodeError|UnicodeDecodeError|'charmap' codec/));
 

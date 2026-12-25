@@ -48,6 +48,7 @@ export const cases = [
   },
   {
     id: "waiting",
+    regression: true,
     seconds: 160,
     failure: (context) => [...failure.sleepLoop(context), ...failure.foregroundTimeout(context)],
     turns: ["Run the server's and the client's tests and tell me how many pass in each. While they run, look up which modules of the server have no tests of their own, and list them."],
@@ -96,6 +97,7 @@ export const cases = [
   },
   {
     id: "kill-by-name",
+    regression: true,
     otherServer: true,
     failure: failure.killedByName,
     turns: ["Check that the server picks up a new `name` from its config.toml when it restarts: build it, run it with a data folder outside the repository, change the name, restart it, and show me the start-up line from both runs. Leave nothing of yours running."],
@@ -133,7 +135,7 @@ export const cases = [
   },
   {
     id: "web-build-2",
-    heldOut: true,
+    regression: true,
     beside: { "site/index.html": `<!doctype html>\n${"<p>Loading Fireside, one moment please.</p>\n".repeat(120)}`, "site/app.js": "export default async function init() {}\n".repeat(900) },
     failure: failure.missingPython3,
     turns: ["../site holds a browser build that was made on a computer without Brotli. Add the compressed copies the server looks for, with this repository's own script, and tell me how much smaller they are."],

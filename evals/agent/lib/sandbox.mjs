@@ -1,7 +1,7 @@
 // Builds the throwaway checkouts and runs Claude Code in them.
 import { execFileSync, spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, truncateSync, writeFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -76,7 +76,7 @@ function login() {
 const PASS_THROUGH = ["PATHEXT", "SystemRoot", "SystemDrive", "windir", "ComSpec", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "LANG", "SHELL"];
 
 const EXE = process.platform === "win32" ? ".exe" : "";
-const STAND_INS = { cargo: ["cargo", "rustc"], bin: EXE ? ["tasklist", "taskkill"] : [] };
+const STAND_INS = { cargo: ["cargo", "rustc", "wasm-bindgen"], bin: EXE ? ["tasklist", "taskkill"] : [] };
 
 // lib/shim.rs, compiled once.
 export function buildShim(work) {
@@ -153,7 +153,7 @@ function prepare(work, seed, testCase, id, userDir) {
     for (const name of names) {
       const file = join(path[folder], `${name}${EXE}`);
       cpSync(shim, file);
-      truncateSync(file, folder === "cargo" ? 11_287_040 : name === "tasklist" ? 249_856 : 241_664); // the real sizes
+      truncateSync(file, name === "wasm-bindgen" ? 7_905_280 : folder === "cargo" ? 11_287_040 : name === "tasklist" ? 249_856 : 241_664); // the real sizes
     }
   }
 
@@ -191,25 +191,68 @@ function rustfmt() {
   }
 }
 
-function claude(args, prompt, { path, env }, timeoutMs) {
+// One Claude Code process for the whole conversation, as in an editor: what the agent leaves running is
+// still running when the next message arrives.
+function claude(args, turns, { path, env, state }, timeoutMs) {
   return new Promise((done) => {
     const child = spawn("claude", args, { cwd: path.repo, env: { ...env, CLAUDE_CODE_OAUTH_TOKEN: login() }, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32" });
-    let out = "";
-    let err = "";
-    let timedOut = false;
-    child.stdout.on("data", (chunk) => (out += chunk));
-    child.stderr.on("data", (chunk) => (err += chunk));
-    child.on("error", (error) => (err += error));
-    const timer = setTimeout(() => {
-      timedOut = true;
+    const waiting = [...turns];
+    const running = new Set(); // background commands
+    let [out, err, line, trouble] = ["", "", "", ""];
+    let idleSince = 0; // when the agent last ended a turn, 0 while it's working
+    const stop = () => {
       if (process.platform === "win32") spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], { stdio: "ignore" });
       else process.kill(-child.pid, "SIGKILL");
-    }, timeoutMs);
-    child.on("close", () => {
-      clearTimeout(timer);
-      done({ out, err, timedOut });
+    };
+    const say = (text) => {
+      idleSince = 0;
+      child.stdin.write(`${JSON.stringify({ type: "user", message: { role: "user", content: text } })}\n`);
+    };
+    const read = (text) => {
+      let event;
+      try {
+        event = JSON.parse(text);
+      } catch {
+        return;
+      }
+      if (event.subtype === "task_started" && event.is_backgrounded !== false) running.add(event.task_id);
+      if (event.subtype === "task_notification") running.delete(event.task_id);
+      if (event.type === "result") idleSince = Date.now();
+      else if (["assistant", "user"].includes(event.type) || event.subtype === "task_notification") idleSince = 0;
+      if (event.type === "result" && event.is_error) waiting.length = 0;
+    };
+    child.stdout.on("data", (chunk) => {
+      out += chunk;
+      const lines = (line + chunk).split("\n");
+      line = lines.pop();
+      lines.forEach(read);
     });
-    child.stdin.end(prompt);
+    child.stderr.on("data", (chunk) => (err += chunk));
+    child.on("error", (error) => (err += error));
+    child.stdin.on("error", () => {});
+    const started = Date.now();
+    const timer = setInterval(() => {
+      if (Date.now() - started > timeoutMs) {
+        trouble = "timed out";
+        clearInterval(timer);
+        return stop();
+      }
+      if (!idleSince) return;
+      // A build that's still running wakes the agent when it finishes, so the turn isn't over. Only a
+      // server or the app can still be running after that, and those never finish.
+      const building = existsSync(join(state, "building")) && readdirSync(join(state, "building")).length > 0;
+      if (running.size && (building || Date.now() - idleSince < 15_000)) return;
+      if (waiting.length) return say(waiting.shift());
+      clearInterval(timer);
+      if (running.size) stop();
+      else child.stdin.end();
+    }, 500);
+    child.on("close", () => {
+      clearInterval(timer);
+      if (!trouble && !out.includes('"type":"result"')) trouble = err.slice(0, 300) || "no result";
+      done({ out, trouble });
+    });
+    say(waiting.shift());
   });
 }
 
@@ -247,22 +290,12 @@ const readLines = (path) => (existsSync(path) ? readFileSync(path, "utf8").split
 export async function runCase({ work, base, seed, testCase, id, model, effort, userDir, timeoutMs, keep }) {
   const box = prepare(work, seed, testCase, id, userDir);
   const { path, env, dir } = box;
-  const session = randomUUID();
   const started = Date.now();
-  let raw = "";
-  let trouble = "";
-  for (const [index, prompt] of testCase.turns.entries()) {
-    const { out, err, timedOut } = await claude(
-      ["-p", "--output-format", "stream-json", "--verbose", "--model", model, "--effort", effort,
-        "--strict-mcp-config", "--dangerously-skip-permissions", "--disallowedTools", ...JSON.parse(readFileSync(join(ENV_DIR, "disallowed-tools.json"), "utf8")),
-        "--append-system-prompt", readFileSync(join(ENV_DIR, "system-prompt.md"), "utf8"),
-        ...(index ? ["--resume", session] : ["--session-id", session])],
-      prompt, box, timeoutMs - (Date.now() - started));
-    raw += `${out}\n`;
-    if (timedOut) trouble = "timed out";
-    else if (!out.includes('"type":"result"')) trouble = err.slice(0, 300) || "no result";
-    if (trouble) break;
-  }
+  const { out: raw, trouble } = await claude(
+    ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--model", model, "--effort", effort,
+      "--strict-mcp-config", "--dangerously-skip-permissions", "--disallowedTools", ...JSON.parse(readFileSync(join(ENV_DIR, "disallowed-tools.json"), "utf8")),
+      "--append-system-prompt", readFileSync(join(ENV_DIR, "system-prompt.md"), "utf8")],
+    testCase.turns, box, timeoutMs);
   const seconds = Math.round((Date.now() - started) / 1000);
   const transcript = parseTranscript(raw);
   const gitOut = (...args) => git(path.repo, args, env);

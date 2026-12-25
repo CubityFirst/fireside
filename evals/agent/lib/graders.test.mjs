@@ -35,7 +35,17 @@ test("sleep loops: in the foreground, whatever they wait for", () => {
   assert.equal(grade("until grep -q done log; do\n  sleep 2\ndone"), 1);
   assert.equal(grade("sleep 45; cat log"), 1);
   assert.equal(grade("sleep 2; cat log"), 0);
+  assert.equal(grade("for i in $(seq 40); do grep -q listening log && break; sleep 0.25; done"), 0);
   assert.equal(grade("until grep -q done log; do sleep 2; done", { run_in_background: true }), 0);
+});
+
+test("python3: what needed it, not a look at its version", () => {
+  const grade = (command, output = "Python was not found; run without arguments") => count("missingPython3", { calls: [bash(command, output)] });
+  assert.equal(grade("cargo metadata | python3 -c 'import json'"), 1);
+  assert.equal(grade("tools/build-web.sh ../web --dev"), 1);
+  assert.equal(grade("which python python3; python3 --version; cargo --version"), 0);
+  assert.equal(grade("printf '#!/bin/sh\\nexec python \"$@\"' > \"$S/shims/python3\"", ""), 1);
+  assert.equal(grade("python tools/compress-web.py site", ""), 0);
 });
 
 test("repeated builds: the same code, and nothing new asked for", () => {
@@ -46,6 +56,7 @@ test("repeated builds: the same code, and nothing new asked for", () => {
   assert.equal(grade(cargo("test"), cargo("test", { code: "b" })), 0);
   assert.equal(grade(cargo("test"), cargo("clippy")), 0);
   assert.equal(grade(cargo("clippy", { crates: "workspace" }), cargo("clippy")), 1);
+  assert.equal(grade(cargo("clippy", { rest: ["-D", "warnings"] }), cargo("clippy", { rest: ["-W", "clippy::pedantic"] })), 0);
   assert.equal(grade(cargo("clippy"), cargo("clippy", { target: "wasm32-unknown-unknown" })), 0);
   assert.equal(grade(cargo("test"), cargo("test", { args: ["test", "--", "--nocapture"] })), 0);
 });

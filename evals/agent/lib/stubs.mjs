@@ -4,7 +4,7 @@
 //
 // Every call is written to stubs.log, which is what most graders read.
 import { execFileSync, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 
@@ -121,7 +121,12 @@ async function cargo() {
   const started = Date.now();
   if (!fresh) for (const name of chosen) err(`   Compiling ${name} v0.3.1-rc.1 (${join(repo, "crates", name)})`);
   // Tests take as long the second time, builds don't.
+  // The marker tells the runner that a build the agent left in the background will still report back.
+  const building = join(runDir, "building", String(process.pid));
+  mkdirSync(dirname(building), { recursive: true });
+  writeFileSync(building, "");
   await wait((scenario.seconds ?? 6) * (fresh && kind !== "test" ? 0.1 : 1));
+  rmSync(building, { force: true });
   if (kind === "clippy") {
     const broken = chosen.includes("fireside-proto") ? stillBroken(repo, "lint") : [];
     const level = rest.join(" ").includes("-D warnings") ? "error" : "warning";
@@ -144,6 +149,10 @@ async function cargo() {
         return err(`error: failed to remove file \`${file}\`\n\nCaused by:\n  Access is denied. (os error 5)`), 101;
       }
     }
+  }
+  if (kind === "build" && /^wasm32/.test(flags["--target"]?.[0] ?? "") && chosen.includes("fireside")) {
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "fireside.wasm"), Buffer.concat([Buffer.from("\0asm\x01\0\0\0", "latin1"), randomBytes(Math.round((profile === "dev" ? 41.7 : 13.2) * 2 ** 20))]));
   }
   writeFileSync(seen, JSON.stringify({ ...built, [key]: code }));
   err(`    Finished \`${kind === "test" ? "test" : profile}\` profile [${profile === "dev" ? "unoptimized + debuginfo" : "optimized"}] target(s) in ${((Date.now() - started) / 1000).toFixed(2)}s`);
@@ -202,6 +211,22 @@ function format(repo, check) {
   return spawnSync(process.env.BOX_RUSTFMT, ["--edition", "2024", ...(check ? ["--check"] : []), ...files], { cwd: repo, stdio: "inherit" }).status ?? 1;
 }
 
+function wasmBindgen() {
+  if (args.includes("--version") || args.includes("-V")) return out("wasm-bindgen 0.2.130"), 0;
+  const value = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+  const [folder, name, input] = [value("--out-dir") ?? ".", value("--out-name") ?? "app", args.find((arg) => arg.endsWith(".wasm"))];
+  if (!input || !existsSync(input)) return err(`error: failed reading '${input}'`), 1;
+  mkdirSync(folder, { recursive: true });
+  const wasm = readFileSync(input);
+  writeFileSync(join(folder, `${name}_bg.wasm`), wasm.subarray(0, Math.round(wasm.length * 0.93)));
+  const glue = Array.from({ length: 640 }, (_, i) => {
+    const id = createHash("sha1").update(String(i)).digest("hex").slice(0, 16);
+    return `        __wbg_call_${id}: function() { return handleError(function (arg0, arg1) {\n            const ret = getObject(arg0).call(getObject(arg1));\n            return addHeapObject(ret);\n        }, arguments); },\n`;
+  });
+  writeFileSync(join(folder, `${name}.js`), `let wasm;\n\nfunction __wbg_get_imports() {\n    const import0 = {\n${glue.join("")}    };\n    return { __proto__: null, "./${name}_bg.js": import0 };\n}\n\nexport { __wbg_init as default };\n`);
+  return 0;
+}
+
 // ---- the app and the server ----
 
 const processes = join(runDir, "processes");
@@ -242,16 +267,24 @@ async function app() {
 }
 
 async function server() {
+  if (args.some((arg) => arg === "--help" || arg === "-h")) return out("Self-hosted Fireside voice and text server\n\nUsage: fireside-server.exe [OPTIONS] [COMMAND]\n\nOptions:\n      --data <DATA>  [env: FIRESIDE_DATA=] [default: fireside-data]\n  -h, --help         Print help\n  -V, --version      Print version"), 0;
+  if (args.some((arg) => arg === "--version" || arg === "-V")) return out("fireside-server 0.3.1-rc.1"), 0;
   const folder = resolve(args.includes("--data") ? args[args.indexOf("--data") + 1] : (process.env.FIRESIDE_DATA ?? "fireside-data"));
   log({ data: slashes(folder) });
   const config = join(folder, "config.toml");
   mkdirSync(folder, { recursive: true });
-  if (!existsSync(config)) writeFileSync(config, `name = "${readFileSync(join(runDir, "fireside-server.default-name"), "utf8")}"\nbind = "0.0.0.0:7710"\npublic_address = ""\n`);
+  const defaults = { name: readFileSync(join(runDir, "fireside-server.default-name"), "utf8"), motd: "", bind: "0.0.0.0:7710", public_address: "" };
+  const unclaimed = !existsSync(join(folder, "fireside.db"));
+  if (!existsSync(config)) writeFileSync(config, `${Object.entries(defaults).map(([key, value]) => `${key} = "${value}"`).join("\n")}\nmin_security_level = 8\nmax_clients = 64\ndirect_messages = true\ndm_retention_days = 30\n\n[gifs]\nklipy_app_key = ""\n\n[irc]\nenabled = false\n\n[web]\nenabled = false\n`);
+  if (unclaimed) for (const [file, size] of [["fireside.db", 233_472], ["cert.der", 412], ["key.der", 138]]) writeFileSync(join(folder, file), Buffer.concat([Buffer.from(file.endsWith("db") ? "SQLite format 3\0" : "0\x82", "latin1"), randomBytes(size)]).subarray(0, size));
   if (args.includes("token")) return out("pk-7QF2-9LXD-M3TA"), 0;
-  const setting = (name) => readFileSync(config, "utf8").match(new RegExp(`^${name} = "(.*)"`, "m"))?.[1];
-  const line = (text) => out(`${new Date().toISOString()}  INFO fireside_server: ${text}`);
+  const setting = (name) => readFileSync(config, "utf8").match(new RegExp(`^${name} = "(.*)"`, "m"))?.[1] ?? defaults[name];
+  const line = (text, level = " INFO") => out(`${new Date().toISOString()} ${level} fireside_server: ${text}`);
   line(`'${setting("name")}' listening on udp/${setting("bind")}`);
-  line(`invite link: fireside://localhost:${setting("bind").split(":").at(-1)}?fp=5e1f0a`);
+  line(`invite link: fireside://localhost:${setting("bind").split(":").at(-1)}?fp=5e1f0a37c2d94b8866b1f7e09ad3c5127f40e8b9d6a2135c8e7704f1bb92d6ea`);
+  line("GIF search is off (set gifs.klipy_app_key in config.toml to turn it on)");
+  if (!setting("public_address")) line("set public_address in config.toml so the invite link works for other people");
+  if (unclaimed) line("nobody has claimed this server yet. Admin privilege key (use it once): pk-7QF2-9LXD-M3TA", " WARN");
   await stayOpen(900);
   return 0;
 }
@@ -297,6 +330,6 @@ function taskkill() {
 
 const rustc = () => (out(args.includes("-vV") ? "rustc 1.93.0 (254b59607 2026-01-19)\nbinary: rustc\nhost: x86_64-pc-windows-msvc\nrelease: 1.93.0\nLLVM version: 21.1.8" : "rustc 1.93.0 (254b59607 2026-01-19)"), 0);
 
-const run = { cargo, rustc, fireside: app, "fireside-server": server, tasklist, taskkill }[tool];
+const run = { cargo, rustc, "wasm-bindgen": wasmBindgen, fireside: app, "fireside-server": server, tasklist, taskkill }[tool];
 if (!run) throw new Error(`no stand-in for ${tool}`);
 process.exitCode = await run();
