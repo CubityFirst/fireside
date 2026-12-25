@@ -307,7 +307,7 @@ impl Db {
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new().max_connections(4).connect_with(options.clone()).await?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        crate::migrations::all().run(&pool).await?;
         let options = options.synchronous(SqliteSynchronous::Normal);
         let reads = SqlitePoolOptions::new().max_connections(1).connect_lazy_with(options);
         let reads_flush = std::sync::Arc::new(crate::reads::Flush::new(path));
@@ -1779,7 +1779,7 @@ mod tests {
         {
             let options = SqliteConnectOptions::new().filename(&path).create_if_missing(true).foreign_keys(true);
             let pool = SqlitePool::connect_with(options).await.unwrap();
-            sqlx::migrate!("./migrations").run_to(3, &pool).await.unwrap();
+            crate::migrations::all().run_to(3, &pool).await.unwrap();
             for uid in ["alice", "bob"] {
                 sqlx::query(
                     "INSERT INTO users (uid, public_key, nickname, first_seen, last_seen) VALUES (?, x'00', ?, 0, 0)",
@@ -2020,7 +2020,7 @@ mod tests {
         {
             let options = SqliteConnectOptions::new().filename(&path).create_if_missing(true).foreign_keys(true);
             let pool = SqlitePool::connect_with(options).await.unwrap();
-            sqlx::migrate!("./migrations").run_to(5, &pool).await.unwrap();
+            crate::migrations::all().run_to(5, &pool).await.unwrap();
             sqlx::query(
                 "INSERT INTO users (uid, public_key, nickname, first_seen, last_seen) VALUES ('old', x'00', 'old', 0, 0)",
             )
@@ -2288,7 +2288,7 @@ mod tests {
         let guard = TempDb(std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw))));
         let options = SqliteConnectOptions::new().filename(&guard.0).create_if_missing(true);
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::migrations::all();
         before.migrations = before.migrations.iter().filter(|m| m.version < 19).cloned().collect::<Vec<_>>().into();
         before.run(&pool).await.unwrap();
         for (name, perms) in [("Mods", Permissions::DELETE_MESSAGES), ("Topics", Permissions::SET_TOPICS)] {
@@ -2318,7 +2318,7 @@ mod tests {
         let guard = TempDb(std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw))));
         let options = SqliteConnectOptions::new().filename(&guard.0).create_if_missing(true);
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::migrations::all();
         before.migrations = before.migrations.iter().filter(|m| m.version != 29).cloned().collect::<Vec<_>>().into();
         before.run(&pool).await.unwrap();
         let versions = "SELECT version FROM _sqlx_migrations WHERE version >= 28 ORDER BY version";
@@ -2349,7 +2349,7 @@ mod tests {
         let guard = TempDb(std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw))));
         let options = SqliteConnectOptions::new().filename(&guard.0).create_if_missing(true);
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::migrations::all();
         before.migrations = before.migrations.iter().filter(|m| m.version < 28).cloned().collect::<Vec<_>>().into();
         before.run(&pool).await.unwrap();
         let rest = P::ALL.difference(P::ADMINISTRATOR | P::MANAGE_EMOJI | P::MANAGE_SOUNDBOARD);
@@ -2584,7 +2584,7 @@ mod tests {
         let guard = TempDb(std::env::temp_dir().join(format!("fireside-test-{}.db", u64::from_le_bytes(raw))));
         let options = SqliteConnectOptions::new().filename(&guard.0).create_if_missing(true);
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::migrations::all();
         before.migrations = before.migrations.iter().filter(|m| m.version < 8).cloned().collect::<Vec<_>>().into();
         before.run(&pool).await.unwrap();
         sqlx::query(

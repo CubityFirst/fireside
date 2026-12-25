@@ -1345,7 +1345,7 @@ pub(crate) mod tests {
         let mut raw = [0u8; 8];
         getrandom::fill(&mut raw).unwrap();
         let path = std::env::temp_dir().join(format!("fireside-reads-{}.db", u64::from_le_bytes(raw)));
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::migrations::all();
         before.migrations = before.migrations.iter().filter(|m| m.version < 24).cloned().collect::<Vec<_>>().into();
         let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path).create_if_missing(true);
         let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
