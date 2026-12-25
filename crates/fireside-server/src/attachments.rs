@@ -723,16 +723,7 @@ impl Db {
 /// For a client from before [`attachment::SINCE`], which would show nothing: the names of a
 /// message's files at the end of its text.
 pub fn name_attachments(msg: &mut ServerMsg) {
-    let messages = match msg {
-        ServerMsg::Text(m) | ServerMsg::MessageEdited(m) | ServerMsg::PinChanged(m) => std::slice::from_mut(m),
-        ServerMsg::History { messages, .. }
-        | ServerMsg::HistoryBefore { messages, .. }
-        | ServerMsg::HistoryAround { messages, .. }
-        | ServerMsg::SearchResults { messages, .. }
-        | ServerMsg::Pins { messages, .. } => messages.as_mut_slice(),
-        _ => return,
-    };
-    for m in messages {
+    for m in crate::conn::messages_mut(msg) {
         m.body = attachment::with_stand_in(&m.body, names(&m.attachments));
     }
 }

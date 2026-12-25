@@ -87,7 +87,7 @@ impl Ctx {
         if was != uid {
             let name = |uid: &Option<String>| uid.clone().unwrap_or_else(|| "nobody".to_owned());
             tracing::info!("the server's owner is now {} (was {})", name(&uid), name(&was));
-            self.hub.broadcast(&ServerMsg::ServerOwner { uid: uid.clone() }, None);
+            self.hub.broadcast(&ServerMsg::ServerOwner { uid: uid.clone() });
         }
         Ok(uid)
     }

@@ -357,7 +357,8 @@ where
         }
     });
 
-    // Screen share frames: one unidirectional stream each. Browsers can't share or watch yet.
+    // Screen share frames: one unidirectional stream each. Browsers can watch but not share, so
+    // nothing comes from them.
     let video_task = link.native().map(|conn| tokio::spawn(crate::video::receive(conn.clone(), session, ctx.clone())));
 
     let mut client = Client::new(session, uid.clone(), tx.clone(), ctx.clone());
@@ -659,7 +660,7 @@ impl Client {
         let change = ctx
             .hub
             .join_voice_if(self.session, channel, |u| ctx.channel_permissions(u, channel).is_some_and(|p| p.has(need)));
-        for (info, _) in change.moved {
+        for info in change.moved {
             ctx.video.moved(ctx, info.session, None);
         }
         if change.joined.is_some() {
@@ -720,13 +721,9 @@ impl Client {
             ClientMsg::LeaveVoice => self.update_me(|u| u.voice_channel = None),
             ClientMsg::SendText { channel, body, pings, role_pings, reply_to, attachments } => {
                 // A channel you can't see is as good as missing.
-                let Some((c, perms)) = self.channel_access(channel) else {
-                    self.error("no such channel");
+                let Some((c, perms)) = self.channel_for(channel, Permissions::SEND_MESSAGES, "no such channel") else {
                     return Ok(());
                 };
-                if !self.need_in(&c, perms, Permissions::SEND_MESSAGES) {
-                    return Ok(());
-                }
                 if !attachments.is_empty() && !self.need_in(&c, perms, Permissions::ATTACH_FILES) {
                     return Ok(());
                 }
@@ -744,8 +741,6 @@ impl Client {
                 } else if !self.text_allowed(channel, perms.has(Permissions::BYPASS_SLOW_MODE)).await? {
                     // Refused with the wait; nothing stored.
                 } else if let Some(me) = self.me() {
-                    let roles = ctx.roles();
-                    let everyone = me.permissions(&roles).has(Permissions::MENTION_EVERYONE);
                     // A reply to a message that's gone (or was never here) is sent as a plain one.
                     let reply = match reply_to {
                         Some(to) => ctx.db.original(channel, to).await?.map(|o| Reply { to, original: Some(o) }),
@@ -756,28 +751,21 @@ impl Client {
                         reply.as_ref().and_then(|r| r.original.as_ref()).map(|o| o.author_uid.clone()).filter(|uid| {
                             *uid != self.uid && pings.contains(uid) && integration::author_kind(uid).is_none()
                         });
-                    let mut people = checked_pings(&ctx, body, pings).await?;
+                    let mut pings = self.checked(body, pings, role_pings).await?;
                     if let Some(uid) = answered
-                        && !people.contains(&uid)
-                        && people.len() < MAX_PINGS
+                        && !pings.people.contains(&uid)
+                        && pings.people.len() < MAX_PINGS
                     {
-                        people.push(uid);
+                        pings.people.push(uid);
                     }
-                    // Without the permission `@everyone` stays plain text, as on Discord.
-                    let mass = mention::mass(body).filter(|_| everyone);
-                    let pings = Pings {
-                        people,
-                        mass,
-                        roles: checked_role_pings(body, role_pings, &roles, everyone),
-                        here: crate::reads::here(&ctx, channel, &self.uid, mass),
-                    };
+                    pings.here = crate::reads::here(&ctx, channel, &self.uid, pings.mass);
                     // The server's emoji go in by id, so renaming one doesn't lose it from here.
                     let body = emoji::tag(body, &ctx.config().custom_emoji());
                     let author = (self.uid.as_str(), me.nickname.as_str());
                     match ctx.db.insert_message_with(channel, author, &body, pings, reply, &attachments).await? {
                         Some(message) => {
                             self.sent_text(message.id);
-                            ctx.broadcast_in(channel, &ServerMsg::Text(message), None);
+                            ctx.broadcast_in(channel, &ServerMsg::Text(message));
                         }
                         None => self.error(crate::attachments::FILES_MISSING),
                     }
@@ -983,17 +971,13 @@ impl Client {
                         tracing::info!(uid = %self.uid, channel, message, "deleted a message by {author}");
                     }
                     ctx.attachments.sweep_soon();
-                    ctx.broadcast_in(channel, &ServerMsg::MessageDeleted { channel, message }, None);
+                    ctx.broadcast_in(channel, &ServerMsg::MessageDeleted { channel, message });
                 }
             }
             ClientMsg::ScheduleText { channel, body, pings, role_pings, send_at } => {
                 use fireside_proto::scheduled::{MAX_SCHEDULED, check_time};
                 // As SendText; checked again when it's posted.
-                let Some((c, perms)) = self.channel_access(channel) else {
-                    self.error("no such channel");
-                    return Ok(());
-                };
-                if !self.need_in(&c, perms, Permissions::SEND_MESSAGES) {
+                if self.channel_for(channel, Permissions::SEND_MESSAGES, "no such channel").is_none() {
                     return Ok(());
                 }
                 let body = self.link_channels(body.trim());
@@ -1027,11 +1011,7 @@ impl Client {
                 }
             }
             ClientMsg::EditMessage { channel, message, body, pings, role_pings } => {
-                let Some((c, perms)) = self.channel_access(channel) else {
-                    self.error("no such message");
-                    return Ok(());
-                };
-                if !self.need_in(&c, perms, Permissions::SEND_MESSAGES) {
+                if self.channel_for(channel, Permissions::SEND_MESSAGES, "no such message").is_none() {
                     return Ok(());
                 }
                 let Some(current) = ctx.db.message(channel, message).await? else {
@@ -1083,18 +1063,14 @@ impl Client {
                 }
                 if let Some(edited) = ctx.db.edit_message(channel, message, &self.uid, &tagged, pings).await? {
                     self.sent_text(edited.id);
-                    ctx.broadcast_in(channel, &ServerMsg::MessageEdited(edited), None);
+                    ctx.broadcast_in(channel, &ServerMsg::MessageEdited(edited));
                 }
             }
             ClientMsg::SetPinned { channel, message, pinned } => {
                 // A channel you can't see is as good as missing, and so are its messages.
-                let Some((c, perms)) = self.channel_access(channel) else {
-                    self.error("no such message");
+                let Some((c, _)) = self.channel_for(channel, Permissions::PIN_MESSAGES, "no such message") else {
                     return Ok(());
                 };
-                if !self.need_in(&c, perms, Permissions::PIN_MESSAGES) {
-                    return Ok(());
-                }
                 let Some(current) = ctx.db.message(channel, message).await? else {
                     self.error("no such message");
                     return Ok(());
@@ -1111,7 +1087,7 @@ impl Client {
                     Some(changed) => {
                         let verb = if pinned { "pinned" } else { "unpinned" };
                         tracing::info!(uid = %self.uid, channel, message, "{verb} a message");
-                        ctx.broadcast_in(channel, &ServerMsg::PinChanged(changed), None);
+                        ctx.broadcast_in(channel, &ServerMsg::PinChanged(changed));
                     }
                     // Someone else got there first, or the channel is full.
                     None if pinned && ctx.db.pin_count(channel).await? >= MAX_PINS => {
@@ -1300,16 +1276,14 @@ impl Client {
                 check!(self.may_require_level(min_security_level).await?);
                 // As with SetProfile.
                 self.awaiting.retain(|(_, m)| !matches!(m, ClientMsg::Admin(AdminAction::UpdateServer { .. })));
-                if !self.have_image(icon, msg).await? {
-                    return Ok(());
-                }
+                check!(self.have_image(icon, msg).await?);
                 let info = ctx.update_config(|c| {
                     c.name = name;
                     c.motd = motd;
                     c.icon = icon.as_ref().map(image::to_hex);
                     c.min_security_level = min_security_level;
                 })?;
-                ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
+                ctx.hub.broadcast(&ServerMsg::ServerUpdated(info));
             }
             AdminAction::CreateChannel { name, kind, category } => {
                 check!(self.need(&rank, Permissions::CREATE_CHANNELS));
@@ -1321,9 +1295,7 @@ impl Client {
                     self.error("this server has the most channels it can have");
                     return Ok(());
                 }
-                if !self.category_ok(category).await? {
-                    return Ok(());
-                }
+                check!(self.category_ok(category).await?);
                 ctx.db.create_channel(&name, kind, category).await?;
                 ctx.channels_changed(None).await?;
             }
@@ -1445,9 +1417,7 @@ impl Client {
                     self.error("no such channel");
                     return Ok(());
                 }
-                if !self.category_ok(category).await? {
-                    return Ok(());
-                }
+                check!(self.category_ok(category).await?);
                 let index = self.index_among_all(channel, category, index as usize);
                 if ctx.db.move_channel(channel, category, index).await? {
                     ctx.channels_changed(None).await?;
@@ -1486,20 +1456,12 @@ impl Client {
                     self.error("this server has the most emoji it can have");
                     return Ok(());
                 }
-                if !self.have_image(Some(hash), msg).await? {
-                    return Ok(());
-                }
+                check!(self.have_image(Some(hash), msg).await?);
                 if ctx.db.image(&hash).await?.is_none_or(|bytes| bytes.len() > emoji::MAX_EMOJI_BYTES) {
                     self.error("emoji images can be at most 256 KB");
                     return Ok(());
                 }
-                // Checked again under the config lock: another admin may have filled it meanwhile.
-                let mut full = false;
                 let info = ctx.update_config(|c| {
-                    full = !c.emoji.contains_key(&name) && c.emoji.len() >= emoji::MAX_EMOJI;
-                    if full {
-                        return;
-                    }
                     // A new image for one that's there keeps its id, so its messages show it.
                     let id = match c.emoji.get(&name) {
                         Some(e) => e.id,
@@ -1507,11 +1469,7 @@ impl Client {
                     };
                     c.emoji.insert(name, crate::config::Emoji { id, image: image::to_hex(&hash) });
                 })?;
-                if full {
-                    self.error("this server has the most emoji it can have");
-                } else {
-                    ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
-                }
+                ctx.hub.broadcast(&ServerMsg::ServerUpdated(info));
             }
             AdminAction::RenameEmoji { from, to } => {
                 check!(self.need(&rank, Permissions::MANAGE_EMOJI));
@@ -1532,7 +1490,7 @@ impl Client {
                 })?;
                 match problem {
                     Some(why) => self.error(why),
-                    None => ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None),
+                    None => ctx.hub.broadcast(&ServerMsg::ServerUpdated(info)),
                 }
             }
             AdminAction::DeleteEmoji { name } => {
@@ -1543,7 +1501,7 @@ impl Client {
                         c.emoji.remove(&name);
                     })?;
                     let left: Vec<_> = info.emoji.iter().map(|e| e.id).collect();
-                    ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
+                    ctx.hub.broadcast(&ServerMsg::ServerUpdated(info));
                     if ctx.db.drop_lost_role_icons(&left).await? {
                         self.roles_changed().await?;
                     }
@@ -1567,20 +1525,11 @@ impl Client {
                     return Ok(());
                 }
                 ctx.db.put_image(&hash, &clip).await?;
-                // Checked again under the config lock: another admin may have filled it meanwhile.
-                let mut full = false;
                 let info = ctx.update_config(|c| {
-                    full = c.sounds.len() >= sound::MAX_SOUNDS;
-                    if !full {
-                        let id = c.new_sound_id();
-                        c.sounds.push(crate::config::SoundEntry { id, name, clip: image::to_hex(&hash) });
-                    }
+                    let id = c.new_sound_id();
+                    c.sounds.push(crate::config::SoundEntry { id, name, clip: image::to_hex(&hash) });
                 })?;
-                if full {
-                    self.error("this server has the most sounds it can have");
-                } else {
-                    ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
-                }
+                ctx.hub.broadcast(&ServerMsg::ServerUpdated(info));
             }
             AdminAction::RenameSound { sound: id, name } => {
                 check!(self.need(&rank, Permissions::MANAGE_SOUNDBOARD));
@@ -1596,7 +1545,7 @@ impl Client {
                     }
                 })?;
                 if found {
-                    ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
+                    ctx.hub.broadcast(&ServerMsg::ServerUpdated(info));
                 } else {
                     self.error("no such sound");
                 }
@@ -1607,7 +1556,7 @@ impl Client {
                     // Entry sounds that name it stay put: clients play the chime for an id the
                     // server no longer lists, and ids aren't reused.
                     let info = ctx.update_config(|c| c.sounds.retain(|e| e.id != id))?;
-                    ctx.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
+                    ctx.hub.broadcast(&ServerMsg::ServerUpdated(info));
                 }
             }
             AdminAction::Integration { id, action } => {
@@ -1842,7 +1791,7 @@ impl Client {
                 );
                 self.send(ServerMsg::PruneResult { count: removed.len() as u32, dry_run: false });
                 if !removed.is_empty() {
-                    ctx.hub.broadcast(&ServerMsg::MembersRemoved { uids: removed }, None);
+                    ctx.hub.broadcast(&ServerMsg::MembersRemoved { uids: removed });
                 }
             }
             AdminAction::SetChannelOverwrite { channel, role, change, allow, deny } => {
@@ -1947,6 +1896,16 @@ impl Client {
         perms.has(Permissions::VIEW_CHANNELS).then(|| (channel.clone(), perms))
     }
 
+    /// [`Self::channel_access`], if I may do `need` there; otherwise tells the client why not, with
+    /// `missing` if I can't see it.
+    fn channel_for(&self, id: ChannelId, need: Permissions, missing: &str) -> Option<(Channel, Permissions)> {
+        let access = self.channel_access(id);
+        if access.is_none() {
+            self.error(missing);
+        }
+        access.filter(|(channel, perms)| self.need_in(channel, *perms, need))
+    }
+
     fn visible_channels(&self) -> Vec<Channel> {
         self.me().map(|me| self.ctx.visible_channels(&me)).unwrap_or_default()
     }
@@ -2045,7 +2004,7 @@ impl Client {
         };
         let emoji = crate::reactions::emoji(&key, stored_name.as_deref(), &list);
         let reacted = ServerMsg::Reacted { channel, message, emoji, uid: self.uid.clone(), added: add };
-        ctx.broadcast_in(channel, &reacted, None);
+        ctx.broadcast_in(channel, &reacted);
         Ok(())
     }
 
@@ -2256,11 +2215,11 @@ impl Client {
 
     /// Reloads the role cache and sends everyone the new list, then the channels they can now
     /// see. Anyone who may no longer be in their voice channel is taken out.
-    async fn roles_changed(&self) -> anyhow::Result<Arc<Vec<Role>>> {
+    async fn roles_changed(&self) -> anyhow::Result<()> {
         let roles = self.ctx.reload_roles().await?;
-        self.ctx.hub.broadcast(&ServerMsg::RolesUpdated(roles.to_vec()), None);
+        self.ctx.hub.broadcast(&ServerMsg::RolesUpdated(roles.to_vec()));
         self.ctx.resend_channels(None).await;
-        Ok(roles)
+        Ok(())
     }
 
     /// True for no category or one that exists. Otherwise tells the client and returns false.
@@ -2295,7 +2254,7 @@ impl Client {
         // So the lists go out in the order the changes were made, as channel lists do.
         let _guard = self.ctx.channel_lock.lock().await;
         let categories = self.ctx.db.categories().await?;
-        self.ctx.hub.broadcast(&ServerMsg::CategoriesUpdated(categories), None);
+        self.ctx.hub.broadcast(&ServerMsg::CategoriesUpdated(categories));
         Ok(())
     }
 }
@@ -2608,14 +2567,27 @@ fn for_version(mut msg: ServerMsg, version: u32, ctx: &Ctx) -> Option<ServerMsg>
     if version < integration::SINCE { crate::integrations::for_older_client(msg) } else { Some(msg) }
 }
 
+/// The messages people wrote in channels that `msg` carries.
+pub(crate) fn messages_mut(msg: &mut ServerMsg) -> &mut [TextMessage] {
+    match msg {
+        ServerMsg::Text(m) | ServerMsg::MessageEdited(m) | ServerMsg::PinChanged(m) => std::slice::from_mut(m),
+        ServerMsg::History { messages, .. }
+        | ServerMsg::HistoryBefore { messages, .. }
+        | ServerMsg::HistoryAround { messages, .. }
+        | ServerMsg::SearchResults { messages, .. }
+        | ServerMsg::Mentions { messages, .. }
+        | ServerMsg::Pins { messages, .. } => messages,
+        _ => &mut [],
+    }
+}
+
 /// For a client before [`emoji::TOKENS_SINCE`]: the server's emoji in messages as `:name:`,
 /// which it reads by name.
 fn untag_emoji(msg: &mut ServerMsg, ctx: &Ctx) {
-    let messages = match msg {
-        ServerMsg::Text(m) | ServerMsg::MessageEdited(m) => std::slice::from_mut(m),
-        ServerMsg::History { messages, .. } | ServerMsg::HistoryBefore { messages, .. } => messages.as_mut_slice(),
-        _ => return,
-    };
+    let messages = messages_mut(msg);
+    if messages.is_empty() {
+        return;
+    }
     let list = ctx.config().custom_emoji();
     for m in messages {
         m.body = emoji::untag(&m.body, &list);
@@ -3081,7 +3053,7 @@ pub(crate) mod tests {
 
     /// Gives `uid`'s identity security level `level`, as its connecting at that level would.
     async fn set_level(ctx: &Ctx, uid: &str, level: u8) {
-        ctx.db.set_security_level(uid, level).await.unwrap();
+        ctx.db.upsert_user(uid, &[0; 32], uid, level).await.unwrap();
         ctx.hub.update_identity(uid, |u| u.security_level = level);
     }
 
@@ -3110,8 +3082,8 @@ pub(crate) mod tests {
         let _ash = Device::connect(&s.ctx, "ash", false).await;
         admin.received();
 
-        // 64 is the scenario: nobody's identity reaches it, so nobody could connect again. Then
-        // past the cap, past the admin's own level, and past the other administrator's.
+        // Nobody's identity reaches 64, so nobody could connect again. Then past the cap, past the
+        // admin's own level, and past the other administrator's.
         for (level, why) in [(64, "at most 40"), (41, "at most 40"), (31, "your own identity"), (13, "owner")] {
             admin.send(update_server("Locked", level)).await;
             let refused = errors(&admin.received());
@@ -3157,7 +3129,7 @@ pub(crate) mod tests {
         // An administrator from before levels were recorded (stored as 0) holds it where it is.
         s.ctx.db.upsert_user("elder", &[0; 32], "elder", 0).await.unwrap();
         s.ctx.db.set_member_role("elder", ADMIN_ROLE, true).await.unwrap();
-        s.ctx.db.set_security_level("owner", 40).await.unwrap();
+        s.ctx.db.upsert_user("owner", &[0; 32], "owner", 40).await.unwrap();
         admin.send(update_server("Campfire", 13)).await;
         let refused = errors(&admin.received());
         assert!(
@@ -4635,7 +4607,7 @@ pub(crate) mod tests {
         admin.send(ClientMsg::JoinVoice { channel: lounge }).await;
         let request =
             ShareRequest { source: ShareSource::Screen, width: 1280, height: 720, fps: 30, sound: false, av1: false };
-        s.ctx.video.start_unlinked(&s.ctx, (admin.session(), SCREEN_STREAM), request);
+        s.ctx.video.start_unlinked(&s.ctx, (admin.session(), SCREEN_STREAM), request).unwrap();
         assert_eq!(last_shares(&ash.received()), Some(vec![admin.session()]));
 
         // Hidden from @everyone: the share goes from ash's list, but not the admin's.
@@ -4647,7 +4619,7 @@ pub(crate) mod tests {
         s.ctx.video.announce_to(&s.ctx, Some("bo"));
         assert_eq!(last_shares(&bo.received()), Some(vec![]));
         admin.send(ClientMsg::StopVideo { stream: SCREEN_STREAM }).await;
-        s.ctx.video.start_unlinked(&s.ctx, (admin.session(), SCREEN_STREAM), request);
+        s.ctx.video.start_unlinked(&s.ctx, (admin.session(), SCREEN_STREAM), request).unwrap();
         assert!(ash.received().iter().all(|m| !matches!(m, ServerMsg::VideoStreams(l) if !l.is_empty())));
 
         // Shown again: back on the list.
@@ -4768,7 +4740,7 @@ pub(crate) mod tests {
         let big = ServerMsg::Image { hash: [0; 32], bytes: vec![0; MAX_IMAGE_BYTES] };
         let mut sent = 0;
         while !queue.has_overflowed() {
-            s.ctx.hub.broadcast(&big, None);
+            s.ctx.hub.broadcast(&big);
             assert_eq!(misty.received(), std::slice::from_ref(&big));
             sent += 1;
             assert!(sent <= outbox::MAX_QUEUED_BYTES / MAX_IMAGE_BYTES, "never cut off");
@@ -4776,7 +4748,7 @@ pub(crate) mod tests {
         // What's held for Ash stops at the bound, and nothing more is added.
         assert_eq!(unread.len(), sent - 1);
         assert!(queue.queued_bytes() <= outbox::MAX_QUEUED_BYTES);
-        s.ctx.hub.broadcast(&big, None);
+        s.ctx.hub.broadcast(&big);
         assert_eq!(unread.len(), sent - 1);
         // Its connection is ended for the handshake to close.
         let ended = timeout(SOON, served).await.expect("the session ends").unwrap();
@@ -4871,7 +4843,7 @@ pub(crate) mod tests {
         // Three pictures Ash hasn't read yet are more than the mark.
         let big = ServerMsg::Image { hash: [0; 32], bytes: vec![0; MAX_IMAGE_BYTES] };
         for _ in 0..3 {
-            s.ctx.hub.broadcast(&big, None);
+            s.ctx.hub.broadcast(&big);
         }
         assert!(queue.queued_bytes() > outbox::BEHIND_BYTES);
         write_frame(&mut stream, &ClientMsg::FetchUser { uid: "nobody".into() }).await.unwrap();

@@ -25,8 +25,6 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fireside_proto::integration::{
     App, AppCommand, AppId, AppSetup, AuthorKind, Available, CommandInfo, IntegrationAction, Integrations as Listing,
     MAX_APPS, MAX_COMMAND_DESCRIPTION, MAX_COMMAND_NAME, MAX_COMMANDS, MAX_WEBHOOKS, Secret, SecretFor, Webhook,
@@ -233,9 +231,7 @@ fn from_json_object<T: serde::de::DeserializeOwned>(json: &[u8]) -> Option<T> {
 
 /// A new secret and its hash.
 fn new_secret() -> anyhow::Result<(String, Vec<u8>)> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
-    let secret = URL_SAFE_NO_PAD.encode(bytes);
+    let secret = crate::db::random_token::<32>()?;
     let hash = Sha256::digest(&secret).to_vec();
     Ok((secret, hash))
 }
@@ -284,7 +280,7 @@ async fn post(
     body: &str,
 ) -> anyhow::Result<TextMessage> {
     let message = ctx.db.insert_message(channel, &kind.uid(id), name, body, Default::default(), None).await?;
-    ctx.broadcast_in(channel, &ServerMsg::Text(message.clone()), None);
+    ctx.broadcast_in(channel, &ServerMsg::Text(message.clone()));
     Ok(message)
 }
 
@@ -525,26 +521,22 @@ pub async fn listing(ctx: &Ctx, who: &UserInfo) -> anyhow::Result<Listing> {
 /// `msg` for a client from before these, or `None` if it would only be skipped as unknown. Their
 /// messages would look like anyone's there, so the names say what they're from.
 pub fn for_older_client(mut msg: ServerMsg) -> Option<ServerMsg> {
-    let messages = match &mut msg {
+    let unknown = matches!(
+        msg,
         ServerMsg::Available(_)
-        | ServerMsg::Integrations(_)
-        | ServerMsg::IntegrationDone { .. }
-        | ServerMsg::CommandDone { .. } => return None,
-        ServerMsg::Text(m) | ServerMsg::MessageEdited(m) | ServerMsg::PinChanged(m) => std::slice::from_mut(m),
-        ServerMsg::History { messages, .. }
-        | ServerMsg::HistoryBefore { messages, .. }
-        | ServerMsg::HistoryAround { messages, .. }
-        | ServerMsg::SearchResults { messages, .. }
-        | ServerMsg::Mentions { messages, .. }
-        | ServerMsg::Pins { messages, .. } => messages.as_mut_slice(),
-        _ => return Some(msg),
-    };
+            | ServerMsg::Integrations(_)
+            | ServerMsg::IntegrationDone { .. }
+            | ServerMsg::CommandDone { .. }
+    );
+    if unknown {
+        return None;
+    }
     let mark = |uid: &str, name: &mut String| {
         if let Some(kind) = author_kind(uid) {
             *name = format!("{name} ({})", kind.noun());
         }
     };
-    for m in messages {
+    for m in crate::conn::messages_mut(&mut msg) {
         mark(&m.author_uid, &mut m.author_nickname);
         if let Some(original) = m.reply.as_mut().and_then(|r| r.original.as_mut()) {
             mark(&original.author_uid, &mut original.author_nickname);

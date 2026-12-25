@@ -22,8 +22,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fireside_proto::{Role, RoleId, ServerMsg, SessionId, sign_in};
 
 use crate::Ctx;
@@ -116,9 +114,7 @@ impl Link {
 
 /// 256 random bits, as text that can go in a URL.
 fn random() -> String {
-    let mut raw = [0u8; 32];
-    getrandom::fill(&mut raw).expect("the system has randomness");
-    URL_SAFE_NO_PAD.encode(raw)
+    crate::db::random_token::<32>().expect("the system has randomness")
 }
 
 impl SignIn {

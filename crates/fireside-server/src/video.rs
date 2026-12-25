@@ -326,12 +326,6 @@ impl Registry {
         Moved { stopped, unwatched }
     }
 
-    /// A session disconnected. (The live path calls `moved(session, None)` via `Video::moved`.)
-    #[cfg(test)]
-    pub fn left(&mut self, session: SessionId) -> Moved {
-        self.moved(session, None)
-    }
-
     pub fn request(&self, key: Key) -> Option<ShareRequest> {
         self.shares.get(&key).map(|s| s.request)
     }
@@ -475,6 +469,25 @@ struct State {
     live: HashMap<Key, Live>,
 }
 
+impl State {
+    /// Has `viewer` watch a stream from now on. Returns whether they weren't yet, and whether it's
+    /// news that they can (or can't) play AV1.
+    fn add_viewer(
+        &mut self,
+        hub: &Hub,
+        viewer: SessionId,
+        key: Key,
+        sound: bool,
+        av1: bool,
+    ) -> Result<(bool, bool), ShareError> {
+        // Read under the lock, so a voice change can't slip in between and miss this viewer.
+        let channel = hub.user(viewer).and_then(|u| u.voice_channel);
+        let added = self.registry.watch(viewer, channel, key)?;
+        self.registry.listen(viewer, key, sound);
+        Ok((added, self.registry.plays_av1(viewer, key, av1)))
+    }
+}
+
 /// Shared by every connection.
 #[derive(Default)]
 pub struct Video {
@@ -483,12 +496,16 @@ pub struct Video {
 
 impl Video {
     /// Starts or updates one of `sharer`'s streams and announces it.
-    pub fn start(&self, ctx: &Ctx, key: Key, mut request: ShareRequest, limits: &Limits) -> Result<(), ShareError> {
-        let hub = &ctx.hub;
+    pub fn start(&self, ctx: &Ctx, key: Key, request: ShareRequest, limits: &Limits) -> Result<(), ShareError> {
         // Frames arrive on QUIC streams, which browsers and IRC sessions don't have.
-        if hub.handle(key.0).and_then(|(_, link, _)| link?.native().cloned()).is_none() {
+        if ctx.hub.handle(key.0).and_then(|(_, link, _)| link?.native().cloned()).is_none() {
             return Err(ShareError::NoVideoLink);
         }
+        self.begin(ctx, key, request, limits)
+    }
+
+    fn begin(&self, ctx: &Ctx, key: Key, mut request: ShareRequest, limits: &Limits) -> Result<(), ShareError> {
+        let hub = &ctx.hub;
         let (accepted, stream_limits) = {
             let mut state = self.state.lock().unwrap();
             // Read under the lock, so a voice change can't slip in between and miss this stream.
@@ -508,7 +525,6 @@ impl Video {
             for budget in &mut live.budgets {
                 budget.update(&stream_limits, accepted.fps);
             }
-            live.sound_budget.update(&sound_limits(limits), stream_sound::PACKETS_PER_SECOND);
             // A restarted encoder begins with a keyframe; until then nobody can decode. Neither
             // turning the sound off nor starting or stopping AV1 restarts one that's running.
             let same_picture =
@@ -548,11 +564,7 @@ impl Video {
         let Some(conn) = hub.handle(viewer).and_then(|(_, link, _)| link) else { return Ok(()) };
         let changed = {
             let mut state = self.state.lock().unwrap();
-            // Read under the lock, so a voice change can't slip in between and miss this viewer.
-            let channel = hub.user(viewer).and_then(|u| u.voice_channel);
-            let added = state.registry.watch(viewer, channel, key)?;
-            state.registry.listen(viewer, key, sound);
-            let changed = state.registry.plays_av1(viewer, key, av1);
+            let (added, changed) = state.add_viewer(hub, viewer, key, sound, av1)?;
             if added {
                 let (tx, rx) = mpsc::channel(VIEWER_QUEUE);
                 let need_key = Arc::new(AtomicBool::new(true));
@@ -677,34 +689,16 @@ impl Video {
         }
     }
 
-    /// Registers and announces a stream for a test session, which has no video link to start one.
+    /// [`Self::start`] for a test session, which has no connection to send frames on.
     #[cfg(test)]
-    pub fn start_unlinked(&self, ctx: &Ctx, key: Key, request: ShareRequest) {
-        self.try_start_unlinked(ctx, key, request).unwrap();
+    pub fn start_unlinked(&self, ctx: &Ctx, key: Key, request: ShareRequest) -> Result<(), ShareError> {
+        self.begin(ctx, key, request, &ctx.video_limits())
     }
 
-    /// The same, reading their channel as [`Self::start`] does.
-    #[cfg(test)]
-    pub fn try_start_unlinked(&self, ctx: &Ctx, key: Key, request: ShareRequest) -> Result<(), ShareError> {
-        let limits = ctx.video_limits();
-        {
-            let mut state = self.state.lock().unwrap();
-            let channel = ctx.hub.user(key.0).and_then(|u| u.voice_channel);
-            state.registry.start(key, channel, request, &limits)?;
-        }
-        self.announce(ctx);
-        Ok(())
-    }
-
-    /// The same for watching, as [`Self::watch`] does.
+    /// [`Self::watch`] for a test session, which has no connection to send frames on.
     #[cfg(test)]
     pub fn watch_unlinked(&self, ctx: &Ctx, viewer: SessionId, key: Key) -> Result<(), ShareError> {
-        {
-            let mut state = self.state.lock().unwrap();
-            let channel = ctx.hub.user(viewer).and_then(|u| u.voice_channel);
-            state.registry.watch(viewer, channel, key)?;
-            state.registry.listen(viewer, key, true);
-        }
+        self.state.lock().unwrap().add_viewer(&ctx.hub, viewer, key, true, false)?;
         self.announce_viewers(ctx, [key.0]);
         Ok(())
     }
@@ -730,10 +724,7 @@ impl Video {
             let mut state = self.state.lock().unwrap();
             let State { registry, live } = &mut *state;
             let (Some(listeners), Some(live)) = (registry.listeners(key), live.get_mut(&key)) else { return };
-            // The rate may have been changed (or the sound turned off) since the share started.
-            let limits = ctx.video_limits();
-            live.sound_budget.update(&sound_limits(&limits), stream_sound::PACKETS_PER_SECOND);
-            if limits.max_sound_bitrate == 0 || !live.sound_budget.take(sound.opus.len(), Instant::now()) {
+            if !live.sound_budget.take(sound.opus.len(), Instant::now()) {
                 return;
             }
             ctx.hub.stream_listeners(sharer, listeners, |u| ctx.may_speak(u))
@@ -763,7 +754,7 @@ impl Video {
             }
             let limits = limits.for_source(request.source);
             let (w, h) = (u32::from(frame.header.width), u32::from(frame.header.height));
-            let fits = w <= limits.max_width.max(request.width) && h <= limits.max_height.max(request.height);
+            let fits = w <= limits.max_width && h <= limits.max_height;
             if !fits || !live.budgets[codec as usize].take(frame.payload.len(), Instant::now()) {
                 // Everyone just lost a frame: they need a keyframe once the sender is back
                 // within limits.
@@ -975,7 +966,7 @@ mod tests {
         let nobody = |keys: &[Key]| vec![keys.iter().map(|&key| (key, vec![])).collect::<Vec<_>>()];
         let quiet = Vec::<Vec<(Key, Vec<SessionId>)>>::new();
 
-        ctx.video.start_unlinked(ctx, screen, request(1280, 720, 30));
+        ctx.video.start_unlinked(ctx, screen, request(1280, 720, 30)).unwrap();
         for device in [&mut pc, &mut phone, &mut bo, &mut cy, &mut dee] {
             assert_eq!(told(device), nobody(&[screen]), "it started");
         }
@@ -995,8 +986,8 @@ mod tests {
         assert_eq!(told(&mut phone), nobody(&[screen]));
 
         // A change to the share, and a camera: news for everyone, but not who watches.
-        ctx.video.start_unlinked(ctx, screen, request(640, 360, 30));
-        ctx.video.start_unlinked(ctx, cam, camera(640, 360, 30));
+        ctx.video.start_unlinked(ctx, screen, request(640, 360, 30)).unwrap();
+        ctx.video.start_unlinked(ctx, cam, camera(640, 360, 30)).unwrap();
         let watched = (screen, vec![b, c]);
         assert_eq!(told(&mut pc), [vec![watched.clone()], vec![watched, (cam, vec![])]]);
         for device in [&mut phone, &mut bo, &mut cy, &mut dee, &mut eve] {
@@ -1004,7 +995,7 @@ mod tests {
         }
 
         // Each sharer hears once that Bo left, however many of their streams Bo watched.
-        ctx.video.start_unlinked(ctx, theirs, request(1280, 720, 30));
+        ctx.video.start_unlinked(ctx, theirs, request(1280, 720, 30)).unwrap();
         ctx.video.watch_unlinked(ctx, b, cam).unwrap();
         ctx.video.watch_unlinked(ctx, b, theirs).unwrap();
         for device in [&mut pc, &mut phone, &mut bo, &mut cy, &mut dee, &mut eve] {
@@ -1260,8 +1251,8 @@ mod tests {
         assert_eq!(r.request((1, 1)), None);
         // A disconnect ends both.
         r.watch(2, Some(20), (4, 0)).unwrap();
-        assert_eq!(r.left(2), Moved { stopped: vec![], unwatched: vec![(4, 0)] });
-        assert_eq!(r.left(4), Moved { stopped: vec![0], unwatched: vec![] });
+        assert_eq!(r.moved(2, None), Moved { stopped: vec![], unwatched: vec![(4, 0)] });
+        assert_eq!(r.moved(4, None), Moved { stopped: vec![0], unwatched: vec![] });
         assert!(r.list().is_empty());
     }
 

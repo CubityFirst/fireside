@@ -262,7 +262,7 @@ impl Ctx {
             config.server_info()
         };
         tracing::info!("the server's icon was changed on the host");
-        self.hub.broadcast(&ServerMsg::ServerUpdated(info), None);
+        self.hub.broadcast(&ServerMsg::ServerUpdated(info));
         Ok(())
     }
 
@@ -308,9 +308,9 @@ impl Ctx {
         visible(&self.channels(), &self.roles(), user)
     }
 
-    /// Sends a message to every session that can see `channel`, except `except`.
-    pub fn broadcast_in(&self, channel: ChannelId, msg: &ServerMsg, except: Option<fireside_proto::SessionId>) {
-        self.hub.broadcast_if(msg, except, |u| self.can_view(u, channel));
+    /// Sends a message to every session that can see `channel`.
+    pub fn broadcast_in(&self, channel: ChannelId, msg: &ServerMsg) {
+        self.hub.broadcast_if(msg, |u| self.can_view(u, channel));
     }
 
     /// Reloads the channel cache and sends every session (or just those of `only`, a UID) the
@@ -569,7 +569,7 @@ async fn irc_command(action: IrcAction, config: &Config, db: &Db) -> anyhow::Res
             println!("IRC password #{id} for {nickname} ({uid}):\n\n    {password}\n");
             println!("It's shown only this once. Sign in with SASL PLAIN (username: {uid}) or send it as");
             println!("the server password. Revoke it with `fireside-server irc revoke {id}`.");
-            if db.irc_profile(&uid).await?.is_some_and(|p| p.known.security_level == 0) {
+            if db.known_user(&uid).await?.is_some_and(|u| u.security_level == 0) {
                 println!("\nThey need to connect once with the Fireside app before it works, so the server");
                 println!("learns their identity's security level.");
             }
@@ -587,9 +587,16 @@ async fn irc_command(action: IrcAction, config: &Config, db: &Db) -> anyhow::Res
                 println!("No IRC passwords.");
             }
             for p in passwords {
-                let used = p.last_used.map_or("never used".to_owned(), |t| format!("last used {}", irc_time(t)));
+                let used =
+                    p.last_used.map_or("never used".to_owned(), |t| format!("last used {}", irc::format_time(t)));
                 let label = if p.label.is_empty() { String::new() } else { format!(" \"{}\"", p.label) };
-                println!("#{}  {} ({}){label}, made {}, {used}", p.id, p.nickname, p.uid, irc_time(p.created_at));
+                println!(
+                    "#{}  {} ({}){label}, made {}, {used}",
+                    p.id,
+                    p.nickname,
+                    p.uid,
+                    irc::format_time(p.created_at)
+                );
             }
         }
         IrcAction::Revoke { id } => {
@@ -601,10 +608,6 @@ async fn irc_command(action: IrcAction, config: &Config, db: &Db) -> anyhow::Res
         }
     }
     Ok(())
-}
-
-fn irc_time(secs: i64) -> String {
-    irc::format_time(secs)
 }
 
 #[cfg(test)]
