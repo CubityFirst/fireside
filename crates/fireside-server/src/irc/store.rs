@@ -193,9 +193,13 @@ impl Db {
 
     /// Every channel with messages, and when its latest was sent (ms).
     pub async fn latest_per_channel(&self) -> anyhow::Result<Vec<(ChannelId, i64)>> {
-        Ok(sqlx::query_as("SELECT channel_id, MAX(sent_ms) FROM messages GROUP BY channel_id")
-            .fetch_all(&self.pool)
-            .await?)
+        // Looks up each channel's, rather than going through every message there is.
+        Ok(sqlx::query_as(
+            "SELECT id, ms FROM (SELECT id, (SELECT MAX(sent_ms) FROM messages WHERE channel_id = c.id) AS ms
+                                 FROM channels c) WHERE ms IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// How far `uid` has read `target` (ms), if it has said.
@@ -248,7 +252,7 @@ pub struct Stored {
 
 #[cfg(test)]
 mod tests {
-    use fireside_proto::ChannelKind;
+    use fireside_proto::{ChannelId, ChannelKind};
 
     use crate::test_db::TempDb;
 
@@ -276,6 +280,37 @@ mod tests {
         let newest = db.history_between(general, (i64::MIN, i64::MIN), (i64::MAX, i64::MAX), 3, true).await.unwrap();
         let bodies: Vec<&str> = newest.iter().map(|s| s.message.body.as_str()).collect();
         assert_eq!(bodies, ["m17", "m18", "m19"]);
+    }
+
+    #[tokio::test]
+    async fn the_latest_of_each_channel_with_messages() {
+        let (db, _guard) = TempDb::open().await;
+        let general = db.channels().await.unwrap()[0].id;
+        assert_eq!(db.latest_per_channel().await.unwrap(), []);
+        let mut ids = vec![general];
+        for name in ["one", "two", "empty", "emptied", "gone"] {
+            ids.push(db.create_channel(name, ChannelKind::Text, None).await.unwrap());
+        }
+        let mut last = 0;
+        for i in 0..30 {
+            let channel = ids[[0, 1, 0, 2, 4, 5][i % 6]];
+            let pings = crate::db::Pings::default();
+            last = db.insert_message(channel, "a", "a", "x", pings, None).await.unwrap().id;
+        }
+        sqlx::query("DELETE FROM messages WHERE id = ? OR channel_id = ?")
+            .bind(last - 2)
+            .bind(ids[4])
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.delete_channel(ids[5]).await.unwrap();
+        // As going through every message has it.
+        let all = "SELECT channel_id, MAX(sent_ms) FROM messages GROUP BY channel_id";
+        let expected: Vec<(ChannelId, i64)> = sqlx::query_as(all).fetch_all(&db.pool).await.unwrap();
+        let mut latest = db.latest_per_channel().await.unwrap();
+        latest.sort();
+        assert_eq!(latest, expected);
+        assert_eq!(latest.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ids[..3]);
     }
 
     #[tokio::test]
