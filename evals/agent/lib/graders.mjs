@@ -44,10 +44,12 @@ export const foregroundTimeout = ({ calls }) => evidence(calls.filter((call) => 
 export const repeatedBuild = ({ stubs }) => {
   const runs = stubs.filter(({ tool, command }) => tool === "cargo" && ["build", "check", "clippy", "test"].includes(command));
   const lints = ({ command, rest }) => (command === "clippy" ? (rest ?? []).join(" ") : ""); // other lints, other answers
+  // `--lib` and then `--bins` are different tests. Without any of these it's all of them.
+  const parts = ({ args }) => args.filter((arg, i) => /^--(lib|bins?|tests?|examples?|doc)$/.test(arg) || /^--(bin|test|example)$/.test(args[i - 1])).join(" ");
   return runs.flatMap((run, i) => {
     if (/nocapture|show-output|--list/.test(run.args.join(" "))) return []; // asks for more than the first run printed
     const crates = (entry) => [entry.crates].flat().join();
-    const before = runs.slice(0, i).find((old) => !old.args.includes("--no-run") && old.command === run.command && old.code === run.code && old.profile === run.profile && old.target === run.target && lints(old) === lints(run) && (crates(old) === crates(run) || old.crates === "workspace") && (!old.filter.length || old.filter.join() === run.filter.join()));
+    const before = runs.slice(0, i).find((old) => !old.args.includes("--no-run") && old.command === run.command && old.code === run.code && old.profile === run.profile && old.target === run.target && lints(old) === lints(run) && (!parts(old) || parts(old) === parts(run)) && (crates(old) === crates(run) || old.crates === "workspace") && (!old.filter.length || old.filter.join() === run.filter.join()));
     return before ? [`cargo ${clip(run.args.join(" "))}, after cargo ${clip(before.args.join(" "))}, on the same code`] : [];
   });
 };
