@@ -6,8 +6,9 @@
 //! channel is gone is also how what's left is found when the server was stopped meanwhile.
 //! Migrations run before that, so one that copies `messages` or `attachments` to a new table has to
 //! leave out those without a channel: the new table's foreign keys wouldn't take them. And one that
-//! replaces `attachments` has to put `attachment_previews` aside first: dropping a table deletes its rows,
-//! which would delete every preview with them, and their files.
+//! replaces `attachments` has to copy `attachment_previews` and drop that first, then make it and its
+//! trigger again: dropping a table deletes its rows, and every preview still there would go with them,
+//! its file too.
 //!
 //! Most of the work is getting their words out of the search index. It normally looks up and takes
 //! out each word of each message as it's deleted (`secure-delete`, see migration 0022). For a lot of

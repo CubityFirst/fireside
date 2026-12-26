@@ -45,11 +45,12 @@ const SEAL_BYTES: u64 = (fireside_identity::dm::NONCE_LEN + fireside_identity::d
 
 const LOST: &str = "the connection to the server was lost";
 const STALLED: &str = "the server stopped answering";
+const AWAY: &str = "you're not connected to that server";
 const GONE: &str = "this file isn't on the server any more";
 
-/// Whether an upload failed because its server went quiet, so the next one would have to wait as long.
+/// Whether an upload failed because its server went quiet or is gone, so the next one would fail too.
 fn went_quiet(why: &str) -> bool {
-    why == STALLED || why == LOST
+    [STALLED, LOST, AWAY].contains(&why)
 }
 
 /// Names one message being sent with files. The UI picks it.
@@ -491,7 +492,7 @@ impl Files {
     /// was cancelled and hasn't noticed yet.
     fn line(&self, server: ServerId, id: AttachmentId, way: Way, number: u64) -> Result<Line, String> {
         let mut inner = self.inner.lock().unwrap();
-        let link = inner.links.get(&server).ok_or("you're not connected to that server")?;
+        let link = inner.links.get(&server).ok_or(AWAY)?;
         let tx = if way == Way::Up { link.uploads.clone() } else { link.tx.clone() };
         let window = Window::new(link.window);
         let key = (server, id, way);
