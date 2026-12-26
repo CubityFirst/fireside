@@ -504,8 +504,7 @@ mod tests {
         }
     }
 
-    /// Before the server is asked, not once it answers: a camera that finishes opening in between
-    /// would start in the channel you're going to.
+    /// They stop before the server is asked, not once it answers.
     #[test]
     fn nothing_you_send_is_on_when_you_ask_to_switch_or_leave() {
         type Switch = (&'static str, fn(&mut State), fn(&ClientMsg) -> bool);
