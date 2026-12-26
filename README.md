@@ -43,10 +43,23 @@ crates/
 - **UI:** [Rune](https://github.com/anomalyco/rune), a GPU-rendered Rust UI framework. Rune is
   pre-release, so it's pinned to a `dev` revision in the root `Cargo.toml`.
 
+## Building it
+
+You need Rust 1.99.1 or newer, the version Rune is made with. The one your Linux distribution
+packages may be too old: get it from [rustup.rs](https://rustup.rs) instead. An old one doesn't say
+that's the problem, but fails with ``no matching package named `rune` found``.
+
+On Debian and Ubuntu it also needs these:
+
+```sh
+sudo apt install build-essential pkg-config libasound2-dev nasm
+```
+
 ## Identities (the TeamSpeak model)
 
 - **On first launch** the client generates an ed25519 keypair and stores it in your config
-  directory (`identity.toml`).
+  directory (`identity.toml`). On Linux and macOS other accounts can't open it, nor your direct
+  messages.
 - **Your UID** is derived from the public key, so it's the same on every server. Servers attach
   groups, bans and nicknames to it.
 - **Security level:** the number of leading zero bits in `SHA-256(domain ‖ public key ‖ counter)`.
@@ -218,6 +231,9 @@ them, the server puts that right when it starts. It leaves alone a file you've o
 
 Set `public_address` in `config.toml` (for example `voice.example.com:7710`) so the printed link
 works for other people, and open **UDP** port 7710 in your firewall.
+
+Stop it with Ctrl+C or `SIGTERM`, which is what `systemctl stop` and `docker stop` send. It tells
+everyone's app first. Killed outright, it leaves people looking connected for about half a minute.
 
 To use a bare domain instead, set `public_address = "example.com"` (no port) and publish an SRV
 record. Clients look up `_fireside._udp.<domain>` for links without a port and fall back to

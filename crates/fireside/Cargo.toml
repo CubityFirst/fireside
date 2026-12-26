@@ -27,6 +27,9 @@ fireside-video = { workspace = true }
 rune = { workspace = true, features = ["native-file-dialog"] }
 tracing-subscriber = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rune-kit = { workspace = true }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The clock and the local time zone come from the browser.
 jiff = { workspace = true, features = ["js"] }

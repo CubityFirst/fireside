@@ -40,6 +40,16 @@ impl Paths {
         Ok(Self { dir: dirs.config_dir().to_path_buf() })
     }
 
+    /// Closes what's secret to other accounts on this computer, for files from before the app made
+    /// them so. The folder itself stays as it is: you may have shared it on purpose.
+    #[cfg(unix)]
+    pub fn make_private(&self) {
+        fs::tighten(&self.identity());
+        for folder in ["identities", "dms", "backups"] {
+            fs::tighten(&self.dir.join(folder));
+        }
+    }
+
     /// The identity in use. Other tools (the dev launcher, `gpu-identity`) read and write this
     /// file too, so it always holds the active identity; the rest wait in [`Paths::saved`].
     pub fn identity(&self) -> PathBuf {
@@ -1086,6 +1096,40 @@ mod tests {
         gif.extend([n, n, n, 255, 255, 255]);
         gif.extend(b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b");
         gif
+    }
+
+    /// Whoever else has an account on this computer can't read who you are or your messages, nor
+    /// what an older version left open to them.
+    #[cfg(unix)]
+    #[test]
+    fn files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let set = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let dir = std::env::temp_dir().join(format!("fireside-test-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths { dir: dir.clone() };
+        paths.make_private();
+        assert!(!dir.exists(), "nothing to do yet, and nothing made");
+
+        fs::create_dir_all(&dir.join("dms")).unwrap();
+        write_durable(&paths.identity(), "me").unwrap();
+        fs::write(&dir.join("new"), b"x").unwrap();
+        fs::append(&dir.join("log"), b"x").unwrap();
+        assert_eq!([mode(&dir), mode(&dir.join("dms"))], [0o700; 2]);
+        assert_eq!([mode(&paths.identity()), mode(&dir.join("new")), mode(&dir.join("log"))], [0o600; 3]);
+
+        set(&dir, 0o755);
+        set(&dir.join("dms"), 0o775);
+        set(&paths.identity(), 0o664);
+        paths.make_private();
+        assert_eq!([mode(&dir.join("dms")), mode(&paths.identity())], [0o700, 0o600]);
+        assert_eq!(mode(&dir), 0o755, "yours to share");
+        // Let one group in on purpose.
+        set(&paths.identity(), 0o640);
+        paths.make_private();
+        assert_eq!(mode(&paths.identity()), 0o640);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An empty folder for an image cache, removed when the test ends.

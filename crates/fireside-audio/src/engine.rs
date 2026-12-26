@@ -24,6 +24,14 @@ use crate::{AudioDevice, AudioEvent, AudioSettings, LocalUser, NoiseSuppression,
 
 /// How long to wait before reopening a device that failed.
 const RETRY: Duration = Duration::from_secs(3);
+/// Whether to watch that open streams keep going. On Linux one just stops, without an error, when the
+/// sound server restarts (as in an update). Elsewhere the system says so.
+const WATCHED: bool = cfg!(target_os = "linux");
+/// How often to look at them.
+const LOOK: Duration = Duration::from_secs(1);
+/// How long nothing may happen on one: more than a busy computer, or headphones that change how
+/// they're connected, usually take.
+const STALLED: Duration = Duration::from_secs(3);
 /// Speakers opened just for a chime stay open this much longer than the chime, covering
 /// device latency.
 const CUE_TAIL: Duration = Duration::from_millis(400);
@@ -479,6 +487,8 @@ impl Audio {
 struct Slot {
     /// With its number, from [`Control::streams`].
     stream: Option<(u64, device::Open)>,
+    /// How often its callback had run when last looked at, and when that last changed.
+    calls: Option<(u32, Instant)>,
     /// Don't try to open before this.
     retry_at: Option<Instant>,
     /// An error was reported and nothing has worked since; stay quiet.
@@ -506,8 +516,24 @@ impl Slot {
 
     fn opened(&mut self, id: u64, stream: device::Open) {
         self.stream = Some((id, stream));
+        self.calls = Some((0, Instant::now()));
         self.retry_at = None;
-        self.reported = false;
+        // One that's watched has to do something first.
+        self.reported &= WATCHED;
+    }
+
+    /// Whether the open stream has stopped without a word, as of `now`, and if so whether it ever
+    /// did anything.
+    fn stalled(&mut self, now: Instant) -> Option<bool> {
+        let (_, stream) = self.stream.as_ref()?;
+        let (seen, since) = self.calls.as_mut()?;
+        let calls = stream.calls();
+        if calls != *seen {
+            (*seen, *since) = (calls, now);
+            self.reported = false;
+            return None;
+        }
+        (now.saturating_duration_since(*since) >= STALLED).then_some(calls != 0)
     }
 
     fn due(&self) -> bool {
@@ -572,7 +598,9 @@ impl Control {
         self.reconcile_strong();
         loop {
             let playing = self.message.map(|_| Instant::now() + PLAYING_EVERY);
-            let wait = [self.input.retry_at, self.output.retry_at, self.cue_until, self.faded_at, playing]
+            let open = self.input.stream.is_some() || self.output.stream.is_some();
+            let look = (WATCHED && open).then(|| Instant::now() + LOOK);
+            let wait = [self.input.retry_at, self.output.retry_at, self.cue_until, self.faded_at, playing, look]
                 .into_iter()
                 .flatten()
                 .min()
@@ -583,10 +611,35 @@ impl Control {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             self.report_message();
+            if WATCHED {
+                self.close_stalled(Instant::now());
+            }
             self.reconcile();
             self.reconcile_strong();
         }
         self.close_input();
+    }
+
+    /// Closes streams that stopped without a word, to be opened again: at once if it worked before,
+    /// else like one that can't be opened.
+    fn close_stalled(&mut self, now: Instant) {
+        for input in [true, false] {
+            let kind = if input { "microphone" } else { "speakers" };
+            let slot = if input { &mut self.input } else { &mut self.output };
+            match slot.stalled(now) {
+                None => continue,
+                Some(true) => {
+                    tracing::warn!("audio: the {kind} stopped without an error, opening again");
+                    slot.close();
+                }
+                Some(false) => {
+                    slot.failed(input, format!("the {kind} opened, but nothing happens on it"), &self.state.events);
+                }
+            }
+            if input {
+                self.stop_processor();
+            }
+        }
     }
 
     /// Says how far the voice message being played is, or that it ended.
@@ -1102,6 +1155,49 @@ mod tests {
             assert!(slot(&mut control, input).stream.is_none());
             assert_eq!(std::mem::take(&mut *errors.lock().unwrap()).len(), 1);
         }
+    }
+
+    /// A sound server that restarts leaves streams open that nothing happens on any more.
+    #[test]
+    fn a_stream_that_stops_without_a_word_is_opened_again() {
+        let (_, mut control, _, errors) = by_hand(AudioSettings::default());
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        control.input.opened(1, device::Open::nothing());
+        control.output.opened(2, device::Open::nothing());
+        for secs in 1..=10 {
+            control.input.stream.as_ref().unwrap().1.call();
+            control.output.stream.as_ref().unwrap().1.call();
+            control.close_stalled(at(secs));
+        }
+        // Only the speakers go on.
+        control.close_stalled(at(12));
+        assert!(control.input.stream.is_some(), "it may just be busy");
+        control.output.stream.as_ref().unwrap().1.call();
+        control.close_stalled(at(13));
+        assert!(control.input.stream.is_none() && control.input.due(), "opened again at once");
+        assert!(control.output.stream.is_some());
+        assert!(errors.lock().unwrap().is_empty(), "nothing to tell anyone yet");
+    }
+
+    /// Said once, however often it's tried again, until it has worked.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_stream_that_never_does_anything_is_reported_once() {
+        let (_, mut control, _, errors) = by_hand(AudioSettings::default());
+        let later = || Instant::now() + STALLED + Duration::from_secs(1);
+        for id in 1..=3 {
+            control.output.opened(id, device::Open::nothing());
+            control.close_stalled(later());
+            assert!(control.output.stream.is_none() && !control.output.due(), "not at once");
+            assert_eq!(errors.lock().unwrap().len(), 1);
+        }
+        control.output.opened(4, device::Open::nothing());
+        control.output.stream.as_ref().unwrap().1.call();
+        control.close_stalled(Instant::now());
+        control.output.opened(5, device::Open::nothing());
+        control.close_stalled(later());
+        assert_eq!(errors.lock().unwrap().len(), 2);
     }
 
     /// An engine without its control thread, and what it reports.

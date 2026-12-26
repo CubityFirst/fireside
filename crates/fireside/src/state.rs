@@ -1053,6 +1053,9 @@ pub struct State {
     /// Latest voice connection numbers and their recent history, while the call stats page is
     /// open.
     pub call_stats: CallStats,
+    /// The menu that's open, which the window draws itself (see [`crate::ui::popup`]).
+    #[cfg(target_os = "linux")]
+    pub popup: Option<rune::PopupMenuRequest>,
     /// Channel and category dialog, opened from the sidebar's right-click menus.
     pub channel_dialog: ChannelDialog,
     /// Bookmark id of the server whose "Leave server?" confirmation is showing.
@@ -1335,6 +1338,8 @@ impl State {
             identities: Identities::default(),
             audio_devices: None,
             call_stats: CallStats::default(),
+            #[cfg(target_os = "linux")]
+            popup: None,
             channel_dialog: ChannelDialog::default(),
             confirm_leave: None,
             sign_in_links: Vec::new(),
