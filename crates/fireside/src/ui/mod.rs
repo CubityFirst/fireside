@@ -27,6 +27,8 @@ mod names;
 mod notifications;
 mod owner;
 mod pins;
+#[cfg(target_os = "linux")]
+pub mod popup;
 mod profile_card;
 mod profile_edit;
 mod reactions;
@@ -72,6 +74,14 @@ use widgets::{Kind, button};
 pub const TITLEBAR_HEIGHT: f32 = 36.0;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let window = window(s, cx);
+    // Over whatever is on screen, dialogs included.
+    #[cfg(target_os = "linux")]
+    let window = window.children(popup::overlay(s, &palette()));
+    window
+}
+
+fn window(s: &State, cx: &mut Cx<State>) -> El {
     // Pictures drawn from here on are the ones on screen, which aren't let go of.
     s.images.begin_view();
     s.attach.begin_view();

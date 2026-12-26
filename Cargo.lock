@@ -1333,6 +1333,7 @@ dependencies = [
  "fireside-video",
  "jiff 0.2.46",
  "rune",
+ "rune-kit",
  "tracing",
  "tracing-subscriber",
  "wasm-bindgen",
@@ -3978,6 +3979,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-headless"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=8236dd0da3d4025face24ed8e1ec17d58fe5ab10#8236dd0da3d4025face24ed8e1ec17d58fe5ab10"
+dependencies = [
+ "rune",
+]
+
+[[package]]
 name = "rune-host"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=8236dd0da3d4025face24ed8e1ec17d58fe5ab10#8236dd0da3d4025face24ed8e1ec17d58fe5ab10"
@@ -4054,6 +4063,27 @@ source = "git+https://github.com/anomalyco/rune?rev=8236dd0da3d4025face24ed8e1ec
 name = "rune-justify"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=8236dd0da3d4025face24ed8e1ec17d58fe5ab10#8236dd0da3d4025face24ed8e1ec17d58fe5ab10"
+
+[[package]]
+name = "rune-kit"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=8236dd0da3d4025face24ed8e1ec17d58fe5ab10#8236dd0da3d4025face24ed8e1ec17d58fe5ab10"
+dependencies = [
+ "rune-kit-core",
+]
+
+[[package]]
+name = "rune-kit-core"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=8236dd0da3d4025face24ed8e1ec17d58fe5ab10#8236dd0da3d4025face24ed8e1ec17d58fe5ab10"
+dependencies = [
+ "procwatch",
+ "rune",
+ "rune-core",
+ "rune-headless",
+ "rune-motion",
+ "rune-unicode",
+]
 
 [[package]]
 name = "rune-layout"

@@ -36,6 +36,8 @@ fireside-deps = { path = "crates/fireside-deps" }
 # (see "Bumping Rune" in the Rune README).
 # The app turns on `native-file-dialog` for desktops only; browsers have no native dialogs.
 rune = { git = "https://github.com/anomalyco/rune", rev = "8236dd0da3d4025face24ed8e1ec17d58fe5ab10" }
+# Draws the menus on Linux, which has no native ones. Always at Rune's revision.
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "8236dd0da3d4025face24ed8e1ec17d58fe5ab10", default-features = false, features = ["menu"] }
 
 # Audio (client only; the server never decodes voice). opus-rs is a pure-Rust Opus port, so
 # builds need no cmake or system libopus. cpal needs libasound2-dev on Linux.

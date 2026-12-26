@@ -500,6 +500,9 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
     let endpoint = quinn::Endpoint::server(tls::quic_server_config(&tls, web.as_ref())?, config.bind)
         .with_context(|| format!("binding {}", config.bind))?;
 
+    let stopped = asked_to_stop().context("listening for being told to stop")?;
+    tokio::pin!(stopped);
+
     let invite = format!("fireside://{}?fp={}", config.invite_address(), tls.fingerprint);
     tracing::info!("'{}' listening on udp/{}", config.name, config.bind);
     tracing::info!("invite link: {invite}");
@@ -542,7 +545,7 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
                     }
                 });
             }
-            _ = tokio::signal::ctrl_c() => {
+            () = &mut stopped => {
                 tracing::info!("shutting down");
                 endpoint.close(0u32.into(), b"server shutting down");
                 break;
@@ -563,6 +566,26 @@ async fn run(data: PathBuf, config_path: PathBuf, config: Config, db: Db) -> any
     }
     endpoint.wait_idle().await;
     Ok(())
+}
+
+/// Finishes on Ctrl+C, or what `systemctl stop` and `docker stop` send. Dying from that one would leave
+/// everybody looking connected until their apps give up on the connection. Counts from this call on,
+/// not only once it's waited for.
+#[cfg(unix)]
+fn asked_to_stop() -> anyhow::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (mut interrupt, mut terminate) = (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?);
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn asked_to_stop() -> anyhow::Result<impl Future<Output = ()>> {
+    Ok(async { drop(tokio::signal::ctrl_c().await) })
 }
 
 async fn irc_command(action: IrcAction, config: &Config, db: &Db) -> anyhow::Result<()> {

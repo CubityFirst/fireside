@@ -5,6 +5,9 @@
 //! stored; one exists while any file has its path as a prefix. Text files are kept as text and
 //! anything else as base64. The browser allows about 5 MB per site, so the image cache doesn't
 //! live here (see [`crate::store::ImageStore`]).
+//!
+//! On Linux and macOS no other account can open what's written here: it has your identity and
+//! your direct messages. On Windows files go by the permissions of the folder they're in.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -86,8 +89,40 @@ pub(crate) mod faults {
 
 #[cfg(not(web))]
 mod native {
-    use std::io;
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Write};
     use std::path::{Path, PathBuf};
+
+    /// Opens a file to write to, private if it's new.
+    fn open(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
+        options.create(true).open(path)
+    }
+
+    fn create(path: &Path) -> io::Result<File> {
+        open(path, File::options().write(true).truncate(true))
+    }
+
+    /// Leaves only its owner access to the file or directory `path`, if it's there and every
+    /// account has some: the app used to make them that way. One only a group can open was set up
+    /// like that.
+    #[cfg(unix)]
+    pub fn tighten(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let tightened = std::fs::metadata(path).and_then(|file| {
+            let mode = file.permissions().mode();
+            if mode & 0o007 != 0 {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o700))?;
+            }
+            Ok(())
+        });
+        if let Err(e) = tightened
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!("other accounts on this computer may be able to open {}: {e}", path.display());
+        }
+    }
 
     pub fn read(path: &Path) -> io::Result<Vec<u8>> {
         std::fs::read(path)
@@ -98,15 +133,14 @@ mod native {
     }
 
     pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-        std::fs::write(path, bytes)
+        create(path)?.write_all(bytes)
     }
 
     /// [`write`], and waits for it to reach the disk.
     pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-        use std::io::Write;
         #[cfg(test)]
         super::faults::step(bytes.len(), || drop(std::fs::write(path, &bytes[..bytes.len() / 2])))?;
-        let mut file = std::fs::File::create(path)?;
+        let mut file = create(path)?;
         file.write_all(bytes)?;
         file.sync_all()
     }
@@ -114,13 +148,12 @@ mod native {
     /// Adds `bytes` to the end of a file, creating it if need be, and waits for them to reach the
     /// disk. Returns its new length.
     pub fn append(path: &Path, bytes: &[u8]) -> io::Result<u64> {
-        use std::io::Write;
         #[cfg(test)]
         super::faults::step(bytes.len(), || {
             let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
             drop(file.and_then(|mut file| file.write_all(&bytes[..bytes.len() / 2])));
         })?;
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        let mut file = open(path, File::options().append(true))?;
         file.write_all(bytes)?;
         file.sync_data()?;
         Ok(file.metadata()?.len())
@@ -133,7 +166,11 @@ mod native {
     }
 
     pub fn create_dir_all(path: &Path) -> io::Result<()> {
-        std::fs::create_dir_all(path)
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(path)
     }
 
     pub fn remove_file(path: &Path) -> io::Result<()> {

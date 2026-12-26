@@ -86,6 +86,10 @@ static TWEMOJI: &[u8] = include_bytes!("../assets/twemoji/Twemoji.ttf");
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// What Linux desktops know the app's windows by. A `.desktop` file for it has to have this name.
+#[cfg(target_os = "linux")]
+const APP_ID: &str = "io.github.cubityfirst.fireside";
+
 /// Starts the app afresh: a new process natively, a reload in the browser.
 pub fn restart() {
     #[cfg(not(target_arch = "wasm32"))]
@@ -403,6 +407,8 @@ fn main() {
         .init();
 
     let paths = store::Paths::locate().expect("no config directory");
+    #[cfg(unix)]
+    paths.make_private();
     let identity = store::load_or_create_identity(&paths.identity()).unwrap_or_else(|e| {
         // Release builds on Windows have no console to say it in.
         MessageDialog::error("Fireside can't open your identity")
@@ -426,6 +432,8 @@ fn main() {
         Settings::default()
     });
 
+    #[cfg(target_os = "linux")]
+    rune::set_app_id(APP_ID);
     rune::text::add_static_font(TWEMOJI);
     let label = std::env::var("FIRESIDE_LABEL").ok().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty());
     let startup_invite = std::env::var("FIRESIDE_INVITE").ok().filter(|l| !l.trim().is_empty());
@@ -453,6 +461,9 @@ fn main() {
     })
     .emoji_family("Twemoji")
     .titlebar(Titlebar::new(ui::TITLEBAR_HEIGHT));
+    // Without this, every right-click menu and dropdown would do nothing there.
+    #[cfg(target_os = "linux")]
+    let app = app.on_popup_menu(ui::popup::open);
     // A browser has no global shortcuts, so the page hears its keybinds itself while it has
     // focus, and lets go of held ones when it loses focus.
     #[cfg(target_arch = "wasm32")]

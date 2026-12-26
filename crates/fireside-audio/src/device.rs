@@ -3,6 +3,7 @@
 //! it to the device's rate and channel count.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -101,9 +102,11 @@ fn default_comms_output(_: &cpal::Host) -> Option<Device> {
 }
 
 /// What to open a device with: 48 kHz as it is, or else see [`best_config`].
-fn choose_config(device: &Device, input: bool) -> Result<SupportedStreamConfig, String> {
-    let default = if input { device.default_input_config() } else { device.default_output_config() }
-        .map_err(|e| e.to_string())?;
+fn choose_config(device: &Device, label: &str, input: bool) -> Result<SupportedStreamConfig, String> {
+    let default = if input { device.default_input_config() } else { device.default_output_config() }.map_err(|e| {
+        let kind = if input { "microphone" } else { "speakers" };
+        format!("couldn't open the {kind} ({label}): {e}")
+    })?;
     if default.sample_rate() == SAMPLE_RATE && supported_format(default.sample_format()) {
         return Ok(default);
     }
@@ -153,22 +156,39 @@ pub fn is_recoverable(kind: ErrorKind) -> bool {
 }
 
 /// An open stream, which its own callback can read the clock of. Closes when dropped.
-pub struct Open(Shared);
+pub struct Open {
+    stream: Shared,
+    calls: Calls,
+}
+
+/// How often a stream's callback has run, which wraps around.
+type Calls = Arc<AtomicU32>;
 
 type Shared = Arc<Mutex<Option<cpal::Stream>>>;
 
-#[cfg(test)]
 impl Open {
+    /// Changes for as long as the device takes or gives sound.
+    pub fn calls(&self) -> u32 {
+        self.calls.load(Ordering::Relaxed)
+    }
+
     /// Stands in for a stream where there are no devices.
+    #[cfg(test)]
     pub fn nothing() -> Self {
-        Self(Shared::default())
+        Self { stream: Shared::default(), calls: Calls::default() }
+    }
+
+    /// As if its callback ran.
+    #[cfg(test)]
+    pub fn call(&self) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
         // Taken out first: closing it waits for a callback that may want the lock.
-        let stream = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner).take();
         drop(stream);
     }
 }
@@ -185,32 +205,32 @@ pub fn open_input(
 ) -> Result<(Open, String), String> {
     let device = find(true, chosen)?;
     let label = device_name(&device).unwrap_or_else(|| "input".into());
-    let supported = choose_config(&device, true)?;
+    let supported = choose_config(&device, &label, true)?;
     let format = supported.sample_format();
     let config: StreamConfig = supported.config();
     prepare(config.channels.clamp(1, 2) as usize);
-    let shared = Shared::default();
-    let clock = shared.clone();
+    let open = Open { stream: Shared::default(), calls: Calls::default() };
+    let own = (open.stream.clone(), open.calls.clone());
     let stream = match format {
-        SampleFormat::F32 => build_input::<f32>(&device, config, clock, on_audio, on_error),
-        SampleFormat::F64 => build_input::<f64>(&device, config, clock, on_audio, on_error),
-        SampleFormat::I16 => build_input::<i16>(&device, config, clock, on_audio, on_error),
-        SampleFormat::I32 => build_input::<i32>(&device, config, clock, on_audio, on_error),
-        SampleFormat::U16 => build_input::<u16>(&device, config, clock, on_audio, on_error),
-        SampleFormat::I8 => build_input::<i8>(&device, config, clock, on_audio, on_error),
-        SampleFormat::U8 => build_input::<u8>(&device, config, clock, on_audio, on_error),
+        SampleFormat::F32 => build_input::<f32>(&device, config, own, on_audio, on_error),
+        SampleFormat::F64 => build_input::<f64>(&device, config, own, on_audio, on_error),
+        SampleFormat::I16 => build_input::<i16>(&device, config, own, on_audio, on_error),
+        SampleFormat::I32 => build_input::<i32>(&device, config, own, on_audio, on_error),
+        SampleFormat::U16 => build_input::<u16>(&device, config, own, on_audio, on_error),
+        SampleFormat::I8 => build_input::<i8>(&device, config, own, on_audio, on_error),
+        SampleFormat::U8 => build_input::<u8>(&device, config, own, on_audio, on_error),
         other => return Err(format!("{label}: unsupported sample format {other}")),
     }
     .map_err(|e| format!("{label}: {e}"))?;
     stream.play().map_err(|e| format!("{label}: {e}"))?;
-    *shared.lock().unwrap() = Some(stream);
-    Ok((Open(shared), label))
+    *open.stream.lock().unwrap() = Some(stream);
+    Ok((open, label))
 }
 
 fn build_input<T>(
     device: &Device,
     config: StreamConfig,
-    clock: Shared,
+    (clock, calls): (Shared, Calls),
     mut on_audio: impl FnMut((Instant, Duration), (u32, usize), &[f32]) + Send + 'static,
     on_error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::Error>
@@ -224,6 +244,7 @@ where
     device.build_input_stream::<T, _, _>(
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
+            calls.fetch_add(1, Ordering::Relaxed);
             // In this order: whatever happens in between makes the sound older, never newer.
             let now = Instant::now();
             // `None` for a moment while the stream opens or closes.
@@ -311,27 +332,31 @@ pub fn open_output(
 ) -> Result<(Open, String), String> {
     let device = find(false, chosen)?;
     let label = device_name(&device).unwrap_or_else(|| "output".into());
-    let supported = choose_config(&device, false)?;
+    let supported = choose_config(&device, &label, false)?;
     let format = supported.sample_format();
     let config: StreamConfig = supported.config();
+    let open = Open { stream: Shared::default(), calls: Calls::default() };
+    let calls = open.calls.clone();
     let stream = match format {
-        SampleFormat::F32 => build_output::<f32>(&device, config, mixer, on_error),
-        SampleFormat::F64 => build_output::<f64>(&device, config, mixer, on_error),
-        SampleFormat::I16 => build_output::<i16>(&device, config, mixer, on_error),
-        SampleFormat::I32 => build_output::<i32>(&device, config, mixer, on_error),
-        SampleFormat::U16 => build_output::<u16>(&device, config, mixer, on_error),
-        SampleFormat::I8 => build_output::<i8>(&device, config, mixer, on_error),
-        SampleFormat::U8 => build_output::<u8>(&device, config, mixer, on_error),
+        SampleFormat::F32 => build_output::<f32>(&device, config, calls, mixer, on_error),
+        SampleFormat::F64 => build_output::<f64>(&device, config, calls, mixer, on_error),
+        SampleFormat::I16 => build_output::<i16>(&device, config, calls, mixer, on_error),
+        SampleFormat::I32 => build_output::<i32>(&device, config, calls, mixer, on_error),
+        SampleFormat::U16 => build_output::<u16>(&device, config, calls, mixer, on_error),
+        SampleFormat::I8 => build_output::<i8>(&device, config, calls, mixer, on_error),
+        SampleFormat::U8 => build_output::<u8>(&device, config, calls, mixer, on_error),
         other => return Err(format!("{label}: unsupported sample format {other}")),
     }
     .map_err(|e| format!("{label}: {e}"))?;
     stream.play().map_err(|e| format!("{label}: {e}"))?;
-    Ok((Open(Arc::new(Mutex::new(Some(stream)))), label))
+    *open.stream.lock().unwrap() = Some(stream);
+    Ok((open, label))
 }
 
 fn build_output<T>(
     device: &Device,
     config: StreamConfig,
+    calls: Calls,
     mixer: Arc<Mutex<Mixer>>,
     on_error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::Error>
@@ -347,6 +372,7 @@ where
     device.build_output_stream::<T, _, _>(
         config,
         move |data: &mut [T], info| {
+            calls.fetch_add(1, Ordering::Relaxed);
             let needed = data.len() / channels * 2;
             if pending.len() < needed {
                 // A poisoned lock means a panic elsewhere already; play silence rather than die.
