@@ -1,5 +1,8 @@
-//! Opening and saving files the person picks. Desktops read and write them straight away; a
-//! browser hands over a file (or a download) without a path, and reads it asynchronously.
+//! Opening and saving files the person picks. A browser hands over a file (or a download) without
+//! a path. Either way the file is read asynchronously, as it may be on a slow drive.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
 use rune::{FileDialogOptions, FileHandle, Tx, WebFile};
 
@@ -31,17 +34,76 @@ pub struct Read {
     pub bytes: Vec<u8>,
 }
 
+/// Something the person waits for, see [`State::wait_for`].
+#[derive(Debug)]
+pub struct Waiting {
+    pub what: &'static str,
+    /// Tells it from others: what's cancelled still finishes.
+    this: Arc<()>,
+}
+
+impl Waiting {
+    /// For something that never comes.
+    pub fn scene(what: &'static str) -> Self {
+        Self { what, this: Arc::default() }
+    }
+}
+
 /// Bigger files are refused unread. Everything the app opens is far smaller.
 const MAX_PICKED_BYTES: u64 = 16 * 1024 * 1024;
 
 impl State {
+    /// Does `work` while the person waits for it, then calls `then` with what it made. The window
+    /// stays alive, but nothing else can be pressed: it could change what this is for, or be told
+    /// too early that all is saved. If they cancel, `then` isn't called.
+    pub(crate) fn wait_for<T: Send + 'static>(
+        &mut self,
+        what: &'static str,
+        work: impl FnOnce() -> T + Send + 'static,
+        then: impl FnOnce(&mut State, T) + Send + 'static,
+    ) {
+        let this = Arc::new(());
+        self.waiting = Some(Waiting { what, this: this.clone() });
+        // A bug in reading some odd file shouldn't leave them waiting for nothing.
+        let work = move || catch_unwind(AssertUnwindSafe(work));
+        self.off_ui_thread(work, move |s, made| {
+            if s.waiting.as_ref().is_some_and(|w| Arc::ptr_eq(&w.this, &this)) {
+                s.waiting = None;
+                match made {
+                    Ok(made) => then(s, made),
+                    Err(_) => s.error = Some("Something went wrong with that file. Try another one.".into()),
+                }
+            }
+        });
+    }
+
+    /// Does `work` without holding up the window, then calls `then` with what it made. The person
+    /// may be on another server by then, or have switched identity.
+    fn off_ui_thread<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce() -> T + Send + 'static,
+        then: impl FnOnce(&mut State, T) + Send + 'static,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(app) = self.app.clone() {
+            std::thread::spawn(move || {
+                let made = work();
+                app.update(move |s: &mut State, _| then(s, made));
+            });
+            return;
+        }
+        // Headless there's nothing to come back to later, and a browser's page has one thread.
+        then(self, work());
+    }
+
     pub(crate) fn picker_failed(&mut self, e: impl std::fmt::Display) {
         tracing::error!("file dialog failed: {e}");
         self.error = Some(PICKER_FAILED.into());
     }
 
     /// Asks for a file, then calls `then` with it, or with why it couldn't be read. Nothing
-    /// happens if the person cancels.
+    /// happens if the person cancels. They may be on another server by then, or have switched
+    /// identity.
     pub(crate) fn pick_file(
         &mut self,
         tx: &mut Tx,
@@ -90,17 +152,7 @@ impl State {
         max: u64,
         then: impl FnOnce(&mut State, Vec<Result<Read, String>>) + Send + 'static,
     ) {
-        let work = move || incoming.into_iter().map(|i| read_one(i, max)).collect();
-        match self.app.clone() {
-            Some(app) => {
-                std::thread::spawn(move || {
-                    let read = work();
-                    app.update(move |s: &mut State, _| then(s, read));
-                });
-            }
-            // Headless: nothing to come back to later.
-            None => then(self, work()),
-        }
+        self.off_ui_thread(move || incoming.into_iter().map(|i| read_one(i, max)).collect(), then);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -145,9 +197,16 @@ impl State {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn read_handle(&mut self, handle: FileHandle, then: impl FnOnce(&mut State, Result<Picked, String>)) {
-        let read = handle.read_bytes().map(|bytes| Picked { stem: stem(&handle), bytes });
-        then(self, read.map_err(|e| format!("Couldn't read {}: {e}", where_is(&handle))));
+    fn read_handle(
+        &mut self,
+        handle: FileHandle,
+        then: impl FnOnce(&mut State, Result<Picked, String>) + Send + 'static,
+    ) {
+        let read = move || {
+            let read = handle.read_bytes().map(|bytes| Picked { stem: stem(&handle), bytes });
+            read.map_err(|e| format!("Couldn't read {}: {e}", where_is(&handle)))
+        };
+        self.wait_for("Reading the file…", read, then);
     }
 
     #[cfg(target_arch = "wasm32")]

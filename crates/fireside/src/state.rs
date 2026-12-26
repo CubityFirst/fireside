@@ -1003,6 +1003,8 @@ pub struct State {
     /// Latest self-update status; `None` until a check runs.
     pub update: Option<UpdateEvent>,
     pub image_cache: Option<ImageCache>,
+    /// What the person is waiting for, if anything.
+    pub waiting: Option<crate::files::Waiting>,
     /// A new profile picture being framed before it's uploaded.
     pub cropper: Option<crate::ui::cropper::Cropper>,
     pub images: Pictures,
@@ -1312,6 +1314,7 @@ impl State {
             unread: Vec::new(),
             update: None,
             image_cache: None,
+            waiting: None,
             cropper: None,
             images: Pictures::default(),
             rows: Default::default(),
@@ -2682,6 +2685,10 @@ impl State {
     pub fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         let m = event.mods;
         let Some(action) = self.recording else {
+            // Reloading would lose what they wait for.
+            if self.waiting.is_some() {
+                return false;
+            }
             if event.is_command('r') && !m.alt {
                 self.reload();
                 return true;
@@ -2754,7 +2761,10 @@ impl State {
 
     /// Framed in the cropper (`ui::cropper`) before it's uploaded.
     pub fn pick_avatar(&mut self, tx: &mut Tx) {
-        self.pick_file(tx, image_dialog("Choose a profile picture"), |s, picked| match picked {
+        let asked = self.me.uid.clone();
+        self.pick_file(tx, image_dialog("Choose a profile picture"), move |s, picked| match picked {
+            // Picked for an identity that isn't in use any more.
+            _ if s.me.uid != asked => {}
             Ok(picked) => s.open_cropper(picked.bytes),
             Err(why) => s.error = Some(why),
         });
@@ -2762,42 +2772,6 @@ impl State {
 
     pub fn clear_avatar(&mut self) {
         self.command(Command::SetAvatar(None));
-    }
-
-    /// Checks a picked image file, reporting problems in the error bar. A picture over
-    /// `max_bytes` (or in a format the protocol doesn't carry) is scaled to fit a `max_side`
-    /// square and re-encoded; see [`crate::picture`].
-    pub(crate) fn check_picked_image(
-        &mut self,
-        picked: Result<crate::files::Picked, String>,
-        max_bytes: usize,
-        max_side: u32,
-    ) -> Option<(ImageHash, Vec<u8>)> {
-        let bytes = match picked {
-            Ok(picked) => picked.bytes,
-            Err(why) => {
-                self.error = Some(why);
-                return None;
-            }
-        };
-        let picked = bytes.len();
-        let bytes = match crate::picture::fit(bytes, max_bytes, max_side) {
-            Ok(bytes) => bytes,
-            Err(why) => {
-                self.error = Some(format!("Can't use that picture: {why}."));
-                return None;
-            }
-        };
-        if bytes.len() != picked {
-            tracing::info!("shrank a picked picture from {picked} to {} bytes", bytes.len());
-        }
-        match fireside_proto::image::validate(&bytes) {
-            Ok(hash) => Some((hash, bytes)),
-            Err(why) => {
-                self.error = Some(format!("Can't use that picture: {why}."));
-                None
-            }
-        }
     }
 
     pub fn nudge_target_level(&mut self, delta: i32) {
@@ -2884,6 +2858,15 @@ impl State {
         self.send(ClientMsg::Admin(action));
     }
 
+    /// [`Self::admin`] on a server that may not be the one on screen any more, for what took a
+    /// moment to make.
+    pub(crate) fn admin_on(&mut self, server: u64, action: AdminAction) {
+        if let Some(form) = self.server_form.as_mut().filter(|f| f.server == server) {
+            form.notice = None;
+        }
+        self.command(Command::Send { server, msg: ClientMsg::Admin(action) });
+    }
+
     pub fn save_server_overview(&mut self) {
         let Some(form) = &self.server_form else { return };
         self.admin(AdminAction::UpdateServer {
@@ -2923,13 +2906,28 @@ impl State {
         then: impl FnOnce(&mut State, ImageHash, String) + Send + 'static,
     ) {
         self.pick_file(tx, image_dialog(title), move |s, picked| {
-            let stem = picked.as_ref().map(|p| p.stem.clone()).unwrap_or_default();
-            let Some((hash, bytes)) = s.check_picked_image(picked, max_bytes, max_side) else { return };
-            if let Some(cache) = &s.image_cache {
-                s.images.load(cache, hash, bytes.as_slice());
-            }
-            s.command(Command::StoreImage(bytes));
-            then(s, hash, stem);
+            let crate::files::Picked { stem, bytes } = match picked {
+                Ok(picked) => picked,
+                Err(why) => {
+                    s.error = Some(why);
+                    return;
+                }
+            };
+            // A big photo takes a moment to shrink.
+            s.wait_for(
+                "Preparing the picture…",
+                move || fit_picked_image(bytes, max_bytes, max_side),
+                move |s, fitted| match fitted {
+                    Ok((hash, bytes)) => {
+                        if let Some(cache) = &s.image_cache {
+                            s.images.load(cache, hash, bytes.as_slice());
+                        }
+                        s.command(Command::StoreImage(bytes));
+                        then(s, hash, stem);
+                    }
+                    Err(why) => s.error = Some(format!("Can't use that picture: {why}.")),
+                },
+            );
         });
     }
 
@@ -4203,6 +4201,18 @@ fn parse_site(input: &str) -> Result<invite::Invite, String> {
 /// [`fireside_proto::MAX_IMAGE_BYTES`]. Avatars go through the cropper (`ui::cropper`) instead.
 pub(crate) const ICON_SIDE: u32 = 512;
 
+/// A picked picture as the server takes it, and its hash. One over `max_bytes` (or in a format the
+/// protocol doesn't carry) is scaled to fit a `max_side` square and re-encoded; see
+/// [`crate::picture`].
+fn fit_picked_image(bytes: Vec<u8>, max_bytes: usize, max_side: u32) -> Result<(ImageHash, Vec<u8>), String> {
+    let picked = bytes.len();
+    let bytes = crate::picture::fit(bytes, max_bytes, max_side)?;
+    if bytes.len() != picked {
+        tracing::info!("shrank a picked picture from {picked} to {} bytes", bytes.len());
+    }
+    Ok((fireside_proto::image::validate(&bytes)?, bytes))
+}
+
 fn image_dialog(title: &str) -> FileDialogOptions {
     let mut options = FileDialogOptions::new().filter("Images", &["png", "jpg", "jpeg", "webp", "gif"]);
     options.title = title.to_owned();
@@ -4278,6 +4288,42 @@ mod tests {
             let icon = rt.state.server_form.as_ref().unwrap().icon;
             assert_eq!(icon == Some(fireside_proto::image::hash(&png)), lands);
         }
+    }
+
+    /// Shrinking a photo takes a moment. Saving meanwhile would send the old icon, and look as if it
+    /// had sent the new one.
+    #[test]
+    fn an_icon_is_waited_for_before_anything_is_saved() {
+        use crate::test_support::{come_back, with_app};
+
+        let png = crate::sunset_png(40, 40);
+        let mut s = crate::offline_state();
+        crate::demo(&mut s);
+        s.open_server_settings(ServerTab::Overview);
+        let (core, mut commands) = fireside_core::CoreHandle::detached();
+        s.core = Some(core);
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        let app = with_app(&mut rt);
+        let mut saved = move || {
+            std::iter::from_fn(|| commands.try_recv().ok()).find_map(|c| match c {
+                Command::Send { msg: ClientMsg::Admin(AdminAction::UpdateServer { icon, .. }), .. } => Some(icon),
+                _ => None,
+            })
+        };
+        rt.update(|s, tx| s.pick_server_icon(tx));
+        let file = rune::FileHandle::from_bytes("icon.png", png.clone());
+        rt.resolve_file_dialog_handles(Some(vec![file])).unwrap();
+        rt.frame(0.0);
+        // While it's read, and while it's shrunk.
+        for _ in 0..2 {
+            assert!(rt.state.waiting.is_some());
+            rt.click("server/save");
+            assert_eq!(saved(), None);
+            come_back(&mut rt, &app);
+        }
+        assert!(rt.state.waiting.is_none());
+        rt.click("server/save");
+        assert_eq!(saved(), Some(Some(fireside_proto::image::hash(&png))));
     }
 
     #[test]
