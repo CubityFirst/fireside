@@ -9,6 +9,7 @@ use std::task::{Context, Poll};
 use bytes::{BufMut, Bytes, BytesMut};
 use fireside_net::VoiceLink;
 use fireside_proto::bulk::TARGET_DELAY;
+use fireside_proto::voice::NUDGES_SINCE;
 use tokio::io::AsyncWrite;
 
 #[derive(Clone)]
@@ -34,6 +35,15 @@ impl Link {
             datagram_prefix: Some(varint(session_stream / 4)),
             session_stream: Some(session_stream),
         }
+    }
+
+    /// Notices sooner that the network is back, if this is an app of a `version` that does so as well.
+    /// Browsers can't.
+    pub fn nudging_with(mut self, version: u32) -> Self {
+        if !self.is_web() && version >= NUDGES_SINCE {
+            self.voice = self.voice.nudging();
+        }
+        self
     }
 
     pub fn is_web(&self) -> bool {
@@ -200,6 +210,16 @@ mod tests {
             taken += more.unwrap();
         }
         taken
+    }
+
+    /// Anyone else would be slower to notice that the network is back.
+    #[tokio::test]
+    async fn only_an_app_that_nudges_too_is_nudged() {
+        let (ours, _theirs, _endpoints) = connection().await;
+        let nudges = |link: Link, version| link.nudging_with(version).voice.nudges();
+        assert!(!nudges(Link::quic(ours.clone()), NUDGES_SINCE - 1));
+        assert!(nudges(Link::quic(ours.clone()), NUDGES_SINCE));
+        assert!(!nudges(Link::webtransport(ours, 0), NUDGES_SINCE), "a browser can't");
     }
 
     #[tokio::test]

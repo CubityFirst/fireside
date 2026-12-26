@@ -2,6 +2,7 @@
 //! `cargo run -p fireside-net --example voice_link`
 
 #[path = "../sim/mod.rs"]
+#[allow(dead_code)]
 mod sim;
 
 use std::time::Duration;

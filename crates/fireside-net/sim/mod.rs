@@ -436,3 +436,165 @@ async fn video(conn: quinn::Connection, bitrate: u64) {
         });
     }
 }
+
+/// A network that drops out for `length`. Of each pair, the first is about what goes to
+/// the client and the second about what comes from it.
+#[derive(Debug, Clone, Copy)]
+pub struct Outage {
+    /// When, after the start.
+    pub at: Duration,
+    pub length: Duration,
+    pub rtt: Duration,
+    pub ways: [bool; 2],
+    /// Talking all along, at the end it comes from.
+    pub speakers: [usize; 2],
+    /// Whether that end nudges, or leaves it to QUIC.
+    pub nudges: [bool; 2],
+    /// Share of packets lost once it's back.
+    pub loss: f64,
+    pub seed: u64,
+}
+
+impl Default for Outage {
+    fn default() -> Self {
+        Self {
+            at: Duration::from_secs(10),
+            length: Duration::from_secs(10),
+            rtt: Duration::from_millis(30),
+            ways: [true; 2],
+            speakers: [3, 1],
+            nudges: [true; 2],
+            loss: 0.0,
+            seed: 1,
+        }
+    }
+}
+
+/// How long after the network was back things arrived, if they did.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct After {
+    /// What was said halfway through.
+    pub said: [Option<Duration>; 2],
+    /// `None` too if nobody talks.
+    pub voice: [Option<Duration>; 2],
+}
+
+fn paused(work: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap().block_on(work);
+}
+
+type Ends = [(quinn::Connection, Endpoint); 2];
+
+/// Both ends of a connection, and what they send voice through.
+async fn ends(link: &Link, nudges: [bool; 2]) -> (Ends, [VoiceLink; 2]) {
+    let ends = link.connect(1, fireside_net::transport()).await;
+    let voice = [0, 1].map(|n| {
+        let voice = VoiceLink::new(ends[n].0.clone());
+        if nudges[n] { voice.nudging() } else { voice }
+    });
+    (ends, voice)
+}
+
+pub fn after_outage(o: Outage) -> After {
+    let after = Arc::new(Mutex::new(After::default()));
+    let found = after.clone();
+    paused(async move {
+        let link = Link::new(&Scenario { rtt: o.rtt, seed: o.seed, ..Scenario::default() });
+        let start = Instant::now() + o.at;
+        let back = start + o.length;
+        for (pipe, cut) in [&link.down, &link.up].into_iter().zip(o.ways) {
+            pipe.lock().unwrap().outage = if cut { (start, back) } else { (back, back) };
+        }
+        let (ends, voice) = ends(&link, o.nudges).await;
+        for n in 0..2 {
+            let (from, to) = (ends[n].0.clone(), ends[1 - n].0.clone());
+            tokio::spawn(async move {
+                sleep_until(back - o.length / 2).await;
+                let mut stream = from.open_uni().await.unwrap();
+                stream.write_all(b"hi").await.unwrap();
+                std::future::pending::<()>().await;
+            });
+            let (hearing, found_said, found_voice) = (to.clone(), found.clone(), found.clone());
+            tokio::spawn(async move {
+                let Ok(mut stream) = to.accept_uni().await else { return };
+                if stream.read_chunk(10, true).await.is_ok() {
+                    found_said.lock().unwrap().said[n] = Some(Instant::now().saturating_duration_since(back));
+                }
+            });
+            tokio::spawn(async move {
+                while let Ok(packet) = hearing.read_datagram().await {
+                    if packet.len() == 160 && Instant::now() > back {
+                        found_voice.lock().unwrap().voice[n].get_or_insert(Instant::now() - back);
+                    }
+                }
+            });
+            for speaker in 0..o.speakers[n] {
+                let voice = voice[n].clone();
+                tokio::spawn(async move {
+                    sleep(Duration::from_millis(speaker as u64 * 7)).await;
+                    loop {
+                        voice.send(Bytes::from(vec![1; 160]));
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                });
+            }
+        }
+        sleep_until(back).await;
+        for pipe in [&link.down, &link.up] {
+            pipe.lock().unwrap().loss = o.loss;
+        }
+        sleep(Duration::from_secs(40)).await;
+    });
+    *after.lock().unwrap()
+}
+
+/// How many datagrams an end sends in the five minutes after the other's last answer, if it doesn't give up
+/// the connection.
+pub fn nudges_without_an_answer() -> u64 {
+    let total = Arc::new(Mutex::new(0));
+    let sum = total.clone();
+    paused(async move {
+        let link = Link::new(&Scenario::default());
+        let mut transport = fireside_net::transport();
+        transport.max_idle_timeout(None);
+        let [(server, _s), (_client, _c)] = link.connect(1, transport).await;
+        let _voice = VoiceLink::new(server.clone()).nudging();
+        sleep(Duration::from_secs(5)).await;
+        let cut = Instant::now();
+        link.down.lock().unwrap().outage = (cut, cut + Duration::from_secs(3600));
+        server.send_datagram(Bytes::from_static(&[0; 50])).unwrap();
+        sleep(Duration::from_secs(300)).await;
+        assert!(server.close_reason().is_none());
+        *sum.lock().unwrap() = server.stats().frame_tx.datagram;
+    });
+    *total.lock().unwrap()
+}
+
+/// How many packets both ends send in five minutes, in which the client says something `exchanges`
+/// times and the server answers.
+pub fn packets_in_five_minutes(rtt: Duration, exchanges: u32, nudges: bool) -> usize {
+    let total = Arc::new(Mutex::new(0));
+    let sum = total.clone();
+    paused(async move {
+        let link = Link::new(&Scenario { rtt, ..Scenario::default() });
+        let ([(server, _s), (client, _c)], _voice) = ends(&link, [nudges; 2]).await;
+        tokio::spawn(async move {
+            while let Ok((mut send, mut recv)) = server.accept_bi().await {
+                let _ = recv.read_to_end(10).await;
+                let _ = send.write_all(b"yes").await;
+                let _ = send.finish();
+            }
+        });
+        let end = Instant::now() + Duration::from_secs(300);
+        for _ in 0..exchanges {
+            let (mut send, mut recv) = client.open_bi().await.unwrap();
+            send.write_all(b"well?").await.unwrap();
+            send.finish().unwrap();
+            assert_eq!(recv.read_to_end(10).await.unwrap(), b"yes");
+            sleep(Duration::from_secs(300) / (exchanges + 1)).await;
+        }
+        sleep_until(end).await;
+        *sum.lock().unwrap() = link.down.lock().unwrap().sent + link.up.lock().unwrap().sent;
+    });
+    *total.lock().unwrap()
+}
