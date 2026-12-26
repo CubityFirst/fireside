@@ -57,6 +57,7 @@ test("repeated builds: the same code, and nothing new asked for", () => {
   assert.equal(grade(cargo("test"), cargo("clippy")), 0);
   assert.equal(grade(cargo("test", { args: ["test", "--lib"] }), cargo("test", { args: ["test", "--bins"] })), 0);
   assert.equal(grade(cargo("test"), cargo("test", { args: ["test", "--lib"] })), 1);
+  assert.equal(grade(cargo("test", { args: ["test", "--all-targets"] }), cargo("test", { args: ["test", "--doc"] })), 0);
   assert.equal(grade(cargo("test", { args: ["test", "--no-run"] }), cargo("test")), 0);
   assert.equal(grade(cargo("clippy", { crates: "workspace" }), cargo("clippy")), 1);
   assert.equal(grade(cargo("clippy", { rest: ["-D", "warnings"] }), cargo("clippy", { rest: ["-W", "clippy::pedantic"] })), 0);
