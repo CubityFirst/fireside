@@ -50,6 +50,7 @@ mod update;
 mod video;
 mod voice_chat;
 mod web;
+mod welcome;
 
 use std::io::IsTerminal;
 use std::net::SocketAddr;
