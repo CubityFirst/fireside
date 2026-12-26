@@ -16,7 +16,21 @@ Instead:
 - **To see a screen yourself,** render a headless scene into a scratch home:
   `FIRESIDE_HOME=<scratch dir> cargo run -p fireside -- --snap snaps/<name>.png --scene <scene>`.
   Add a scene in `crates/fireside/src/main.rs` for new UI.
+  Only debug builds can do this. A release build ignores `--snap` and opens the real window instead.
 - **Any other client run** must set `FIRESIDE_HOME` to a scratch directory of your own.
+
+## Running commands
+
+- **Every Bash command starts in the repository's root,** even after a `cd` in an earlier one
+  (`.claude/settings.json` sets this). Write paths from the root.
+- **Output over 50,000 characters is cut to a short preview.** Several source files are thousands of lines
+  long: find the lines you need first, and print only those. End a search that could match a lot with
+  `| cut -c1-200 | head -200`, after the `done` if it's in a loop.
+- **Don't `sleep` to wait for a command,** in a loop or once. Start anything slow with `run_in_background`, and
+  carry on or end your turn. You're told when it finishes.
+- **On Windows it's `python`.** `python3` there is a stub that only says Python wasn't found.
+- **Stop only what you started,** by its process id. `fireside-server.exe` and `fireside.exe` are also the
+  names of the launcher's dev servers and the user's own app, so never kill by name.
 
 ## Building on a shared computer
 
@@ -26,6 +40,8 @@ run it out of memory and disk.
 - **Run cargo as `python tools/cargo-lane.py <what you'd give cargo>`.** It takes turns with the other
   worktrees, waits for free memory, limits jobs and reuses dependencies they have built (with sccache). A
   build that waits hasn't hung: it says what it waits for. Start long ones in the background.
+- **Don't build again to see more of the output.** Its last line names a file with everything cargo printed,
+  so `| tail` and `| grep` lose nothing.
 - **While you work, build the crate you're changing:** `test -p fireside-server <part of a test's name>`.
   `test --workspace` also links the 20-odd examples, so for a quick look at everything add
   `--lib --bins --tests`.
@@ -34,6 +50,12 @@ run it out of memory and disk.
 - **Keep one target folder per worktree,** the default one. Sharing one between worktrees can test the wrong
   code, and a new one for each task builds everything again and fills the disk.
 - **When your pull request is merged,** delete your own worktree's `target`. Never delete another's.
+
+## Numbers other branches take too
+
+Pull requests land every few minutes, so your checkout's newest migration or protocol version may not be the
+newest. Before you number either, run `git fetch` and look at `origin/main`, not at your own files. Look again
+before you push.
 
 ## The browser build
 

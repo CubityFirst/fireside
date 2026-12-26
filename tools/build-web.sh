@@ -4,7 +4,7 @@
 #   tools/build-web.sh [OUT_DIR] [web-build.sh options...]     # OUT_DIR defaults to target/web
 #
 # Needs the wasm32-unknown-unknown target (`rustup target add wasm32-unknown-unknown`), Python
-# 3.11+ as `python3`, and the wasm-bindgen CLI at the version in Cargo.lock:
+# 3.11+ as `python3` or `python`, and the wasm-bindgen CLI at the version in Cargo.lock:
 # `cargo install wasm-bindgen-cli --version <version> --locked`. With the `brotli` command there too,
 # the build gets compressed copies of its files (see tools/compress-web.py).
 # Options after OUT_DIR go to Rune's `scripts/web-build.sh`, e.g. `--size` for a smaller,
@@ -16,6 +16,21 @@ out="${1:-$root/target/web}"
 shift || true
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
+
+# On Windows `python3` is a stub that only offers to install Python, whose own command is `python`. The
+# function is exported for Rune's script, which calls `python3` too.
+if ! python3 -c '' 2>/dev/null; then
+    python3() { python "$@"; }
+    export -f python3
+fi
+
+# Rune's script builds with $CARGO. Here that's the queue every other build on this computer goes through
+# (see tools/cargo-lane.py). CI has the computer to itself.
+if [[ -z ${CARGO:-}${CI:-} ]]; then
+    export cargo_lane="$root/tools/cargo-lane.py" CARGO=cargo_in_lane
+    cargo_in_lane() { python3 "$cargo_lane" "$@"; }
+    export -f cargo_in_lane
+fi
 
 # Rune's build script comes with the Rune checkout Cargo builds from.
 rune_manifest="$(cargo metadata --format-version 1 --manifest-path "$root/Cargo.toml" |
