@@ -84,12 +84,19 @@ MARKUP = (
     '<p id="status-note">Loading…</p>'
     "</main>"
 )
+# Rune's part for work that waits on the browser (its `jspi` feature) asks for this when the page starts,
+# and older browsers haven't got it, such as Firefox before 153. Fireside never has such work wait, so it only
+# has to be there.
+STAND_IN = """
+WebAssembly.Suspending ??= function (f) { return f; };
+"""
 PROGRESS = f"""
 const status = document.querySelector('#status');
 const note = document.querySelector('#status-note');
 const bar = document.querySelector('#status-bar');
 const wasmBytes = {wasm_bytes};
 function progress(done) {{
+    if (status.classList.contains('failed')) return;  // the download goes on, but the error should stay
     status.classList.add('known');
     bar.style.transform = `scaleX(${{done}})`;
     bar.parentElement.setAttribute('aria-valuenow', Math.floor(done * 100));
@@ -134,10 +141,11 @@ patch('<meta name="color-scheme" content="light dark">', '<meta name="color-sche
 patch("#status{font:16px system-ui;padding:24px}", STYLE, "style")
 patch('<main id="status" aria-live="polite">Loading…</main>', MARKUP, "layout")
 # The import is the module script's first line; the helpers go straight after it.
-page, imports = re.subn(r"(import init from '[^']+';\n)", lambda m: m.group(1) + PROGRESS, page, count=1)
+page, imports = re.subn(r"(import init from '[^']+';\n)", lambda m: m.group(1) + STAND_IN + PROGRESS, page, count=1)
 page, wraps = re.subn(r"module_or_path: ('[^']*app_bg\.wasm[^']*')", r"module_or_path: fetchWithProgress(\1)", page, count=1)
 if not (imports and wraps):
-    print("build-web.sh: Rune's page changed, so the loading page shows no progress", file=sys.stderr)
+    print("build-web.sh: Rune's page changed, so the loading page shows no progress and older Firefoxes may not start it",
+          file=sys.stderr)
 patch(
     "document.querySelector('#status').remove();",
     "status.removeAttribute('aria-busy');\n"
