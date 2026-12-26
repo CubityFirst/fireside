@@ -238,6 +238,7 @@ mod tests {
             name: "a.txt".into(),
             media_type: String::new(),
             size: 1,
+            preview_of: None,
         };
         let got = ask(&mut ash, file).await;
         assert!(matches!(&got[..], [ServerMsg::UploadRefused { .. }]), "{got:?}");

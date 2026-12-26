@@ -170,6 +170,12 @@ with a click; anything else shows its name and size, with a button to save it.
 - **Deleting** a message, or its channel, deletes its files from the server.
 - **What's sent is the file as it is**, including anything a camera wrote in it (such as where a
   photo was taken).
+- **Previews.** Your app makes a small copy of a large picture as you attach it, and sends that along.
+  Chat loads the small one, so pictures show quickly on a slow connection; opening or saving one
+  fetches the picture itself. A preview has only the pixels, nothing a camera wrote in the file. It's
+  encrypted like its file in a direct message, can be fetched by the same people, is deleted with it,
+  and counts towards the limits below. Small and animated pictures have none, and show as they are.
+  Neither do pictures from older apps, or on older servers.
 - **Older clients and IRC** see a line with the files' names.
 - Files can't be scheduled yet.
 

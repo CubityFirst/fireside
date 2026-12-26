@@ -7,6 +7,10 @@
 //! a byte of it, and left with every server you share with the person that takes files. The key,
 //! name, type and real size go inside the encrypted message.
 //!
+//! A picture can come with a preview the app made ([`Preview`]). Those go after all the message's
+//! files, so they never take room that a file needs. If one isn't made in time or a server doesn't
+//! take it, the message goes out without.
+//!
 //! What a server sends back is checked: the length has to be what the message said, piece by
 //! piece, and a direct message's file has to decrypt.
 
@@ -15,14 +19,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fireside_identity::file;
-use fireside_proto::attachment::{self, CHUNK, MAX_FILE_BYTES, WINDOW, padded_size};
-use fireside_proto::dm::DmAttachment;
+use fireside_proto::attachment::{self, CHUNK, MAX_FILE_BYTES, MAX_PER_MESSAGE, WINDOW, padded_size, preview_fits};
+use fireside_proto::dm::{DmAttachment, DmPreview};
 use fireside_proto::{
     AttachmentId, AttachmentLimits, ChannelId, ClientMsg, MessageId, RoleId, ServerInfo, ServerMsg, UploadTarget, bulk,
 };
 use futures_util::future::join_all;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 
 use crate::rt::{self, Task};
 use crate::{Event, ServerId, Shared, dm};
@@ -31,6 +36,8 @@ use crate::{Event, ServerId, Shared, dm};
 const STALL: Duration = Duration::from_secs(60);
 /// Pieces that take longer than this to be answered are queueing somewhere (see [`Window`]).
 const PROMPT: Duration = Duration::from_millis(500);
+/// How long a message whose files are there waits for previews that are still being made.
+const PREVIEW_WAIT: Duration = Duration::from_secs(5);
 /// Files fetched at once. The rest wait their turn.
 const FETCHES: usize = 3;
 /// What an encrypted file is longer than its padded contents by: a nonce and a tag.
@@ -38,7 +45,13 @@ const SEAL_BYTES: u64 = (fireside_identity::dm::NONCE_LEN + fireside_identity::d
 
 const LOST: &str = "the connection to the server was lost";
 const STALLED: &str = "the server stopped answering";
+const AWAY: &str = "you're not connected to that server";
 const GONE: &str = "this file isn't on the server any more";
+
+/// Whether an upload failed because its server went quiet or is gone, so the next one would fail too.
+fn went_quiet(why: &str) -> bool {
+    [STALLED, LOST, AWAY].contains(&why)
+}
 
 /// Names one message being sent with files. The UI picks it.
 pub type JobId = u64;
@@ -52,7 +65,51 @@ pub struct OutgoingFile {
     pub name: String,
     pub media_type: String,
     pub bytes: Arc<[u8]>,
+    /// For a picture that's worth one.
+    pub preview: Option<Preview>,
 }
+
+/// A small copy of a picture to send with it, which may still be in the making.
+#[derive(Clone)]
+pub struct Preview(watch::Receiver<Option<Arc<[u8]>>>);
+
+/// Where a [`Preview`] is put once it's made. Dropped without one, there won't be any.
+pub struct PreviewMaker(watch::Sender<Option<Arc<[u8]>>>);
+
+impl Preview {
+    pub fn new() -> (PreviewMaker, Self) {
+        let (tx, rx) = watch::channel(None);
+        (PreviewMaker(tx), Self(rx))
+    }
+
+    /// The preview, once it's made. `None` if it won't be, or not by `deadline`.
+    async fn ready(&self, deadline: rt::Instant) -> Option<Arc<[u8]>> {
+        let mut made = self.0.clone();
+        let left = deadline.saturating_duration_since(rt::Instant::now());
+        let made = rt::timeout(left, made.wait_for(Option::is_some)).await.ok()?.ok()?;
+        made.clone()
+    }
+}
+
+impl PreviewMaker {
+    pub fn made(self, bytes: Arc<[u8]>) {
+        self.0.send_replace(Some(bytes));
+    }
+
+    /// Whether nobody would send it any more.
+    pub fn unwanted(&self) -> bool {
+        self.0.is_closed()
+    }
+}
+
+impl PartialEq for Preview {
+    /// Whether it's the same one.
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
+
+impl Eq for Preview {}
 
 impl std::fmt::Debug for OutgoingFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -186,6 +243,8 @@ struct Link {
     /// Most pieces of one file that may be on their way.
     window: usize,
     limits: Option<AttachmentLimits>,
+    /// Knows about previews.
+    previews: bool,
 }
 
 /// Which way a file is going.
@@ -380,7 +439,8 @@ impl Files {
         if version >= attachment::SINCE {
             let window = if bulk.is_some() { bulk::WINDOW } else { WINDOW };
             let uploads = bulk.unwrap_or_else(|| tx.clone());
-            inner.links.insert(server, Link { conn, tx, uploads, window, limits: info.attachments });
+            let previews = version >= attachment::PREVIEWS_SINCE;
+            inner.links.insert(server, Link { conn, tx, uploads, window, limits: info.attachments, previews });
         } else {
             inner.links.remove(&server);
         }
@@ -432,7 +492,7 @@ impl Files {
     /// was cancelled and hasn't noticed yet.
     fn line(&self, server: ServerId, id: AttachmentId, way: Way, number: u64) -> Result<Line, String> {
         let mut inner = self.inner.lock().unwrap();
-        let link = inner.links.get(&server).ok_or("you're not connected to that server")?;
+        let link = inner.links.get(&server).ok_or(AWAY)?;
         let tx = if way == Way::Up { link.uploads.clone() } else { link.tx.clone() };
         let window = Window::new(link.window);
         let key = (server, id, way);
@@ -462,6 +522,12 @@ impl Files {
         servers.iter().copied().filter(|s| inner.links.contains_key(s)).collect()
     }
 
+    /// Whether every one of `servers` is known to know about previews: one that's reconnecting may not.
+    fn previews(&self, servers: &[ServerId]) -> bool {
+        let inner = self.inner.lock().unwrap();
+        servers.iter().all(|s| inner.links.get(s).is_some_and(|l| l.previews))
+    }
+
     /// Uploads one file, calling `progress` with how much of it is there.
     async fn upload(
         &self,
@@ -470,12 +536,12 @@ impl Files {
         offer: Offer<'_>,
         progress: impl Fn(u64),
     ) -> Result<(), String> {
-        let Offer { id, target, name, media_type, bytes } = offer;
+        let Offer { id, target, name, media_type, bytes, preview_of } = offer;
         let number = self.inner.lock().unwrap().number();
         let mut line = self.line(server, id, Way::Up, number)?;
         let size = bytes.len() as u64;
         let (name, media_type) = (name.to_owned(), media_type.to_owned());
-        if !self.begin(this, &line, ClientMsg::StartUpload { id, target, name, media_type, size })? {
+        if !self.begin(this, &line, ClientMsg::StartUpload { id, target, name, media_type, size, preview_of })? {
             // Stopped, so the task is ending here.
             return std::future::pending().await;
         }
@@ -506,6 +572,26 @@ impl Files {
         }
     }
 
+    /// Uploads an encrypted file for `peer` to every one of `servers`. Returns those that didn't take
+    /// it, and why.
+    async fn upload_to(
+        &self,
+        this: Try,
+        servers: &[ServerId],
+        peer: &str,
+        id: AttachmentId,
+        blob: &[u8],
+        progress: impl Fn(ServerId, u64),
+    ) -> Vec<(ServerId, String)> {
+        let progress = &progress;
+        let uploads = servers.iter().map(|&server| {
+            let target = UploadTarget::Dm(peer.to_owned());
+            let offer = Offer { id, target, name: "", media_type: "", bytes: blob, preview_of: None };
+            async move { (server, self.upload(this, server, offer, |n| progress(server, n)).await) }
+        });
+        join_all(uploads).await.into_iter().filter_map(|(server, result)| Some((server, result.err()?))).collect()
+    }
+
     /// Leaves an encrypted file for `peer` with every one of `servers`. One that doesn't take it is
     /// left out of the message, so it's dropped from the list and forgets the job's earlier files.
     /// Returns why the last of those didn't.
@@ -518,22 +604,73 @@ impl Files {
         blob: &[u8],
         progress: impl Fn(ServerId, u64),
     ) -> Option<String> {
-        let progress = &progress;
-        let uploads = servers.iter().map(|&server| {
-            let target = UploadTarget::Dm(peer.to_owned());
-            let offer = Offer { id, target, name: "", media_type: "", bytes: blob };
-            async move { (server, self.upload(this, server, offer, |n| progress(server, n)).await) }
-        });
         let mut problem = None;
-        for (server, result) in join_all(uploads).await {
-            if let Err(why) = result {
-                tracing::info!(server, "couldn't leave a file for a direct message: {why}");
-                servers.retain(|s| *s != server);
-                self.forget_uploads(this, |s| s == server);
-                problem = Some(why);
-            }
+        for (server, why) in self.upload_to(this, servers, peer, id, blob, progress).await {
+            tracing::info!(server, "couldn't leave a file for a direct message: {why}");
+            servers.retain(|s| *s != server);
+            self.forget_uploads(this, |s, _| s == server);
+            problem = Some(why);
         }
         problem
+    }
+
+    /// Leaves the encrypted preview of a file for `peer` with every one of `servers`, and says how to
+    /// open it. If one doesn't take it there's none: they all get the same message, and one that's
+    /// told about a file it doesn't have refuses it.
+    async fn leave_preview(
+        &self,
+        this: Try,
+        servers: &[ServerId],
+        peer: &str,
+        preview: &[u8],
+    ) -> Result<DmPreview, String> {
+        let id = new_id()?;
+        let size = preview.len() as u64;
+        let (key, blob) = file::seal(&id.0, preview, padded_size(size) as usize).map_err(|e| e.to_string())?;
+        let mut problems = self.upload_to(this, servers, peer, id, &blob, |_, _| {}).await;
+        // One that went quiet matters more than one that said no.
+        problems.sort_by_key(|(_, why)| went_quiet(why));
+        match problems.pop() {
+            None => Ok(DmPreview { id, key, size }),
+            Some((_, why)) => {
+                self.forget_uploads(this, |_, upload| upload == id);
+                Err(why)
+            }
+        }
+    }
+
+    /// Leaves the previews of `list`, whose files every one of `servers` has, and adds them to what the
+    /// message says about each.
+    async fn leave_previews(
+        &self,
+        this: Try,
+        servers: &[ServerId],
+        peer: &str,
+        list: &[OutgoingFile],
+        described: &mut [DmAttachment],
+    ) {
+        let deadline = rt::Instant::now() + PREVIEW_WAIT;
+        // Servers from before previews count them as files.
+        let mut room =
+            if self.previews(servers) { MAX_PER_MESSAGE } else { MAX_PER_MESSAGE.saturating_sub(list.len()) };
+        for (file, described) in list.iter().zip(described) {
+            if room == 0 {
+                break;
+            }
+            let Some(preview) = preview_of(file, deadline).await else { continue };
+            match self.leave_preview(this, servers, peer, &preview).await {
+                Ok(left) => {
+                    described.preview = Some(left);
+                    room -= 1;
+                }
+                Err(why) => {
+                    tracing::info!("couldn't leave a picture's preview for a direct message: {why}");
+                    if went_quiet(&why) {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     /// Fetches a file that should be `size` bytes long as part of fetch `number`, calling
@@ -650,9 +787,9 @@ impl Files {
     }
 
     /// Takes back what a job uploaded to the servers `gone` picks, unless this try at it is over.
-    fn forget_uploads(&self, this: Try, gone: impl Fn(ServerId) -> bool) {
+    fn forget_uploads(&self, this: Try, gone: impl Fn(ServerId, AttachmentId) -> bool) {
         let uploads: Vec<_> = match self.inner.lock().unwrap().current(this) {
-            Some(job) => job.uploads.extract_if(.., |(server, _)| gone(*server)).collect(),
+            Some(job) => job.uploads.extract_if(.., |(server, id)| gone(*server, *id)).collect(),
             None => return,
         };
         self.take_back(&uploads);
@@ -746,6 +883,7 @@ struct Offer<'a> {
     name: &'a str,
     media_type: &'a str,
     bytes: &'a [u8],
+    preview_of: Option<AttachmentId>,
 }
 
 fn emit(shared: &Shared, event: FileEvent) {
@@ -773,7 +911,7 @@ pub(crate) fn command(shared: &Arc<Shared>, command: FileCommand) {
                 let result = send_dm(&shared, this, &peer, body, reply, list).await;
                 if result.is_err() {
                     // Another try encrypts them again.
-                    shared.files.forget_uploads(this, |_| true);
+                    shared.files.forget_uploads(this, |_, _| true);
                 }
                 finished(&shared, job, result);
             });
@@ -800,6 +938,22 @@ pub(crate) fn command(shared: &Arc<Shared>, command: FileCommand) {
     }
 }
 
+/// The preview to send with `file`, if it's made by `deadline`.
+async fn preview_of(file: &OutgoingFile, deadline: rt::Instant) -> Option<Arc<[u8]>> {
+    let preview = file.preview.as_ref()?.ready(deadline).await?;
+    preview_fits(preview.len() as u64, file.bytes.len() as u64).then_some(preview)
+}
+
+/// What the preview of a file is called on a channel's server. Always the same, so trying again after
+/// a failure doesn't send again what the server already has.
+fn preview_id(file: AttachmentId) -> AttachmentId {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::new().chain_update(b"fireside preview").chain_update(file.0).finalize();
+    let mut id = [0; 16];
+    id.copy_from_slice(&hash[..16]);
+    AttachmentId(id)
+}
+
 async fn send_post(
     shared: &Arc<Shared>,
     this: Try,
@@ -817,12 +971,32 @@ async fn send_post(
             name: &file.name,
             media_type: &file.media_type,
             bytes: &file.bytes,
+            preview_of: None,
         };
         files
             .upload(this, server, offer, |n| emit(shared, FileEvent::Sending { job, sent: before + n, total }))
             .await
             .map_err(|why| format!("{}: {why}", file.name))?;
         before += file.bytes.len() as u64;
+    }
+    let deadline = rt::Instant::now() + PREVIEW_WAIT;
+    for file in list.iter().filter(|_| files.previews(&[server])) {
+        let Some(preview) = preview_of(file, deadline).await else { continue };
+        let offer = Offer {
+            id: preview_id(file.id),
+            target: UploadTarget::Channel(post.channel),
+            name: "",
+            media_type: "",
+            bytes: &preview,
+            preview_of: Some(file.id),
+        };
+        if let Err(why) = files.upload(this, server, offer, |_| {}).await {
+            tracing::info!(server, "couldn't send a picture's preview: {why}");
+            files.forget_uploads(this, |_, upload| upload == preview_id(file.id));
+            if went_quiet(&why) {
+                break;
+            }
+        }
     }
     let Post { channel, body, pings, role_pings, reply_to } = post;
     let attachments = list.iter().map(|f| f.id).collect();
@@ -866,7 +1040,7 @@ async fn send_dm(
     };
     let mut described = Vec::new();
     let mut before = 0;
-    for file in list {
+    for file in &list {
         // One at a time, so only one encrypted copy is in memory.
         let id = new_id()?;
         let (key, blob) = file::seal(&id.0, &file.bytes, padded_size(file.bytes.len() as u64) as usize)
@@ -883,8 +1057,10 @@ async fn send_dm(
             name: attachment::clean_name(&file.name),
             media_type: attachment::clean_media_type(&file.media_type),
             size: file.bytes.len() as u64,
+            preview: None,
         });
     }
+    files.leave_previews(this, &servers, peer, &list, &mut described).await;
     let sent = files.hand_over(this, || {
         let identity = shared.identity.read().unwrap();
         if identity.uid() != uid {
@@ -985,7 +1161,14 @@ mod tests {
     }
 
     fn offer(bytes: &[u8]) -> Offer<'_> {
-        Offer { id: ID, target: UploadTarget::Channel(1), name: "a.png", media_type: "image/png", bytes }
+        Offer {
+            id: ID,
+            target: UploadTarget::Channel(1),
+            name: "a.png",
+            media_type: "image/png",
+            bytes,
+            preview_of: None,
+        }
     }
 
     /// Puts a job on record that never gets anywhere by itself.
@@ -1006,7 +1189,7 @@ mod tests {
 
     fn start_of(id: AttachmentId) -> ClientMsg {
         let (name, media_type) = ("a.png".into(), "image/png".into());
-        ClientMsg::StartUpload { id, target: UploadTarget::Channel(1), name, media_type, size: 1 }
+        ClientMsg::StartUpload { id, target: UploadTarget::Channel(1), name, media_type, size: 1, preview_of: None }
     }
 
     fn chunk(file: &[u8], offset: u64) -> ServerMsg {
@@ -1441,6 +1624,144 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(*count.lock().unwrap(), [(1, ID), (1, second)], "and nothing is taken from there");
         assert_eq!(files.inner.lock().unwrap().jobs[&1].uploads, [(2, ID), (2, second)]);
+    }
+
+    #[tokio::test]
+    async fn a_direct_message_has_a_preview_on_every_server_or_none() {
+        for refuses in [None, Some(1), Some(2)] {
+            let files = Files::default();
+            let taken = Arc::new(Mutex::new(Vec::new()));
+            for server in [1, 2] {
+                let (tx, mut rx) = unbounded_channel();
+                files.connected(server, 1, attachment::PREVIEWS_SINCE, &info(MAX_FILE_BYTES), tx, None);
+                let (answers, taken) = (files.clone(), taken.clone());
+                tokio::spawn(async move {
+                    while let Some(msg) = rx.recv().await {
+                        let answer = match msg {
+                            ClientMsg::StartUpload { id, .. } if refuses == Some(server) && id != ID => {
+                                ServerMsg::UploadRefused { id, reason: "no room".into() }
+                            }
+                            ClientMsg::StartUpload { id, size, name, media_type, preview_of, .. } => {
+                                assert_eq!((&*name, &*media_type, preview_of), ("", "", None), "a file like any other");
+                                taken.lock().unwrap().push((server, id));
+                                ServerMsg::UploadProgress { id, received: size }
+                            }
+                            ClientMsg::CancelUpload { id } => {
+                                taken.lock().unwrap().retain(|t| *t != (server, id));
+                                continue;
+                            }
+                            other => panic!("{other:?}"),
+                        };
+                        answers.observe(server, answer);
+                    }
+                });
+            }
+            let this = job(&files, 1);
+            let mut servers = vec![1, 2];
+            assert_eq!(files.leave(this, &mut servers, "bo", ID, b"sealed", |_, _| {}).await, None);
+            let left = files.leave_preview(this, &servers, "bo", b"small").await;
+            settle().await;
+            let mut want = vec![(1, ID), (2, ID)];
+            match left {
+                Ok(p) => {
+                    assert_eq!((refuses, p.size), (None, 5));
+                    want.extend([(1, p.id), (2, p.id)]);
+                }
+                Err(why) => assert!(refuses.is_some() && why == "no room"),
+            }
+            assert_eq!(*taken.lock().unwrap(), want, "refused by {refuses:?}");
+            assert_eq!(files.inner.lock().unwrap().jobs[&1].uploads, want, "and all of it can be taken back");
+        }
+    }
+
+    #[tokio::test]
+    async fn previews_are_for_servers_that_know_them() {
+        let files = Files::default();
+        let (tx, _rx) = unbounded_channel();
+        files.connected(1, 1, attachment::PREVIEWS_SINCE, &info(9), tx.clone(), None);
+        files.connected(2, 1, attachment::PREVIEWS_SINCE - 1, &info(9), tx, None);
+        // 3 is reconnecting.
+        assert_eq!([&[1][..], &[2], &[1, 2], &[1, 3]].map(|s| files.previews(s)), [true, false, false, false]);
+    }
+
+    /// One server hangs once it has the message's files, the other says no or yes to every preview.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_goes_quiet_holds_a_message_up_only_once() {
+        for refuses in [false, true] {
+            let files = Files::default();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            for server in [1, 2] {
+                let (tx, mut rx) = unbounded_channel();
+                files.connected(server, 1, attachment::PREVIEWS_SINCE, &info(MAX_FILE_BYTES), tx, None);
+                let (answers, asked) = (files.clone(), asked.clone());
+                tokio::spawn(async move {
+                    while let Some(msg) = rx.recv().await {
+                        let ClientMsg::StartUpload { id, size, .. } = msg else { continue };
+                        asked.lock().unwrap().push(server);
+                        match server {
+                            1 => {}
+                            _ if refuses => {
+                                answers.observe(server, ServerMsg::UploadRefused { id, reason: "no room".into() });
+                            }
+                            _ => {
+                                answers.observe(server, ServerMsg::UploadProgress { id, received: size });
+                            }
+                        }
+                    }
+                });
+            }
+            let this = job(&files, 1);
+            let (mut list, mut described) = (Vec::new(), Vec::new());
+            for n in 0..10 {
+                let (maker, preview) = Preview::new();
+                maker.made(bytes(10).into());
+                let (id, name, media_type) = (AttachmentId([n; 16]), String::new(), String::new());
+                list.push(OutgoingFile { id, name, media_type, bytes: bytes(100).into(), preview: Some(preview) });
+                let (name, media_type) = Default::default();
+                described.push(DmAttachment { id, key: [0; 32], name, media_type, size: 100, preview: None });
+            }
+            let start = tokio::time::Instant::now();
+            files.leave_previews(this, &[1, 2], "bo", &list, &mut described).await;
+            settle().await;
+            assert!(start.elapsed() < STALL * 2, "{:?}", start.elapsed());
+            asked.lock().unwrap().sort_unstable();
+            assert_eq!(*asked.lock().unwrap(), [1, 2], "the other nine aren't tried");
+            assert!(described.iter().all(|d| d.preview.is_none()), "both get the same message");
+            assert!(files.inner.lock().unwrap().jobs[&1].uploads.is_empty(), "and what's there is taken back");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_waits_for_its_preview_but_not_forever() {
+        let file = |len: usize| {
+            let (maker, preview) = Preview::new();
+            let (name, media_type) = Default::default();
+            (maker, OutgoingFile { id: ID, name, media_type, bytes: bytes(len).into(), preview: Some(preview) })
+        };
+        let (maker, photo) = file(100);
+        let soon = || rt::Instant::now() + PREVIEW_WAIT;
+        let (made, ()) = tokio::join!(preview_of(&photo, soon()), async {
+            tokio::time::sleep(PREVIEW_WAIT / 2).await;
+            maker.made(bytes(10).into());
+        });
+        assert_eq!(made.as_deref(), Some(&bytes(10)[..]));
+        let now = rt::Instant::now();
+        assert_eq!(preview_of(&photo, now).await.as_deref(), Some(&bytes(10)[..]), "there for the next try too");
+        let (_maker, photo) = file(100);
+        assert_eq!(preview_of(&photo, soon()).await, None, "never made");
+        let (maker, photo) = file(100);
+        drop(maker);
+        let start = tokio::time::Instant::now();
+        assert_eq!(preview_of(&photo, soon()).await, None);
+        assert_eq!(start.elapsed(), Duration::ZERO, "nothing to wait for");
+        // No use if it's no smaller.
+        let (maker, photo) = file(10);
+        maker.made(bytes(10).into());
+        assert_eq!(preview_of(&photo, soon()).await, None);
+        let (maker, photo) = file(10);
+        assert!(!maker.unwanted());
+        drop(photo);
+        assert!(maker.unwanted());
     }
 
     /// Server 1 with a queue of what it's asked, answered by hand.

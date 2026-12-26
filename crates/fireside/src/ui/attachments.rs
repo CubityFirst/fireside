@@ -8,7 +8,7 @@ use rune::{Color, El, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 use super::embeds::{MAX_W, fit};
 use super::voice_messages;
 use super::widgets::{Kind, button, compose_button, dimmed, icon_button};
-use crate::attach::{AUTO_LOAD_BYTES, Draft, Item, Outgoing, Shown, Spot, Stage};
+use crate::attach::{AUTO_LOAD_BYTES, Draft, Item, Outgoing, Shown, Spot, Stage, Viewer};
 use crate::icons;
 use crate::state::State;
 use crate::theme::{self, Palette};
@@ -265,6 +265,14 @@ fn on_message(s: &State, key: String, item: Item, p: &Palette) -> El {
     let shown = s.attach.draw_picture(&item.source.key());
     let el = match shown {
         Some(Shown::Ready(image)) => match (image.error(), image.intrinsic_size()) {
+            // Its headers were fine, but the rest isn't.
+            (Some(_), _) if s.attach.by_preview(&item.source.key()) => {
+                let file = item.source.key();
+                col()
+                    .key(format!("{key}/instead"))
+                    .child(card(s, key.clone(), item.clone(), Some("Loading…".into()), p))
+                    .on_visible(move |s: &mut State, _, _: &mut Tx| s.preview_failed(&file, "its preview is damaged"))
+            }
             (Some(e), _) => card(s, key.clone(), item.clone(), Some(format!("Can't show it: {e}")), p),
             (None, Some([w, h])) => picture(&key, &item, image, w.round() as u32, h.round() as u32, p),
             (None, None) => card(s, key.clone(), item.clone(), Some("Loading…".into()), p),
@@ -274,13 +282,13 @@ fn on_message(s: &State, key: String, item: Item, p: &Palette) -> El {
         None => card(s, key.clone(), item.clone(), None, p),
     };
     // The same element whatever it shows, so it hears of coming on screen just once.
-    let source = item.source;
+    let Item { source, preview, .. } = item;
     col()
         .key(format!("{key}/seen"))
         .max_w(MAX_W)
         .shrink()
         .child(el)
-        .on_visible(move |s: &mut State, on_screen, _: &mut Tx| s.picture_seen(&source, on_screen))
+        .on_visible(move |s: &mut State, on_screen, _: &mut Tx| s.picture_seen(&source, preview.as_ref(), on_screen))
 }
 
 fn picture(key: &str, item: &Item, image: &rune::Image, w: u32, h: u32, p: &Palette) -> El {
@@ -343,13 +351,13 @@ fn card(s: &State, key: String, item: Item, note: Option<String>, p: &Palette) -
         .child(icon(if item.is_picture() { &icons::IMAGE } else { &icons::FILE }, 26.0).color(p.muted))
         .child(lines);
     let waits = matches!(s.attach.picture(&file), Some(Shown::Failed(_)))
-        || (size > AUTO_LOAD_BYTES && s.attach.picture(&file).is_none());
+        || (size > AUTO_LOAD_BYTES && item.preview.is_none() && s.attach.picture(&file).is_none());
     if item.is_picture() && waits {
-        let source = item.source.clone();
+        let (source, preview) = (item.source.clone(), item.preview.clone());
         r = r.child(
             button(&format!("{key}/show"), "Show", Kind::Secondary, p)
                 .label(format!("Show {}", item.name))
-                .on_press(move |s: &mut State| s.load_picture(&source)),
+                .on_press(move |s: &mut State| s.load_picture(&source, preview.as_ref(), true)),
         );
     }
     r.child(save_or_cancel(&key, item, file, saving.is_some(), p))
@@ -365,6 +373,17 @@ pub(super) fn save_or_cancel(key: &str, item: Item, file: FileKey, saving: bool,
         .on_press(move |s: &mut State, tx: &mut Tx| s.save_attachment(&item, tx))
 }
 
+/// The small picture from the chat as large as the whole one will likely be, until that's here.
+fn loading(v: &Viewer, (max_w, max_h): (f32, f32), p: &Palette) -> Option<El> {
+    let image = v.meanwhile.as_ref().filter(|i| i.error().is_none())?;
+    let [w, h] = image.intrinsic_size()?.map(|side| side.max(1.0));
+    let scale = (max_w / w).min(max_h / h);
+    let (w, h) = ((w * scale).max(1.0).round(), (h * scale).max(1.0).round());
+    let picture = el().size(w, h).pixels_fit(image.pixels(), SurfaceFit::Fill);
+    let bar = el().w(w).child(progress(v.received, v.source.size(), p)).pin(Some(0.0), None, Some(0.0), Some(0.0));
+    Some(picture.key("viewer/loading").label("Loading the whole picture").child(bar))
+}
+
 /// A picture opened from the chat, over everything else.
 pub fn viewer(s: &State, (window_w, window_h): (f32, f32), p: &Palette) -> Option<El> {
     let v = s.attach.viewer.as_ref()?;
@@ -376,11 +395,11 @@ pub fn viewer(s: &State, (window_w, window_h): (f32, f32), p: &Palette) -> Optio
             .child(text(words).font(theme::BODY).color(p.muted).wrap().align(rune::Align::Center))
     };
     let body = match &v.shown {
-        Shown::Loading => note("Loading…".into()),
+        Shown::Loading => loading(v, (max_w, max_h), p).unwrap_or_else(|| note("Loading…".into())),
         Shown::Failed(why) => note(format!("Couldn't load it: {why}")),
         Shown::Ready(image) => match (image.error(), image.intrinsic_size()) {
             (Some(e), _) => note(format!("Can't show it: {e}")),
-            (None, None) => note("Loading…".into()),
+            (None, None) => loading(v, (max_w, max_h), p).unwrap_or_else(|| note("Loading…".into())),
             (None, Some([w, h])) => {
                 let (w, h) = (w.max(1.0), h.max(1.0));
                 let scale = (max_w / w).min(max_h / h).min(1.0);
@@ -389,7 +408,7 @@ pub fn viewer(s: &State, (window_w, window_h): (f32, f32), p: &Palette) -> Optio
             }
         },
     };
-    let item = Item { source: v.source.clone(), name: v.name.clone(), media_type: String::new() };
+    let item = Item { source: v.source.clone(), name: v.name.clone(), media_type: String::new(), preview: None };
     let bar = row()
         .w_full()
         .min_w(320.0)

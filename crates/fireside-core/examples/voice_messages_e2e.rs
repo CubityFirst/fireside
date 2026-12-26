@@ -139,7 +139,7 @@ fn record(sound: &[f32]) -> anyhow::Result<Vec<u8>> {
 
 fn outgoing(name: String, bytes: &[u8]) -> anyhow::Result<OutgoingFile> {
     let id = new_id().map_err(anyhow::Error::msg)?;
-    Ok(OutgoingFile { id, name, media_type: MEDIA_TYPE.into(), bytes: bytes.into() })
+    Ok(OutgoingFile { id, name, media_type: MEDIA_TYPE.into(), bytes: bytes.into(), preview: None })
 }
 
 /// What's heard when it's played, or why it isn't.

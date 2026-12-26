@@ -19,6 +19,9 @@
 //! 6. **starting again:** a download stopped and started again, over and over, comes whole.
 //! 7. **stopping:** a channel and a direct message stopped with all their files there, right before
 //!    they'd go out, don't, and their files leave the disk. Stopped right after, they keep them.
+//! 8. **previews:** a picture's preview comes with it in a channel and goes when it's deleted, and
+//!    six come with a direct message. A server from before previews takes the messages all the same:
+//!    none in the channel, and as many as fit in ten files in the direct one.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -27,8 +30,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use fireside_core::dm::{Conversation, DmCommand, DmEvent};
-use fireside_core::files::{FileCommand, FileEvent, OutgoingFile, Post, Source, new_id};
+use fireside_core::files::{FileCommand, FileEvent, OutgoingFile, Post, Preview, Source, new_id};
 use fireside_core::{Command, CoreHandle, Event, ServerEvent, invite};
+use fireside_proto::attachment::PREVIEWS_SINCE;
+use fireside_proto::dm::DmAttachment;
 use fireside_proto::{ChannelId, ChannelKind, ClientMsg, ServerMsg, TextMessage};
 
 mod support;
@@ -58,6 +63,7 @@ struct Client {
     invite: invite::Invite,
     text: ChannelId,
     max_bytes: u64,
+    version: u32,
 }
 
 impl Client {
@@ -98,6 +104,7 @@ impl Client {
             invite: invite.clone(),
             text: 0,
             max_bytes: 0,
+            version: 0,
         })
     }
 
@@ -108,14 +115,14 @@ impl Client {
             fingerprint: self.invite.fingerprint.clone(),
             privilege_key: None,
         });
-        let (text, max) = self.wait("connected", |e| match e {
-            Event::Server { event: ServerEvent::Connected { channels, info, .. }, .. } => {
+        let (text, max, version) = self.wait("connected", |e| match e {
+            Event::Server { event: ServerEvent::Connected { version, channels, info, .. }, .. } => {
                 let text = channels.iter().find(|c| c.kind == ChannelKind::Text)?.id;
-                Some((text, info.attachments?.max_bytes))
+                Some((text, info.attachments?.max_bytes, version))
             }
             _ => None,
         })?;
-        (self.text, self.max_bytes) = (text, max);
+        (self.text, self.max_bytes, self.version) = (text, max, version);
         Ok(())
     }
 
@@ -180,7 +187,20 @@ impl Client {
 
 fn outgoing(name: &str, bytes: Vec<u8>) -> anyhow::Result<OutgoingFile> {
     let id = new_id().map_err(anyhow::Error::msg)?;
-    Ok(OutgoingFile { id, name: name.into(), media_type: "application/octet-stream".into(), bytes: bytes.into() })
+    Ok(OutgoingFile {
+        id,
+        name: name.into(),
+        media_type: "application/octet-stream".into(),
+        bytes: bytes.into(),
+        preview: None,
+    })
+}
+
+/// One of `len` bytes with a preview of `small`.
+fn with_preview(len: usize, small: Vec<u8>) -> anyhow::Result<OutgoingFile> {
+    let (maker, preview) = Preview::new();
+    maker.made(small.into());
+    Ok(OutgoingFile { preview: Some(preview), ..outgoing("photo.jpg", made_up(len))? })
 }
 
 fn made_up(len: usize) -> Vec<u8> {
@@ -376,6 +396,51 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(stored(data) == before + 4, "{} files stored", stored(data) - before);
     println!("PASS 7: stopping a message at the last moment stops it, and not after that");
+
+    // 8. Previews.
+    let before = stored(data);
+    let knows = alice.version >= PREVIEWS_SINCE;
+    alice.post(30, "a photo", vec![with_preview(200_000, made_up(70_001))?]);
+    alice.outcome(30)?.map_err(anyhow::Error::msg)?;
+    alice.file(FileCommand::Posted(30));
+    let m = bob.message("a photo")?;
+    let a = &m.attachments[0];
+    ensure!(a.preview.is_some() == knows, "{a:?} on version {}", alice.version);
+    ensure!(stored(data) == before + 1 + usize::from(knows));
+    if let Some(p) = a.preview {
+        let source = Source::Channel { server: 1, id: p.id, size: p.size };
+        let got = bob.fetch(source.clone())?.map_err(anyhow::Error::msg)?;
+        ensure!(got[..] == made_up(70_001)[..], "the preview came back different");
+        let delete = ClientMsg::DeleteMessage { channel: m.channel, message: m.id };
+        alice.core.send(Command::Send { server: 1, msg: delete });
+        drops_to(data, before)?;
+        ensure!(bob.fetch(source)?.is_err(), "still served");
+    }
+    let before = stored(data);
+    let files = (0..6).map(|n| with_preview(20_000 + n, made_up(900 + n))).collect::<Result<_, _>>()?;
+    let (peer, body) = (bob.uid.clone(), "six photos".to_owned());
+    alice.file(FileCommand::Dm { job: 31, peer, body, reply: None, files });
+    alice.outcome(31)?.map_err(anyhow::Error::msg)?;
+    let got = bob.wait("the photos arrive", |e| match e {
+        Event::Dm(DmEvent::Conversation(c)) => c.messages.iter().find(|m| m.body == "six photos").cloned(),
+        _ => None,
+    })?;
+    let previews: Vec<_> = got.attachments.iter().map(|a| a.preview.clone()).collect();
+    let some = previews.iter().flatten().count();
+    ensure!(previews.len() == 6 && some == if knows { 6 } else { 4 }, "{some} of {}", previews.len());
+    ensure!(stored(data) == before + 6 + some);
+    for (n, (file, preview)) in got.attachments.iter().zip(previews).enumerate() {
+        let of = |file| Source::Dm { peer: alice.uid.clone(), file };
+        let whole = bob.fetch(of(file.clone()))?.map_err(anyhow::Error::msg)?;
+        ensure!(whole[..] == made_up(20_000 + n)[..], "file {n}");
+        if let Some(p) = preview {
+            let (name, media_type) = Default::default();
+            let small = DmAttachment { id: p.id, key: p.key, size: p.size, name, media_type, preview: None };
+            let small = bob.fetch(of(small))?.map_err(anyhow::Error::msg)?;
+            ensure!(small[..] == made_up(900 + n)[..], "preview {n}");
+        }
+    }
+    println!("PASS 8: previews on version {}: {}", alice.version, if knows { "all" } else { "what it can take" });
     println!("ALL PASSED");
     Ok(())
 }

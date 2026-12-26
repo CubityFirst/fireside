@@ -25,6 +25,9 @@ pub const EXT_PADDING: u16 = 0;
 pub const EXT_REPLY: u16 = 1;
 /// Extension tag for the message's files, a `Vec` of [`DmAttachment`] (postcard).
 pub const EXT_ATTACHMENTS: u16 = 2;
+/// Extension tag for the previews of those files, in the same order: a `Vec` of
+/// `Option<`[`DmPreview`]`>` (postcard).
+pub const EXT_PREVIEWS: u16 = 3;
 
 /// An encrypted direct message, as the sender hands it to servers. Opaque to the server.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -128,6 +131,25 @@ pub struct DmAttachment {
     pub media_type: String,
     /// Of the file itself, before padding and encryption.
     pub size: u64,
+    /// A small copy of the picture it is, if its sender made one. Travels in [`EXT_PREVIEWS`], as
+    /// readers from before there were any know every field of this.
+    #[serde(skip)]
+    pub preview: Option<DmPreview>,
+}
+
+/// The preview of a file on a direct message (see [`crate::attachment`]): another encrypted file.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct DmPreview {
+    pub id: AttachmentId,
+    pub key: [u8; 32],
+    /// Before padding and encryption.
+    pub size: u64,
+}
+
+impl std::fmt::Debug for DmPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DmPreview").field("id", &self.id).field("size", &self.size).finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for DmAttachment {
@@ -188,12 +210,21 @@ impl DmEnvelope {
         self.extensions.push(DmExtension { tag: EXT_REPLY, data });
     }
 
-    /// The files in the [`EXT_ATTACHMENTS`] extension, with their names and types made safe to
-    /// use. Leaves out what no client would have sent: too many, or too big.
+    /// The files in the [`EXT_ATTACHMENTS`] extension with their previews, and with their names and
+    /// types made safe to use. Leaves out what no client would have sent: too many, or too big.
     pub fn attachments(&self) -> Vec<DmAttachment> {
         let Some(ext) = self.extensions.iter().find(|e| e.tag == EXT_ATTACHMENTS) else { return Vec::new() };
         let mut files: Vec<DmAttachment> = postcard::from_bytes(&ext.data).unwrap_or_default();
         files.truncate(attachment::MAX_PER_MESSAGE);
+        let previews = self.extensions.iter().find(|e| e.tag == EXT_PREVIEWS);
+        let previews: Vec<Option<DmPreview>> =
+            previews.and_then(|ext| postcard::from_bytes(&ext.data).ok()).unwrap_or_default();
+        // Files are told apart by their ids, so none may pass for another.
+        let mut ids: Vec<AttachmentId> = files.iter().map(|f| f.id).collect();
+        for (file, preview) in files.iter_mut().zip(previews) {
+            file.preview = preview.filter(|p| attachment::preview_fits(p.size, file.size) && !ids.contains(&p.id));
+            ids.extend(file.preview.as_ref().map(|p| p.id));
+        }
         files.retain(|f| f.size <= attachment::MAX_FILE_BYTES);
         for file in &mut files {
             file.name = attachment::clean_name(&file.name);
@@ -202,9 +233,14 @@ impl DmEnvelope {
         files
     }
 
-    /// Adds (or replaces) the [`EXT_ATTACHMENTS`] extension.
+    /// Adds (or replaces) the [`EXT_ATTACHMENTS`] and [`EXT_PREVIEWS`] extensions.
     pub fn set_attachments(&mut self, files: &[DmAttachment]) {
-        self.extensions.retain(|e| e.tag != EXT_ATTACHMENTS);
+        self.extensions.retain(|e| e.tag != EXT_ATTACHMENTS && e.tag != EXT_PREVIEWS);
+        if files.iter().any(|f| f.preview.is_some()) {
+            let previews: Vec<&Option<DmPreview>> = files.iter().map(|f| &f.preview).collect();
+            let data = postcard::to_stdvec(&previews).expect("previews always serialize");
+            self.extensions.push(DmExtension { tag: EXT_PREVIEWS, data });
+        }
         if !files.is_empty() {
             let data = postcard::to_stdvec(files).expect("attachments always serialize");
             self.extensions.push(DmExtension { tag: EXT_ATTACHMENTS, data });
@@ -255,7 +291,13 @@ mod tests {
             name: format!("{n}.png"),
             media_type: "image/png".into(),
             size: 1234,
+            preview: None,
         }
+    }
+
+    fn with_preview(n: u8, preview: u8) -> DmAttachment {
+        let preview = DmPreview { id: AttachmentId([preview; 16]), key: [preview; 32], size: 99 };
+        DmAttachment { preview: Some(preview), ..file(n) }
     }
 
     #[test]
@@ -279,10 +321,74 @@ mod tests {
             name: "n".repeat(attachment::MAX_NAME),
             media_type: "t".repeat(attachment::MAX_MEDIA_TYPE),
             size: attachment::MAX_FILE_BYTES,
-            ..file(3)
+            ..with_preview(3, 4)
+        };
+        let longest = DmAttachment {
+            preview: longest.preview.clone().map(|p| DmPreview { size: attachment::MAX_PREVIEW_BYTES, ..p }),
+            ..longest
         };
         big.set_attachments(&vec![longest; attachment::MAX_PER_MESSAGE]);
         assert!(big.to_padded_bytes().len() + 16 <= MAX_SEALED_DM);
+    }
+
+    #[test]
+    fn previews_ride_beside_the_files() {
+        let mut envelope = DmEnvelope { id: [1; 16], sent_at: 5, body: String::new(), extensions: vec![] };
+        let files = [file(1), with_preview(2, 9), file(3)];
+        envelope.set_attachments(&files);
+        let back = DmEnvelope::from_bytes(&envelope.to_padded_bytes()).unwrap();
+        assert_eq!(back.attachments(), files);
+        assert!(!format!("{:?}", back.attachments()).contains("key"));
+
+        // An app from before previews reads the files as it always did.
+        #[derive(Deserialize)]
+        struct Old {
+            id: AttachmentId,
+            _key: [u8; 32],
+            _name: String,
+            _media_type: String,
+            size: u64,
+        }
+        let ext = envelope.extensions.iter().find(|e| e.tag == EXT_ATTACHMENTS).unwrap();
+        let (old, rest): (Vec<Old>, _) = postcard::take_from_bytes(&ext.data).unwrap();
+        assert!(rest.is_empty());
+        assert!(old.iter().map(|f| (f.id, f.size)).eq(files.iter().map(|f| (f.id, f.size))));
+
+        // Without any there's nothing extra.
+        envelope.set_attachments(&[file(1)]);
+        assert_eq!(envelope.extensions.len(), 1);
+    }
+
+    #[test]
+    fn a_peers_previews_arent_trusted() {
+        let mut envelope = DmEnvelope { id: [1; 16], sent_at: 5, body: String::new(), extensions: vec![] };
+        let sized = |n, size| {
+            let of = with_preview(n, n + 100);
+            DmAttachment { preview: of.preview.clone().map(|p| DmPreview { size, ..p }), size: 1 << 20, ..of }
+        };
+        let kept = |envelope: &DmEnvelope| -> Vec<bool> {
+            envelope.attachments().iter().map(|f| f.preview.is_some()).collect()
+        };
+        envelope.set_attachments(&[
+            sized(1, 5),
+            sized(2, attachment::MAX_PREVIEW_BYTES + 1),
+            sized(3, u64::MAX),
+            sized(4, 0),
+        ]);
+        assert_eq!(kept(&envelope), [true, false, false, false]);
+        // One that says it's a file of the message, itself, or another's preview.
+        envelope.set_attachments(&[with_preview(1, 2), with_preview(2, 2), with_preview(3, 9), with_preview(4, 9)]);
+        assert_eq!(kept(&envelope), [false, false, true, false]);
+        // A file that's left out takes its preview along, not the next one's.
+        let huge = DmAttachment { size: u64::MAX, ..with_preview(1, 8) };
+        envelope.set_attachments(&[huge, with_preview(2, 9)]);
+        assert_eq!(envelope.attachments(), [with_preview(2, 9)]);
+        // Garbage, or more of them than files.
+        for data in [vec![0xFF; 9], postcard::to_stdvec(&vec![with_preview(1, 9).preview; 50]).unwrap()] {
+            envelope.set_attachments(&[file(1)]);
+            envelope.extensions.push(DmExtension { tag: EXT_PREVIEWS, data });
+            assert_eq!(envelope.attachments().len(), 1);
+        }
     }
 
     #[test]

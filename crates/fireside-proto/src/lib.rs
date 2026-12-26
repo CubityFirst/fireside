@@ -95,7 +95,7 @@ pub mod voice;
 
 /// This build's protocol version. Bumped whenever a feature lands, compatible or not (see the
 /// crate docs on mixed versions).
-pub const PROTOCOL_VERSION: u32 = automod::SINCE;
+pub const PROTOCOL_VERSION: u32 = attachment::PREVIEWS_SINCE;
 /// Oldest peer version this build talks to. Servers refuse older clients with
 /// [`RejectReason::VersionMismatch`]; clients leave older servers. 22 made video multi-stream
 /// (cameras), renaming the screen-share messages, so older peers can't share or watch with it.
@@ -729,7 +729,9 @@ pub enum ClientMsg {
     SendDm {
         to: String,
         sealed: SealedDm,
-        /// The encrypted files it comes with, already uploaded here for `to`. Refused with
+        /// The encrypted files it comes with, and their previews, already uploaded here for `to`. At
+        /// most [`attachment::MAX_PER_MESSAGE`] of each; before [`attachment::PREVIEWS_SINCE`],
+        /// that many together. Refused with
         /// [`DmRejectReason::FilesMissing`] if any isn't there. The recipient finds the same ids
         /// inside the message.
         #[serde(default)]
@@ -868,6 +870,13 @@ pub enum ClientMsg {
         media_type: String,
         /// Bytes to come: of ciphertext, for a direct message.
         size: u64,
+        /// It's the preview of this file, which you've uploaded for the same channel and no message
+        /// has yet. It isn't named in the message, and each file has at most one. At most
+        /// [`attachment::MAX_PREVIEW_BYTES`]. Never set for a direct message, where what it is isn't
+        /// the server's to know. Since [`attachment::PREVIEWS_SINCE`]: an older server would take it
+        /// for a file of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview_of: Option<AttachmentId>,
     },
     /// The next [`attachment::CHUNK`] bytes of an upload.
     UploadChunk {

@@ -7,6 +7,7 @@
 //! Pictures load by themselves once they scroll into view, from the server their message is on,
 //! so nobody else learns you looked. They're decoded within the same limits as linked images
 //! ([`crate::ui::embeds::DECODE_LIMITS`]), at the size they're drawn, and only so many are kept.
+//! One that came with a preview loads that instead, and the file itself only if that's no good.
 //! The files they came from are kept too, in memory and within [`MAX_ORIGINAL_BYTES`], so opening
 //! or saving one doesn't download it again.
 
@@ -18,20 +19,23 @@ use fireside_core::dm::{DmMessage, MessageId as DmId};
 use fireside_core::files::{self, FileCommand, FileEvent, FileKey, JobId, OutgoingFile, Place, Post, Source};
 use fireside_core::{Command, ServerEvent};
 use fireside_proto::attachment::{
-    self, MAX_FILE_BYTES, MAX_NAME, MAX_PER_MESSAGE, UNKNOWN_TYPE, clean_media_type, clean_name, is_picture, size_label,
+    self, MAX_FILE_BYTES, MAX_NAME, MAX_PER_MESSAGE, MAX_PREVIEW_SIDE, UNKNOWN_TYPE, clean_media_type, clean_name,
+    is_picture, size_label,
 };
 use fireside_proto::automod::{HeldOutcome, HeldReview};
+use fireside_proto::dm::{DmAttachment, DmPreview};
 use fireside_proto::image::{ImageFormat, sniff};
 use fireside_proto::{ChannelId, Permissions, RoleId, ServerMsg, TextMessage};
-use rune::{ClipboardContent, FileDialogOptions, FileHandle, SurfaceFit, TextEdit, Tx};
+use rune::{ClipboardContent, FileDialogOptions, FileHandle, ImageLimits, SurfaceFit, TextEdit, Tx};
 
 use crate::compose::Target;
 use crate::files::{Incoming, Read};
+use crate::photo_previews;
 use crate::replies::ReplyDraft;
 use crate::state::{Page, State, Status};
 use crate::ui::embeds;
 
-/// Pictures larger than this wait for a click before they load.
+/// Pictures larger than this wait for a click before they load, unless they have a preview.
 pub const AUTO_LOAD_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Most memory the files waiting in message boxes and on their way out may take together.
@@ -49,6 +53,11 @@ const MAX_ORIGINAL_BYTES: usize = 64 * 1024 * 1024;
 /// The largest a picture opened from the chat is decoded, in points, and pixels to the point.
 const VIEWER_SIZE: [f32; 2] = [1600.0, 1000.0];
 const VIEWER_SCALE: f32 = 2.0;
+
+/// How large the file of a preview may say it is.
+const PREVIEW_LIMITS: ImageLimits = embeds::DECODE_LIMITS
+    .with_max_side(MAX_PREVIEW_SIDE)
+    .with_max_pixels(MAX_PREVIEW_SIDE as u64 * MAX_PREVIEW_SIDE as u64);
 
 /// A message box: a channel's (server bookmark id, channel) or a conversation's (peer UID).
 /// Files stay with the one they were added to, so switching channels can't post them elsewhere.
@@ -114,6 +123,12 @@ pub enum Shown {
 
 struct Picture {
     source: Source,
+    /// Its preview, if it came with one.
+    preview: Option<Source>,
+    /// It's shown from that, or going to be.
+    by_preview: bool,
+    /// Someone asked for it, so without a preview the file loads however large it is.
+    asked: bool,
     shown: Shown,
     /// The file as it was downloaded, for opening or saving it. See [`State::original`].
     original: Option<Arc<[u8]>>,
@@ -129,11 +144,27 @@ struct Picture {
     used: u64,
 }
 
+impl Picture {
+    /// What it's shown from.
+    fn loads(&self) -> &Source {
+        self.preview.as_ref().filter(|_| self.by_preview).unwrap_or(&self.source)
+    }
+
+    /// Whether it's waiting for the file `key`.
+    fn awaits(&self, key: &FileKey) -> bool {
+        matches!(self.shown, Shown::Loading) && self.loads().key() == *key
+    }
+}
+
 /// A picture opened to fill the window.
 pub struct Viewer {
     pub source: Source,
     pub name: String,
     pub shown: Shown,
+    /// The small one from the chat, to show until it's here.
+    pub meanwhile: Option<rune::Image>,
+    /// How much of it is here.
+    pub received: u64,
 }
 
 /// A file being saved.
@@ -170,6 +201,8 @@ pub struct Item {
     pub source: Source,
     pub name: String,
     pub media_type: String,
+    /// A small copy of the picture it is, to show in the chat.
+    pub preview: Option<Source>,
 }
 
 impl Item {
@@ -178,15 +211,21 @@ impl Item {
             source: Source::Channel { server, id: a.id, size: a.size },
             name: clean_name(&a.name),
             media_type: a.media_type.clone(),
+            preview: a.preview.filter(|p| p.acceptable(a.size)).map(|p| Source::Channel {
+                server,
+                id: p.id,
+                size: p.size,
+            }),
         };
         m.attachments.iter().take(MAX_PER_MESSAGE).map(item).collect()
     }
 
     pub fn of_dm(peer: &str, m: &DmMessage) -> Vec<Self> {
-        let item = |a: &fireside_proto::dm::DmAttachment| Self {
+        let item = |a: &DmAttachment| Self {
             source: Source::Dm { peer: peer.to_owned(), file: a.clone() },
             name: clean_name(&a.name),
             media_type: a.media_type.clone(),
+            preview: a.preview.as_ref().map(|p| Source::Dm { peer: peer.to_owned(), file: preview_file(p) }),
         };
         m.attachments.iter().take(MAX_PER_MESSAGE).map(item).collect()
     }
@@ -194,6 +233,12 @@ impl Item {
     pub fn is_picture(&self) -> bool {
         is_picture(&self.media_type)
     }
+}
+
+/// A direct message's preview, as the encrypted file it is.
+fn preview_file(p: &DmPreview) -> DmAttachment {
+    let (name, media_type) = (String::new(), UNKNOWN_TYPE.to_owned());
+    DmAttachment { id: p.id, key: p.key, name, media_type, size: p.size, preview: None }
 }
 
 impl Attach {
@@ -218,6 +263,11 @@ impl Attach {
         let p = self.pictures.get(key)?;
         p.drawn.set(self.view.get());
         Some(&p.shown)
+    }
+
+    /// Whether a picture is shown from its preview.
+    pub fn by_preview(&self, key: &FileKey) -> bool {
+        self.pictures.get(key).is_some_and(|p| p.by_preview)
     }
 
     /// The view is about to be built again.
@@ -480,15 +530,20 @@ impl State {
             }
             return;
         }
+        let mut previews = Vec::new();
         for file in read {
-            let added = file.and_then(|f| self.add_draft(&spot, max, f));
-            if let Err(why) = added {
-                self.attach.problems.insert(spot.clone(), why);
+            match file.and_then(|f| self.add_draft(&spot, max, f)) {
+                Ok(preview) => previews.extend(preview),
+                Err(why) => {
+                    self.attach.problems.insert(spot.clone(), why);
+                }
             }
         }
+        photo_previews::make(previews);
     }
 
-    fn add_draft(&mut self, spot: &Spot, max: u64, read: Read) -> Result<(), String> {
+    /// Puts a file in a message box. Returns what makes its preview, if it should have one.
+    fn add_draft(&mut self, spot: &Spot, max: u64, read: Read) -> Result<Option<photo_previews::Job>, String> {
         let Read { name, mime, bytes } = read;
         let name = clean_name(&name);
         let size = bytes.len() as u64;
@@ -508,9 +563,21 @@ impl State {
         let bytes: Arc<[u8]> = bytes.into();
         let preview =
             self.image_cache.as_ref().filter(|_| is_picture(&media_type)).map(|c| embeds::decode(c, bytes.clone()));
-        let file = OutgoingFile { id: files::new_id()?, name, media_type, bytes };
+        let (job, small) = photo_previews::wanted(&bytes).filter(|_| self.takes_previews(spot)).unzip();
+        let file = OutgoingFile { id: files::new_id()?, name, media_type, bytes, preview: small };
         self.attach.drafts.entry(spot.clone()).or_default().push(Draft { file, preview });
-        Ok(())
+        Ok(job)
+    }
+
+    /// Whether a preview could go there. A direct message's is a file like any other to servers.
+    fn takes_previews(&self, spot: &Spot) -> bool {
+        match spot {
+            Spot::Channel(server, _) => {
+                let server = self.servers.iter().find(|s| s.bookmark.id == *server);
+                server.is_some_and(|s| s.supports(attachment::PREVIEWS_SINCE))
+            }
+            Spot::Dm(_) => true,
+        }
     }
 
     /// The X on a file waiting in a message box.
@@ -775,6 +842,9 @@ impl State {
                 }
             }
             FileEvent::Fetching { key, received, .. } => {
+                if let Some(v) = self.attach.viewer.as_mut().filter(|v| v.source.key() == key) {
+                    v.received = received;
+                }
                 if let Some(saving) = self.attach.saving.get_mut(&key) {
                     saving.received = received;
                 }
@@ -834,13 +904,13 @@ impl State {
             let place = matches!(&key.place, Place::Server(s) if *s == server) || matches!(key.place, Place::Dm(_));
             if place && matches!(p.shown, Shown::Failed(_)) {
                 if on_screen {
-                    again.push(p.source.clone());
+                    again.push((p.source.clone(), p.preview.clone(), p.asked));
                 }
                 return on_screen;
             }
             true
         });
-        again.iter().for_each(|source| self.load_picture(source));
+        again.iter().for_each(|(source, preview, asked)| self.load_picture(source, preview.as_ref(), *asked));
     }
 
     /// Whether to run [`Self::attach_after`] after an event, and whether it's a new connection.
@@ -894,19 +964,21 @@ impl State {
         let mut stop: Vec<FileKey> = Vec::new();
         a.pictures.retain(|key, p| {
             if !kept(key) && matches!(p.shown, Shown::Loading) {
-                stop.push(key.clone());
+                stop.push(p.loads().key());
             }
             kept(key)
         });
         if s.is_none() {
             stop.extend(a.saving.extract_if(|key, _| !kept(key)).map(|(key, _)| key));
         }
-        // One that's still being saved isn't stopped along with its picture.
-        stop.retain(|key| !a.saving.contains_key(key));
-        a.saved.retain(kept);
-        if a.viewer.as_ref().is_some_and(|v| !kept(&v.source.key())) {
-            a.viewer = None;
+        if let Some(v) = a.viewer.take_if(|v| !kept(&v.source.key()))
+            && matches!(v.shown, Shown::Loading)
+        {
+            stop.push(v.source.key());
         }
+        // One that's still being saved isn't stopped along with its picture.
+        stop.retain(|key| !a.saving.contains_key(key) && !a.pictures.values().any(|p| p.awaits(key)));
+        a.saved.retain(kept);
         stop.into_iter().for_each(|key| self.command(Command::File(FileCommand::CancelFetch(key))));
         self.forget_voice_files(kept);
     }
@@ -930,34 +1002,39 @@ impl State {
 
     pub(crate) fn wanted(&self, key: &FileKey) -> bool {
         self.voice_messages.wants(key)
-            || matches!(self.attach.picture(key), Some(Shown::Loading))
+            || self.attach.pictures.values().any(|p| p.awaits(key))
             || self.attach.saving.contains_key(key)
             || self.attach.viewer.as_ref().is_some_and(|v| matches!(v.shown, Shown::Loading) && v.source.key() == *key)
     }
 
     /// A picture came on screen, or left it.
-    pub fn picture_seen(&mut self, source: &Source, on_screen: bool) {
+    pub fn picture_seen(&mut self, source: &Source, preview: Option<&Source>, on_screen: bool) {
         self.attach.clock += 1;
         let (key, used) = (source.key(), self.attach.clock);
         if let Some(p) = self.attach.pictures.get_mut(&key) {
             (p.seen, p.used) = (on_screen, used);
             // Scrolled past before it got here: don't fetch what nobody's looking at.
             if !on_screen && matches!(p.shown, Shown::Loading) {
+                let loading = p.loads().key();
                 self.attach.pictures.remove(&key);
-                if !self.wanted(&key) {
-                    self.command(Command::File(FileCommand::CancelFetch(key)));
+                if !self.wanted(&loading) {
+                    self.command(Command::File(FileCommand::CancelFetch(loading)));
                 }
             }
-        } else if on_screen && source.size() <= AUTO_LOAD_BYTES {
-            self.load_picture(source);
+        } else if on_screen && (preview.is_some() || source.size() <= AUTO_LOAD_BYTES) {
+            self.load_picture(source, preview, false);
         }
     }
 
-    /// Loads a picture that's too big to load by itself, or that failed.
-    pub fn load_picture(&mut self, source: &Source) {
+    /// Loads a picture, by its preview if it has one. `asked` for one that's too big to load by
+    /// itself, or that failed.
+    pub fn load_picture(&mut self, source: &Source, preview: Option<&Source>, asked: bool) {
         self.attach.clock += 1;
         let picture = Picture {
             source: source.clone(),
+            preview: preview.cloned(),
+            by_preview: preview.is_some(),
+            asked,
             shown: Shown::Loading,
             original: None,
             keep: !self.wanted(&source.key()),
@@ -965,8 +1042,22 @@ impl State {
             drawn: self.attach.view.clone(),
             used: self.attach.clock,
         };
+        let load = picture.loads().clone();
         self.attach.pictures.insert(source.key(), picture);
-        self.command(Command::File(FileCommand::Fetch(source.clone())));
+        self.command(Command::File(FileCommand::Fetch(load)));
+    }
+
+    /// A picture's preview didn't come, or isn't one: loads the file itself, as if it had none.
+    pub fn preview_failed(&mut self, key: &FileKey, why: &str) {
+        let Some(p) = self.attach.pictures.get_mut(key).filter(|p| p.by_preview) else { return };
+        p.by_preview = false;
+        if p.asked || p.source.size() <= AUTO_LOAD_BYTES {
+            p.shown = Shown::Loading;
+            let source = p.source.clone();
+            self.command(Command::File(FileCommand::Fetch(source)));
+        } else {
+            p.shown = Shown::Failed(why.to_owned());
+        }
     }
 
     /// The file of a picture in chat, if it's still held and could be downloaded again now: not
@@ -996,7 +1087,12 @@ impl State {
         {
             p.keep = true;
         }
-        self.attach.viewer = Some(Viewer { source: item.source.clone(), name: item.name.clone(), shown });
+        let meanwhile = match self.attach.picture(&key) {
+            Some(Shown::Ready(image)) if held.is_none() => Some(image.clone()),
+            _ => None,
+        };
+        let (source, name) = (item.source.clone(), item.name.clone());
+        self.attach.viewer = Some(Viewer { source, name, shown, meanwhile, received: 0 });
         if held.is_none() {
             self.command(Command::File(FileCommand::Fetch(item.source.clone())));
         }
@@ -1073,8 +1169,36 @@ impl State {
         }
     }
 
+    /// The preview of the picture `of` came, or didn't.
+    fn preview_fetched(&mut self, of: &FileKey, result: &Result<Arc<[u8]>, String>) {
+        let bytes = match result {
+            Ok(bytes) if attachment::is_preview(bytes) => bytes,
+            Ok(_) => return self.preview_failed(of, "its preview is damaged"),
+            Err(why) => return self.preview_failed(of, why),
+        };
+        let shown = match &self.image_cache {
+            Some(cache) => Shown::Ready(cache.load_resized_with_limits(
+                bytes.clone(),
+                [embeds::MAX_W, embeds::MAX_H],
+                embeds::DECODE_SCALE,
+                SurfaceFit::Fit,
+                PREVIEW_LIMITS,
+            )),
+            None => Shown::Failed("pictures aren't available yet".into()),
+        };
+        if let Some(p) = self.attach.pictures.get_mut(of) {
+            p.shown = shown;
+        }
+        self.attach.trim();
+    }
+
     fn fetched(&mut self, key: FileKey, result: Result<Arc<[u8]>, String>) {
         self.voice_fetched(&key, &result);
+        // Nobody's app names one preview for two pictures, but nothing stops a made-up one.
+        let previewed = self.attach.pictures.iter().filter(|(_, p)| p.by_preview && p.awaits(&key));
+        for of in previewed.map(|(of, _)| of.clone()).collect::<Vec<_>>() {
+            self.preview_fetched(&of, &result);
+        }
         if let Some(saving) = self.attach.saving.remove(&key) {
             match &result {
                 Ok(bytes) => self.write_saved(key.clone(), saving.to, bytes),
@@ -1089,7 +1213,7 @@ impl State {
             .attach
             .pictures
             .get(&key)
-            .filter(|p| matches!(p.shown, Shown::Loading))
+            .filter(|p| p.awaits(&key))
             .map(|_| decode([embeds::MAX_W, embeds::MAX_H], embeds::DECODE_SCALE));
         let large = self
             .attach
@@ -1198,6 +1322,7 @@ mod tests {
                 name: d.file.name.clone(),
                 media_type: d.file.media_type.clone(),
                 size: d.file.bytes.len() as u64,
+                preview: None,
             })
             .collect();
         m
@@ -1956,13 +2081,13 @@ mod tests {
 
     fn picture_of(server: u64, n: u8) -> Item {
         let source = Source::Channel { server, id: fireside_proto::AttachmentId([n; 16]), size: 40 };
-        Item { source, name: "a.png".into(), media_type: "image/png".into() }
+        Item { source, name: "a.png".into(), media_type: "image/png".into(), preview: None }
     }
 
     fn dm_picture(key: u8) -> Item {
         let (id, name) = (fireside_proto::AttachmentId([1; 16]), "a.png".to_owned());
         let media_type = "image/png".to_owned();
-        let file = fireside_proto::dm::DmAttachment { id, key: [key; 32], name, media_type, size: 40 };
+        let file = fireside_proto::dm::DmAttachment { id, key: [key; 32], name, media_type, size: 40, preview: None };
         Item { source: Source::Dm { peer: PEER.into(), file }, ..picture_of(1, 1) }
     }
 
@@ -1999,6 +2124,212 @@ mod tests {
         }
         s.close_picture();
         fetch
+    }
+
+    /// Picture 1, with 2 as its preview.
+    fn previewed(size: u64) -> fireside_proto::Attachment {
+        let preview = attachment::Preview { id: fireside_proto::AttachmentId([2; 16]), size: 900 };
+        fireside_proto::Attachment { preview: Some(preview), ..crate::demo_attachment(1, "a.jpg", "image/jpeg", size) }
+    }
+
+    /// Shows a channel with that on its only message. Returns its item, and what's asked of the core.
+    fn preview_on_screen(size: u64) -> (Runtime<State>, Item, impl FnMut() -> Vec<Command>) {
+        let mut rt = app(chat);
+        let mut asked = commands(&mut rt.state);
+        let mut m = crate::chat_message(1, "Moss", 0, "look", None);
+        m.attachments = vec![previewed(size)];
+        let item = Item::of_channel(1, &m).remove(0);
+        apply(&mut rt.state, ServerMsg::History { channel: 1, messages: vec![m] });
+        asked();
+        draw(&mut rt, 0.1);
+        draw(&mut rt, 0.2);
+        (rt, item, asked)
+    }
+
+    /// The files the core was told to fetch.
+    fn fetches(asked: Vec<Command>) -> Vec<u8> {
+        let of = |c| match c {
+            Command::File(FileCommand::Fetch(source)) => Some(source.key().id.0[0]),
+            _ => None,
+        };
+        asked.into_iter().filter_map(of).collect()
+    }
+
+    fn ready(s: &State, key: &FileKey) -> Option<rune::Image> {
+        match s.attach.picture(key) {
+            Some(Shown::Ready(image)) => Some(image.clone()),
+            _ => None,
+        }
+    }
+
+    fn arrives(rt: &mut Runtime<State>, id: u8, result: Result<Vec<u8>, &str>) {
+        let key = FileKey { place: Place::Server(1), id: fireside_proto::AttachmentId([id; 16]) };
+        let result = result.map(Into::into).map_err(str::to_owned);
+        rt.state.apply(Event::File(FileEvent::Fetched { key, result }));
+    }
+
+    #[test]
+    fn a_picture_loads_by_its_preview_and_whole_when_opened_or_saved() {
+        let dir = Scratch::new("attach-preview");
+        // However large the file is.
+        for size in [5_000_000, 50_000_000] {
+            let (mut rt, item, mut asked) = preview_on_screen(size);
+            let key = item.source.key();
+            assert_eq!(fetches(asked()), [2]);
+            assert!(rt.find("msg-1/file-0/show").is_none());
+            arrives(&mut rt, 2, Ok(crate::sunset_png(160, 90)));
+            ready(&rt.state, &key).expect("it's shown").wait().unwrap();
+            draw(&mut rt, 0.3);
+            assert!(rt.find("msg-1/file-0").is_some() && rt.state.attach.by_preview(&key));
+            assert_eq!(fetches(asked()), [0u8; 0], "that's all it takes");
+
+            // Opened, it's there at once, and then all of it.
+            rt.click("msg-1/file-0");
+            draw(&mut rt, 0.4);
+            assert_eq!(fetches(asked()), [1]);
+            assert!(rt.find("viewer/loading").is_some());
+            rt.state.apply(Event::File(FileEvent::Fetching { key: key.clone(), received: 9_000, total: size }));
+            assert_eq!(rt.state.attach.viewer.as_ref().unwrap().received, 9_000);
+            arrives(&mut rt, 1, Ok(crate::sunset_png(320, 180)));
+            let viewer = rt.state.attach.viewer.as_ref().unwrap();
+            let Shown::Ready(whole) = &viewer.shown else { panic!("not the whole one") };
+            whole.wait().unwrap();
+            draw(&mut rt, 0.5);
+            assert!(rt.find("viewer/loading").is_none());
+            rt.state.close_picture();
+            assert!(rt.state.attach.by_preview(&key), "the chat still shows the small one");
+            // Which was worth keeping: opening it again is free, and so is saving it.
+            assert!(!open_downloads(&mut rt.state, &item, &mut asked));
+        }
+
+        // Saved without opening, the file is what's saved.
+        let (mut rt, _, mut asked) = preview_on_screen(5_000_000);
+        arrives(&mut rt, 2, Ok(crate::sunset_png(160, 90)));
+        asked();
+        draw(&mut rt, 0.3);
+        rt.click("msg-1/file-0/save");
+        draw(&mut rt, 0.4);
+        let to = dir.0.join("a.jpg");
+        rt.resolve_file_dialog(Some(to.clone())).unwrap();
+        draw(&mut rt, 0.5);
+        assert_eq!(fetches(asked()), [1]);
+        arrives(&mut rt, 1, Ok(original_png()));
+        assert_eq!(std::fs::read(&to).unwrap(), original_png());
+    }
+
+    #[test]
+    fn a_bad_preview_gives_way_to_the_file() {
+        let moves = {
+            let frame = b"\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0";
+            [&b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff"[..], frame, frame, b";"].concat()
+        };
+        let mut cut = crate::sunset_png(160, 90);
+        cut.truncate(cut.len() / 2);
+        // It says it's tiny, or enormous, and it isn't.
+        let mut lies = crate::sunset_png(160, 90);
+        lies[16..24].copy_from_slice(&[0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff]);
+        let bad: [(&str, Result<Vec<u8>, &str>); 6] = [
+            ("gone", Err("this file isn't on the server any more")),
+            ("no picture", Ok(b"<svg onload=...>".to_vec())),
+            ("larger than a preview may be", Ok(crate::sunset_png(1100, 20))),
+            ("moves", Ok(moves)),
+            ("cut short", Ok(cut)),
+            ("lies about its size", Ok(lies)),
+        ];
+        for (why, result) in bad {
+            for size in [5_000_000, 50_000_000] {
+                let (mut rt, item, mut asked) = preview_on_screen(size);
+                let key = item.source.key();
+                assert_eq!(fetches(asked()), [2]);
+                arrives(&mut rt, 2, result.clone());
+                if let Some(image) = ready(&rt.state, &key) {
+                    assert_eq!(why, "cut short", "caught before it's decoded");
+                    assert!(image.wait().is_err());
+                    draw(&mut rt, 0.3);
+                    draw(&mut rt, 0.4);
+                }
+                draw(&mut rt, 0.5);
+                if size > AUTO_LOAD_BYTES {
+                    // As without a preview, a click has to ask for it.
+                    assert_eq!(fetches(asked()), [0u8; 0], "{why}");
+                    rt.click("msg-1/file-0/show");
+                    assert_eq!(fetches(asked()), [2], "{why}");
+                    arrives(&mut rt, 2, Err("gone"));
+                }
+                assert_eq!(fetches(asked()), [1], "{why}");
+                assert!(!rt.state.attach.by_preview(&key));
+                arrives(&mut rt, 1, Ok(crate::sunset_png(16, 9)));
+                assert!(matches!(rt.state.attach.picture(&key), Some(Shown::Ready(_))), "{why}");
+                draw(&mut rt, 0.6);
+                assert_eq!(fetches(asked()), [0u8; 0]);
+            }
+        }
+        // One that can't be a preview by what's said of it isn't asked for.
+        let (_rt, item, mut asked) = preview_on_screen(900);
+        assert_eq!((item.preview, fetches(asked())), (None, vec![1]));
+    }
+
+    #[test]
+    fn two_pictures_with_one_preview_both_settle() {
+        for result in [Ok(crate::sunset_png(160, 90)), Err("gone")] {
+            let mut rt = app(chat);
+            let mut m = crate::chat_message(1, "Moss", 0, "look", None);
+            let id = fireside_proto::AttachmentId([3; 16]);
+            m.attachments = vec![previewed(5_000_000), fireside_proto::Attachment { id, ..previewed(5_000_000) }];
+            apply(&mut rt.state, ServerMsg::History { channel: 1, messages: vec![m] });
+            draw(&mut rt, 0.1);
+            draw(&mut rt, 0.2);
+            let mut asked = commands(&mut rt.state);
+            let found = result.is_ok();
+            arrives(&mut rt, 2, result);
+            let mut files = fetches(asked());
+            files.sort();
+            assert_eq!(files, if found { vec![] } else { vec![1, 3] });
+            let shown = rt.state.attach.pictures.values().filter(|p| matches!(p.shown, Shown::Ready(_))).count();
+            assert_eq!(shown, if found { 2 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn a_preview_nobody_looks_at_is_let_go() {
+        let (mut rt, item, mut asked) = preview_on_screen(5_000_000);
+        asked();
+        rt.state.picture_seen(&item.source, item.preview.as_ref(), false);
+        let small = item.preview.as_ref().unwrap().key();
+        assert!(asked().iter().any(|c| matches!(c, Command::File(FileCommand::CancelFetch(k)) if *k == small)));
+        assert!(rt.state.attach.pictures.is_empty());
+        // Its message is deleted before it's here.
+        rt.state.picture_seen(&item.source, item.preview.as_ref(), true);
+        asked();
+        apply(&mut rt.state, ServerMsg::MessageDeleted { channel: 1, message: 1 });
+        assert!(asked().iter().any(|c| matches!(c, Command::File(FileCommand::CancelFetch(k)) if *k == small)));
+        arrives(&mut rt, 2, Ok(crate::sunset_png(160, 90)));
+        assert!(rt.state.attach.pictures.is_empty());
+
+        // Or while the whole one is on its way to fill the window.
+        let (mut rt, item, mut asked) = preview_on_screen(5_000_000);
+        arrives(&mut rt, 2, Ok(crate::sunset_png(160, 90)));
+        rt.state.open_picture(&item);
+        asked();
+        apply(&mut rt.state, ServerMsg::MessageDeleted { channel: 1, message: 1 });
+        let whole = item.source.key();
+        assert!(asked().iter().any(|c| matches!(c, Command::File(FileCommand::CancelFetch(k)) if *k == whole)));
+    }
+
+    #[test]
+    fn photos_go_out_with_a_preview_where_thats_known() {
+        let mut rt = app(chat);
+        let s = &mut rt.state;
+        let photo = crate::photo_previews::tests::photo();
+        let attach = |s: &mut State, spot: &Spot| {
+            let photo = Incoming::Bytes { name: "a.jpg".into(), bytes: photo.clone() };
+            s.attach_files(spot.clone(), vec![photo, bytes("b.txt", 200_000)]);
+            s.attach.drafts(spot).iter().map(|d| d.file.preview.is_some()).collect::<Vec<_>>()
+        };
+        assert_eq!(attach(s, &HERE), [true, false]);
+        s.attach.drafts.clear();
+        s.servers[0].protocol = attachment::PREVIEWS_SINCE - 1;
+        assert_eq!(attach(s, &HERE), [false, false], "a server from before them has no use for it");
     }
 
     #[test]
@@ -2135,7 +2466,7 @@ mod tests {
             let mut rt = app(crate::dms);
             let (item, mut asked) = shared(&mut rt.state);
             let s = &mut rt.state;
-            s.load_picture(&item.source);
+            s.load_picture(&item.source, None, false);
             lose(s);
             let (key, result) = (item.source.key(), Ok(original_png().into()));
             s.apply(Event::File(FileEvent::Fetched { key: key.clone(), result }));
@@ -2155,7 +2486,7 @@ mod tests {
             if open {
                 s.open_picture(&item);
             } else {
-                s.load_picture(&item.source);
+                s.load_picture(&item.source, None, false);
             }
             s.apply(Event::File(FileEvent::Fetched { key: key.clone(), result: Ok(original_png().into()) }));
             assert!(s.attach.is_saved(&key), "{why}");
@@ -2182,7 +2513,7 @@ mod tests {
         fetched(s, Ok(original_png().into()));
         assert!(!open_downloads(s, &item, &mut asked), "saving it from there doesn't download it either");
         // Loading it in chat again starts over.
-        s.load_picture(&item.source);
+        s.load_picture(&item.source, None, false);
         assert!(open_downloads(s, &item, &mut asked));
         fetched(s, Ok(b"not a picture"[..].into()));
         assert!(s.attach.pictures[&key].original.is_none());
@@ -2195,7 +2526,7 @@ mod tests {
         for n in 0..5 {
             let source = picture_of(1, n).source;
             keys.push(source.key());
-            s.load_picture(&source);
+            s.load_picture(&source, None, false);
         }
         // Only the first is on screen.
         keys[1..].iter().for_each(|key| s.attach.pictures.get_mut(key).unwrap().seen = false);
@@ -2220,12 +2551,12 @@ mod tests {
             let mut id = [0; 16];
             id[..4].copy_from_slice(&n.to_le_bytes());
             let source = Source::Channel { server: 1, id: fireside_proto::AttachmentId(id), size: 1 };
-            s.picture_seen(&source, true);
+            s.picture_seen(&source, None, true);
             let result = Err("no".into());
             s.apply(Event::File(FileEvent::Fetched { key: source.key(), result }));
             // The first few stay on screen.
             if n > 2 {
-                s.picture_seen(&source, false);
+                s.picture_seen(&source, None, false);
             }
         }
         assert_eq!(s.attach.pictures.len(), MAX_PICTURES);

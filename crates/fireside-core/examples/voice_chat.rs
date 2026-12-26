@@ -333,6 +333,7 @@ fn main() -> anyhow::Result<()> {
         name: "map.txt".into(),
         media_type: "text/plain".into(),
         bytes: b"left!"[..].into(),
+        preview: None,
     };
     let post = Post {
         channel: lounge,

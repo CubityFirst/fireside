@@ -5,7 +5,10 @@
 //! [`run`] deletes those a few at a time, so nobody's message has to wait for it. That a message's
 //! channel is gone is also how what's left is found when the server was stopped meanwhile.
 //! Migrations run before that, so one that copies `messages` or `attachments` to a new table has to
-//! leave out those without a channel: the new table's foreign keys wouldn't take them.
+//! leave out those without a channel: the new table's foreign keys wouldn't take them. And one that
+//! replaces `attachments` has to copy `attachment_previews` and drop that first, then make it and its
+//! trigger again: dropping a table deletes its rows, and every preview still there would go with them,
+//! its file too.
 //!
 //! Most of the work is getting their words out of the search index. It normally looks up and takes
 //! out each word of each message as it's deleted (`secure-delete`, see migration 0022). For a lot of
@@ -347,6 +350,8 @@ mod tests {
                  WHERE id / 2 % 2 = 0",
                 "INSERT INTO attachments (id, file, uploader, channel_id, name, media_type, size, created_at)
                  SELECT randomblob(16), 'unsent-' || id, 'ash', id, 'a', '', 5000, 1 FROM channels WHERE id >= 100",
+                "INSERT INTO attachment_previews (id, attachment_id, file, size)
+                 SELECT randomblob(16), id, 'preview-' || file, 900 FROM attachments WHERE rowid % 3 > 0",
                 "INSERT INTO channel_overwrites SELECT id, 0, 0, 0 FROM channels WHERE id >= 100",
                 "INSERT INTO webhooks (channel_id, name, secret_hash, owner_uid)
                  SELECT id, 'hook', x'00', 'ash' FROM channels WHERE id >= 100",
@@ -666,6 +671,7 @@ mod tests {
             name: "a".into(),
             media_type: String::new(),
             size,
+            preview_of: None,
         };
         ash.send(ClientMsg::JoinVoice { channel: 100 }).await;
         ash.send(start(unsent, 3)).await;
