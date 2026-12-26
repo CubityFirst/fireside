@@ -54,6 +54,7 @@ pub mod soundboard;
 mod timestamp;
 mod voice_chat;
 pub mod voice_messages;
+mod waiting;
 mod welcome;
 mod widgets;
 
@@ -155,6 +156,7 @@ fn window(s: &State, cx: &mut Cx<State>) -> El {
         .children(screen_share::picker(s, cx.window_size(), &p))
         .children(call::camera_picker(s, &p))
         .children(soundboard::overlay(s, &p))
+        .children(waiting::overlay(s, &p))
         .on_window_focus(|s: &mut State, focused, _: &mut Tx| s.window_focus(focused))
 }
 

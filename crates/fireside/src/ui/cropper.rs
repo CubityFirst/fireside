@@ -48,10 +48,11 @@ const DECODE_LONG_SIDE: u32 = 8192;
 
 const VIEWPORT: &str = "cropper/viewport";
 
-/// A picture being framed.
+/// A picture being framed. Cheap to clone: copies share the pixels.
+#[derive(Clone)]
 pub struct Cropper {
     /// The file as picked, sent untouched when the framing is left alone.
-    original: Vec<u8>,
+    original: Arc<[u8]>,
     animated: bool,
     /// Decoded (and possibly scaled down), straight alpha.
     w: u32,
@@ -84,7 +85,7 @@ impl Cropper {
         let rgba: Arc<[u8]> = rgba.into();
         Ok(Cropper {
             animated: fireside_proto::image::inspect(&original).is_ok_and(|i| i.frames > 1),
-            original,
+            original: original.into(),
             w,
             h,
             pixels: Pixels::from_shared(w, h, rgba.clone()),
@@ -153,7 +154,7 @@ impl Cropper {
     /// square, rendered and encoded.
     pub fn result(&self) -> Result<Vec<u8>, String> {
         if self.keeps_original() {
-            return Ok(self.original.clone());
+            return Ok(self.original.to_vec());
         }
         let (side, rgba) = self.render();
         crate::picture::encode(side, side, &rgba, fireside_proto::MAX_IMAGE_BYTES)
@@ -245,23 +246,37 @@ fn rotate_quarters(rgba: &[u8], w: u32, h: u32, quarter: u32) -> (u32, u32, std:
 // State
 
 impl State {
-    /// Opens the cropper on a picked file, or explains why it can't.
+    /// Opens the cropper on a picked file, or explains why it can't. A big photo takes a moment
+    /// to decode.
     pub fn open_cropper(&mut self, bytes: Vec<u8>) {
-        match Cropper::open(bytes) {
-            Ok(cropper) => self.cropper = Some(cropper),
-            Err(why) => self.error = Some(format!("Can't use that picture: {why}.")),
-        }
+        self.wait_for(
+            "Opening the picture…",
+            move || Cropper::open(bytes),
+            |s, opened| match opened {
+                Ok(cropper) => s.cropper = Some(cropper),
+                Err(why) => s.error = Some(format!("Can't use that picture: {why}.")),
+            },
+        );
     }
 
+    /// Uploads the crop and closes the dialog, or says there why it can't.
     pub fn apply_crop(&mut self) {
-        let Some(cropper) = &mut self.cropper else { return };
-        match cropper.result() {
-            Ok(bytes) => {
-                self.cropper = None;
-                self.command(fireside_core::Command::SetAvatar(Some(bytes)));
-            }
-            Err(why) => cropper.error = Some(format!("Couldn't save the picture: {why}.")),
-        }
+        let Some(cropper) = self.cropper.clone() else { return };
+        self.wait_for(
+            "Saving the picture…",
+            move || cropper.result(),
+            |s, saved| match saved {
+                Ok(bytes) => {
+                    s.cropper = None;
+                    s.command(fireside_core::Command::SetAvatar(Some(bytes)));
+                }
+                Err(why) => {
+                    if let Some(cropper) = &mut s.cropper {
+                        cropper.error = Some(format!("Couldn't save the picture: {why}."));
+                    }
+                }
+            },
+        );
     }
 }
 
@@ -486,7 +501,7 @@ mod tests {
     #[test]
     fn untouched_pictures_go_up_as_picked() {
         let c = cropper(80, 60);
-        let png = c.original.clone();
+        let png = c.original.to_vec();
         assert_eq!(c.result().unwrap(), png);
     }
 
@@ -576,6 +591,81 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.state.cropper.is_none(), "Save closes the dialog");
         assert!(rt.state.error.is_none());
+    }
+
+    /// A big photo takes a moment to read, to decode and to encode. The window stays alive, but nothing
+    /// else can be pressed until it's done or cancelled.
+    #[test]
+    fn pictures_are_read_and_saved_while_the_person_waits() {
+        use crate::test_support::{come_back, with_app};
+        use fireside_core::Command;
+
+        let mut s = crate::offline_state();
+        crate::demo(&mut s);
+        let (core, mut commands) = fireside_core::CoreHandle::detached();
+        s.core = Some(core);
+        s.page = crate::state::Page::UserSettings(crate::state::UserTab::Profile);
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        let app = with_app(&mut rt);
+        let mut avatars = move || {
+            std::iter::from_fn(|| commands.try_recv().ok()).filter(|c| matches!(c, Command::SetAvatar(_))).count()
+        };
+        let pick = |rt: &mut rune::Runtime<State>, bytes: &[u8]| {
+            rt.update(|s, tx| s.pick_avatar(tx));
+            rt.resolve_file_dialog_handles(Some(vec![rune::FileHandle::from_bytes("me.png", bytes)])).unwrap();
+            rt.frame(0.0);
+        };
+        let png = crate::sunset_png(90, 60);
+
+        // Cancelled while it's read, and while it's decoded: what comes back late changes nothing.
+        for steps in [0, 1] {
+            pick(&mut rt, &png);
+            (0..steps).for_each(|_| come_back(&mut rt, &app));
+            assert!(rt.state.waiting.is_some() && rt.state.cropper.is_none(), "it's done elsewhere");
+            rt.click("waiting/cancel");
+            come_back(&mut rt, &app);
+            assert!(rt.state.waiting.is_none() && rt.state.cropper.is_none() && rt.state.error.is_none());
+        }
+
+        pick(&mut rt, &png);
+        come_back(&mut rt, &app);
+        come_back(&mut rt, &app);
+        assert!(rt.state.waiting.is_none() && rt.state.cropper.is_some());
+
+        // Saved, but cancelled before it was done: the dialog is as it was.
+        rt.update(|s, _| s.cropper.as_mut().unwrap().rotate(true));
+        rt.frame(0.0);
+        rt.click("cropper/apply");
+        rt.frame(0.0);
+        assert!(rt.state.waiting.is_some() && rt.state.cropper.is_some(), "it isn't saved yet, and doesn't look so");
+        rt.click("cropper/cancel");
+        assert!(rt.state.cropper.is_some(), "nothing under it can be pressed");
+        rt.click("waiting/cancel");
+        come_back(&mut rt, &app);
+        assert_eq!((rt.state.cropper.as_ref().map(|c| c.turns), avatars()), (Some(1), 0));
+
+        rt.click("cropper/apply");
+        come_back(&mut rt, &app);
+        assert!(rt.state.waiting.is_none() && rt.state.cropper.is_none() && rt.state.error.is_none());
+        assert_eq!(avatars(), 1);
+
+        pick(&mut rt, b"not a picture");
+        come_back(&mut rt, &app);
+        come_back(&mut rt, &app);
+        assert!(rt.state.waiting.is_none() && rt.state.cropper.is_none() && rt.state.error.take().is_some());
+
+        // Picked for an identity that's no longer in use by the time it's read.
+        pick(&mut rt, &png);
+        rt.state.me.uid = "someone else".into();
+        come_back(&mut rt, &app);
+        assert!(rt.state.waiting.is_none() && rt.state.cropper.is_none());
+
+        // Reloading waits as well, and a bug in the work ends the wait.
+        rt.update(|s, _| s.wait_for("Working…", || panic!("made up"), |_, ()| unreachable!()));
+        let reload = rune::KeyEvent { key: rune::Key::Command('r'), mods: rune::Mods::default() };
+        rt.update(|s, tx| assert!(!s.key(&reload, tx)));
+        come_back(&mut rt, &app);
+        assert!(rt.state.waiting.is_none() && rt.state.error.is_some());
     }
 
     #[test]

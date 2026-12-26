@@ -100,9 +100,10 @@ impl State {
     }
 
     pub fn pick_sound(&mut self, tx: &mut Tx) {
+        let Some(server) = self.current().map(|sv| sv.bookmark.id) else { return };
         let mut options = rune::FileDialogOptions::new().filter("Audio", fireside_core::sound::EXTENSIONS);
         options.title = "Choose a sound".into();
-        self.pick_file(tx, options, |s, picked| {
+        self.pick_file(tx, options, move |s, picked| {
             let picked = match picked {
                 Ok(picked) => picked,
                 Err(why) => {
@@ -111,7 +112,7 @@ impl State {
                 }
             };
             match fireside_core::sound::from_file(picked.bytes) {
-                Ok(clip) => s.admin(AdminAction::AddSound { name: name_from_file(&picked.stem), clip }),
+                Ok(clip) => s.admin_on(server, AdminAction::AddSound { name: name_from_file(&picked.stem), clip }),
                 Err(why) => s.error = Some(why),
             }
         });
@@ -343,6 +344,55 @@ mod tests {
 
     use fireside_proto::{Role, ServerMsg};
     use rune::{Env, Runtime};
+
+    /// A quarter of a second of a tone, as a WAV file.
+    fn wav() -> Vec<u8> {
+        let samples = (0..12_000).flat_map(|i| (((i as f32 * 0.06).sin() * 8_000.0) as i16).to_le_bytes());
+        let data: Vec<u8> = samples.collect();
+        let mut file = b"RIFF".to_vec();
+        file.extend((36 + data.len() as u32).to_le_bytes());
+        file.extend(b"WAVEfmt ");
+        file.extend(16u32.to_le_bytes());
+        file.extend([1, 0, 1, 0]);
+        file.extend(48_000u32.to_le_bytes());
+        file.extend(96_000u32.to_le_bytes());
+        file.extend([2, 0, 16, 0]);
+        file.extend(b"data");
+        file.extend((data.len() as u32).to_le_bytes());
+        file.extend(data);
+        file
+    }
+
+    #[test]
+    fn a_sound_goes_to_the_server_it_was_picked_for() {
+        use crate::test_support::{come_back, with_app};
+        use fireside_core::Command;
+
+        let mut s = crate::offline_state();
+        crate::demo(&mut s);
+        let asked = s.current().unwrap().bookmark.id;
+        let (core, mut commands) = fireside_core::CoreHandle::detached();
+        s.core = Some(core);
+        let mut rt = Runtime::new(s, crate::ui::view, (1240.0, 780.0), Env::new(true, 1.0));
+        let app = with_app(&mut rt);
+        rt.update(|s, tx| s.pick_sound(tx));
+        let file = rune::FileHandle::from_bytes("air horn.wav", wav());
+        rt.resolve_file_dialog_handles(Some(vec![file])).unwrap();
+        rt.frame(0.0);
+        rt.update(|s, _| s.select(1));
+        assert_ne!(rt.state.current().unwrap().bookmark.id, asked);
+        let mut added = || {
+            std::iter::from_fn(|| commands.try_recv().ok()).find_map(|c| match c {
+                Command::Send { server, msg: ClientMsg::Admin(AdminAction::AddSound { name, .. }) } => {
+                    Some((server, name))
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(added(), None, "it's read elsewhere, as it may be on a slow drive");
+        come_back(&mut rt, &app);
+        assert_eq!((added(), &rt.state.error), (Some((asked, "air horn".to_owned())), &None));
+    }
 
     use crate::state::{Page, ServerTab};
     use crate::{ADMIN, MEMBER, keeper};
