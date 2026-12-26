@@ -47,6 +47,11 @@ const LOST: &str = "the connection to the server was lost";
 const STALLED: &str = "the server stopped answering";
 const GONE: &str = "this file isn't on the server any more";
 
+/// Whether an upload failed because its server went quiet, so the next one would have to wait as long.
+fn went_quiet(why: &str) -> bool {
+    why == STALLED || why == LOST
+}
+
 /// Names one message being sent with files. The UI picks it.
 pub type JobId = u64;
 
@@ -516,10 +521,10 @@ impl Files {
         servers.iter().copied().filter(|s| inner.links.contains_key(s)).collect()
     }
 
-    /// Whether every one of `servers` that's connected knows about previews.
+    /// Whether every one of `servers` is known to know about previews: one that's reconnecting may not.
     fn previews(&self, servers: &[ServerId]) -> bool {
         let inner = self.inner.lock().unwrap();
-        servers.iter().filter_map(|s| inner.links.get(s)).all(|l| l.previews)
+        servers.iter().all(|s| inner.links.get(s).is_some_and(|l| l.previews))
     }
 
     /// Uploads one file, calling `progress` with how much of it is there.
@@ -621,11 +626,48 @@ impl Files {
         let id = new_id()?;
         let size = preview.len() as u64;
         let (key, blob) = file::seal(&id.0, preview, padded_size(size) as usize).map_err(|e| e.to_string())?;
-        match self.upload_to(this, servers, peer, id, &blob, |_, _| {}).await.pop() {
+        let mut problems = self.upload_to(this, servers, peer, id, &blob, |_, _| {}).await;
+        // One that went quiet matters more than one that said no.
+        problems.sort_by_key(|(_, why)| went_quiet(why));
+        match problems.pop() {
             None => Ok(DmPreview { id, key, size }),
             Some((_, why)) => {
                 self.forget_uploads(this, |_, upload| upload == id);
                 Err(why)
+            }
+        }
+    }
+
+    /// Leaves the previews of `list`, whose files every one of `servers` has, and adds them to what the
+    /// message says about each.
+    async fn leave_previews(
+        &self,
+        this: Try,
+        servers: &[ServerId],
+        peer: &str,
+        list: &[OutgoingFile],
+        described: &mut [DmAttachment],
+    ) {
+        let deadline = rt::Instant::now() + PREVIEW_WAIT;
+        // Servers from before previews count them as files.
+        let mut room =
+            if self.previews(servers) { MAX_PER_MESSAGE } else { MAX_PER_MESSAGE.saturating_sub(list.len()) };
+        for (file, described) in list.iter().zip(described) {
+            if room == 0 {
+                break;
+            }
+            let Some(preview) = preview_of(file, deadline).await else { continue };
+            match self.leave_preview(this, servers, peer, &preview).await {
+                Ok(left) => {
+                    described.preview = Some(left);
+                    room -= 1;
+                }
+                Err(why) => {
+                    tracing::info!("couldn't leave a picture's preview for a direct message: {why}");
+                    if went_quiet(&why) {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -950,6 +992,9 @@ async fn send_post(
         if let Err(why) = files.upload(this, server, offer, |_| {}).await {
             tracing::info!(server, "couldn't send a picture's preview: {why}");
             files.forget_uploads(this, |_, upload| upload == preview_id(file.id));
+            if went_quiet(&why) {
+                break;
+            }
         }
     }
     let Post { channel, body, pings, role_pings, reply_to } = post;
@@ -1014,22 +1059,7 @@ async fn send_dm(
             preview: None,
         });
     }
-    let deadline = rt::Instant::now() + PREVIEW_WAIT;
-    // Servers from before previews count them as files.
-    let mut room = if files.previews(&servers) { MAX_PER_MESSAGE } else { MAX_PER_MESSAGE.saturating_sub(list.len()) };
-    for (file, described) in list.iter().zip(&mut described) {
-        if room == 0 {
-            break;
-        }
-        let Some(preview) = preview_of(file, deadline).await else { continue };
-        match files.leave_preview(this, &servers, peer, &preview).await {
-            Ok(left) => {
-                described.preview = Some(left);
-                room -= 1;
-            }
-            Err(why) => tracing::info!("couldn't leave a picture's preview for a direct message: {why}"),
-        }
-    }
+    files.leave_previews(this, &servers, peer, &list, &mut described).await;
     let sent = files.hand_over(this, || {
         let identity = shared.identity.read().unwrap();
         if identity.uid() != uid {
@@ -1649,7 +1679,55 @@ mod tests {
         let (tx, _rx) = unbounded_channel();
         files.connected(1, 1, attachment::PREVIEWS_SINCE, &info(9), tx.clone(), None);
         files.connected(2, 1, attachment::PREVIEWS_SINCE - 1, &info(9), tx, None);
-        assert_eq!([&[1][..], &[2], &[1, 2], &[]].map(|s| files.previews(s)), [true, false, false, true]);
+        // 3 is reconnecting.
+        assert_eq!([&[1][..], &[2], &[1, 2], &[1, 3]].map(|s| files.previews(s)), [true, false, false, false]);
+    }
+
+    /// One server hangs once it has the message's files, the other says no or yes to every preview.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_goes_quiet_holds_a_message_up_only_once() {
+        for refuses in [false, true] {
+            let files = Files::default();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            for server in [1, 2] {
+                let (tx, mut rx) = unbounded_channel();
+                files.connected(server, 1, attachment::PREVIEWS_SINCE, &info(MAX_FILE_BYTES), tx, None);
+                let (answers, asked) = (files.clone(), asked.clone());
+                tokio::spawn(async move {
+                    while let Some(msg) = rx.recv().await {
+                        let ClientMsg::StartUpload { id, size, .. } = msg else { continue };
+                        asked.lock().unwrap().push(server);
+                        match server {
+                            1 => {}
+                            _ if refuses => {
+                                answers.observe(server, ServerMsg::UploadRefused { id, reason: "no room".into() });
+                            }
+                            _ => {
+                                answers.observe(server, ServerMsg::UploadProgress { id, received: size });
+                            }
+                        }
+                    }
+                });
+            }
+            let this = job(&files, 1);
+            let (mut list, mut described) = (Vec::new(), Vec::new());
+            for n in 0..10 {
+                let (maker, preview) = Preview::new();
+                maker.made(bytes(10).into());
+                let (id, name, media_type) = (AttachmentId([n; 16]), String::new(), String::new());
+                list.push(OutgoingFile { id, name, media_type, bytes: bytes(100).into(), preview: Some(preview) });
+                let (name, media_type) = Default::default();
+                described.push(DmAttachment { id, key: [0; 32], name, media_type, size: 100, preview: None });
+            }
+            let start = tokio::time::Instant::now();
+            files.leave_previews(this, &[1, 2], "bo", &list, &mut described).await;
+            settle().await;
+            assert!(start.elapsed() < STALL * 2, "{:?}", start.elapsed());
+            asked.lock().unwrap().sort_unstable();
+            assert_eq!(*asked.lock().unwrap(), [1, 2], "the other nine aren't tried");
+            assert!(described.iter().all(|d| d.preview.is_none()), "both get the same message");
+            assert!(files.inner.lock().unwrap().jobs[&1].uploads.is_empty(), "and what's there is taken back");
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -6,6 +6,10 @@
 //! UI thread, so it's usually done by the time the message is sent. In a browser scaling is off the
 //! page's thread, and only encoding the small copy is on it.
 
+#[cfg(target_arch = "wasm32")]
+use std::cell::{Cell, RefCell};
+#[cfg(target_arch = "wasm32")]
+use std::collections::VecDeque;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
@@ -76,18 +80,25 @@ pub fn make(jobs: Vec<Job>) {
     if jobs.is_empty() {
         return;
     }
-    wasm_bindgen_futures::spawn_local(async move {
-        if !web::canvas_is_honest().await {
-            return;
-        }
-        for Job { file, maker } in jobs {
-            if maker.unwanted() {
+    thread_local! {
+        static QUEUE: RefCell<VecDeque<Job>> = const { RefCell::new(VecDeque::new()) };
+        static WORKING: Cell<bool> = const { Cell::new(false) };
+    }
+    QUEUE.with_borrow_mut(|queue| queue.extend(jobs));
+    if WORKING.replace(true) {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async {
+        let honest = web::canvas_is_honest().await;
+        while let Some(Job { file, maker }) = QUEUE.with_borrow_mut(VecDeque::pop_front) {
+            if !honest || maker.unwanted() {
                 continue;
             }
             if let Some(preview) = web::shrink(&file).await.and_then(|pixels| finish(&file, pixels)) {
                 maker.made(preview.into());
             }
         }
+        WORKING.set(false);
     });
 }
 
