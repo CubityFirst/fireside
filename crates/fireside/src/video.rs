@@ -464,15 +464,16 @@ impl State {
     }
 
     /// Whether you're in the channel of a stream: `None` if it ended, or you left after having
-    /// `arrived` there.
+    /// `arrived` there and aren't on your way back.
     fn at_stream(&self, (server, session, stream): FeedKey, arrived: bool) -> Option<bool> {
         if self.my_stream((server, session, stream)).is_some() {
             return Some(true);
         }
         let channel = self.video.stream(server, session, stream)?.channel;
-        let here = self.servers.iter().find(|s| s.bookmark.id == server).and_then(|s| s.my_voice_channel());
-        let there = here == Some(channel);
-        (there || !arrived).then_some(there)
+        let server = self.servers.iter().find(|s| s.bookmark.id == server);
+        let there = server.and_then(|s| s.my_voice_channel()) == Some(channel);
+        let coming = server.and_then(|s| s.voice_destination()) == Some(channel);
+        (there || coming || !arrived).then_some(there)
     }
 
     /// Unfocuses a stream that ended, or whose channel you left after arriving in it.

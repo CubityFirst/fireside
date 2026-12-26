@@ -566,6 +566,22 @@ mod tests {
         s.apply(Event::Server { server, event: ServerEvent::Message(msg) });
     }
 
+    fn stream_of(session: u32, channel: i64) -> fireside_proto::video::VideoStream {
+        fireside_proto::video::VideoStream {
+            session,
+            stream: SCREEN_STREAM,
+            channel,
+            source: fireside_proto::video::ShareSource::Screen,
+            width: 640,
+            height: 360,
+            fps: 30,
+            sound: false,
+            av1: false,
+            viewers: Vec::new(),
+            av1_viewers: Vec::new(),
+        }
+    }
+
     /// Where the app shows you.
     fn places(s: &State) -> [Option<i64>; 2] {
         [0, 1].map(|i| s.servers[i].my_voice_channel())
@@ -727,16 +743,22 @@ mod tests {
         // What you asked for just before, from channel 3, and whose cameras you want to see.
         for (to, channel) in [(Some(4), 4), (Some(4), 3), (None, 4), (None, 3)] {
             let (mut s, mut sent) = two_servers();
-            s.video.focus = Some(crate::video::Focus { key: (1, 9, 0), opened_call: true, arrived: true });
-            s.video.call_open = Some(1);
+            // Someone's share in channel 3 is shown large, which opened the call.
+            s.servers[0].users.push(UserInfo { voice_channel: Some(3), ..user(9, "bo") });
+            hear(&mut s, (1, ServerMsg::VideoStreams(vec![stream_of(9, 3)])));
+            s.focus_stream(9, SCREEN_STREAM);
+            s.sync_feeds();
+            assert!(s.video.focus.as_ref().is_some_and(|f| f.opened_call && f.arrived));
             match to {
                 Some(to) => s.toggle_voice(to),
                 None => s.leave_voice(),
             }
+            s.sync_feeds();
             s.see_cameras(channel);
             let mut far = Far { places: [None, Some(3), None], refuses: None };
             for answer in far.answers(sent()) {
                 hear(&mut s, answer);
+                s.sync_feeds();
             }
             assert_eq!((places(&s)[0], s.video.call_open), (Some(channel), Some(1)), "{to:?}, then {channel}");
         }
