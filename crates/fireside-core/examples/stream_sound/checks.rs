@@ -341,6 +341,7 @@ impl Sharer {
             target: VideoTarget::Screen { source: SourceId::Window(self.window), size: (420, 300) },
             fps: 60,
             resolution: Resolution::Source,
+            mirrored: Default::default(),
             preview: None,
             sound,
         });

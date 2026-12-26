@@ -34,6 +34,7 @@ fn a_failed_start_is_only_reported_for_that_start() {
             target,
             fps: 15,
             resolution,
+            mirrored: Default::default(),
             preview: None,
             sound: true,
         });

@@ -103,11 +103,14 @@ fn run(enc: &mut Encoder, frames: &[Vec<u8>], (sw, sh): (u32, u32), (w, h): (u32
     let (mut scaled, mut i420, mut rgba) = (Vec::new(), Vec::new(), Vec::new());
     let (mut planes, mut small, mut t_preview) = (Vec::new(), Vec::new(), 0.0);
     let (pw, ph) = fireside_proto::video::fit_within(w, h, 640, 360);
-    let (mut t_scale, mut t_conv, mut t_enc, mut t_dec, mut bytes) = (0.0, 0.0, 0.0, 0.0, 0usize);
+    let (mut t_scale, mut t_mirror, mut t_conv, mut t_enc, mut t_dec, mut bytes) = (0.0, 0.0, 0.0, 0.0, 0.0, 0usize);
     for (i, f) in frames.iter().enumerate() {
         let t = Instant::now();
         convert::scale(f, sw, sh, w, h, &mut scaled);
         t_scale += t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        convert::mirror(&mut scaled, w, w as usize * 4);
+        t_mirror += t.elapsed().as_secs_f64();
         let t = Instant::now();
         convert::bgra_to_i420(&scaled, w, h, w as usize * 4, &mut i420);
         t_conv += t.elapsed().as_secs_f64();
@@ -126,9 +129,10 @@ fn run(enc: &mut Encoder, frames: &[Vec<u8>], (sw, sh): (u32, u32), (w, h): (u32
     }
     let n = frames.len() as f64;
     println!(
-        "{}: {sw}x{sh} -> {w}x{h}: scale {:.1} ms, convert {:.1} ms, encode {:.1} ms, preview {:.2} ms, decode+rgba {:.1} ms, {:.0} kbps at 30 fps",
+        "{}: {sw}x{sh} -> {w}x{h}: scale {:.1} ms, mirror {:.2} ms, convert {:.1} ms, encode {:.1} ms, preview {:.2} ms, decode+rgba {:.1} ms, {:.0} kbps at 30 fps",
         if enc.on_hardware() { "graphics card" } else { "processor" },
         t_scale / n * 1e3,
+        t_mirror / n * 1e3,
         t_conv / n * 1e3,
         t_enc / n * 1e3,
         t_preview / n * 1e3,

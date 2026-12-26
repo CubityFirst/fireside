@@ -26,7 +26,7 @@ use crate::camera::{self, CameraId};
 use crate::capture::{self, Capture, CapturedFrame, Next, SourceId};
 use crate::codec::{self, Av1Encoder, Av1Outcome, Encoded, Encoder};
 use crate::convert;
-use crate::preview::Preview;
+use crate::preview::{Mirrored, Preview};
 use crate::share_preview::SharePreview;
 use crate::synthetic::TestPattern;
 use crate::{Resolution, output_size};
@@ -236,13 +236,14 @@ impl Sharer {
     ) -> Result<Self, String> {
         let capture = capture::start(source, config.fps)?;
         let source = Source::Capture { capture, gone: "the shared window or screen went away" };
-        Ok(Self::spawn(stream, source, config, sink, on_event))
+        Ok(Self::spawn(stream, source, Mirrored::default(), config, sink, on_event))
     }
 
-    /// Turns on a camera and sends it as `stream`.
+    /// Turns on a camera and sends it as `stream`, flipped while `mirrored` says so.
     pub fn camera(
         stream: StreamId,
         camera: &CameraId,
+        mirrored: Mirrored,
         config: ShareConfig,
         sink: impl FrameSink,
         on_event: impl FnMut(SharerEvent) + Send + 'static,
@@ -250,7 +251,7 @@ impl Sharer {
         let (width, height) = camera_size(config.resolution, &config.limits);
         let capture = camera::start(camera, width, height, config.fps)?;
         let source = Source::Capture { capture, gone: "the camera stopped (unplugged, or taken by another app)" };
-        Ok(Self::spawn(stream, source, config, sink, on_event))
+        Ok(Self::spawn(stream, source, mirrored, config, sink, on_event))
     }
 
     /// Shares a generated test picture of `width` x `height` (for tests and the probe).
@@ -262,14 +263,27 @@ impl Sharer {
         sink: impl FrameSink,
         on_event: impl FnMut(SharerEvent) + Send + 'static,
     ) -> Self {
+        Self::test_camera(stream, (width, height), Mirrored::default(), config, sink, on_event)
+    }
+
+    /// The same as if it came from a camera, flipped while `mirrored` says so.
+    pub fn test_camera(
+        stream: StreamId,
+        (width, height): (u32, u32),
+        mirrored: Mirrored,
+        config: ShareConfig,
+        sink: impl FrameSink,
+        on_event: impl FnMut(SharerEvent) + Send + 'static,
+    ) -> Self {
         let source =
             Source::Pattern { pattern: TestPattern::new(width, height), started: Instant::now(), buffer: Vec::new() };
-        Self::spawn(stream, source, config, sink, on_event)
+        Self::spawn(stream, source, mirrored, config, sink, on_event)
     }
 
     fn spawn(
         stream: StreamId,
         source: Source,
+        mirrored: Mirrored,
         config: ShareConfig,
         sink: impl FrameSink,
         on_event: impl FnMut(SharerEvent) + Send + 'static,
@@ -287,7 +301,7 @@ impl Sharer {
             .name("fireside-share".into())
             .spawn({
                 let control = control.clone();
-                move || run(stream, source, &control, sink, on_event)
+                move || run(stream, source, &mirrored, &control, sink, on_event)
             })
             .expect("spawn share thread");
         Self { control, thread: Some(thread) }
@@ -381,6 +395,7 @@ pub fn camera_size(resolution: Resolution, limits: &VideoLimits) -> (u32, u32) {
 fn run(
     stream: StreamId,
     mut source: Source,
+    mirrored: &Mirrored,
     control: &Control,
     mut sink: impl FrameSink,
     mut on_event: impl FnMut(SharerEvent),
@@ -434,8 +449,9 @@ fn run(
         let wait = if skipping.is_some() { interval.min(IDLE_WAIT) } else { IDLE_WAIT };
         let mut new = false;
         let mut frame = match source.next(wait) {
-            Next::Frame(frame) => {
+            Next::Frame(mut frame) => {
                 new = true;
+                mirrored.apply(&mut frame);
                 if let Some(preview) = control.preview.lock().unwrap().as_mut() {
                     preview.show(&frame);
                 }
@@ -829,7 +845,7 @@ mod tests {
             config.limits.max_bitrate = 100_000;
             let tries = Arc::new(AtomicU32::new(100_000));
             let sink = Limited { tx, tries: tries.clone(), swings };
-            let sharer = Sharer::spawn(SCREEN_STREAM, source, config, sink, |_| {});
+            let sharer = Sharer::spawn(SCREEN_STREAM, source, Mirrored::default(), config, sink, |_| {});
             let mut viewer = codec::Decoder::new().unwrap();
             let mut seen = Vec::new();
 
@@ -906,7 +922,7 @@ mod tests {
             // One try for each picture.
             let tries = Arc::new(AtomicU32::new(3));
             let sink = Limited { tx, tries: tries.clone(), swings: false };
-            let sharer = Sharer::spawn(stream, source, config, sink, |_| {});
+            let sharer = Sharer::spawn(stream, source, Mirrored::default(), config, sink, |_| {});
             let (ptx, pictures) = mpsc::channel();
             let preview = SharePreview::new(move |p| {
                 let _ = ptx.send(p);
@@ -976,7 +992,8 @@ mod tests {
             let (say, events) = mpsc::channel();
             let ready = Arc::new(AtomicBool::new(true));
             let sink = Collect { tx, ready: ready.clone() };
-            let sharer = Sharer::spawn(SCREEN_STREAM, source, config(), sink, move |e| drop(say.send(e)));
+            let sharer =
+                Sharer::spawn(SCREEN_STREAM, source, Mirrored::default(), config(), sink, move |e| drop(say.send(e)));
             let (ptx, previews) = mpsc::channel();
             sharer.set_share_preview(Some(SharePreview::new(move |p| {
                 let _ = ptx.send(p);
@@ -1116,13 +1133,67 @@ mod tests {
         }
     }
 
+    /// Whether a picture of the test pattern is flipped.
+    fn is_flipped(rgba: &[u8], (w, h): (u32, u32)) -> bool {
+        let mut upright = TestPattern::new(w, h).render(0);
+        convert::bgra_to_rgba(&mut upright);
+        let mut flipped = upright.clone();
+        convert::mirror(&mut flipped, w, w as usize * 4);
+        let off_by = |other: &[u8]| rgba.iter().zip(other).map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>();
+        let (upright, flipped) = (off_by(&upright), off_by(&flipped));
+        // One of them is nearly it.
+        assert!(upright.min(flipped) * 4 < upright.max(flipped), "{upright} and {flipped}");
+        flipped < upright
+    }
+
+    #[test]
+    fn a_camera_looks_the_same_to_you_and_to_viewers_flipped_or_not() {
+        for flipped_first in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let ready = Arc::new(AtomicBool::new(true));
+            let mirrored = Mirrored::new(flipped_first);
+            let size = (640, 360);
+            let sharer = Sharer::test_camera(1, size, mirrored.clone(), config(), Collect { tx, ready }, |event| {
+                assert!(matches!(event, SharerEvent::Resized { .. }), "{event:?}")
+            });
+            let (ptx, prx) = mpsc::channel();
+            sharer.set_preview(Some(Preview::new(move |p| {
+                let _ = ptx.send((is_flipped(&p.rgba, (p.width, p.height)), p.captured_us));
+                None
+            })));
+            let mut viewer = codec::Decoder::new().unwrap();
+            let mut rgba = Vec::new();
+            let mut seen = |captured_after: u64| loop {
+                let frame = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                let shown = viewer.decode(&frame.data, Some(&mut rgba)).unwrap();
+                if shown == Some(size) && frame.header.captured_us > captured_after {
+                    return is_flipped(&rgba, size);
+                }
+            };
+            let you_see = |captured_after: u64| loop {
+                let (flipped, captured_us) = prx.recv_timeout(Duration::from_secs(10)).unwrap();
+                if captured_us > captured_after {
+                    return flipped;
+                }
+            };
+            // As set from the first frame on, then changed twice while it's on.
+            assert_eq!((seen(0), you_see(0)), (flipped_first, flipped_first));
+            for flipped in [!flipped_first, flipped_first] {
+                mirrored.set(flipped);
+                // (The frame on its way at that moment may still be the old way round.)
+                let changed = capture::now_us() + 100_000;
+                assert_eq!((seen(changed), you_see(changed)), (flipped, flipped));
+            }
+        }
+    }
+
     #[test]
     fn previews_show_captured_frames() {
         let (tx, _rx) = mpsc::channel();
         let ready = Arc::new(AtomicBool::new(true));
         let sharer = Sharer::test_pattern(22, 640, 360, config(), Collect { tx, ready }, |_| {});
         let (ptx, prx) = mpsc::channel();
-        sharer.set_preview(Some(Preview::new(false, move |p| {
+        sharer.set_preview(Some(Preview::new(move |p| {
             let _ = ptx.send((p.width, p.height));
             None
         })));

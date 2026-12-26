@@ -5,7 +5,8 @@
 //! you can have several on at once, up to the server's limit.
 
 use fireside_core::video::{
-    CAMERA_FRAME_RATES, CameraDevice, CameraId, Large, Resolution, RunId, SelfView, SharingStatus, VideoTarget,
+    CAMERA_FRAME_RATES, CameraDevice, CameraId, Large, Mirrored, Resolution, RunId, SelfView, SharingStatus,
+    VideoTarget,
 };
 use fireside_core::{Command, Event};
 use fireside_proto::video::{SCREEN_STREAM, StreamId};
@@ -23,6 +24,8 @@ pub struct CameraPicker {
     pub selected: Option<CameraId>,
     /// The selected camera while it's off (when it's on, its self-view shows instead).
     pub preview: Pixels,
+    /// Whether that's flipped.
+    mirrored: Mirrored,
     /// Why the preview couldn't open the selected camera.
     pub preview_error: Option<String>,
 }
@@ -43,10 +46,12 @@ pub struct MyCamera {
     pub device: CameraId,
     /// What Windows calls it, e.g. "HD Pro Webcam C920".
     pub name: String,
-    /// Yourself, mirrored, straight from the camera.
+    /// Yourself, straight from the camera, the same way round as everyone else sees you.
     pub self_view: Pixels,
     /// It's shown large, so `self_view` is sharper.
     pub large: Large,
+    /// It's flipped, in `self_view` and for everyone watching.
+    pub mirrored: Mirrored,
     /// Latest numbers; `None` until the first report.
     pub status: Option<SharingStatus>,
 }
@@ -56,8 +61,14 @@ impl State {
     pub fn open_camera_picker(&mut self) {
         let Some(server) = self.voice_server().map(|s| s.bookmark.id) else { return };
         let selected = self.video.cameras.first().map(|c| c.device.clone());
-        self.video.camera_picker =
-            Some(CameraPicker { server, devices: None, selected, preview: Pixels::new(), preview_error: None });
+        self.video.camera_picker = Some(CameraPicker {
+            server,
+            devices: None,
+            selected,
+            preview: Pixels::new(),
+            mirrored: Mirrored::default(),
+            preview_error: None,
+        });
         self.command(Command::ListCameras);
     }
 
@@ -70,6 +81,7 @@ impl State {
     /// Shows `camera` in the dialog: its self-view if it's on, otherwise a preview.
     pub fn pick_camera(&mut self, camera: CameraId) {
         let on = self.camera_on(&camera);
+        let mirrored = Mirrored::new(self.camera_mirrored(&camera));
         let Some(picker) = &mut self.video.camera_picker else { return };
         if picker.selected.as_ref() == Some(&camera) && (on || picker.preview_error.is_none()) {
             return;
@@ -78,7 +90,8 @@ impl State {
         picker.preview_error = None;
         // A fresh picture, so the last camera's doesn't linger while this one opens.
         picker.preview = Pixels::new();
-        let preview = (!on).then(|| (camera, output_to(&picker.preview)));
+        picker.mirrored = mirrored.clone();
+        let preview = (!on).then(|| (camera, mirrored, output_to(&picker.preview)));
         self.command(Command::PreviewCamera(preview));
     }
 
@@ -98,6 +111,28 @@ impl State {
             self.video.camera_resolution = resolution;
             self.restart_cameras();
         }
+    }
+
+    pub fn camera_mirrored(&self, camera: &CameraId) -> bool {
+        self.settings.mirrored_cameras.contains(&camera.0)
+    }
+
+    /// Flips the camera selected in the dialog, or back, for you and everyone watching. At once if
+    /// it's on, and kept for the next time.
+    pub fn toggle_camera_mirrored(&mut self) {
+        let Some(picker) = &self.video.camera_picker else { return };
+        let Some(camera) = picker.selected.clone() else { return };
+        let mirrored = !self.camera_mirrored(&camera);
+        picker.mirrored.set(mirrored);
+        for on in self.video.cameras.iter().filter(|c| c.device == camera) {
+            on.mirrored.set(mirrored);
+        }
+        if mirrored {
+            self.settings.mirrored_cameras.insert(camera.0);
+        } else {
+            self.settings.mirrored_cameras.remove(&camera.0);
+        }
+        self.save_settings();
     }
 
     /// The fps and resolution for cameras, brought within the server's limits.
@@ -134,6 +169,7 @@ impl State {
         let Some(stream) = self.free_camera_stream(server) else { return };
         let self_view = Pixels::new();
         let run = RunId::new();
+        let mirrored = Mirrored::new(self.camera_mirrored(&device.id));
         let camera = MyCamera {
             run,
             server,
@@ -142,6 +178,7 @@ impl State {
             name: device.name,
             self_view,
             large: Large::default(),
+            mirrored,
             status: None,
         };
         self.start_camera(&camera);
@@ -159,6 +196,7 @@ impl State {
             target: VideoTarget::Camera(camera.device.clone()),
             fps,
             resolution,
+            mirrored: camera.mirrored.clone(),
             preview: Some(SelfView { output: output_to(&camera.self_view), large: camera.large.clone() }),
             sound: false,
         });
@@ -182,8 +220,9 @@ impl State {
         {
             picker.preview = Pixels::new();
             picker.preview_error = None;
-            let output = output_to(&picker.preview);
-            self.command(Command::PreviewCamera(Some((camera.device, output))));
+            picker.mirrored = camera.mirrored;
+            let preview = (camera.device, picker.mirrored.clone(), output_to(&picker.preview));
+            self.command(Command::PreviewCamera(Some(preview)));
         }
     }
 
@@ -225,5 +264,93 @@ impl State {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fireside_core::store::{Bookmark, Settings};
+
+    use super::*;
+    use crate::state::Server;
+    use crate::test_support::{summary, user};
+
+    fn id(camera: &str) -> CameraId {
+        CameraId(camera.into())
+    }
+
+    /// In voice with the camera dialog open on "face", one of two cameras, and the commands sent.
+    fn choosing(settings: Settings, path: std::path::PathBuf) -> (State, impl FnMut() -> Vec<Command>) {
+        let mut s = State::new(summary("me"), Vec::new(), settings, None, None, Some(path));
+        let mut server =
+            Server::new(Bookmark { id: 1, name: "x".into(), address: "x.example".into(), fingerprint: None });
+        server.session = Some(1);
+        server.users = vec![fireside_proto::UserInfo { voice_channel: Some(3), ..user(1, "me") }];
+        s.servers.push(server);
+        s.selected = Some(0);
+        let (core, mut rx) = fireside_core::CoreHandle::detached();
+        s.core = Some(core);
+        s.open_camera_picker();
+        let devices = ["face", "desk"].map(|name| CameraDevice { id: id(name), name: name.into() });
+        s.apply(Event::Cameras(Ok(devices.into())));
+        (s, move || std::iter::from_fn(|| rx.try_recv().ok()).collect())
+    }
+
+    /// The switch each preview (`None`) and start of a camera (its stream) was sent with.
+    fn switches(commands: Vec<Command>) -> Vec<(Option<StreamId>, Mirrored)> {
+        let switch = |command| match command {
+            Command::PreviewCamera(Some((_, mirrored, _))) => Some((None, mirrored)),
+            Command::StartVideo { stream, mirrored, .. } => Some((Some(stream), mirrored)),
+            _ => None,
+        };
+        commands.into_iter().filter_map(switch).collect()
+    }
+
+    #[test]
+    fn flipping_a_camera_reaches_it_at_once_and_is_remembered_for_that_one() {
+        let dir = crate::test_support::Scratch::new("mirrored-cameras");
+        let path = dir.0.join("settings.toml");
+        let (mut s, mut sent) = choosing(Settings::default(), path.clone());
+        let [(None, preview)] = &switches(sent())[..] else { panic!("one preview") };
+        assert!(!preview.get(), "off to begin with");
+
+        // While choosing.
+        s.toggle_camera_mirrored();
+        assert!(preview.get() && s.camera_mirrored(&id("face")));
+        s.turn_camera_on();
+        let [(Some(1), on)] = &switches(sent())[..] else { panic!("one start") };
+        assert!(on.get(), "it starts as it was in the preview");
+
+        // While it's on, without starting it again.
+        for flipped in [false, true] {
+            s.toggle_camera_mirrored();
+            assert_eq!(on.get(), flipped);
+        }
+        assert!(sent().is_empty());
+
+        // The other one keeps its own, whichever is on.
+        s.pick_camera(id("desk"));
+        assert!(!switches(sent())[0].1.get());
+        s.toggle_camera_mirrored();
+        s.toggle_camera_mirrored();
+        assert!(on.get() && !s.camera_mirrored(&id("desk")));
+
+        // A new quality starts it again, and turning it off shows its preview.
+        s.pick_camera(id("face"));
+        s.set_camera_resolution(Resolution::P480);
+        assert!(switches(sent()).iter().any(|(stream, mirrored)| *stream == Some(1) && mirrored.get()));
+        s.turn_camera_off(&id("face"));
+        let [(None, preview)] = &switches(sent())[..] else { panic!("one preview") };
+        assert!(preview.get());
+        s.toggle_camera_mirrored();
+        assert!(!preview.get(), "the switch still reaches it");
+        s.toggle_camera_mirrored();
+
+        // The next time Fireside starts.
+        let (mut s, mut sent) = choosing(Settings::load(&path).unwrap(), path);
+        assert!(switches(sent())[0].1.get());
+        s.turn_camera_on();
+        assert!(switches(sent())[0].1.get());
+        assert!(!s.camera_mirrored(&id("desk")));
     }
 }

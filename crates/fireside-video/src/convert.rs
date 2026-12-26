@@ -173,6 +173,17 @@ pub fn bgra_to_small_rgba(
     }
 }
 
+/// Flips a 4-byte-per-pixel image left to right, in place. Rows are `stride` bytes apart.
+pub fn mirror(pixels: &mut [u8], w: u32, stride: usize) {
+    let row_len = w as usize * 4;
+    for row in pixels.chunks_mut(stride) {
+        // (A captured image's last row can come without its padding.)
+        if let Some(row) = row.get_mut(..row_len) {
+            row.as_chunks_mut::<4>().0.reverse();
+        }
+    }
+}
+
 /// Swaps BGRA to RGBA in place and makes it opaque.
 pub fn bgra_to_rgba(pixels: &mut [u8]) {
     for px in pixels.as_chunks_mut::<4>().0 {
@@ -184,6 +195,18 @@ pub fn bgra_to_rgba(pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirroring_turns_each_row_around_and_leaves_padding_alone() {
+        // 3 pixels a row and one of padding, which the last row doesn't have.
+        let px = |n: u8| [n, n + 1, n + 2, n + 3];
+        let rows = |order: [u8; 7]| order.map(px).concat();
+        let mut pixels = rows([0, 10, 20, 99, 30, 40, 50]);
+        mirror(&mut pixels, 3, 16);
+        assert_eq!(pixels, rows([20, 10, 0, 99, 50, 40, 30]));
+        mirror(&mut pixels, 3, 16);
+        assert_eq!(pixels, rows([0, 10, 20, 99, 30, 40, 50]));
+    }
 
     #[test]
     fn flat_colour_stays_flat_when_scaled() {

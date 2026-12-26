@@ -9,7 +9,7 @@ use std::time::Duration;
 use fireside_proto::video::fit_within;
 
 use crate::camera::{self, CameraId};
-use crate::capture::{CapturedFrame, Next};
+use crate::capture::{CapturedFrame, FrameSlot, Next};
 use crate::convert;
 use crate::player::Picture;
 
@@ -28,6 +28,33 @@ impl Large {
     }
 }
 
+/// Whether a camera's picture is flipped left to right, like a mirror: for everyone watching and
+/// for you alike, so what you see is what's sent. Whoever turned the camera on keeps a copy, and can
+/// change it at any time.
+#[derive(Debug, Clone, Default)]
+pub struct Mirrored(Arc<AtomicBool>);
+
+impl Mirrored {
+    pub fn new(mirrored: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(mirrored)))
+    }
+
+    pub fn set(&self, mirrored: bool) {
+        self.0.store(mirrored, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Flips a captured frame if it's on. Before anything else is made from the frame.
+    pub(crate) fn apply(&self, frame: &mut CapturedFrame) {
+        if self.get() && frame.stride > 0 {
+            convert::mirror(&mut frame.bgra, frame.width, frame.stride);
+        }
+    }
+}
+
 /// The box pictures of yourself fit in: plenty for a tile and cheap to make 30 times a second, or
 /// for showing it `large`.
 pub(crate) fn picture_box(large: bool) -> (u32, u32) {
@@ -38,8 +65,6 @@ pub(crate) fn picture_box(large: bool) -> (u32, u32) {
 pub struct Preview {
     sink: Box<dyn FnMut(Picture) -> Option<Vec<u8>> + Send>,
     large: Large,
-    /// Flipped left to right, like a mirror, which is how people expect to see themselves.
-    mirror: bool,
     /// Buffers kept between pictures: scratch space, and a spent picture.
     scratch: [Vec<u8>; 2],
     scaled: Vec<u8>,
@@ -47,8 +72,8 @@ pub struct Preview {
 
 impl Preview {
     /// `sink` gets each picture and may hand back a spent buffer for reuse.
-    pub fn new(mirror: bool, sink: impl FnMut(Picture) -> Option<Vec<u8>> + Send + 'static) -> Self {
-        Self { sink: Box::new(sink), large: Large::default(), mirror, scratch: Default::default(), scaled: Vec::new() }
+    pub fn new(sink: impl FnMut(Picture) -> Option<Vec<u8>> + Send + 'static) -> Self {
+        Self { sink: Box::new(sink), large: Large::default(), scratch: Default::default(), scaled: Vec::new() }
     }
 
     /// Makes its pictures sharper while `large` says so.
@@ -68,11 +93,6 @@ impl Preview {
         let mut rgba = std::mem::take(&mut self.scaled);
         let size = (frame.width, frame.height);
         convert::bgra_to_small_rgba(&frame.bgra, size, (w, h), self.scratch.each_mut(), &mut rgba);
-        if self.mirror {
-            for row in rgba.chunks_exact_mut(w as usize * 4) {
-                row.as_chunks_mut::<4>().0.reverse();
-            }
-        }
         let picture = Picture { width: w, height: h, rgba, captured_us: frame.captured_us };
         self.scaled = (self.sink)(picture).unwrap_or_default();
     }
@@ -92,6 +112,7 @@ impl CameraPreview {
         width: u32,
         height: u32,
         fps: u32,
+        mirrored: Mirrored,
         mut preview: Preview,
         on_closed: impl FnOnce() + Send + 'static,
     ) -> Result<Self, String> {
@@ -102,26 +123,30 @@ impl CameraPreview {
             .spawn({
                 let stop = stop.clone();
                 move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        match capture.slot().wait(Duration::from_millis(100)) {
-                            Next::Frame(frame) => {
-                                preview.show(&frame);
-                                capture.slot().recycle(frame.bgra);
-                            }
-                            Next::Idle => {}
-                            Next::Closed => {
-                                if !stop.load(Ordering::Relaxed) {
-                                    on_closed();
-                                }
-                                break;
-                            }
-                        }
+                    if show_all(capture.slot(), &mirrored, &mut preview, &stop) {
+                        on_closed();
                     }
                 }
             })
             .map_err(|e| format!("couldn't start the preview thread: {e}"))?;
         Ok(Self { stop, thread: Some(thread) })
     }
+}
+
+/// Shows a camera's frames until `stop`. `true` if the camera stopped by itself instead.
+fn show_all(slot: &FrameSlot, mirrored: &Mirrored, preview: &mut Preview, stop: &AtomicBool) -> bool {
+    while !stop.load(Ordering::Relaxed) {
+        match slot.wait(Duration::from_millis(100)) {
+            Next::Frame(mut frame) => {
+                mirrored.apply(&mut frame);
+                preview.show(&frame);
+                slot.recycle(frame.bgra);
+            }
+            Next::Idle => {}
+            Next::Closed => return !stop.load(Ordering::Relaxed),
+        }
+    }
+    false
 }
 
 impl Drop for CameraPreview {
@@ -140,9 +165,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn previews_are_small_opaque_and_mirrored() {
+    fn previews_are_small_opaque_and_the_right_way_round() {
         let (tx, rx) = mpsc::channel();
-        let mut preview = Preview::new(true, move |p: Picture| {
+        let mut preview = Preview::new(move |p: Picture| {
             let _ = tx.send(p);
             None
         });
@@ -153,19 +178,45 @@ mod tests {
         preview.show(&CapturedFrame { width: w, height: h, stride: w as usize * 4, bgra, captured_us: 7 });
         let p = rx.recv().unwrap();
         assert_eq!((p.width, p.height), (640, 360));
-        // Mirrored: red is now on the left, as RGBA, and opaque.
+        // As captured: blue is still on the left, as RGBA, and opaque.
         let near = |px: &[u8], want: [u8; 4]| px.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 4);
-        assert!(near(&p.rgba[..4], [255, 0, 0, 255]), "{:?}", &p.rgba[..4]);
+        assert!(near(&p.rgba[..4], [0, 0, 255, 255]), "{:?}", &p.rgba[..4]);
         let last = p.rgba.len() - 4;
-        assert!(near(&p.rgba[last..], [0, 0, 255, 255]), "{:?}", &p.rgba[last..]);
+        assert!(near(&p.rgba[last..], [255, 0, 0, 255]), "{:?}", &p.rgba[last..]);
         assert!(p.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn a_camera_thats_off_is_shown_as_it_would_be_sent() {
+        let (tx, rx) = mpsc::channel();
+        // Whether its white half, captured on the left, is shown there.
+        let mut preview = Preview::new(move |p: Picture| {
+            let _ = tx.send(p.rgba[0] > p.rgba[(p.width as usize - 1) * 4]);
+            None
+        });
+        let (slot, mirrored, stop) = (FrameSlot::default(), Mirrored::default(), AtomicBool::new(false));
+        // Judged once the thread is done: a scope waits for it, even when a check in there fails.
+        let (shown, by_itself) = std::thread::scope(|scope| {
+            let showing = scope.spawn(|| show_all(&slot, &mirrored, &mut preview, &stop));
+            let shown = [false, true, false].map(|flipped| {
+                mirrored.set(flipped);
+                let (width, height) = (64u32, 36u32);
+                let bgra = (0..width * height).flat_map(|i| [if i % width < width / 2 { 255u8 } else { 0 }; 4]);
+                slot.put(CapturedFrame { width, height, stride: 64 * 4, bgra: bgra.collect(), captured_us: 7 });
+                rx.recv_timeout(Duration::from_secs(10))
+            });
+            slot.close();
+            (shown, showing.join().unwrap())
+        });
+        assert_eq!(shown, [Ok(true), Ok(false), Ok(true)]);
+        assert!(by_itself);
     }
 
     #[test]
     fn shown_large_its_as_sharp_as_the_camera() {
         let (tx, rx) = mpsc::channel();
         let large = Large::default();
-        let mut preview = Preview::new(true, move |p: Picture| {
+        let mut preview = Preview::new(move |p: Picture| {
             let _ = tx.send((p.width, p.height, p.rgba.len()));
             None
         })

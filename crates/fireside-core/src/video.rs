@@ -41,8 +41,8 @@ use fireside_video::{
 use tokio::sync::mpsc;
 
 pub use fireside_video::{
-    CAMERA_FRAME_RATES, CameraDevice, CameraId, CaptureSource, FRAME_RATES, HARDWARE_VIDEO, Large, Resolution,
-    ShareStats, SourceId, Thumbnail, set_hardware_decoding, set_hardware_encoding,
+    CAMERA_FRAME_RATES, CameraDevice, CameraId, CaptureSource, FRAME_RATES, HARDWARE_VIDEO, Large, Mirrored,
+    Resolution, ShareStats, SourceId, Thumbnail, set_hardware_decoding, set_hardware_encoding,
 };
 
 pub use fireside_audio::stream_sound::SoundStats;
@@ -575,7 +575,8 @@ impl Video {
 
     /// Starts sending `target` as `stream` on `server`, replacing whatever that stream showed.
     /// Streams on other servers end: you can only be in voice on one. `sound` sends its
-    /// application's sound too, where it has one and the server takes it.
+    /// application's sound too, where it has one and the server takes it. `mirrored` flips a camera,
+    /// in the preview as well, and can change while it's on.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         self: &Arc<Self>,
@@ -585,6 +586,7 @@ impl Video {
         target: VideoTarget,
         fps: u32,
         resolution: Resolution,
+        mirrored: Mirrored,
         preview: Option<SelfView>,
         sound: bool,
     ) -> Result<(), String> {
@@ -641,14 +643,17 @@ impl Video {
         let on_event = move |event| drop(say.send(event));
         let sharer = match &target {
             VideoTarget::Screen { source, .. } => Sharer::capture(stream, *source, config, uploader, on_event)?,
-            VideoTarget::Camera(camera) => Sharer::camera(stream, camera, config, uploader, on_event)?,
-            VideoTarget::TestPattern { width, height, .. } => {
+            VideoTarget::Camera(camera) => Sharer::camera(stream, camera, mirrored, config, uploader, on_event)?,
+            VideoTarget::TestPattern { width, height, camera: true } => {
+                Sharer::test_camera(stream, (*width, *height), mirrored, config, uploader, on_event)
+            }
+            VideoTarget::TestPattern { width, height, camera: false } => {
                 Sharer::test_pattern(stream, *width, *height, config, uploader, on_event)
             }
         };
         if let Some(SelfView { output, large }) = preview {
             if kind.is_camera() {
-                sharer.set_preview(Some(Preview::new(true, move |p| (output.0)(p)).sized_by(large)));
+                sharer.set_preview(Some(Preview::new(move |p| (output.0)(p)).sized_by(large)));
             } else {
                 sharer.set_share_preview(Some(SharePreview::new(move |p| (output.0)(p)).sized_by(large)));
             }
@@ -818,11 +823,11 @@ impl Video {
     }
 
     /// Shows a camera that isn't on (the camera picker), or turns the preview off with `None`.
-    pub fn preview(&self, camera: Option<(CameraId, VideoOutput)>) {
+    pub fn preview(&self, camera: Option<(CameraId, Mirrored, VideoOutput)>) {
         // Let go of the old camera before opening the next.
         drop(self.preview.lock().unwrap().take());
-        let Some((camera, output)) = camera else { return };
-        let preview = Preview::new(true, {
+        let Some((camera, mirrored, output)) = camera else { return };
+        let preview = Preview::new({
             let (sink, camera) = (self.sink.clone(), camera.clone());
             let mut started = false;
             move |p| {
@@ -840,7 +845,7 @@ impl Video {
                 sink(Event::CameraPreviewFailed { camera, reason })
             }
         };
-        match CameraPreview::start(&camera, PREVIEW_SIZE.0, PREVIEW_SIZE.1, 30, preview, on_closed) {
+        match CameraPreview::start(&camera, PREVIEW_SIZE.0, PREVIEW_SIZE.1, 30, mirrored, preview, on_closed) {
             Ok(running) => *self.preview.lock().unwrap() = Some(ActivePreview { camera, _preview: running }),
             Err(reason) => (self.sink)(Event::CameraPreviewFailed { camera, reason }),
         }
@@ -1364,7 +1369,17 @@ mod tests {
             video.want(stream, run);
             let target = VideoTarget::TestPattern { width: 64, height: 64, camera: true };
             video.clone().in_order(move || {
-                let _ = done.send(video.start(run, 1, stream, target, 15, Resolution::P720, None, false));
+                let _ = done.send(video.start(
+                    run,
+                    1,
+                    stream,
+                    target,
+                    15,
+                    Resolution::P720,
+                    Mirrored::default(),
+                    None,
+                    false,
+                ));
             });
         };
         let wait = || finished.recv_timeout(Duration::from_secs(10)).expect("the worker is stuck").unwrap();
@@ -1401,6 +1416,40 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_camera_is_flipped() {
+        let (video, _events) = engine();
+        let (link, _server, _endpoints) = crate::voice::tests::link_and_far_end().await;
+        let (control, _asked) = mpsc::unbounded_channel();
+        let _connected = video.connected(1, link, 7, control);
+        let first_picture = |stream, camera, mirrored| {
+            let run = RunId::new();
+            video.want(stream, run);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let output = VideoOutput(Arc::new(move |p: Picture| {
+                let _ = tx.send(p.rgba);
+                None
+            }));
+            let view = SelfView { output, large: Large::default() };
+            let target = VideoTarget::TestPattern { width: 64, height: 64, camera };
+            let mirrored = Mirrored::new(mirrored);
+            video.start(run, 1, stream, target, 15, Resolution::P720, mirrored, Some(view), false).unwrap();
+            rx.recv_timeout(Duration::from_secs(10)).expect("no picture")
+        };
+        // Its "windows" start a little in from the left and go over the right edge, and they're
+        // brighter than what's behind them.
+        let flipped = |rgba: Vec<u8>| {
+            let side = |from: usize| {
+                let rows = rgba.as_chunks::<{ 64 * 4 }>().0.iter();
+                rows.flat_map(|row| &row[from..from + 4 * 4]).map(|b| u32::from(*b)).sum::<u32>()
+            };
+            side(0) > side(60 * 4)
+        };
+        assert!(!flipped(first_picture(1, true, false)));
+        assert!(flipped(first_picture(1, true, true)));
+        assert!(!flipped(first_picture(video::SCREEN_STREAM, false, true)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn sound_turned_off_while_a_share_starts_stays_off() {
         let (video, _events) = engine();
         let (link, _server, _endpoints) = crate::voice::tests::link_and_far_end().await;
@@ -1417,7 +1466,7 @@ mod tests {
             // What the last share was told.
             while asked.try_recv().is_ok() {}
             let target = VideoTarget::TestPattern { width: 64, height: 64, camera: false };
-            video.start(run, 1, stream, target, 15, Resolution::P720, None, true).unwrap();
+            video.start(run, 1, stream, target, 15, Resolution::P720, Mirrored::default(), None, true).unwrap();
             std::iter::from_fn(|| asked.try_recv().ok()).find_map(|msg| match msg {
                 ClientMsg::StartVideo { request, .. } => Some(request.sound),
                 _ => None,
@@ -1460,7 +1509,7 @@ mod tests {
         let limits = Limits { max_sound_bitrate: 64_000, ..Default::default() };
         video.message(1, &ServerMsg::VideoLimits(limits));
         let target = VideoTarget::TestPattern { width: 64, height: 64, camera: false };
-        video.start(RunId::new(), 1, stream, target, 15, Resolution::P720, None, true).unwrap();
+        video.start(RunId::new(), 1, stream, target, 15, Resolution::P720, Mirrored::default(), None, true).unwrap();
         let Some(ClientMsg::StartVideo { request, .. }) = asked.recv().await else { panic!("not asked for") };
         assert!(request.sound);
         video.message(1, &ServerMsg::VideoAccepted { stream, request, limits: limits.screen });

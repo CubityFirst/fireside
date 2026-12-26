@@ -18,7 +18,7 @@ use super::screen_share::{my_share_picture, option, panel_status, two_lines};
 use super::server::BESIDE;
 use super::widgets::{Kind, button, icon_button, slider_track, user_picture};
 #[cfg(not(target_arch = "wasm32"))]
-use super::widgets::{panel, panel_header, panel_over_everything, segment, segments, wide_button};
+use super::widgets::{panel, panel_header, panel_over_everything, segment, segments, switch, wide_button};
 use crate::icons;
 use crate::state::{Server, State};
 use crate::theme::{self, Palette, palette};
@@ -790,7 +790,7 @@ pub fn camera_picker(s: &State, p: &Palette) -> Option<El> {
 
     let selected = picker.selected_device();
     let mine = selected.and_then(|d| s.video.cameras.iter().find(|c| c.device == d.id));
-    // Yourself as others will see you (but mirrored): the camera's self-view if it's on.
+    // Yourself as others will see you: the camera's self-view if it's on.
     let pixels = mine.map_or(&picker.preview, |c| &c.self_view);
     let (pw, ph) = (PICKER_W - 48.0, (PICKER_W - 48.0) * 9.0 / 16.0);
     let preview = el().key("camera-picker/preview").size(pw, ph).radius(10.0).fill(stage_fill()).clip_rounded(10.0);
@@ -875,10 +875,23 @@ pub fn camera_picker(s: &State, p: &Palette) -> Option<El> {
             }
         })
         .collect();
-    let options = row().w_full().gap(24.0).children([
-        option("Quality", segments(resolution_options, p), p),
-        option("Frame rate", segments(fps_options, p), p),
-    ]);
+    // Beside the others, not under them: small windows have no height to spare.
+    let mirror = selected.map(|device| {
+        let on = s.camera_mirrored(&device.id);
+        option("Mirror my camera", row().h(36.0).center_y().child(switch(on, p)), p)
+            .key("camera-picker/mirror")
+            .role("switch")
+            .label("Mirror my camera")
+            .checked(on)
+            .help("Flips the picture for everyone, not just you. Writing you hold up then reads backwards.")
+            .on_press(|s: &mut State| s.toggle_camera_mirrored())
+    });
+    let options = row()
+        .w_full()
+        .gap(24.0)
+        .child(option("Quality", segments(resolution_options, p), p))
+        .child(option("Frame rate", segments(fps_options, p), p))
+        .children(mirror);
 
     let allowed = match limits.max_cameras {
         1 => "This server allows 1 camera at once".to_owned(),
@@ -957,6 +970,17 @@ mod tests {
         assert_eq!(tiles(&s, &s.servers[0]), [Tile::MyCamera(0)]);
         s.video.cameras.clear();
         assert_eq!(tiles(&s, &s.servers[0]), [Tile::Person(1)]);
+    }
+
+    #[test]
+    fn the_dialogs_switch_flips_the_camera_thats_chosen() {
+        let (mut rt, _) = crate::test_support::window(crate::camera_picker_on, (1240.0, 780.0));
+        let camera = rt.state.video.cameras[0].device.clone();
+        for on in [true, false] {
+            crate::test_support::click(&mut rt, "camera-picker/mirror");
+            assert_eq!(rt.state.video.cameras[0].mirrored.get(), on);
+            assert_eq!(rt.state.camera_mirrored(&camera), on);
+        }
     }
 
     /// The call with cameras and a screen share, in an app that can open windows.

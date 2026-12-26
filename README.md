@@ -714,8 +714,12 @@ Everyone in the channel then sees the **call view**: a tile for each camera, eac
 and each person with no camera on. Click your voice channel (or the camera icon next to someone
 in it) to open it, and the `#` button to go back; the chat button opens the voice channel's own chat
 beside it. Click a tile to show it large, with the others
-in a strip underneath; it can go full screen, like a screen share. Your own cameras show mirrored,
-straight from the camera.
+in a strip underneath; it can go full screen, like a screen share.
+
+Your own cameras show straight from the camera, the same way round as everyone else sees them, in the
+dialog and in the call. To flip one like a mirror, turn on **Mirror my camera** in the camera dialog.
+It flips the picture for everyone, so writing you hold up then reads backwards for them too. It's off
+to begin with, works at once on a camera that's on, and is remembered for each camera.
 
 - **Capture:** Media Foundation on Windows. It picks the camera format closest to the quality
   asked for, and decodes MJPEG for cameras that only send that at higher resolutions. macOS and
