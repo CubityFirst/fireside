@@ -95,6 +95,7 @@ where
     else {
         bail!("first message wasn't Hello");
     };
+    let link = link.nudging_with(version);
 
     // Everything below either rejects with a reason or ends in Welcome.
     macro_rules! reject {

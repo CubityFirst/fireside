@@ -16,6 +16,11 @@
 
 use crate::SessionId;
 
+/// From here on an app and its server send each other datagrams of one byte, which aren't voice, to find
+/// out sooner that the network is back after dropping out (fireside-net's `nudge.rs`). Neither does to an
+/// older one, or if it's a browser: that would have it come back later.
+pub const NUDGES_SINCE: u32 = crate::automod::SINCE;
+
 /// Largest Opus payload we send in one datagram. Well under typical QUIC datagram limits, and
 /// the reason the highest bitrates use 10 ms packets (see `VoiceSettings::MAX_20MS_BITRATE`).
 pub const MAX_OPUS_PAYLOAD: usize = 1000;
@@ -78,6 +83,13 @@ pub fn decode_relayed(packet: &[u8]) -> Option<(SessionId, u16, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What finds out whether the network is back is one of these (see [`NUDGES_SINCE`]).
+    #[test]
+    fn a_single_byte_is_no_voice_packet() {
+        assert_eq!(decode_outgoing(&[0]), None);
+        assert_eq!(decode_relayed(&[0]), None);
+    }
 
     #[test]
     fn relay_round_trips() {

@@ -10,6 +10,8 @@ use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
+use fireside_net::VoiceLink;
+use fireside_proto::voice::NUDGES_SINCE;
 use fireside_proto::{AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, ClientMsg, DEFAULT_PORT, TLS_SERVER_NAME, write_frame};
 use hickory_resolver::proto::rr::{RData, rdata::SRV};
 use tokio::sync::mpsc;
@@ -240,7 +242,7 @@ async fn serve_at(
     let bulk_tx = has_bulk.then(|| AbortOnDrop(rt::spawn(super::bulk::send(conn.clone(), uploads_rx))));
     let uploads = has_bulk.then_some(uploads);
     // All of the connection's datagrams: voice, and the sound of a screen share.
-    let link = fireside_net::VoiceLink::new(conn.clone());
+    let link = datagrams(&conn, version);
     let (links, (out, internal_rx)) =
         welcome.start(&mut send, shared, server, link.clone(), uid, stage, uploads).await?;
     // Screen sharing: registered for this connection's life, frames on their own task.
@@ -286,6 +288,12 @@ async fn serve_at(
     };
     endpoint.wait_idle().await;
     Ok(reason)
+}
+
+/// What sends `conn`'s datagrams to a server of `version`.
+fn datagrams(conn: &quinn::Connection, version: u32) -> VoiceLink {
+    let link = VoiceLink::new(conn.clone());
+    if version >= NUDGES_SINCE { link.nudging() } else { link }
 }
 
 #[cfg(test)]
@@ -358,6 +366,15 @@ mod tests {
             }
         });
         Server { addr, fingerprint, seen, _accepting: AbortOnDrop(accepting) }
+    }
+
+    /// An older one would be slower to notice that the network is back.
+    #[tokio::test]
+    async fn only_a_server_that_nudges_too_is_nudged() {
+        let server = server();
+        let Reached { conn, .. } = first_to_answer(vec![server.addr], &Some(server.fingerprint.clone())).await.unwrap();
+        assert!(!datagrams(&conn, NUDGES_SINCE - 1).nudges());
+        assert!(datagrams(&conn, NUDGES_SINCE).nudges());
     }
 
     /// An address that never answers.
