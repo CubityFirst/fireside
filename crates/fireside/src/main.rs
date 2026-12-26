@@ -246,6 +246,7 @@ const SCENES: &[Scene] = &[
     ("watching-sound-muted", watching_sound_muted),
     ("watching-full", watching_full),
     ("call", call_grid),
+    ("call-mirrored", call_mirrored),
     ("call-focus", call_focus),
     ("call-focus-share", call_focus_share),
     ("call-focus-camera", call_focus_camera),
@@ -255,6 +256,8 @@ const SCENES: &[Scene] = &[
     ("share-call", share_call),
     ("share-call-camera", share_call_camera),
     ("camera-picker", camera_picker),
+    ("camera-picker-on", camera_picker_on),
+    ("camera-picker-mirrored", camera_picker_mirrored),
     ("dms", dms),
     ("dms-queued", dms_queued),
     ("dms-empty", dms_empty),
@@ -3732,7 +3735,8 @@ fn gifs_sent(s: &mut State) {
 #[cfg(target_arch = "wasm32")]
 use {
     demo as share_picker, demo as watching, demo as watching_full, demo as call_grid, demo as call_focus,
-    demo as call_popouts, demo as camera_picker, demo as share_chat, demo as share_call, demo as share_call_camera,
+    demo as call_popouts, demo as camera_picker, demo as call_mirrored, demo as camera_picker_on,
+    demo as camera_picker_mirrored, demo as share_chat, demo as share_call, demo as share_call_camera,
     demo as watching_in_a_full_call, demo as call_focus_share, demo as call_focus_camera, demo as share_picker_sound,
     demo as share_picker_screen, demo as share_sound, demo as share_sound_waiting, demo as share_sound_failed,
     demo as share_sound_blocked, demo as watching_sound, demo as watching_sound_muted,
@@ -3749,6 +3753,47 @@ fn test_picture(w: u32, h: u32, t_ms: u64, max_w: u32, max_h: u32) -> (u32, u32,
     convert::scale(&bgra, w, h, tw, th, &mut rgba);
     convert::bgra_to_rgba(&mut rgba);
     (tw, th, rgba)
+}
+
+/// Your camera's picture, holding a sign up to it, as it's shown in a tile.
+#[cfg(not(target_arch = "wasm32"))]
+fn camera_picture(mirrored: bool) -> rune::Pixels {
+    use fireside_video::{convert, synthetic::TestPattern};
+    /// "READ ME", 5 dots wide and 7 high each.
+    const SIGN: [[u8; 7]; 7] = [
+        [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+        [0; 7],
+        [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+    ];
+    const DOT: usize = 20;
+    let (w, h) = (1280usize, 720usize);
+    let mut bgra = TestPattern::new(w as u32, h as u32).render(600);
+    let mut paint = |x: usize, y: usize, (pw, ph): (usize, usize), grey: u8| {
+        for row in y..y + ph {
+            bgra[(row * w + x) * 4..(row * w + x + pw) * 4].fill(grey);
+        }
+    };
+    let (sign_w, sign_h) = ((SIGN.len() * 6 + 1) * DOT, 9 * DOT);
+    let (left, top) = ((w - sign_w) / 2, h - sign_h - 180);
+    paint(left, top, (sign_w, sign_h), 250);
+    for (i, letter) in SIGN.iter().enumerate() {
+        for (y, dots) in letter.iter().enumerate() {
+            for x in (0..5).filter(|x| dots >> (4 - x) & 1 == 1) {
+                paint(left + (1 + i * 6 + x) * DOT, top + (1 + y) * DOT, (DOT, DOT), 20);
+            }
+        }
+    }
+    if mirrored {
+        convert::mirror(&mut bgra, w as u32, w * 4);
+    }
+    let mut rgba = Vec::new();
+    convert::scale(&bgra, w as u32, h as u32, 640, 360, &mut rgba);
+    convert::bgra_to_rgba(&mut rgba);
+    rune::Pixels::from_rgba(640, 360, rgba)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4002,9 +4047,7 @@ fn call_grid(s: &mut State) {
             stream(3, 2, ShareSource::Camera, vec![1, 2]),
         ],
     );
-    let self_view = rune::Pixels::new();
-    let (w, h, rgba) = test_picture(1280, 720, 600, 640, 360);
-    self_view.set(w, h, rgba);
+    let self_view = camera_picture(false);
     let run = RunId::new();
     s.video.cameras.push(camera::MyCamera {
         run,
@@ -4014,6 +4057,7 @@ fn call_grid(s: &mut State) {
         name: "HD Pro Webcam C920".into(),
         self_view,
         large: Default::default(),
+        mirrored: Default::default(),
         status: None,
     });
     let stats = ShareStats { width: 1280, height: 720, fps: 30.0, bitrate: 1_610_000, ..Default::default() };
@@ -4027,6 +4071,33 @@ fn call_grid(s: &mut State) {
     s.video.call_open = Some(1);
     s.sync_feeds();
     fill_feeds(s);
+}
+
+/// The call with your camera flipped.
+#[cfg(not(target_arch = "wasm32"))]
+fn call_mirrored(s: &mut State) {
+    call_grid(s);
+    mirror_camera(s);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mirror_camera(s: &mut State) {
+    let camera = &mut s.video.cameras[0];
+    s.settings.mirrored_cameras.insert(camera.device.0.clone());
+    camera.self_view = camera_picture(true);
+}
+
+/// The camera dialog with a camera that's on.
+#[cfg(not(target_arch = "wasm32"))]
+fn camera_picker_on(s: &mut State) {
+    camera_picker(s);
+    s.pick_camera(fireside_core::video::CameraId("camera-c920".into()));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn camera_picker_mirrored(s: &mut State) {
+    camera_picker_on(s);
+    mirror_camera(s);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4146,6 +4217,7 @@ fn share_call_camera(s: &mut State) {
         name: "HD Pro Webcam C920".into(),
         self_view: rune::Pixels::from_rgba(w, h, rgba),
         large: Default::default(),
+        mirrored: Default::default(),
         status: None,
     });
 }

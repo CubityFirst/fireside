@@ -44,7 +44,7 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use fireside_core::video::{Large, Resolution, RunId, SelfView, VideoOutput, VideoTarget};
+use fireside_core::video::{Large, Mirrored, Resolution, RunId, SelfView, VideoOutput, VideoTarget};
 use fireside_core::{Command, Event, ServerEvent, invite, store};
 use fireside_proto::{
     AdminAction, ChannelKind, ClientMsg, ProfileLink, ServerMsg, ServerUpdateState, UserProfile, VoiceSettings,
@@ -246,7 +246,18 @@ fn main() -> anyhow::Result<()> {
                     }));
                     let preview = Some(SelfView { output, large: Large::default() });
                     let (run, sound) = (RunId::new(), std::env::var_os("PROBE_SOUND").is_some());
-                    core.send(Command::StartVideo { run, server: 1, stream, target, fps, resolution, preview, sound });
+                    let mirrored = Mirrored::default();
+                    core.send(Command::StartVideo {
+                        run,
+                        server: 1,
+                        stream,
+                        target,
+                        fps,
+                        resolution,
+                        mirrored,
+                        preview,
+                        sound,
+                    });
                 }
                 for (i, target) in cameras.iter().enumerate() {
                     core.send(Command::StartVideo {
@@ -256,6 +267,7 @@ fn main() -> anyhow::Result<()> {
                         target: target.clone(),
                         fps: 30,
                         resolution: Resolution::P720,
+                        mirrored: Mirrored::default(),
                         preview: None,
                         sound: false,
                     });

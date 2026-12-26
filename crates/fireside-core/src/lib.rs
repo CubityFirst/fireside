@@ -282,7 +282,7 @@ pub enum Command {
     ListCameras,
     /// Sends a screen, window or camera in your voice channel on `server` as `stream`, replacing
     /// whatever that stream showed (and ending your streams on other servers). With `preview`,
-    /// copies of the pictures go there too (mirrored, for cameras): your self-view. `run`
+    /// copies of the pictures go there too, the same way round as they're sent: your self-view. `run`
     /// comes back in everything said about it.
     #[cfg(not(web))]
     StartVideo {
@@ -292,6 +292,9 @@ pub enum Command {
         target: video::VideoTarget,
         fps: u32,
         resolution: video::Resolution,
+        /// Flips a camera for everyone, `preview` included. Can change while it's on. Nothing to
+        /// screens and windows.
+        mirrored: video::Mirrored,
         preview: Option<video::SelfView>,
         /// Send the shared application's sound too, to the people watching. Only for windows, and
         /// only where the server takes it; [`Event::Sharing`] says what became of it.
@@ -328,10 +331,10 @@ pub enum Command {
         session: SessionId,
         stream: StreamId,
     },
-    /// Shows a camera that isn't on, mirrored, for the camera picker; `None` turns it off again.
+    /// Shows a camera that isn't on, as it would be sent, for the camera picker; `None` turns it off again.
     /// Fails with [`Event::CameraPreviewFailed`].
     #[cfg(not(web))]
-    PreviewCamera(Option<(video::CameraId, video::VideoOutput)>),
+    PreviewCamera(Option<(video::CameraId, video::Mirrored, video::VideoOutput)>),
     /// Direct messages.
     Dm(dm::DmCommand),
     /// Files attached to messages.
@@ -1173,11 +1176,12 @@ async fn run(config: CoreConfig, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
             // In order on the video worker, so a quick Unwatch can't overtake its Watch. A Stop
             // needn't wait there for a camera to open.
             #[cfg(not(web))]
-            Command::StartVideo { run, server, stream, target, fps, resolution, preview, sound } => {
+            Command::StartVideo { run, server, stream, target, fps, resolution, mirrored, preview, sound } => {
                 shared.video.want(stream, run);
                 let (video, sink) = (shared.video.clone(), sink.clone());
                 shared.video.in_order(move || {
-                    if let Err(e) = video.start(run, server, stream, target, fps, resolution, preview, sound) {
+                    if let Err(e) = video.start(run, server, stream, target, fps, resolution, mirrored, preview, sound)
+                    {
                         sink(Event::VideoEnded { run, server, stream, reason: Some(e) });
                     }
                 });

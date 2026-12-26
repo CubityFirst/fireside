@@ -269,6 +269,8 @@ pub struct Settings {
     pub local_users: std::collections::BTreeMap<String, LocalUser>,
     /// The same for the sound of what each person shares, apart from their voice.
     pub stream_volumes: std::collections::BTreeMap<String, LocalUser>,
+    /// The cameras whose picture is flipped, by [`CameraId`](crate::video::CameraId).
+    pub mirrored_cameras: std::collections::BTreeSet<String>,
     /// Load images linked in chat automatically. Off by default: fetching a link shows its host
     /// your IP address. When off, each image is a placeholder that loads on click.
     pub show_link_images: bool,
@@ -362,6 +364,7 @@ impl Default for Settings {
             hardware_decoding: true,
             local_users: Default::default(),
             stream_volumes: Default::default(),
+            mirrored_cameras: Default::default(),
             show_link_images: false,
             mention_sound: true,
             mention_flash: true,

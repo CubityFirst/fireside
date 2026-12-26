@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use fireside_core::video::{
-    CaptureSource, FRAME_RATES, Large, Resolution, RunId, SelfView, ShareSound, SharingStatus, SourceId, VideoTarget,
-    check_sound,
+    CaptureSource, FRAME_RATES, Large, Mirrored, Resolution, RunId, SelfView, ShareSound, SharingStatus, SourceId,
+    VideoTarget, check_sound,
 };
 use fireside_core::{Command, Event};
 use fireside_proto::video::{SCREEN_STREAM, StreamId};
@@ -69,7 +69,17 @@ impl MyShare {
         let (run, stream, preview) = (RunId::new(), SCREEN_STREAM, Pixels::new());
         let large = Large::default();
         let self_view = Some(SelfView { output: output_to(&preview), large: large.clone() });
-        let command = Command::StartVideo { run, server, stream, target, fps, resolution, preview: self_view, sound };
+        let command = Command::StartVideo {
+            run,
+            server,
+            stream,
+            target,
+            fps,
+            resolution,
+            mirrored: Mirrored::default(),
+            preview: self_view,
+            sound,
+        };
         (Self { run, server, stream, name: source.name, preview, large, with_sound: sound, status: None }, command)
     }
 
@@ -452,6 +462,7 @@ mod tests {
             name: "Cam".into(),
             self_view: Pixels::new(),
             large: Large::default(),
+            mirrored: Mirrored::default(),
             status: None,
         });
         run
