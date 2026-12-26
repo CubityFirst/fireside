@@ -835,7 +835,7 @@ pub struct RoleSave {
 /// after a [`RoleSave`].
 pub(crate) struct VoiceAsked {
     /// The channel you'll be in, or `None` when you leave.
-    to: Option<ChannelId>,
+    pub(crate) to: Option<ChannelId>,
     /// The question: a UID nobody has, which the answer repeats.
     end: String,
 }
@@ -3776,7 +3776,6 @@ impl State {
                         save = true;
                     }
                     s.status = Status::Online;
-                    s.voice_asked = None;
                     s.pending_key = None;
                     s.removed = None;
                     s.bans = Default::default();

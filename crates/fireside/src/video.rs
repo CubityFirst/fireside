@@ -571,9 +571,12 @@ impl State {
             ServerMsg::UserUpdated(user) => {
                 let Some(s) = self.servers.iter().find(|s| s.bookmark.id == server) else { return };
                 let moved = s.session == Some(user.session) && s.my_voice_channel() != user.voice_channel;
+                // Not on your way to another channel, whose call you may have opened.
+                let left =
+                    user.voice_channel.is_none() && s.voice_asked.as_ref().is_none_or(|asked| asked.to.is_none());
                 if moved {
                     self.end_streams_on(server);
-                    if user.voice_channel.is_none() && self.video.call_open == Some(server) {
+                    if left && self.video.call_open == Some(server) {
                         self.video.call_open = None;
                     }
                 }

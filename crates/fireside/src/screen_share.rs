@@ -573,40 +573,46 @@ mod tests {
 
     #[test]
     fn however_fast_you_switch_you_end_up_where_you_clicked_last() {
-        type Click = (usize, Option<i64>);
-        let none = None::<i64>;
+        type Place = Option<i64>;
+        type Run = (Place, &'static [(usize, Place)], [Place; 2]);
         // Where you start on server 1, what you click (a channel of a server, or leave), and where
         // that puts you.
-        let runs: [(Option<i64>, &[Click], [Option<i64>; 2]); 8] = [
-            (none, &[(0, Some(3)), (1, Some(4))], [none, Some(4)]),
-            (Some(3), &[(0, Some(4)), (1, Some(4))], [none, Some(4)]),
-            (Some(3), &[(1, Some(4)), (0, Some(3))], [Some(3), none]),
-            (Some(3), &[(0, Some(4)), (0, Some(3))], [Some(3), none]),
-            (Some(3), &[(0, Some(4)), (0, Some(5)), (0, Some(4))], [Some(4), none]),
-            (Some(3), &[(0, None), (0, Some(3))], [Some(3), none]),
-            (Some(3), &[(0, Some(4)), (0, None)], [none, none]),
-            (none, &[(0, Some(3)), (0, None)], [none, none]),
+        let runs: [Run; 8] = [
+            (None, &[(0, Some(3)), (1, Some(4))], [None, Some(4)]),
+            (Some(3), &[(0, Some(4)), (1, Some(4))], [None, Some(4)]),
+            (Some(3), &[(1, Some(4)), (0, Some(3))], [Some(3), None]),
+            (Some(3), &[(0, Some(4)), (0, Some(3))], [Some(3), None]),
+            (Some(3), &[(0, Some(4)), (0, Some(5)), (0, Some(4))], [Some(4), None]),
+            (Some(3), &[(0, None), (0, Some(3))], [Some(3), None]),
+            (Some(3), &[(0, Some(4)), (0, None)], [None, None]),
+            (None, &[(0, Some(3)), (0, None)], [None, None]),
         ];
-        for (start, clicks, end) in runs {
+        // All answers come after the last click, or one comes after each.
+        for ((start, clicks, end), early) in runs.into_iter().flat_map(|run| [(run, false), (run, true)]) {
             let (mut s, mut sent) = two_servers();
             hear(&mut s, (1, ServerMsg::UserUpdated(me(start))));
             sent();
             let mut far = Far { places: [None, start, None], refuses: None };
+            let mut answers = std::collections::VecDeque::new();
             for &(server, to) in clicks {
                 s.selected = Some(server);
                 match to {
                     Some(channel) => s.toggle_voice(channel),
                     None => s.leave_voice(),
                 }
+                answers.extend(far.answers(sent()));
+                if early {
+                    hear(&mut s, answers.pop_front().unwrap());
+                }
                 // Something else went wrong meanwhile. It says nothing about the switch.
                 for server in [1, 2] {
                     hear(&mut s, (server, ServerMsg::Error { message: "too fast".into() }));
                 }
             }
-            for answer in far.answers(sent()) {
+            for answer in answers {
                 hear(&mut s, answer);
             }
-            assert_eq!((places(&s), &far.places[1..]), (end, &end[..]), "{start:?}, then {clicks:?}");
+            assert_eq!((places(&s), &far.places[1..]), (end, &end[..]), "{start:?}, then {clicks:?}, early: {early}");
         }
     }
 
@@ -650,6 +656,39 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_asked_for_while_reconnecting_waits_for_its_answer() {
+        let (mut s, mut sent) = two_servers();
+        s.connect(0);
+        s.toggle_voice(4);
+        let server = &s.servers[0];
+        s.apply(server_event(ServerEvent::Connected {
+            version: fireside_proto::PROTOCOL_VERSION,
+            session: 1,
+            info: fireside_proto::ServerInfo {
+                name: "x".into(),
+                motd: String::new(),
+                min_security_level: 0,
+                icon: None,
+                emoji: Vec::new(),
+                direct_messages: false,
+                sounds: Vec::new(),
+                attachments: None,
+            },
+            roles: server.roles.clone(),
+            channels: server.channels.clone(),
+            users: vec![me(None)],
+            categories: Vec::new(),
+        }));
+        assert!(!s.can_start_video(1));
+        let mut far = Far { places: [None; 3], refuses: None };
+        for answer in far.answers(sent()) {
+            hear(&mut s, answer);
+        }
+        assert!(s.can_start_video(1));
+        assert_eq!(places(&s)[0], Some(4));
+    }
+
+    #[test]
     fn a_switch_is_over_when_its_connection_is() {
         let ends: [fn(&mut State); 3] = [
             |s| s.apply(server_event(ServerEvent::Disconnected { reason: "lost".into() })),
@@ -684,17 +723,23 @@ mod tests {
     }
 
     #[test]
-    fn seeing_cameras_opens_the_call_of_a_channel_youre_already_joining() {
-        let (mut s, mut sent) = two_servers();
-        s.video.focus = Some(crate::video::Focus { key: (1, 9, 0), opened_call: true, arrived: true });
-        s.video.call_open = Some(1);
-        s.toggle_voice(4);
-        s.see_cameras(4);
-        let mut far = Far { places: [None, Some(3), None], refuses: None };
-        for answer in far.answers(sent()) {
-            hear(&mut s, answer);
+    fn seeing_cameras_takes_you_to_their_call_in_the_middle_of_a_switch() {
+        // What you asked for just before, from channel 3, and whose cameras you want to see.
+        for (to, channel) in [(Some(4), 4), (Some(4), 3), (None, 4), (None, 3)] {
+            let (mut s, mut sent) = two_servers();
+            s.video.focus = Some(crate::video::Focus { key: (1, 9, 0), opened_call: true, arrived: true });
+            s.video.call_open = Some(1);
+            match to {
+                Some(to) => s.toggle_voice(to),
+                None => s.leave_voice(),
+            }
+            s.see_cameras(channel);
+            let mut far = Far { places: [None, Some(3), None], refuses: None };
+            for answer in far.answers(sent()) {
+                hear(&mut s, answer);
+            }
+            assert_eq!((places(&s)[0], s.video.call_open), (Some(channel), Some(1)), "{to:?}, then {channel}");
         }
-        assert_eq!((s.video.call_open, s.video.focus.is_none()), (Some(1), true));
     }
 
     /// They stop before the server is asked, not once it answers.
