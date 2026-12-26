@@ -2144,7 +2144,8 @@ impl State {
     }
 
     /// Joins a voice channel, or opens the call view if you're already in it. Leaves voice on any
-    /// other server first: you're in one voice channel at a time.
+    /// other server first: you're in one voice channel at a time. What you send ends before the
+    /// server is asked, so a camera that's still opening doesn't start in the channel you join.
     pub fn toggle_voice(&mut self, channel: ChannelId) {
         let Some(server) = self.current() else { return };
         if server.my_voice_channel() == Some(channel) {
@@ -2158,15 +2159,19 @@ impl State {
             return;
         }
         let here = server.bookmark.id;
-        for other in self.servers.iter().filter(|s| s.bookmark.id != here && s.my_voice_channel().is_some()) {
-            self.command(Command::Send { server: other.bookmark.id, msg: ClientMsg::LeaveVoice });
+        let elsewhere = self.servers.iter().filter(|s| s.bookmark.id != here && s.my_voice_channel().is_some());
+        for other in elsewhere.map(|s| s.bookmark.id).collect::<Vec<_>>() {
+            self.end_streams_on(other);
+            self.command(Command::Send { server: other, msg: ClientMsg::LeaveVoice });
         }
+        self.end_streams_on(here);
         self.send(ClientMsg::JoinVoice { channel });
     }
 
     pub fn leave_voice(&mut self) {
-        if let Some(server) = self.voice_server() {
-            self.command(Command::Send { server: server.bookmark.id, msg: ClientMsg::LeaveVoice });
+        if let Some(server) = self.voice_server().map(|s| s.bookmark.id) {
+            self.end_streams_on(server);
+            self.command(Command::Send { server, msg: ClientMsg::LeaveVoice });
         }
     }
 

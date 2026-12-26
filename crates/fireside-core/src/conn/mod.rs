@@ -446,9 +446,17 @@ async fn pump<W: AsyncWrite + Unpin>(
         tokio::select! {
             Some(msg) = internal_rx.recv() => write_frame(send, &msg).await?,
             msg = rx.recv() => match msg {
-                Some(msg) => match &bulk {
-                    Some(bulk) if matches!(msg, ClientMsg::Admin(AdminAction::AddSound { .. })) => {
+                Some(msg) => match (&msg, &bulk) {
+                    (ClientMsg::Admin(AdminAction::AddSound { .. }), Some(bulk)) => {
                         let _ = bulk.send(msg);
+                    }
+                    // A stream's start or stop goes first if it came first: the server takes a start
+                    // for the channel you're in by then.
+                    (ClientMsg::JoinVoice { .. } | ClientMsg::LeaveVoice, _) => {
+                        while let Ok(earlier) = internal_rx.try_recv() {
+                            write_frame(send, &earlier).await?;
+                        }
+                        write_frame(send, &msg).await?;
                     }
                     _ => write_frame(send, &msg).await?,
                 },
@@ -1025,6 +1033,29 @@ mod tests {
         assert!(sign_in(&shared, welcome(vec![user]), |_, _| {}).await);
         let told = told.try_recv();
         assert!(matches!(&told, Ok(Event::Dm(DmEvent::Opened(uid))) if *uid == friend_uid), "{told:?}");
+    }
+
+    /// A stream that starts just before you switch belongs to the channel you were in.
+    #[tokio::test]
+    async fn a_switch_of_voice_channel_follows_what_the_core_said_before_it() {
+        // Several times, as either queue could have gone first by chance.
+        for asked in [ClientMsg::JoinVoice { channel: 4 }, ClientMsg::LeaveVoice].into_iter().cycle().take(40) {
+            let (ui, mut rx) = mpsc::unbounded_channel();
+            let (control, mut internal_rx) = mpsc::unbounded_channel();
+            let said = [1, 2].map(|stream| ClientMsg::StopVideo { stream });
+            for msg in said.clone() {
+                control.send(msg).unwrap();
+            }
+            ui.send(asked.clone()).unwrap();
+            drop(ui);
+            let mut wire = Vec::new();
+            let end = pump(&mut wire, None, &mut rx, &mut internal_rx, std::future::pending()).await;
+            assert!(matches!(end, Ok(End::Closed)));
+            let mut wire = &wire[..];
+            for want in said.into_iter().chain([asked]) {
+                assert_eq!(read_frame::<_, ClientMsg>(&mut wire).await.unwrap(), want);
+            }
+        }
     }
 
     /// The server may keep the rest of the connection open, and then nothing else ends it.
