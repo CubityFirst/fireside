@@ -7,8 +7,9 @@
 //! a byte of it, and left with every server you share with the person that takes files. The key,
 //! name, type and real size go inside the encrypted message.
 //!
-//! A picture can come with a preview the app made ([`Preview`]), which goes after its file. If
-//! that isn't made in time or a server doesn't take it, the message goes out without.
+//! A picture can come with a preview the app made ([`Preview`]). Those go after all the message's
+//! files, so they never take room that a file needs. If one isn't made in time or a server doesn't
+//! take it, the message goes out without.
 //!
 //! What a server sends back is checked: the length has to be what the message said, piece by
 //! piece, and a direct message's file has to decrypt.
@@ -35,7 +36,7 @@ use crate::{Event, ServerId, Shared, dm};
 const STALL: Duration = Duration::from_secs(60);
 /// Pieces that take longer than this to be answered are queueing somewhere (see [`Window`]).
 const PROMPT: Duration = Duration::from_millis(500);
-/// How long a message whose files are there waits for a preview that's still being made.
+/// How long a message whose files are there waits for previews that are still being made.
 const PREVIEW_WAIT: Duration = Duration::from_secs(5);
 /// Files fetched at once. The rest wait their turn.
 const FETCHES: usize = 3;
@@ -75,10 +76,11 @@ impl Preview {
         (PreviewMaker(tx), Self(rx))
     }
 
-    /// The preview, once it's made. `None` if it won't be, or not soon.
-    async fn ready(&self) -> Option<Arc<[u8]>> {
+    /// The preview, once it's made. `None` if it won't be, or not by `deadline`.
+    async fn ready(&self, deadline: rt::Instant) -> Option<Arc<[u8]>> {
         let mut made = self.0.clone();
-        let made = rt::timeout(PREVIEW_WAIT, made.wait_for(Option::is_some)).await.ok()?.ok()?;
+        let left = deadline.saturating_duration_since(rt::Instant::now());
+        let made = rt::timeout(left, made.wait_for(Option::is_some)).await.ok()?.ok()?;
         made.clone()
     }
 }
@@ -893,9 +895,9 @@ pub(crate) fn command(shared: &Arc<Shared>, command: FileCommand) {
     }
 }
 
-/// The preview to send with `file`, once it's made.
-async fn preview_of(file: &OutgoingFile) -> Option<Arc<[u8]>> {
-    let preview = file.preview.as_ref()?.ready().await?;
+/// The preview to send with `file`, if it's made by `deadline`.
+async fn preview_of(file: &OutgoingFile, deadline: rt::Instant) -> Option<Arc<[u8]>> {
+    let preview = file.preview.as_ref()?.ready(deadline).await?;
     preview_fits(preview.len() as u64, file.bytes.len() as u64).then_some(preview)
 }
 
@@ -933,10 +935,10 @@ async fn send_post(
             .await
             .map_err(|why| format!("{}: {why}", file.name))?;
         before += file.bytes.len() as u64;
-        if !files.previews(&[server]) {
-            continue;
-        }
-        let Some(preview) = preview_of(file).await else { continue };
+    }
+    let deadline = rt::Instant::now() + PREVIEW_WAIT;
+    for file in list.iter().filter(|_| files.previews(&[server])) {
+        let Some(preview) = preview_of(file, deadline).await else { continue };
         let offer = Offer {
             id: preview_id(file.id),
             target: UploadTarget::Channel(post.channel),
@@ -992,10 +994,7 @@ async fn send_dm(
     };
     let mut described = Vec::new();
     let mut before = 0;
-    // Servers from before previews count them as files.
-    let mut previews =
-        if files.previews(&servers) { MAX_PER_MESSAGE } else { MAX_PER_MESSAGE.saturating_sub(list.len()) };
-    for file in list {
+    for file in &list {
         // One at a time, so only one encrypted copy is in memory.
         let id = new_id()?;
         let (key, blob) = file::seal(&id.0, &file.bytes, padded_size(file.bytes.len() as u64) as usize)
@@ -1006,24 +1005,30 @@ async fn send_dm(
             return Err(format!("{}: {why}", file.name));
         }
         before += blob.len() as u64;
-        drop(blob);
-        let mut preview = None;
-        if previews > 0
-            && let Some(bytes) = preview_of(&file).await
-        {
-            match files.leave_preview(this, &servers, peer, &bytes).await {
-                Ok(left) => (preview, previews) = (Some(left), previews - 1),
-                Err(why) => tracing::info!("couldn't leave a picture's preview for a direct message: {why}"),
-            }
-        }
         described.push(DmAttachment {
             id,
             key,
             name: attachment::clean_name(&file.name),
             media_type: attachment::clean_media_type(&file.media_type),
             size: file.bytes.len() as u64,
-            preview,
+            preview: None,
         });
+    }
+    let deadline = rt::Instant::now() + PREVIEW_WAIT;
+    // Servers from before previews count them as files.
+    let mut room = if files.previews(&servers) { MAX_PER_MESSAGE } else { MAX_PER_MESSAGE.saturating_sub(list.len()) };
+    for (file, described) in list.iter().zip(&mut described) {
+        if room == 0 {
+            break;
+        }
+        let Some(preview) = preview_of(file, deadline).await else { continue };
+        match files.leave_preview(this, &servers, peer, &preview).await {
+            Ok(left) => {
+                described.preview = Some(left);
+                room -= 1;
+            }
+            Err(why) => tracing::info!("couldn't leave a picture's preview for a direct message: {why}"),
+        }
     }
     let sent = files.hand_over(this, || {
         let identity = shared.identity.read().unwrap();
@@ -1655,23 +1660,25 @@ mod tests {
             (maker, OutgoingFile { id: ID, name, media_type, bytes: bytes(len).into(), preview: Some(preview) })
         };
         let (maker, photo) = file(100);
-        let (made, ()) = tokio::join!(preview_of(&photo), async {
+        let soon = || rt::Instant::now() + PREVIEW_WAIT;
+        let (made, ()) = tokio::join!(preview_of(&photo, soon()), async {
             tokio::time::sleep(PREVIEW_WAIT / 2).await;
             maker.made(bytes(10).into());
         });
         assert_eq!(made.as_deref(), Some(&bytes(10)[..]));
-        assert_eq!(preview_of(&photo).await.as_deref(), Some(&bytes(10)[..]), "there for the next try too");
+        let now = rt::Instant::now();
+        assert_eq!(preview_of(&photo, now).await.as_deref(), Some(&bytes(10)[..]), "there for the next try too");
         let (_maker, photo) = file(100);
-        assert_eq!(preview_of(&photo).await, None, "never made");
+        assert_eq!(preview_of(&photo, soon()).await, None, "never made");
         let (maker, photo) = file(100);
         drop(maker);
         let start = tokio::time::Instant::now();
-        assert_eq!(preview_of(&photo).await, None);
+        assert_eq!(preview_of(&photo, soon()).await, None);
         assert_eq!(start.elapsed(), Duration::ZERO, "nothing to wait for");
         // No use if it's no smaller.
         let (maker, photo) = file(10);
         maker.made(bytes(10).into());
-        assert_eq!(preview_of(&photo).await, None);
+        assert_eq!(preview_of(&photo, soon()).await, None);
         let (maker, photo) = file(10);
         assert!(!maker.unwanted());
         drop(photo);

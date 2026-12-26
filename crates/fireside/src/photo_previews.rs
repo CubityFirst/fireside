@@ -7,6 +7,8 @@
 //! page's thread, and only encoding the small copy is on it.
 
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 
 use fireside_core::files::{Preview, PreviewMaker};
 use fireside_proto::attachment::{MAX_PREVIEW_BYTES, is_preview};
@@ -41,14 +43,17 @@ pub struct Job {
     maker: PreviewMaker,
 }
 
-/// Makes previews one after another, so many large pictures at once don't take all the memory.
+/// Makes previews one after another, whoever asked, so many large pictures at once don't take all the
+/// memory.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn make(jobs: Vec<Job>) {
     if jobs.is_empty() {
         return;
     }
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     std::thread::spawn(move || {
         for Job { file, maker } in jobs {
+            let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|broken| broken.into_inner());
             // Taken off the message again.
             if maker.unwanted() {
                 continue;

@@ -971,12 +971,14 @@ impl State {
         if s.is_none() {
             stop.extend(a.saving.extract_if(|key, _| !kept(key)).map(|(key, _)| key));
         }
-        // One that's still being saved isn't stopped along with its picture.
-        stop.retain(|key| !a.saving.contains_key(key));
-        a.saved.retain(kept);
-        if a.viewer.as_ref().is_some_and(|v| !kept(&v.source.key())) {
-            a.viewer = None;
+        if let Some(v) = a.viewer.take_if(|v| !kept(&v.source.key()))
+            && matches!(v.shown, Shown::Loading)
+        {
+            stop.push(v.source.key());
         }
+        // One that's still being saved isn't stopped along with its picture.
+        stop.retain(|key| !a.saving.contains_key(key) && !a.pictures.values().any(|p| p.awaits(key)));
+        a.saved.retain(kept);
         stop.into_iter().for_each(|key| self.command(Command::File(FileCommand::CancelFetch(key))));
         self.forget_voice_files(kept);
     }
@@ -1192,8 +1194,9 @@ impl State {
 
     fn fetched(&mut self, key: FileKey, result: Result<Arc<[u8]>, String>) {
         self.voice_fetched(&key, &result);
-        let previewed = self.attach.pictures.iter().find(|(_, p)| p.by_preview && p.awaits(&key));
-        if let Some(of) = previewed.map(|(of, _)| of.clone()) {
+        // Nobody's app names one preview for two pictures, but nothing stops a made-up one.
+        let previewed = self.attach.pictures.iter().filter(|(_, p)| p.by_preview && p.awaits(&key));
+        for of in previewed.map(|(of, _)| of.clone()).collect::<Vec<_>>() {
             self.preview_fetched(&of, &result);
         }
         if let Some(saving) = self.attach.saving.remove(&key) {
@@ -2267,6 +2270,27 @@ mod tests {
     }
 
     #[test]
+    fn two_pictures_with_one_preview_both_settle() {
+        for result in [Ok(crate::sunset_png(160, 90)), Err("gone")] {
+            let mut rt = app(chat);
+            let mut m = crate::chat_message(1, "Moss", 0, "look", None);
+            let id = fireside_proto::AttachmentId([3; 16]);
+            m.attachments = vec![previewed(5_000_000), fireside_proto::Attachment { id, ..previewed(5_000_000) }];
+            apply(&mut rt.state, ServerMsg::History { channel: 1, messages: vec![m] });
+            draw(&mut rt, 0.1);
+            draw(&mut rt, 0.2);
+            let mut asked = commands(&mut rt.state);
+            let found = result.is_ok();
+            arrives(&mut rt, 2, result);
+            let mut files = fetches(asked());
+            files.sort();
+            assert_eq!(files, if found { vec![] } else { vec![1, 3] });
+            let shown = rt.state.attach.pictures.values().filter(|p| matches!(p.shown, Shown::Ready(_))).count();
+            assert_eq!(shown, if found { 2 } else { 0 });
+        }
+    }
+
+    #[test]
     fn a_preview_nobody_looks_at_is_let_go() {
         let (mut rt, item, mut asked) = preview_on_screen(5_000_000);
         asked();
@@ -2281,6 +2305,15 @@ mod tests {
         assert!(asked().iter().any(|c| matches!(c, Command::File(FileCommand::CancelFetch(k)) if *k == small)));
         arrives(&mut rt, 2, Ok(crate::sunset_png(160, 90)));
         assert!(rt.state.attach.pictures.is_empty());
+
+        // Or while the whole one is on its way to fill the window.
+        let (mut rt, item, mut asked) = preview_on_screen(5_000_000);
+        arrives(&mut rt, 2, Ok(crate::sunset_png(160, 90)));
+        rt.state.open_picture(&item);
+        asked();
+        apply(&mut rt.state, ServerMsg::MessageDeleted { channel: 1, message: 1 });
+        let whole = item.source.key();
+        assert!(asked().iter().any(|c| matches!(c, Command::File(FileCommand::CancelFetch(k)) if *k == whole)));
     }
 
     #[test]

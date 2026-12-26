@@ -248,8 +248,8 @@ fn previews_follow_their_files_to_servers_that_know_them() {
             }
         };
         assert_eq!(named, ids, "v{version}: the message doesn't name previews");
-        let previews: Vec<_> = sent.extract_if(.., |(id, ..)| !ids.contains(id)).collect();
-        assert_eq!(sent, ids.map(|id| (id, 1000, None)));
+        let previews: Vec<_> = sent.extract_if(ids.len().min(sent.len()).., |_| true).collect();
+        assert_eq!(sent, ids.map(|id| (id, 1000, None)), "every file goes first, so none lacks room for it");
         let previews: Vec<_> = previews.into_iter().map(|(_, size, of)| (size, of)).collect();
         let want = (version >= PREVIEWS_SINCE).then_some((30, Some(ids[0])));
         assert_eq!(previews, Vec::from_iter(want), "v{version}");
