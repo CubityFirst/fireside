@@ -40,6 +40,7 @@ mod mentions;
 mod mic_test;
 mod notify;
 mod owner;
+mod photo_previews;
 mod picture;
 mod pictures;
 mod pins;
@@ -176,6 +177,7 @@ const SCENES: &[Scene] = &[
     ("attachments-stopping", attachments_stopping),
     ("attachments-drop", attachments_drop),
     ("attachments-viewer", attachments_viewer),
+    ("attachments-viewer-loading", attachments_viewer_loading),
     ("attachments-denied", attachments_denied),
     ("dms-attachments", dms_attachments),
     ("voice-messages", demo_voice_messages::voice_messages),
@@ -2620,12 +2622,12 @@ fn ensure_image_cache(s: &mut State) {
 
 fn demo_attachment(n: u8, name: &str, media_type: &str, size: u64) -> fireside_proto::Attachment {
     let id = fireside_proto::AttachmentId([n; 16]);
-    fireside_proto::Attachment { id, name: name.into(), media_type: media_type.into(), size }
+    fireside_proto::Attachment { id, name: name.into(), media_type: media_type.into(), size, preview: None }
 }
 
 /// As if the picture on a message had come on screen and been fetched.
 fn load_demo_picture(s: &mut State, source: fireside_core::files::Source, bytes: Result<Vec<u8>, String>) {
-    s.picture_seen(&source, true);
+    s.picture_seen(&source, None, true);
     let result = bytes.map(Into::into);
     s.apply(fireside_core::Event::File(fireside_core::files::FileEvent::Fetched { key: source.key(), result }));
     if let Some(attach::Shown::Ready(image)) = s.attach.picture(&source.key()) {
@@ -2725,13 +2727,32 @@ fn attachments_viewer(s: &mut State) {
     attachments(s);
     let item = attach::Item::of_channel(1, &s.servers[0].messages[&1][0]).remove(0);
     // A larger one than the scene behind it needs.
-    s.load_picture(&item.source);
+    s.load_picture(&item.source, None, false);
     let (key, result) = (item.source.key(), Ok(sunset_png(1600, 900).into()));
     s.apply(fireside_core::Event::File(fireside_core::files::FileEvent::Fetched { key, result }));
     s.open_picture(&item);
     if let Some(attach::Viewer { shown: attach::Shown::Ready(image), .. }) = &s.attach.viewer {
         let _ = image.wait();
     }
+}
+
+/// The same while it's on its way: the small one the chat shows, enlarged.
+fn attachments_viewer_loading(s: &mut State) {
+    use fireside_core::files::FileEvent;
+    attachments(s);
+    let m = &mut s.servers[0].messages.get_mut(&1).unwrap()[0];
+    let id = fireside_proto::AttachmentId([9; 16]);
+    m.attachments[0].preview = Some(fireside_proto::attachment::Preview { id, size: 60_000 });
+    let item = attach::Item::of_channel(1, m).remove(0);
+    s.load_picture(&item.source, item.preview.as_ref(), false);
+    let key = item.preview.as_ref().unwrap().key();
+    s.apply(fireside_core::Event::File(FileEvent::Fetched { key, result: Ok(sunset_png(800, 450).into()) }));
+    if let Some(attach::Shown::Ready(image)) = s.attach.picture(&item.source.key()) {
+        let _ = image.wait();
+    }
+    s.open_picture(&item);
+    let (key, total) = (item.source.key(), item.source.size());
+    s.apply(fireside_core::Event::File(FileEvent::Fetching { key, received: total * 2 / 5, total }));
 }
 
 /// A channel where you may write but not attach.
@@ -2756,6 +2777,7 @@ fn dms_attachments(s: &mut State) {
         name: name.into(),
         media_type: media_type.into(),
         size,
+        preview: None,
     };
     let mut c = s.dms.current().cloned().expect("Juniper's conversation");
     let peer = c.contact.uid.clone();

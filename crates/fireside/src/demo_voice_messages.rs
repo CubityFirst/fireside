@@ -249,6 +249,7 @@ pub fn dms_voice(s: &mut State) {
         name: file_name(9_000),
         media_type: MEDIA_TYPE.into(),
         size: bytes.len() as u64,
+        preview: None,
     };
     let peer = c.contact.uid.clone();
     let last = c.messages.len() - 1;

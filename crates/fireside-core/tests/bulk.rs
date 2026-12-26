@@ -1,13 +1,14 @@
 //! Where the core sends files and sound clips: on a stream of their own with a server that has those,
-//! and on the control stream with one that doesn't.
+//! and on the control stream with one that doesn't. And which servers get previews of pictures.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use fireside_core::files::{FileCommand, FileEvent, OutgoingFile, Post, Source, new_id};
+use fireside_core::files::{FileCommand, FileEvent, OutgoingFile, Post, Preview, Source, new_id};
 use fireside_core::store::Paths;
 use fireside_core::{Command, CoreConfig, CoreHandle, Event, Identity, ServerEvent};
-use fireside_proto::attachment::CHUNK;
+use fireside_proto::attachment::{CHUNK, PREVIEWS_SINCE};
 use fireside_proto::bulk::{self, Path};
 use fireside_proto::{
     AdminAction, AttachmentLimits, ClientMsg, FrameError, PROTOCOL_VERSION, ServerInfo, ServerMsg, read_frame,
@@ -124,7 +125,9 @@ impl Client {
         let (tx, heard) = mpsc::channel();
         runtime.spawn(serve(endpoint, version, file.into(), tx));
 
-        let dir = std::env::temp_dir().join(format!("fireside-test-bulk-{version}-{}", std::process::id()));
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("fireside-test-bulk-{n}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let config = CoreConfig {
             identity: Identity::generate("ash").unwrap(),
@@ -175,7 +178,8 @@ fn files_go_on_the_bulk_stream_only_if_the_server_has_one() {
 
         let id = new_id().unwrap();
         let post = Post { channel: 1, body: "look".into(), pings: vec![], role_pings: vec![], reply_to: None };
-        let sending = OutgoingFile { id, name: "a.bin".into(), media_type: String::new(), bytes: file[..].into() };
+        let sending =
+            OutgoingFile { id, name: "a.bin".into(), media_type: String::new(), bytes: file[..].into(), preview: None };
         client.core.send(Command::File(FileCommand::Post { job: 1, server: 1, post, files: vec![sending] }));
         client.wait(|e| matches!(e, Event::File(FileEvent::Sent(1))).then_some(()));
         client.core.send(Command::File(FileCommand::Cancel(1)));
@@ -209,5 +213,45 @@ fn files_go_on_the_bulk_stream_only_if_the_server_has_one() {
             };
             assert_eq!(on_bulk, upload && version >= bulk::SINCE, "v{version}");
         }
+    }
+}
+
+#[test]
+fn previews_follow_their_files_to_servers_that_know_them() {
+    for version in [PREVIEWS_SINCE - 1, PROTOCOL_VERSION] {
+        let client = Client::connect(version, &[]);
+        let ids = [(); 4].map(|()| new_id().unwrap());
+        // One that's ready while the message is on its way, one that won't be, one that saves nothing
+        // and a file without.
+        let [(late, a), (never, b), (large, c)] = [(); 3].map(|()| Preview::new());
+        let files = ids.into_iter().zip([Some(a), Some(b), Some(c), None]);
+        let files = files.map(|(id, preview)| OutgoingFile {
+            id,
+            name: "a.png".into(),
+            media_type: "image/png".into(),
+            bytes: vec![1; 1000].into(),
+            preview,
+        });
+        large.made(vec![2; 1000].into());
+        let post = Post { channel: 1, body: "look".into(), pings: vec![], role_pings: vec![], reply_to: None };
+        client.core.send(Command::File(FileCommand::Post { job: 1, server: 1, post, files: files.collect() }));
+        std::thread::sleep(Duration::from_millis(100));
+        late.made(vec![2; 30].into());
+        drop(never);
+
+        let mut sent = Vec::new();
+        let named = loop {
+            match client.heard.recv_timeout(Duration::from_secs(10)).expect("the server hears it").1 {
+                ClientMsg::StartUpload { id, size, preview_of, .. } => sent.push((id, size, preview_of)),
+                ClientMsg::SendText { attachments, .. } => break attachments,
+                _ => {}
+            }
+        };
+        assert_eq!(named, ids, "v{version}: the message doesn't name previews");
+        let previews: Vec<_> = sent.extract_if(.., |(id, ..)| !ids.contains(id)).collect();
+        assert_eq!(sent, ids.map(|id| (id, 1000, None)));
+        let previews: Vec<_> = previews.into_iter().map(|(_, size, of)| (size, of)).collect();
+        let want = (version >= PREVIEWS_SINCE).then_some((30, Some(ids[0])));
+        assert_eq!(previews, Vec::from_iter(want), "v{version}");
     }
 }

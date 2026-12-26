@@ -203,7 +203,14 @@ pub(crate) mod tests {
 
     fn start(id: AttachmentId, channel: ChannelId, size: usize) -> ClientMsg {
         let target = UploadTarget::Channel(channel);
-        ClientMsg::StartUpload { id, target, name: "a.bin".into(), media_type: String::new(), size: size as u64 }
+        ClientMsg::StartUpload {
+            id,
+            target,
+            name: "a.bin".into(),
+            media_type: String::new(),
+            size: size as u64,
+            preview_of: None,
+        }
     }
 
     fn text(channel: ChannelId, attachments: Vec<AttachmentId>) -> ClientMsg {

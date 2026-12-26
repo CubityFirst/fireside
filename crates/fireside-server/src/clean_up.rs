@@ -347,6 +347,8 @@ mod tests {
                  WHERE id / 2 % 2 = 0",
                 "INSERT INTO attachments (id, file, uploader, channel_id, name, media_type, size, created_at)
                  SELECT randomblob(16), 'unsent-' || id, 'ash', id, 'a', '', 5000, 1 FROM channels WHERE id >= 100",
+                "INSERT INTO attachment_previews (id, attachment_id, file, size)
+                 SELECT randomblob(16), id, 'preview-' || file, 900 FROM attachments WHERE rowid % 3 > 0",
                 "INSERT INTO channel_overwrites SELECT id, 0, 0, 0 FROM channels WHERE id >= 100",
                 "INSERT INTO webhooks (channel_id, name, secret_hash, owner_uid)
                  SELECT id, 'hook', x'00', 'ash' FROM channels WHERE id >= 100",
@@ -623,6 +625,7 @@ mod tests {
             name: "a".into(),
             media_type: String::new(),
             size,
+            preview_of: None,
         };
         ash.send(ClientMsg::JoinVoice { channel: 100 }).await;
         ash.send(start(unsent, 3)).await;

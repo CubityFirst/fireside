@@ -9,6 +9,8 @@
 //!   claimed it only the uploader, along with the moderators while the message is held for them
 //!   (see [`crate::automod`]). Anyone else hears what they'd hear about a file that doesn't
 //!   exist.
+//! - **Previews** of channel pictures are in a table of their own, and belong to a file: who may
+//!   fetch one, and how long it's kept, is whatever goes for its file at that moment.
 //! - **Space** is bounded per file, per member and in total ([`Config`]), counting uploads still
 //!   on their way at their full size, so many at once can't slip past together. A full server
 //!   refuses new files rather than delete old ones.
@@ -24,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fireside_identity::Uid;
-use fireside_proto::attachment::{self, CHUNK, MAX_FILE_BYTES, MAX_PER_MESSAGE};
+use fireside_proto::attachment::{self, CHUNK, MAX_FILE_BYTES, MAX_PER_MESSAGE, MAX_PREVIEW_BYTES, Preview};
 use fireside_proto::{
     Attachment, AttachmentId, AttachmentLimits, ChannelId, MessageId, Permissions, ServerMsg, TextMessage,
     UploadTarget, UserInfo,
@@ -251,6 +253,7 @@ struct Upload {
     name: String,
     media_type: String,
     size: u64,
+    preview_of: Option<AttachmentId>,
     received: u64,
     out: fs::File,
     partial: Partial,
@@ -285,6 +288,7 @@ pub struct Offer {
     pub name: String,
     pub media_type: String,
     pub size: u64,
+    pub preview_of: Option<AttachmentId>,
 }
 
 /// One connection's uploads. Unfinished ones go with it.
@@ -306,7 +310,7 @@ impl Uploads {
 
     /// How much of the file is here already: none, or all of it.
     async fn begin(&mut self, ctx: &Ctx, me: &UserInfo, offer: Offer) -> anyhow::Result<Result<u64, String>> {
-        let Offer { id, target, name, media_type, size } = offer;
+        let Offer { id, target, name, media_type, size, preview_of } = offer;
         let config = ctx.config().attachments.clone();
         if !config.enabled {
             return Ok(Err("this server doesn't take files".into()));
@@ -324,9 +328,25 @@ impl Uploads {
         if size > most {
             return Ok(Err(format!("files here can be at most {}", attachment::size_label(config.max_bytes()))));
         }
+        if let Some(of) = preview_of {
+            if size == 0 || size > MAX_PREVIEW_BYTES {
+                let most = attachment::size_label(MAX_PREVIEW_BYTES);
+                return Ok(Err(format!("a picture's preview can be at most {most}")));
+            }
+            let of = ctx.db.attachment(of).await?;
+            let theirs = of.is_some_and(|f| !f.claimed && f.uploader == me.uid && f.target == target);
+            if !theirs || matches!(target, UploadTarget::Dm(_)) {
+                return Ok(Err(NO_FILE.into()));
+            }
+        }
         // Sent before, on a connection that broke before its message went out.
-        if let Some(stored) = ctx.db.attachment(id).await? {
+        let stored = match ctx.db.attachment(id).await? {
+            Some(file) => Some((file, None)),
+            None => ctx.db.preview(id).await?.map(|(preview, of)| (preview, Some(of))),
+        };
+        if let Some((stored, of)) = stored {
             let same = stored.uploader == me.uid && stored.target == target && stored.size == size && !stored.claimed;
+            let same = same && of == preview_of;
             return Ok(if same { Ok(size) } else { Err("that file has already been sent".into()) });
         }
         if self.open.len() >= MAX_OPEN {
@@ -352,7 +372,7 @@ impl Uploads {
             }
         };
         let partial = Partial { path, file, keep: false };
-        let upload = Upload { target, name, media_type, size, received: 0, out, partial, _room: room };
+        let upload = Upload { target, name, media_type, size, preview_of, received: 0, out, partial, _room: room };
         self.open.insert(id, upload);
         if size == 0 { self.finish(ctx, me, id).await } else { Ok(Ok(0)) }
     }
@@ -415,9 +435,15 @@ impl Uploads {
             held: false,
         };
         let _gate = ctx.attachments.gate.lock().await;
-        // `false`: another connection got there first with the same id.
-        if !ctx.db.add_attachment(id, &stored, &upload.name, &upload.media_type).await? {
-            return Ok(Err("that file has already been sent".into()));
+        // `false`: another connection got there first with the same id, or a preview's file went or was
+        // sent meanwhile.
+        let added = match upload.preview_of {
+            None => ctx.db.add_attachment(id, &stored, &upload.name, &upload.media_type).await?,
+            Some(of) => ctx.db.add_preview(id, of, &stored).await?,
+        };
+        if !added {
+            let why = if upload.preview_of.is_some() { NO_FILE } else { "that file has already been sent" };
+            return Ok(Err(why.into()));
         }
         // Straight away, so nothing can come between: if the server stops here, `drop_strays`
         // does it.
@@ -469,7 +495,15 @@ async fn may_upload(ctx: &Ctx, me: &UserInfo, target: &UploadTarget) -> anyhow::
 /// `viewer` may have it.
 pub async fn fetch(ctx: &Ctx, viewer: Option<&UserInfo>, id: AttachmentId, offset: u64) -> anyhow::Result<ServerMsg> {
     let missing = ServerMsg::AttachmentUnavailable { id };
-    let (Some(viewer), Some(stored)) = (viewer, ctx.db.attachment(id).await?) else { return Ok(missing) };
+    let Some(viewer) = viewer else { return Ok(missing) };
+    let stored = match ctx.db.attachment(id).await? {
+        Some(file) => file,
+        // A preview says what its file does about who may have it.
+        None => match ctx.db.preview(id).await? {
+            Some((preview, _)) => preview,
+            None => return Ok(missing),
+        },
+    };
     let theirs = stored.uploader == viewer.uid;
     let allowed = match &stored.target {
         _ if !stored.claimed => theirs,
@@ -513,6 +547,9 @@ pub struct Stored {
     /// That message is waiting for a moderator (see [`crate::automod`]).
     held: bool,
 }
+
+/// Why a preview isn't taken.
+const NO_FILE: &str = "there's no file of yours waiting for that preview";
 
 /// Why a message's files can't go with it.
 pub const FILES_MISSING: &str = "a file you attached isn't on the server any more; attach it again";
@@ -599,6 +636,38 @@ impl Db {
         }))
     }
 
+    /// A preview, as its file but for where it is and how large, and that file's id.
+    async fn preview(&self, id: AttachmentId) -> anyhow::Result<Option<(Stored, AttachmentId)>> {
+        let row: Option<(Vec<u8>, String, i64)> =
+            sqlx::query_as("SELECT attachment_id, file, size FROM attachment_previews WHERE id = ?")
+                .bind(&id.0[..])
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((of, file, size)) = row else { return Ok(None) };
+        let of = AttachmentId(of.try_into().map_err(|_| anyhow::anyhow!("a preview's file has a broken id"))?);
+        let stored = self.attachment(of).await?;
+        Ok(stored.map(|stored| (Stored { file, size: size as u64, ..stored }, of)))
+    }
+
+    /// Records the preview of a file that's waiting for its message. False if there's no such file,
+    /// it has a preview, or something else has its id.
+    async fn add_preview(&self, id: AttachmentId, of: AttachmentId, preview: &Stored) -> anyhow::Result<bool> {
+        let done = sqlx::query(
+            "INSERT INTO attachment_previews (id, attachment_id, file, size)
+             SELECT ?1, id, ?3, ?4 FROM attachments
+             WHERE id = ?2 AND uploader = ?5 AND claimed = 0 AND NOT EXISTS (SELECT 1 FROM attachments WHERE id = ?1)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&id.0[..])
+        .bind(&of.0[..])
+        .bind(&preview.file)
+        .bind(preview.size as i64)
+        .bind(&preview.uploader)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// Records an uploaded file. False if there's one with its id.
     async fn add_attachment(
         &self,
@@ -613,7 +682,8 @@ impl Db {
         };
         let done = sqlx::query(
             "INSERT INTO attachments (id, file, uploader, channel_id, dm_to, name, media_type, size, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+             WHERE NOT EXISTS (SELECT 1 FROM attachment_previews WHERE id = ?1) ON CONFLICT (id) DO NOTHING",
         )
         .bind(&id.0[..])
         .bind(&stored.file)
@@ -634,7 +704,8 @@ impl Db {
         let (total, theirs): (i64, i64) = sqlx::query_as(
             "SELECT COALESCE(SUM(MAX(size, ?1)), 0),
                     COALESCE(SUM(CASE WHEN uploader = ?2 THEN MAX(size, ?1) ELSE 0 END), 0)
-             FROM attachments",
+             FROM (SELECT uploader, size FROM attachments UNION ALL
+                   SELECT a.uploader, p.size FROM attachment_previews p JOIN attachments a ON a.id = p.attachment_id)",
         )
         .bind(MIN_COST as i64)
         .bind(uid)
@@ -643,14 +714,18 @@ impl Db {
         Ok((total as u64, theirs as u64))
     }
 
-    /// Deletes a file of `uid`'s that no message has claimed.
+    /// Deletes a file of `uid`'s that no message has claimed, or the preview of one.
     async fn drop_unclaimed(&self, id: AttachmentId, uid: &str) -> anyhow::Result<bool> {
-        let done = sqlx::query("DELETE FROM attachments WHERE id = ? AND uploader = ? AND claimed = 0")
-            .bind(&id.0[..])
-            .bind(uid)
-            .execute(&self.pool)
-            .await?;
-        Ok(done.rows_affected() > 0)
+        for sql in [
+            "DELETE FROM attachments WHERE id = ? AND uploader = ? AND claimed = 0",
+            "DELETE FROM attachment_previews WHERE id = ?
+             AND attachment_id IN (SELECT id FROM attachments WHERE uploader = ? AND claimed = 0)",
+        ] {
+            if sqlx::query(sql).bind(&id.0[..]).bind(uid).execute(&self.pool).await?.rows_affected() > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether every one of `ids` is an unclaimed file of `uid`'s for `channel`.
@@ -684,9 +759,9 @@ impl Db {
     }
 
     async fn attachment_file_known(&self, file: &str) -> anyhow::Result<bool> {
-        let row: Option<(i64,)> =
-            sqlx::query_as("SELECT 1 FROM attachments WHERE file = ?").bind(file).fetch_optional(&self.pool).await?;
-        Ok(row.is_some())
+        let known = "SELECT EXISTS (SELECT 1 FROM attachments WHERE file = ?1)
+                         OR EXISTS (SELECT 1 FROM attachment_previews WHERE file = ?1)";
+        Ok(sqlx::query_scalar(known).bind(file).fetch_one(&self.pool).await?)
     }
 
     async fn attachment_trash(&self) -> anyhow::Result<Vec<String>> {
@@ -710,7 +785,8 @@ impl Db {
             return Ok(());
         }
         let mut query = sqlx::QueryBuilder::new(
-            "SELECT message_id, id, name, media_type, size FROM attachments WHERE message_id IN (",
+            "SELECT message_id, a.id, name, media_type, a.size, p.id, p.size
+             FROM attachments a LEFT JOIN attachment_previews p ON p.attachment_id = a.id WHERE message_id IN (",
         );
         let mut list = query.separated(", ");
         for m in &messages {
@@ -720,11 +796,10 @@ impl Db {
             }
         }
         list.push_unseparated(") ORDER BY message_id, position");
-        let rows: Vec<(MessageId, Vec<u8>, String, String, i64)> = query.build_query_as().fetch_all(&self.pool).await?;
+        let rows: Vec<FileRow> = query.build_query_as().fetch_all(&self.pool).await?;
         let mut files: HashMap<MessageId, Vec<Attachment>> = HashMap::new();
-        for (message, id, name, media_type, size) in rows {
-            let Ok(id) = id.try_into().map(AttachmentId) else { continue };
-            files.entry(message).or_default().push(Attachment { id, name, media_type, size: size as u64 });
+        for (message, file) in rows.into_iter().filter_map(file_from_row) {
+            files.entry(message).or_default().push(file);
         }
         for m in &mut messages {
             m.attachments = files.get(&m.id).cloned().unwrap_or_default();
@@ -737,6 +812,16 @@ impl Db {
         }
         Ok(())
     }
+}
+
+/// The message it's on, then id, name, type and size of a file, then id and size of its preview.
+pub(crate) type FileRow = (MessageId, Vec<u8>, String, String, i64, Option<Vec<u8>>, Option<i64>);
+
+pub(crate) fn file_from_row(row: FileRow) -> Option<(MessageId, Attachment)> {
+    let (message, id, name, media_type, size, preview, preview_size) = row;
+    let parse = |id: Vec<u8>| id.try_into().ok().map(AttachmentId);
+    let preview = preview.and_then(parse).zip(preview_size).map(|(id, size)| Preview { id, size: size as u64 });
+    Some((message, Attachment { id: parse(id)?, name, media_type, size: size as u64, preview }))
 }
 
 /// For a client from before [`attachment::SINCE`], which would show nothing: the names of a
@@ -765,7 +850,7 @@ mod tests {
     }
 
     fn start(id: AttachmentId, target: UploadTarget, name: &str, size: u64) -> ClientMsg {
-        ClientMsg::StartUpload { id, target, name: name.into(), media_type: "image/png".into(), size }
+        ClientMsg::StartUpload { id, target, name: name.into(), media_type: "image/png".into(), size, preview_of: None }
     }
 
     /// Uploads a whole file, and returns the last thing the server said about it.
@@ -776,6 +861,23 @@ mod tests {
             d.send(ClientMsg::UploadChunk { id, data: chunk.to_vec() }).await;
         }
         d.received().pop().expect("an answer")
+    }
+
+    /// Uploads a whole preview of `of`, and returns the last thing the server said about it.
+    async fn upload_preview(
+        d: &mut Device,
+        id: AttachmentId,
+        of: AttachmentId,
+        target: UploadTarget,
+        data: &[u8],
+    ) -> ServerMsg {
+        d.received();
+        let (name, media_type, size) = (String::new(), String::new(), data.len() as u64);
+        d.send(ClientMsg::StartUpload { id, target, name, media_type, size, preview_of: Some(of) }).await;
+        for chunk in data.chunks(CHUNK) {
+            d.send(ClientMsg::UploadChunk { id, data: chunk.to_vec() }).await;
+        }
+        d.received().into_iter().rfind(|m| !matches!(m, ServerMsg::Text(_))).expect("an answer")
     }
 
     fn text(channel: ChannelId, body: &str, attachments: &[AttachmentId]) -> ClientMsg {
@@ -921,6 +1023,169 @@ mod tests {
         );
         bo.send(text(channel, "words are fine", &[])).await;
         assert!(posted(&mut bo).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_preview_is_for_whoever_may_have_its_file() {
+        let s = server().await;
+        let channel = general(&s.ctx);
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let mut bo = Device::connect(&s.ctx, "bo", false).await;
+        let here = || UploadTarget::Channel(channel);
+        let small = bytes(CHUNK + 7);
+        upload(&mut admin, id(1), here(), "a.png", &bytes(CHUNK * 3)).await;
+        assert_eq!(upload_preview(&mut admin, id(11), id(1), here(), &small).await, done(id(11), small.len()));
+        assert_eq!(download(&mut bo, id(11)).await, None, "not sent yet");
+        assert_eq!(download(&mut admin, id(11)).await.as_ref(), Some(&small));
+
+        upload(&mut admin, id(2), here(), "b.png", b"none of this one").await;
+        admin.send(text(channel, "look", &[id(1), id(2)])).await;
+        let m = posted(&mut bo).unwrap();
+        let previews: Vec<_> = m.attachments.iter().map(|a| a.preview).collect();
+        assert_eq!(previews, [Some(Preview { id: id(11), size: small.len() as u64 }), None]);
+        assert_eq!(download(&mut bo, id(11)).await.as_ref(), Some(&small));
+        assert_eq!(s.ctx.db.history(channel).await.unwrap().pop().unwrap().attachments, m.attachments);
+
+        admin.send(deny_everyone(channel, Permissions::VIEW_CHANNELS)).await;
+        for file in [id(1), id(11)] {
+            assert_eq!(download(&mut bo, file).await, None);
+        }
+        assert_eq!(download(&mut admin, id(11)).await, Some(small));
+
+        // It goes with the message, and there's nothing of it left on disk.
+        admin.send(ClientMsg::DeleteMessage { channel, message: m.id }).await;
+        assert_eq!(download(&mut admin, id(11)).await, None, "gone at once");
+        sweep(&s.ctx).await.unwrap();
+        assert!(on_disk(&s).is_empty());
+        assert!(s.ctx.db.attachment_trash().await.unwrap().is_empty());
+        assert_eq!(s.ctx.db.attachment_bytes("admin").await.unwrap(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn previews_are_only_for_files_that_wait_for_their_message() {
+        let s = server().await;
+        let channel = general(&s.ctx);
+        let bo_uid = person();
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        let mut bo = Device::connect(&s.ctx, &bo_uid, false).await;
+        let mut admin = Device::connect(&s.ctx, "admin", true).await;
+        let here = || UploadTarget::Channel(channel);
+        let spare = AdminAction::CreateChannel { name: "spare".into(), kind: ChannelKind::Text, category: None };
+        admin.send(ClientMsg::Admin(spare)).await;
+        let elsewhere = s.ctx.channels().iter().map(|c| c.id).max().unwrap();
+        assert_ne!(elsewhere, channel);
+        for n in [1, 2] {
+            upload(&mut ash, id(n), here(), "a.png", &bytes(900)).await;
+        }
+        upload(&mut ash, id(3), UploadTarget::Dm(bo_uid.clone()), "", &bytes(900)).await;
+
+        // Nothing there, somebody else's, for another channel, and of a file only the message may tell of.
+        assert_eq!(refusal(upload_preview(&mut ash, id(11), id(9), here(), b"x").await), NO_FILE);
+        assert_eq!(refusal(upload_preview(&mut bo, id(11), id(1), here(), b"x").await), NO_FILE);
+        let other = UploadTarget::Channel(elsewhere);
+        assert_eq!(refusal(upload_preview(&mut ash, id(11), id(1), other, b"x").await), NO_FILE);
+        let private = UploadTarget::Dm(bo_uid.clone());
+        assert_eq!(refusal(upload_preview(&mut ash, id(11), id(3), private, b"x").await), NO_FILE);
+        // Too big, or nothing at all.
+        let most = vec![1; MAX_PREVIEW_BYTES as usize + 1];
+        for size in [0, most.len()] {
+            assert!(refusal(upload_preview(&mut ash, id(11), id(1), here(), &most[..size]).await).contains("at most"));
+        }
+        // The id of a file, or of another preview.
+        assert!(refusal(upload_preview(&mut ash, id(2), id(1), here(), b"x").await).contains("already"));
+        assert_eq!(upload_preview(&mut ash, id(11), id(1), here(), b"small").await, done(id(11), 5));
+        assert!(refusal(upload_preview(&mut ash, id(11), id(2), here(), b"small").await).contains("already"));
+        assert!(refusal(upload(&mut ash, id(11), here(), "a.png", b"small").await).contains("already"));
+        assert!(refusal(upload(&mut bo, id(11), here(), "a.png", b"small").await).contains("already"));
+        // Asked again after reconnecting, it's there.
+        assert_eq!(upload_preview(&mut ash, id(11), id(1), here(), b"small").await, done(id(11), 5));
+        // One each.
+        assert_eq!(refusal(upload_preview(&mut ash, id(12), id(1), here(), b"other").await), NO_FILE);
+        // It isn't a file a message can have, and nobody else can take it back.
+        ash.send(text(channel, "", &[id(11)])).await;
+        assert_eq!(errors(&ash.received()), [FILES_MISSING]);
+        bo.send(ClientMsg::CancelUpload { id: id(11) }).await;
+        assert_eq!(download(&mut ash, id(11)).await, Some(b"small".to_vec()));
+
+        ash.send(text(channel, "", &[id(1), id(2)])).await;
+        assert_eq!(posted(&mut bo).unwrap().attachments[0].preview, Some(Preview { id: id(11), size: 5 }));
+        // What's been sent stays as it was: no taking back, changing or adding.
+        ash.send(ClientMsg::CancelUpload { id: id(11) }).await;
+        assert_eq!(download(&mut bo, id(11)).await, Some(b"small".to_vec()));
+        for (preview, of) in [(11, 1), (12, 1), (12, 2)] {
+            assert_eq!(refusal(upload_preview(&mut ash, id(preview), id(of), here(), b"later").await), NO_FILE);
+        }
+        assert_eq!(on_disk(&s).len(), 4, "nothing of what was refused");
+    }
+
+    #[tokio::test]
+    async fn a_preview_that_comes_too_late_leaves_nothing() {
+        let s = server().await;
+        let channel = general(&s.ctx);
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        let half = |id, of| ClientMsg::StartUpload {
+            id,
+            target: UploadTarget::Channel(channel),
+            name: String::new(),
+            media_type: String::new(),
+            size: 3,
+            preview_of: Some(of),
+        };
+        // The file is sent, or taken back, while its preview is on its way.
+        for (n, sent) in [(1, true), (2, false)] {
+            upload(&mut ash, id(n), UploadTarget::Channel(channel), "a.png", b"file").await;
+            ash.send(half(id(n + 10), id(n))).await;
+            ash.send(if sent { text(channel, "", &[id(n)]) } else { ClientMsg::CancelUpload { id: id(n) } }).await;
+            ash.received();
+            ash.send(ClientMsg::UploadChunk { id: id(n + 10), data: vec![1; 3] }).await;
+            assert_eq!(refusal(ash.received().pop().unwrap()), NO_FILE);
+        }
+        sweep(&s.ctx).await.unwrap();
+        assert_eq!(on_disk(&s).len(), 1);
+        assert_eq!(s.ctx.db.history(channel).await.unwrap()[0].attachments[0].preview, None);
+    }
+
+    #[tokio::test]
+    async fn previews_are_kept_as_long_as_their_files_and_count_as_space() {
+        let mut s = server().await;
+        let channel = general(&s.ctx);
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        let here = || UploadTarget::Channel(channel);
+        for n in 1..=3 {
+            upload(&mut ash, id(n), here(), "a.png", &bytes(20_000)).await;
+            assert_eq!(upload_preview(&mut ash, id(n + 10), id(n), here(), &bytes(6000)).await, done(id(n + 10), 6000));
+        }
+        assert_eq!(s.ctx.db.attachment_bytes("ash").await.unwrap(), (78_000, 78_000));
+        assert_eq!(s.ctx.db.attachment_bytes("bo").await.unwrap(), (78_000, 0));
+        // One's sent, one's taken back by itself, and one is taken back with its file.
+        ash.send(text(channel, "", &[id(1)])).await;
+        ash.send(ClientMsg::CancelUpload { id: id(12) }).await;
+        assert!(download(&mut ash, id(2)).await.is_some());
+        ash.send(ClientMsg::CancelUpload { id: id(3) }).await;
+        for gone in [12, 3, 13] {
+            assert_eq!(download(&mut ash, id(gone)).await, None, "{gone}");
+        }
+        sweep(&s.ctx).await.unwrap();
+        assert_eq!(on_disk(&s).len(), 3);
+        // The room is given back, and a restart keeps what's wanted.
+        assert_eq!(upload_preview(&mut ash, id(12), id(2), here(), b"again").await, done(id(12), 5));
+        s.restart().await;
+        super::start(&s.ctx).await;
+        sweep(&s.ctx).await.unwrap();
+        assert_eq!(on_disk(&s).len(), 4);
+        // Never sent, both expire. Sent, both stay.
+        age(&s, UNCLAIMED_SECS + 60).await;
+        sweep(&s.ctx).await.unwrap();
+        assert_eq!(on_disk(&s).len(), 2);
+        let mut ash = Device::connect(&s.ctx, "ash", false).await;
+        assert!(download(&mut ash, id(1)).await.is_some() && download(&mut ash, id(11)).await.is_some());
+
+        // No room for the preview: the file still goes.
+        s.ctx.update_config(|c| c.attachments.max_member_mb = 1).unwrap();
+        upload(&mut ash, id(4), here(), "a.png", &bytes((1 << 20) - 30_000)).await;
+        assert!(refusal(upload_preview(&mut ash, id(14), id(4), here(), &bytes(6000)).await).contains("each member"));
+        ash.send(text(channel, "", &[id(4)])).await;
+        assert_eq!(posted(&mut ash).unwrap().attachments[0].preview, None);
     }
 
     #[tokio::test]
@@ -1259,7 +1524,7 @@ mod tests {
         let s = server().await;
         let (ash_uid, bo_uid, cy_uid) = (person(), person(), person());
         let mut ash = Device::connect(&s.ctx, &ash_uid, false).await;
-        let _bo = Device::connect(&s.ctx, &bo_uid, false).await;
+        let mut bo = Device::connect(&s.ctx, &bo_uid, false).await;
         let _cy = Device::connect(&s.ctx, &cy_uid, false).await;
         let channel = general(&s.ctx);
         upload(&mut ash, id(1), UploadTarget::Dm(cy_uid.clone()), "", b"for cy").await;
@@ -1269,8 +1534,18 @@ mod tests {
             assert_eq!(rejected(&mut ash), Some(DmRejectReason::FilesMissing));
         }
         assert!(s.ctx.db.pending_dms(&bo_uid).await.unwrap().is_empty(), "nothing half sent");
-        ash.send(dm(&bo_uid, 4, &[id(1); MAX_PER_MESSAGE + 1])).await;
+        ash.send(dm(&bo_uid, 4, &[id(1); 2 * MAX_PER_MESSAGE + 1])).await;
         assert_eq!(rejected(&mut ash), Some(DmRejectReason::Invalid));
+        // As many files as there can be, each with a preview.
+        let all: Vec<_> = (100..100 + 2 * MAX_PER_MESSAGE as u8).map(id).collect();
+        for file in &all {
+            upload(&mut ash, *file, UploadTarget::Dm(bo_uid.clone()), "", b"x").await;
+        }
+        ash.send(dm(&bo_uid, 5, &all)).await;
+        assert_eq!(rejected(&mut ash), None);
+        let waiting = s.ctx.db.pending_dms(&bo_uid).await.unwrap().iter().map(|d| d.id).collect();
+        bo.send(ClientMsg::AckDms { ids: waiting }).await;
+        assert!(download(&mut bo, all[19]).await.is_some());
         // An encrypted file can't be posted in a channel.
         ash.send(text(channel, "", &[id(1)])).await;
         assert_eq!(errors(&ash.received()), [FILES_MISSING]);

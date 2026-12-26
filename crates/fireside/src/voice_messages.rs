@@ -388,7 +388,7 @@ impl State {
             let message = VoiceMessage::parse(&bytes)?;
             let (name, media_type) = (file_name(message.ms()), MEDIA_TYPE.to_owned());
             // An id of its own: the other one is in the file.
-            let file = OutgoingFile { id: files::new_id()?, name, media_type, bytes: bytes.into() };
+            let file = OutgoingFile { id: files::new_id()?, name, media_type, bytes: bytes.into(), preview: None };
             Ok(Kept { file, message: Arc::new(message), note: note.clone() })
         });
         let v = &mut self.voice_messages;
@@ -1137,6 +1137,7 @@ mod tests {
             source: source(1, size),
             name: name.into(),
             media_type: media_type.into(),
+            preview: None,
         };
         assert_eq!(is_voice_message(&item("Voice message 1m05s.ogg", MEDIA_TYPE, 9_000)), Some(65_000));
         assert_eq!(is_voice_message(&item("Voice message 1m05s.ogg", "application/pdf", 9_000)), None);

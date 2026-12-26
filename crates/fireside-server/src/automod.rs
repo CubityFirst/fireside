@@ -16,8 +16,8 @@ use std::collections::HashSet;
 use fireside_proto::audit::{AuditEntry, AuditKind};
 use fireside_proto::automod::{self, HeldMessage, HeldOutcome, HeldReview, MAX_HELD, MAX_HELD_EACH, MAX_WORDS};
 use fireside_proto::{
-    Attachment, AttachmentId, ChannelId, CustomEmoji, MassMention, MessageId, Permissions, ScheduledId, ServerMsg,
-    SessionId, UserInfo, channel_link, emoji,
+    AttachmentId, ChannelId, CustomEmoji, MassMention, MessageId, Permissions, ScheduledId, ServerMsg, SessionId,
+    UserInfo, channel_link, emoji,
 };
 use sqlx::{FromRow, Row};
 
@@ -206,16 +206,16 @@ impl Db {
         }
         // For the files of what they answer.
         self.add_attachments(held.iter_mut().map(|h| &mut h.message)).await?;
-        let files: Vec<(MessageId, Vec<u8>, String, String, i64)> = sqlx::query_as(
-            "SELECT held_id, id, name, media_type, size FROM attachments WHERE held_id IS NOT NULL
-             ORDER BY held_id, position",
+        let files: Vec<crate::attachments::FileRow> = sqlx::query_as(
+            "SELECT held_id, a.id, name, media_type, a.size, p.id, p.size
+             FROM attachments a LEFT JOIN attachment_previews p ON p.attachment_id = a.id
+             WHERE held_id IS NOT NULL ORDER BY held_id, position",
         )
         .fetch_all(&self.pool)
         .await?;
-        for (message, id, name, media_type, size) in files {
-            let Ok(id) = id.try_into().map(AttachmentId) else { continue };
+        for (message, file) in files.into_iter().filter_map(crate::attachments::file_from_row) {
             if let Some(held) = held.iter_mut().find(|h| h.message.id == message) {
-                held.message.attachments.push(Attachment { id, name, media_type, size: size as u64 });
+                held.message.attachments.push(file);
             }
         }
         Ok(held)
@@ -462,7 +462,7 @@ impl Ctx {
 
 #[cfg(test)]
 mod tests {
-    use fireside_proto::attachment::UploadTarget;
+    use fireside_proto::attachment::{Preview, UploadTarget};
     use fireside_proto::audit::{self, AuditChange, AuditField, AuditFilter};
     use fireside_proto::{AdminAction, ChannelKind, ClientMsg, EVERYONE_ROLE, RoleId, TextMessage};
 
@@ -848,12 +848,19 @@ mod tests {
     #[tokio::test]
     async fn only_moderators_can_open_its_files_until_its_approved() {
         let mut r = room().await;
-        let id = AttachmentId([7; 16]);
-        let (name, media_type) = ("pic.png".to_owned(), "image/png".to_owned());
-        r.ash
-            .send(ClientMsg::StartUpload { id, target: UploadTarget::Channel(r.general), name, media_type, size: 3 })
-            .await;
-        r.ash.send(ClientMsg::UploadChunk { id, data: vec![1, 2, 3] }).await;
+        let [id, preview] = [7, 8].map(|n| AttachmentId([n; 16]));
+        for (upload, size, preview_of) in [(id, 3, None), (preview, 2, Some(id))] {
+            let start = ClientMsg::StartUpload {
+                id: upload,
+                target: UploadTarget::Channel(r.general),
+                name: "pic.png".into(),
+                media_type: "image/png".into(),
+                size,
+                preview_of,
+            };
+            r.ash.send(start).await;
+            r.ash.send(ClientMsg::UploadChunk { id: upload, data: vec![1; size as usize] }).await;
+        }
         r.ash.received();
         let mut msg = say(r.general, "bad");
         if let ClientMsg::SendText { attachments, .. } = &mut msg {
@@ -862,6 +869,7 @@ mod tests {
         r.ash.send(msg.clone()).await;
         let waiting = held(&r.ash.received())[0].message.clone();
         assert_eq!(waiting.attachments[0].name, "pic.png");
+        assert_eq!(waiting.attachments[0].preview, Some(Preview { id: preview, size: 2 }), "to see it by");
         // It's taken, though the message isn't out.
         r.ash.send(msg).await;
         assert_eq!(errors(&r.ash.received()), [crate::attachments::FILES_MISSING]);
@@ -869,8 +877,13 @@ mod tests {
         let can = |d: &Device| {
             let (ctx, me) = (ctx.clone(), ctx.hub.user(d.session()));
             async move {
-                let got = crate::attachments::fetch(&ctx, me.as_ref(), id, 0).await.unwrap();
-                matches!(got, ServerMsg::AttachmentChunk { .. })
+                let mut can = Vec::new();
+                for id in [id, preview] {
+                    let got = crate::attachments::fetch(&ctx, me.as_ref(), id, 0).await.unwrap();
+                    can.push(matches!(got, ServerMsg::AttachmentChunk { .. }));
+                }
+                assert_eq!(can[0], can[1], "a preview is for whoever may have its file");
+                can[0]
             }
         };
         assert_eq!([can(&r.moderator).await, can(&r.ash).await, can(&r.wren).await], [true, true, false]);
@@ -880,6 +893,21 @@ mod tests {
         r.moderator.send(review(waiting.id, true)).await;
         assert!(can(&r.wren).await);
         assert_eq!(r.history().await[0].attachments, waiting.attachments);
+
+        // Turned down, both are gone, for moderators too. As they'd be with a message that's deleted.
+        sqlx::query("UPDATE attachments SET message_id = NULL, held_id = ?")
+            .bind(r.held("bad").await)
+            .execute(&ctx.db.pool)
+            .await
+            .unwrap();
+        assert!(can(&r.moderator).await && !can(&r.wren).await);
+        let again = r.waiting().await.pop().unwrap();
+        assert_eq!(again.message.attachments, waiting.attachments);
+        r.moderator.send(review(again.message.id, false)).await;
+        crate::attachments::sweep(&ctx).await.unwrap();
+        assert!(!can(&r.moderator).await && !can(&r.ash).await);
+        let left = "SELECT (SELECT COUNT(*) FROM attachment_previews) + (SELECT COUNT(*) FROM attachment_trash)";
+        assert_eq!(sqlx::query_scalar::<_, i64>(left).fetch_one(&ctx.db.pool).await.unwrap(), 0);
     }
 
     #[tokio::test]

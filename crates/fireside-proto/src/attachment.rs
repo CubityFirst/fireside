@@ -16,6 +16,15 @@
 //! **Direct messages.** The server gets ciphertext and its size, nothing else: the name, type,
 //! real size and key travel inside the encrypted message (see [`crate::dm::DmAttachment`]).
 //!
+//! **Previews.** A photo can be megabytes, and chat shows it small. So whoever sends one makes a
+//! small copy of it, which chat loads instead; the file itself is only fetched to open or save it.
+//! The sender makes it because the server can't look into a direct message. For a channel it's
+//! uploaded after its file, naming that in [`crate::ClientMsg::StartUpload`], and belongs to it from
+//! then on: whoever may fetch the file may fetch its preview ([`Attachment::preview`]), and it's
+//! deleted with it. For a direct message it's one more encrypted file, which only the message says
+//! is a preview ([`crate::dm::DmAttachment::preview`]). It comes from someone else's app like the
+//! file does, so check it ([`Preview::acceptable`], [`is_preview`]) and fall back on the file.
+//!
 //! Names and types come from other people. Run them through [`clean_name`] and
 //! [`clean_media_type`] on the way in, whoever sent them.
 
@@ -25,6 +34,13 @@ use crate::ChannelId;
 
 /// Protocol version that added attachments. Older servers don't know any of these messages.
 pub const SINCE: u32 = 30;
+/// Protocol version that added previews of pictures.
+pub const PREVIEWS_SINCE: u32 = 59;
+/// Largest preview of a picture, in bytes.
+pub const MAX_PREVIEW_BYTES: u64 = 1024 * 1024;
+/// Most pixels along either side of a preview. Chat shows pictures at most 400 by 300 points, so
+/// this is more than enough for sharp screens.
+pub const MAX_PREVIEW_SIDE: u32 = 1024;
 /// Bytes of a file in one frame. Every chunk but the last is exactly this long.
 pub const CHUNK: usize = 64 * 1024;
 /// Chunks of a file a client may have on their way at once, up or down, on the control stream.
@@ -77,6 +93,35 @@ pub struct Attachment {
     /// treating it as anything.
     pub media_type: String,
     pub size: u64,
+    /// A small copy of the picture it is, if its sender made one. Since [`PREVIEWS_SINCE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Preview>,
+}
+
+/// A small copy of a picture on a channel message. Fetched like a file.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Preview {
+    pub id: AttachmentId,
+    pub size: u64,
+}
+
+impl Preview {
+    /// Whether to load it for a file of `size` bytes: it's within the limit, and saves something.
+    pub fn acceptable(&self, size: u64) -> bool {
+        preview_fits(self.size, size)
+    }
+}
+
+/// Whether a preview of `preview` bytes is within the limit, and smaller than its file.
+pub fn preview_fits(preview: u64, file: u64) -> bool {
+    preview > 0 && preview <= MAX_PREVIEW_BYTES && preview < file
+}
+
+/// Whether `bytes` say they're a picture a preview may be: still, and within [`MAX_PREVIEW_SIDE`].
+/// Only reads its headers, so hold the decoder to the same.
+pub fn is_preview(bytes: &[u8]) -> bool {
+    bytes.len() as u64 <= MAX_PREVIEW_BYTES
+        && crate::image::inspect(bytes).is_ok_and(|i| i.frames == 1 && i.width.max(i.height) <= MAX_PREVIEW_SIDE)
 }
 
 /// What a server takes ([`crate::ServerInfo::attachments`]).
@@ -291,6 +336,39 @@ mod tests {
             assert!(padded + 40 <= max_sealed_bytes(size), "{size}");
         }
         assert_eq!(padded_size(1_000_003), padded_size(1_000_900));
+    }
+
+    #[test]
+    fn previews_are_small_still_pictures() {
+        // A GIF's header, and `frames` one-pixel frames.
+        let gif = |w: u16, h: u16, frames: usize| {
+            let mut gif = b"GIF89a".to_vec();
+            gif.extend([w.to_le_bytes(), h.to_le_bytes()].concat());
+            gif.extend(b"\x80\x00\x00\x00\x00\x00\xff\xff\xff");
+            for _ in 0..frames {
+                gif.extend(b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00");
+            }
+            gif.push(0x3b);
+            gif
+        };
+        assert!(is_preview(&gif(800, 600, 1)) && is_preview(&gif(1024, 1024, 1)));
+        assert!(!is_preview(&gif(1025, 1, 1)) && !is_preview(&gif(1, 60_000, 1)), "too many pixels");
+        assert!(!is_preview(&gif(8, 8, 2)), "it moves");
+        assert!(!is_preview(b"<svg onload=...>") && !is_preview(b""));
+        let mut long = gif(8, 8, 1);
+        long.resize(MAX_PREVIEW_BYTES as usize + 1, 0);
+        assert!(!is_preview(&long));
+
+        for (preview, file, fits) in [
+            (1, 2, true),
+            (MAX_PREVIEW_BYTES, u64::MAX, true),
+            (MAX_PREVIEW_BYTES + 1, u64::MAX, false),
+            (u64::MAX, u64::MAX, false),
+            (5, 5, false),
+            (0, 5, false),
+        ] {
+            assert_eq!(preview_fits(preview, file), fits, "{preview} of {file}");
+        }
     }
 
     #[test]

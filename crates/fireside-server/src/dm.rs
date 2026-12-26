@@ -244,7 +244,8 @@ pub async fn accept(
         return Ok(Err(DmRejectReason::RateLimited));
     }
     let size_ok = sealed.ciphertext.len() > fireside_identity::dm::TAG_LEN && sealed.ciphertext.len() <= MAX_SEALED_DM;
-    if !size_ok || files.len() > MAX_PER_MESSAGE || to == sender_uid || Uid::parse(to).is_none() {
+    // Each file can have a preview, which is one more here.
+    if !size_ok || files.len() > 2 * MAX_PER_MESSAGE || to == sender_uid || Uid::parse(to).is_none() {
         return Ok(Err(DmRejectReason::Invalid));
     }
     let stored_at = now();

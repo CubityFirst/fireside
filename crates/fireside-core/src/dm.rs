@@ -38,7 +38,7 @@ use anyhow::Context;
 use fireside_identity::dm::{Sealed, verify_key};
 use fireside_identity::{Identity, Uid};
 use fireside_proto::attachment::{strip_stand_in, with_stand_in};
-use fireside_proto::dm::{DmAttachment, DmEnvelope, DmReply, MAX_DM_ACKS};
+use fireside_proto::dm::{DmAttachment, DmEnvelope, DmPreview, DmReply, MAX_DM_ACKS};
 use fireside_proto::{
     AttachmentId, ClientMsg, Dm, DmRejectReason, ImageHash, MAX_TEXT_LEN, SealedDm, ServerInfo, ServerMsg, SessionId,
     UserInfo, image,
@@ -242,6 +242,30 @@ struct AttachmentFile {
     name: String,
     media_type: String,
     size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview: Option<PreviewFile>,
+}
+
+/// The preview of a file on a message, kept as the file is.
+#[derive(Serialize, Deserialize)]
+struct PreviewFile {
+    id: String,
+    key: String,
+    size: u64,
+}
+
+impl PreviewFile {
+    fn of(p: &DmPreview) -> Self {
+        Self { id: p.id.to_hex(), key: hex::encode(p.key), size: p.size }
+    }
+
+    fn into_preview(self) -> Option<DmPreview> {
+        Some(DmPreview {
+            id: AttachmentId(hex::decode(&self.id).ok()?.try_into().ok()?),
+            key: hex::decode(&self.key).ok()?.try_into().ok()?,
+            size: self.size,
+        })
+    }
 }
 
 impl AttachmentFile {
@@ -252,6 +276,7 @@ impl AttachmentFile {
             name: a.name.clone(),
             media_type: a.media_type.clone(),
             size: a.size,
+            preview: a.preview.as_ref().map(PreviewFile::of),
         }
     }
 
@@ -262,6 +287,7 @@ impl AttachmentFile {
             name: self.name,
             media_type: self.media_type,
             size: self.size,
+            preview: self.preview.and_then(PreviewFile::into_preview),
         })
     }
 }
@@ -472,7 +498,10 @@ fn fold_at(size: usize) -> usize {
 /// What a message counts as taking up, on disk and in memory.
 fn cost(m: &DmMessage) -> usize {
     let reply = m.reply.as_ref().map_or(0, |r| r.author_uid.len() + r.snippet.len());
-    let files: usize = m.attachments.iter().map(|a| MESSAGE_OVERHEAD + a.name.len() + a.media_type.len()).sum();
+    let each = |a: &DmAttachment| {
+        MESSAGE_OVERHEAD * (1 + usize::from(a.preview.is_some())) + a.name.len() + a.media_type.len()
+    };
+    let files: usize = m.attachments.iter().map(each).sum();
     MESSAGE_OVERHEAD + m.body.len() + reply + files
 }
 
@@ -982,7 +1011,9 @@ impl Inner {
                     return;
                 }
             };
-            let files: Vec<AttachmentId> = m.attachments.iter().map(|a| a.id).collect();
+            // The previews last: a server that's told about too many files refuses them all.
+            let previews = m.attachments.iter().filter_map(|a| Some(a.preview.as_ref()?.id));
+            let files: Vec<AttachmentId> = m.attachments.iter().map(|a| a.id).chain(previews).collect();
             sends.push((m.id, servers, sealed, files));
         }
         for (id, servers, sealed, files) in sends {
@@ -2147,6 +2178,7 @@ mod tests {
             name: format!("private-{n}.png"),
             media_type: "image/png".into(),
             size: 99,
+            preview: None,
         }
     }
 
@@ -2350,15 +2382,16 @@ mod tests {
         let bob_uid = bob.identity.uid().to_string();
         assert_eq!(alice.dms.targets(&bob_uid), [1, 2]);
         assert!(alice.dms.targets("nobody").is_empty());
-        let files = vec![file(1), file(2)];
+        let preview = DmPreview { id: AttachmentId([3; 16]), key: [3; 32], size: 9 };
+        let files = vec![DmAttachment { preview: Some(preview), ..file(1) }, file(2)];
         alice.dms.send_with_files(&bob_uid, " ".into(), None, files.clone(), vec![1], &alice.identity).unwrap();
         let sent = rx.try_recv().unwrap();
         let ClientMsg::SendDm { sealed, attachments, .. } = &sent else { panic!("{sent:?}") };
-        assert_eq!(*attachments, [file(1).id, file(2).id]);
+        assert_eq!(*attachments, [file(1).id, file(2).id, AttachmentId([3; 16])], "previews last");
         // Neither the names nor the keys are anywhere the server can see.
         let seen = format!("{sent:?}");
         assert!(!seen.contains("private") && !seen.contains("image/png"));
-        for secret in [&b"private-1.png"[..], &[1; 32]] {
+        for secret in [&b"private-1.png"[..], &[1; 32], &[3; 32]] {
             assert!(!sealed.ciphertext.windows(secret.len()).any(|w| w == secret));
         }
         assert!(other.try_recv().is_err(), "not to a server that doesn't have the files");

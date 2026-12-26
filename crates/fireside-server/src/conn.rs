@@ -874,9 +874,9 @@ impl Client {
                 queue.extend(ready.into_iter().map(|(_, m)| m));
             }
             ClientMsg::FetchImage { hash } => self.send(Stored::Image(hash).answer(&ctx, self.session).await?),
-            ClientMsg::StartUpload { id, target, name, media_type, size } => {
+            ClientMsg::StartUpload { id, target, name, media_type, size, preview_of } => {
                 if let Some(me) = self.me() {
-                    let offer = crate::attachments::Offer { id, target, name, media_type, size };
+                    let offer = crate::attachments::Offer { id, target, name, media_type, size, preview_of };
                     let answer = self.uploads.start(&ctx, &me, offer).await?;
                     self.send(answer);
                 }
