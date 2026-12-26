@@ -157,19 +157,19 @@ impl Hub {
         conn: Option<Link>,
         max_clients: usize,
     ) -> Result<Vec<UserInfo>, Full> {
-        self.register_with(info, tx, conn, max_clients, |_| None)
+        self.register_with(info, tx, conn, max_clients, |_| Vec::new())
     }
 
-    /// [`Hub::register`], queueing `first(users)` (the welcome) on the new session and announcing
-    /// it to everyone else under the same lock, so the welcome is its first message and nobody
-    /// hears about the session before it's announced.
+    /// [`Hub::register`], queueing `first(users)` (the welcome, and who didn't fit in it) on the new
+    /// session and announcing it to everyone else under the same lock, so the welcome is its first
+    /// message and nobody hears about the session before it's announced.
     pub fn register_with(
         &self,
         mut info: UserInfo,
         tx: Sender,
         conn: Option<Link>,
         max_clients: usize,
-        first: impl FnOnce(&[UserInfo]) -> Option<ServerMsg>,
+        first: impl FnOnce(&[UserInfo]) -> Vec<ServerMsg>,
     ) -> Result<Vec<UserInfo>, Full> {
         let mut sessions = self.sessions.lock().unwrap();
         if sessions.len() >= max_clients {
@@ -186,8 +186,9 @@ impl Hub {
         let (session, uid) = (info.session, info.uid.clone());
         sessions.insert(session, Session { info, tx, conn, idle: false });
         let users = visible(&sessions, &uid);
-        if let Some(msg) = first(&users) {
-            let _ = sessions[&session].tx.send(msg);
+        for msg in first(&users) {
+            // However many there are: it's the server that's big, not the client that isn't reading.
+            let _ = sessions[&session].tx.send_owed(msg);
         }
         // The identity's other devices may all have been idle; this one isn't.
         modify(&mut sessions, &uid, |_| {});
@@ -813,7 +814,7 @@ mod tests {
         let pc = pc_info.session;
         let (tx, mut pc_rx) = crate::outbox::channel();
         hub.register_with(pc_info, tx, None, 100, |users| {
-            Some(ServerMsg::Error { message: format!("welcome {}", users.len()) })
+            vec![ServerMsg::Error { message: format!("welcome {}", users.len()) }]
         })
         .unwrap();
         hub.update(misty, |u| u.nickname = "Misty W".into());

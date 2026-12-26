@@ -1,6 +1,7 @@
 //! Voice over simulated links, before and after. Time is simulated too, so load doesn't matter.
 
 #[path = "../sim/mod.rs"]
+#[allow(dead_code)]
 mod sim;
 
 use std::time::Duration;

@@ -72,6 +72,29 @@ pub fn role(id: RoleId, permissions: Permissions) -> Role {
     }
 }
 
+/// Gives `rt` an app to come back to, so that work leaves the UI thread as it does in a window.
+pub fn with_app(rt: &mut Runtime<State>) -> rune::AppHandle<State> {
+    let app = rune::App::new(rune::AppSpec::new("test", (100.0, 100.0), state, crate::ui::view)).handle();
+    rt.state.app = Some(app.clone());
+    app
+}
+
+/// Waits for work that left the UI thread, and applies what came back.
+pub fn come_back(rt: &mut Runtime<State>, app: &rune::AppHandle<State>) {
+    for _ in 0..2000 {
+        let updates = app.shared.take_updates();
+        if !updates.is_empty() {
+            for update in updates {
+                rt.update_if(update);
+            }
+            rt.frame(0.0);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("nothing came back");
+}
+
 pub fn click(rt: &mut Runtime<State>, key: &str) {
     assert!(rt.find(key).is_some(), "{key} is shown");
     rt.click(key);

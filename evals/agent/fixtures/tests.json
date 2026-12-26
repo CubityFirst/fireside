@@ -1,0 +1,130 @@
+{
+ "command": [
+  "test",
+  "-p",
+  "fireside-proto"
+ ],
+ "bugs": [
+  {
+   "file": "crates/fireside-proto/src/mention.rs",
+   "from": "(Some(last), Some(next)) => !(is_name_char(last) && is_name_char(next)),\n        (None, Some(_)) => false,\n    };\n    ends.then_some(len)\n}\n\n/// If",
+   "to": "(Some(last), Some(next)) => !(is_name_char(last) || is_name_char(next)),\n        (None, Some(_)) => false,\n    };\n    ends.then_some(len)\n}\n\n/// If"
+  },
+  {
+   "file": "crates/fireside-proto/src/image.rs",
+   "from": "map(|b| u32::from(u16::from_be_bytes(b)))",
+   "to": "map(|b| u32::from(u16::from_le_bytes(b)))"
+  },
+  {
+   "file": "crates/fireside-proto/src/channel_link.rs",
+   "from": "let next = after.trim_start_matches(['_', '-', '.']);",
+   "to": "let next = after.trim_start_matches(['_', '-']);"
+  },
+  {
+   "file": "crates/fireside-proto/src/image.rs",
+   "from": "        ImageFormat::Gif => gif(bytes),\n    }\n    .ok_or(DAMAGED)?;\n    if width == 0 ||",
+   "to": "        ImageFormat::Gif => gif(bytes),\n    }\n    .ok_or(NOT_AN_IMAGE)?;\n    if width == 0 ||"
+  }
+ ],
+ "found": [
+  {
+   "key": "channel_link::tests::near_misses_arent_tokens",
+   "text": "---- channel_link::tests::near_misses_arent_tokens stdout ----\n\nthread 'channel_link::tests::near_misses_arent_tokens' (94756) panicked at crates\\fireside-proto\\src\\channel_link.rs:289:13:\n#!1.5: [(0..3, 1)]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+   "bugs": [
+    2
+   ]
+  },
+  {
+   "key": "channel_link::tests::only_whole_names_count_and_the_longest_wins",
+   "text": "---- channel_link::tests::only_whole_names_count_and_the_longest_wins stdout ----\n\nthread 'channel_link::tests::only_whole_names_count_and_the_longest_wins' (54104) panicked at crates\\fireside-proto\\src\\channel_link.rs:256:13:\nassertion `left == right` failed\n  left: \"#!1.txt\"\n right: \"#general.txt\"\n",
+   "bugs": [
+    2
+   ]
+  },
+  {
+   "key": "image::tests::headers_that_make_no_sense_are_refused",
+   "text": "---- image::tests::headers_that_make_no_sense_are_refused stdout ----\n\nthread 'image::tests::headers_that_make_no_sense_are_refused' (45504) panicked at crates\\fireside-proto\\src\\image.rs:652:9:\nassertion `left == right` failed\n  left: Err(\"image must be PNG, JPEG, WebP or GIF\")\n right: Err(\"image is damaged or incomplete\")\n",
+   "bugs": [
+    3
+   ]
+  },
+  {
+   "key": "image::tests::reads_each_formats_header",
+   "text": "---- image::tests::reads_each_formats_header stdout ----\n\nthread 'image::tests::reads_each_formats_header' (54468) panicked at crates\\fireside-proto\\src\\image.rs:480:32:\ncalled `Result::unwrap()` on an `Err` value: \"image must be PNG, JPEG, WebP or GIF\"\n",
+   "bugs": [
+    1
+   ]
+  },
+  {
+   "key": "image::tests::refuses_what_is_too_big_to_show",
+   "text": "---- image::tests::refuses_what_is_too_big_to_show stdout ----\n\nthread 'image::tests::refuses_what_is_too_big_to_show' (94320) panicked at crates\\fireside-proto\\src\\image.rs:517:9:\nassertion failed: validate(&jpeg(side, side)).is_ok()\n",
+   "bugs": [
+    1
+   ]
+  },
+  {
+   "key": "image::tests::truncated_headers_are_refused",
+   "text": "---- image::tests::truncated_headers_are_refused stdout ----\n\nthread 'image::tests::truncated_headers_are_refused' (20988) panicked at crates\\fireside-proto\\src\\image.rs:622:17:\nassertion `left == right` failed: 8 of 65 bytes\n  left: Err(\"image must be PNG, JPEG, WebP or GIF\")\n right: Err(\"image is damaged or incomplete\")\n",
+   "bugs": [
+    1,
+    3
+   ]
+  },
+  {
+   "key": "mention::tests::at_mentions_work_anywhere_on_a_word_boundary",
+   "text": "---- mention::tests::at_mentions_work_anywhere_on_a_word_boundary stdout ----\n\nthread 'mention::tests::at_mentions_work_anywhere_on_a_word_boundary' (99392) panicked at crates\\fireside-proto\\src\\mention.rs:190:9:\nassertion failed: mentions(\"@NEPP!\", \"nepp\")\n",
+   "bugs": [
+    0
+   ]
+  },
+  {
+   "key": "mention::tests::everyone_and_here",
+   "text": "---- mention::tests::everyone_and_here stdout ----\n\nthread 'mention::tests::everyone_and_here' (22920) panicked at crates\\fireside-proto\\src\\mention.rs:294:9:\nassertion `left == right` failed\n  left: None\n right: Some(Here)\n",
+   "bugs": [
+    0
+   ]
+  },
+  {
+   "key": "mention::tests::irc_style_needs_the_name_first_and_a_colon_or_comma",
+   "text": "---- mention::tests::irc_style_needs_the_name_first_and_a_colon_or_comma stdout ----\n\nthread 'mention::tests::irc_style_needs_the_name_first_and_a_colon_or_comma' (72728) panicked at crates\\fireside-proto\\src\\mention.rs:178:9:\nassertion failed: mentions(\"nepp: you there?\", \"nepp\")\n",
+   "bugs": [
+    0
+   ]
+  },
+  {
+   "key": "mention::tests::names_with_spaces_and_the_longest_match",
+   "text": "---- mention::tests::names_with_spaces_and_the_longest_match stdout ----\n\nthread 'mention::tests::names_with_spaces_and_the_longest_match' (30816) panicked at crates\\fireside-proto\\src\\mention.rs:203:9:\nassertion `left == right` failed\n  left: [0]\n right: [1, 0]\n",
+   "bugs": [
+    0
+   ]
+  },
+  {
+   "key": "mention::tests::non_ascii_and_odd_names",
+   "text": "---- mention::tests::non_ascii_and_odd_names stdout ----\n\nthread 'mention::tests::non_ascii_and_odd_names' (102652) panicked at crates\\fireside-proto\\src\\mention.rs:210:9:\nassertion failed: mentions(\"@Zoë hi\", \"zoë\")\n",
+   "bugs": [
+    0
+   ]
+  },
+  {
+   "key": "image::tests::lying_headers_are_held_to_the_larger_claim",
+   "text": "---- image::tests::lying_headers_are_held_to_the_larger_claim stdout ----\n\nthread 'image::tests::lying_headers_are_held_to_the_larger_claim' (9264) panicked at crates\\fireside-proto\\src\\image.rs:480:32:\ncalled `Result::unwrap()` on an `Err` value: \"image must be PNG, JPEG, WebP or GIF\"\n",
+   "bugs": [
+    1
+   ]
+  },
+  {
+   "key": "mention::tests::several_mentions_in_order",
+   "text": "---- mention::tests::several_mentions_in_order stdout ----\n\nthread 'mention::tests::several_mentions_in_order' (116780) panicked at crates\\fireside-proto\\src\\mention.rs:220:9:\nassertion `left == right` failed\n  left: [\"@Nepp\"]\n right: [\"nepp\", \"@ember\", \"@Nepp\"]\n",
+   "bugs": [
+    0
+   ]
+  },
+  {
+   "key": "mention::tests::finds_what_sorting_the_names_did",
+   "text": "---- mention::tests::finds_what_sorting_the_names_did stdout ----\n\nthread 'mention::tests::finds_what_sorting_the_names_did' (124068) panicked at crates\\fireside-proto\\src\\mention.rs:286:13:\nassertion `left == right` failed: \"éB:É!@k\" [\"é_!\", \"\", \"\", \"ké \", \"a\", \"ia\", \"É\", \"éB\"]\n  left: []\n right: [Mention { range: 0..3, who: 7 }]\n",
+   "bugs": [
+    0
+   ]
+  }
+ ]
+}

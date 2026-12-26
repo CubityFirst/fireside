@@ -14,6 +14,7 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -67,8 +68,12 @@ impl Recent {
 #[derive(Debug, Default)]
 pub(crate) struct Shared {
     offered: Mutex<Offered>,
-    /// Told whenever a packet leaves.
+    /// Told whenever a packet leaves, for the [`VoiceLink`](crate::VoiceLink)'s queue.
     pub sent: Notify,
+    /// The same, for [`crate::nudge`].
+    pub left: Notify,
+    /// The next packet may leave however full the window is.
+    pass: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -84,6 +89,17 @@ impl Shared {
     pub fn of(conn: &quinn::Connection) -> Option<Arc<Self>> {
         let controller = conn.congestion_state().into_any().downcast::<VoiceFloor>().ok()?;
         Some(controller.shared)
+    }
+
+    /// When the last packet `conn` has had an answer to was sent.
+    pub fn answered(conn: &quinn::Connection) -> Option<Instant> {
+        conn.congestion_state().into_any().downcast::<VoiceFloor>().ok()?.answered
+    }
+
+    /// Lets one packet leave although the window is full of packets nobody has answered, as QUIC does
+    /// with its own probes.
+    pub fn let_one_pass(&self) {
+        self.pass.store(true, Ordering::Relaxed);
     }
 
     /// There's a voice packet to send.
@@ -106,6 +122,8 @@ impl ControllerFactory for VoiceFloorConfig {
             mtu: current_mtu.into(),
             acked: LOSS_PRIOR,
             lost: 0.0,
+            in_flight: 0,
+            answered: None,
         })
     }
 }
@@ -118,6 +136,10 @@ struct VoiceFloor {
     /// Bytes acknowledged and lost, older ones counting less and less.
     acked: f64,
     lost: f64,
+    /// Bytes nobody has acknowledged, give or take a few packets: quinn doesn't mention its MTU probes.
+    in_flight: u64,
+    /// When the last packet that has been acknowledged was sent.
+    answered: Option<Instant>,
 }
 
 impl VoiceFloor {
@@ -145,11 +167,15 @@ fn tcp_window(loss: f64, mtu: u64) -> u64 {
 impl Controller for VoiceFloor {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
         self.cubic.on_sent(now, bytes, last_packet_number);
+        self.in_flight += bytes;
+        self.shared.pass.store(false, Ordering::Relaxed);
         self.shared.sent.notify_one();
+        self.shared.left.notify_one();
     }
 
     fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool, rtt: &quinn_proto::RttEstimator) {
         self.cubic.on_ack(now, sent, bytes, app_limited, rtt);
+        self.answered = self.answered.max(Some(sent));
         let keep = 1.0 - 1.0 / LOSS_PACKETS;
         self.acked = self.acked * keep + bytes as f64;
         self.lost *= keep;
@@ -161,6 +187,7 @@ impl Controller for VoiceFloor {
 
     fn on_end_acks(&mut self, now: Instant, in_flight: u64, app_limited: bool, largest_acked: Option<u64>) {
         self.cubic.on_end_acks(now, in_flight, app_limited, largest_acked);
+        self.in_flight = in_flight;
     }
 
     fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost_bytes: u64) {
@@ -175,7 +202,9 @@ impl Controller for VoiceFloor {
     }
 
     fn window(&self) -> u64 {
-        self.cubic.window().max(self.floor())
+        let window = self.cubic.window().max(self.floor());
+        // quinn sends only while a full packet more would fit. One more for an MTU probe on its way.
+        if self.shared.pass.load(Ordering::Relaxed) { window.max(self.in_flight + self.mtu * 3) } else { window }
     }
 
     fn metrics(&self) -> ControllerMetrics {
@@ -208,7 +237,15 @@ mod tests {
         let cubic = Cubic::new(Arc::default(), now, 1200);
         let shared = Arc::<Shared>::default();
         shared.offered.lock().unwrap().horizon = Duration::from_millis(150);
-        let mut floored = VoiceFloor { cubic, shared: shared.clone(), mtu: 1200, acked: LOSS_PRIOR, lost: 0.0 };
+        let mut floored = VoiceFloor {
+            cubic,
+            shared: shared.clone(),
+            mtu: 1200,
+            acked: LOSS_PRIOR,
+            lost: 0.0,
+            in_flight: 0,
+            answered: None,
+        };
         for _ in 0..10 {
             now += Duration::from_millis(100);
             floored.on_congestion_event(now, now, false, lost);

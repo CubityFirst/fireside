@@ -9,10 +9,14 @@
 //! - **The datagram buffer.** It's bounded only by size (1 MiB), which is many seconds of voice.
 //!   [`VoiceLink`] drops voice that has waited too long to be played.
 //!
+//! It also has the connection notice within a second or so that the network is back after dropping
+//! out, rather than after as long again (see `nudge.rs`).
+//!
 //! `cargo run -p fireside-net --example voice_link` compares this with quinn's defaults over
 //! simulated links.
 
 pub mod congestion;
+mod nudge;
 mod voice;
 
 use std::sync::Arc;

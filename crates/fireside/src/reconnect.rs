@@ -1,9 +1,12 @@
 //! Automatic reconnection. A server that drops, or can't be reached, is tried again in the
-//! background, waiting longer after each failure in a row ([`BACKOFF_MS`]). Clicking it in the
-//! rail, or its Reconnect button, tries at once.
+//! background, waiting longer after each failure in a row ([`BACKOFF_MS`]), but for the first minutes
+//! never long while nobody answers at all ([`UNANSWERED_MS`]). Clicking it in the rail, or its
+//! Reconnect button, tries at once.
 //!
 //! Nothing retries by itself after a kick or ban, a refusal another try won't change (anything
 //! but a full server), or a certificate that doesn't match the pinned one: those need you.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use fireside_core::FINGERPRINT_MISMATCH;
 use rune::{Cx, Tx, WakeKey};
@@ -17,11 +20,37 @@ const WAKE: WakeKey = WakeKey::new(0x7265_636f_6e6e);
 /// Wait before trying again after one, two, … failures in a row. The last one repeats.
 const BACKOFF_MS: [i64; 6] = [2_000, 5_000, 10_000, 20_000, 30_000, 60_000];
 
+/// Longest wait after an attempt nobody answered: more likely than not it's your network that's
+/// down, and you're waiting for it. An attempt nobody answers costs a server nothing.
+const UNANSWERED_MS: i64 = 10_000;
+/// How long that goes on. After this the server is probably gone.
+const UNANSWERED_FOR_MS: i64 = 10 * 60_000;
+
+/// Whether an attempt ended for `reason` without hearing from anybody: no address, no network or no
+/// answer.
+fn unanswered(reason: &str) -> bool {
+    // "aborted by peer", "closed by peer", or a site's "answered 502": something is there.
+    let answered = reason.contains("by peer") || reason.contains(" answered ");
+    let unknown = ["couldn't resolve", "none of "].iter().any(|s| reason.starts_with(s));
+    unknown || reason.ends_with(" has no addresses") || (reason.starts_with("couldn't reach") && !answered)
+}
+
+/// Up to a quarter less than `wait`, so that everyone a server lost at the same moment doesn't come back
+/// to it at the same moment too. The millisecond an attempt failed, `now`, is as good as a dice: it's never
+/// the same for everyone.
+fn spread(wait: i64, now: i64) -> i64 {
+    let mut dice = DefaultHasher::new();
+    now.hash(&mut dice);
+    wait - (dice.finish() % (wait as u64 / 4 + 1)) as i64
+}
+
 /// A server's background retry schedule.
 #[derive(Debug, Default)]
 pub struct Retry {
     /// Attempts that failed since it was last online.
     failures: u32,
+    /// When it was first tried again without an answer since then, Unix milliseconds.
+    unanswered_since: Option<i64>,
     /// When to try again, Unix milliseconds. `None` while online or connecting, and when it
     /// won't retry by itself.
     at: Option<i64>,
@@ -59,7 +88,16 @@ impl Retry {
             self.at = None;
             return;
         }
-        let wait = BACKOFF_MS[(self.failures as usize).min(BACKOFF_MS.len() - 1)];
+        let mut wait = BACKOFF_MS[(self.failures as usize).min(BACKOFF_MS.len() - 1)];
+        if unanswered(reason) {
+            let since = *self.unanswered_since.get_or_insert(now);
+            // Not when the clock was set back either, which could go on for days.
+            if wait >= UNANSWERED_MS && (0..UNANSWERED_FOR_MS).contains(&(now - since)) {
+                wait = spread(UNANSWERED_MS, now);
+            }
+        } else {
+            self.unanswered_since = None;
+        }
         self.failures += 1;
         self.at = Some(now + wait);
     }
@@ -137,7 +175,7 @@ mod tests {
         let mut waits = Vec::new();
         for _ in 0..8 {
             r.attempting();
-            r.ended("couldn't reach host: timed out", 0);
+            r.ended("rejected: server is full", 0);
             waits.push(r.at.unwrap());
         }
         assert_eq!(waits, [2_000, 5_000, 10_000, 20_000, 30_000, 60_000, 60_000, 60_000]);
@@ -164,6 +202,57 @@ mod tests {
         r.attempting();
         r.ended("connection lost", 0);
         assert!(r.at.is_some(), "a new attempt clears the refusal");
+    }
+
+    /// The waits of an app that lost its connection at `start`, and whose attempts each take `taking` ms
+    /// to fail for `reason`, for `hours`.
+    fn waits(reason: &str, start: i64, taking: i64, hours: i64) -> Vec<(i64, i64)> {
+        let (mut r, mut now, mut waits) = (Retry::default(), start, Vec::new());
+        r.ended("connection lost", now);
+        while now - start < hours * 3_600_000 {
+            now = r.at.unwrap() + taking;
+            r.attempting();
+            r.ended(reason, now);
+            waits.push((now, r.at.unwrap() - now));
+        }
+        waits
+    }
+
+    #[test]
+    fn doesnt_wait_long_while_nobody_answers_until_the_server_seems_gone() {
+        for reason in [
+            "couldn't reach 10.0.0.1:7700: timed out",
+            "couldn't reach chat.example.com: TypeError: Failed to fetch",
+            "couldn't resolve example.com:7700: no such host",
+            "none of example.com's SRV targets resolved",
+            "example.com:7700 has no addresses",
+        ] {
+            let waits = waits(reason, 0, 4_000, 2);
+            for &(now, wait) in &waits[1..] {
+                let most = if now < UNANSWERED_FOR_MS { UNANSWERED_MS } else { 60_000 };
+                assert!(wait <= most, "{now}: {wait}");
+                assert!(wait == 5_000 || wait >= UNANSWERED_MS * 3 / 4, "{now}: {wait}");
+            }
+            assert!(waits.iter().rev().take(20).all(|&(_, wait)| wait == 60_000), "{waits:?}");
+        }
+        // Not the same moment for everyone.
+        let third: std::collections::HashSet<i64> =
+            (0..20).map(|ms| waits("couldn't reach host: timed out", ms, 4_000, 1)[3].1).collect();
+        assert!(third.len() > 15, "{third:?}");
+        // One that answers is left alone as before.
+        for reason in [
+            "rejected: server is full",
+            "couldn't reach 10.0.0.1:7700: aborted by peer: refused",
+            "couldn't reach chat.example.com: https://chat.example.com/api/info answered 502",
+            "couldn't reach chat.example.com: https://chat.example.com/api/info answered 429",
+        ] {
+            assert!(waits(reason, 0, 100, 1)[5..].iter().all(|&(_, wait)| wait == 60_000), "{reason}");
+        }
+        // A clock that's set back a day.
+        let mut r = Retry::default();
+        (0..4).for_each(|n| r.ended("couldn't reach host: timed out", 86_400_000 + n));
+        r.ended("couldn't reach host: timed out", 0);
+        assert_eq!(r.at, Some(30_000));
     }
 
     #[test]

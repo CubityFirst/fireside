@@ -126,6 +126,7 @@ const SCENES: &[Scene] = &[
     ("update", update_available),
     ("profile", profile_settings),
     ("avatar-crop", avatar_crop),
+    ("avatar-saving", avatar_saving),
     ("avatar-crop-zoomed", avatar_crop_zoomed),
     ("identity", identity_settings),
     ("identity-high", identity_settings_high),
@@ -2298,6 +2299,12 @@ fn profile_settings(s: &mut State) {
 fn avatar_crop(s: &mut State) {
     profile_settings(s);
     s.cropper = Some(ui::cropper::Cropper::open(sunset_png(900, 600)).expect("the scene's picture decodes"));
+}
+
+/// Waiting for the crop to be encoded.
+fn avatar_saving(s: &mut State) {
+    avatar_crop(s);
+    s.waiting = Some(files::Waiting::scene("Saving the picture…"));
 }
 
 /// The cropper after zooming in, moving and turning the picture.

@@ -498,6 +498,49 @@ mod tests {
         no_trace(&s).await;
     }
 
+    /// Whatever step fails, as on a full disk: nothing half done is kept, people can go on, and once
+    /// there's room again the rest is deleted.
+    #[tokio::test]
+    async fn a_failing_step_is_done_again() {
+        let s = busy(1500).await;
+        let db = &s.ctx.db;
+        s.ctx.delete_channel(100).await.unwrap();
+        // In the order they come: its files, blanking its messages, and deleting those.
+        for (full, event, what) in [
+            ("full1", "DELETE ON attachments", "attachments"),
+            ("full2", "UPDATE OF body ON messages", "messages"),
+            ("full3", "DELETE ON messages", "messages"),
+        ] {
+            let sql = format!(
+                "CREATE TRIGGER {full} BEFORE {event} WHEN old.channel_id = 100
+                 BEGIN SELECT RAISE(ABORT, 'disk is full'); END"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&db.pool).await.unwrap();
+            let left = format!("SELECT COUNT(*) FROM {what} WHERE channel_id = 100");
+            let mut conn = db.cleaner().await.unwrap();
+            let failed = loop {
+                match step(&s.ctx, &mut conn).await {
+                    Ok(true) => {}
+                    other => break other,
+                }
+            };
+            assert!(format!("{:#}", failed.unwrap_err()).contains("disk is full"), "{event}");
+            let before: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(left.clone())).fetch_one(&db.pool).await.unwrap();
+            assert!(step(&s.ctx, &mut conn).await.is_err(), "{event}: still full");
+            let after: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(left)).fetch_one(&db.pool).await.unwrap();
+            assert!(before > 0 && before == after, "{event}: {before} and {after}");
+            // The index still takes out the words of messages others delete meanwhile.
+            assert_eq!(count(db, "SELECT v FROM messages_fts_config WHERE k = 'secure-delete'").await, 1);
+            assert_eq!(seen(&s.ctx).await, [], "{event}");
+            let said = db.insert_message(101, "ash", "ash", "still here", Pings::default(), None).await.unwrap();
+            assert!(db.delete_message(101, said.id).await.unwrap());
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {full}"))).execute(&db.pool).await.unwrap();
+        }
+        clean_up(&s.ctx).await.unwrap();
+        assert_eq!(count(db, "SELECT COUNT(*) FROM messages").await, 1500);
+        no_trace(&s).await;
+    }
+
     /// Two channels deleted at the same time, one in a server full of other people's messages, while
     /// people write, change and delete theirs.
     #[tokio::test(flavor = "multi_thread")]

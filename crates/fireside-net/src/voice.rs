@@ -25,8 +25,9 @@ const MAX_WAIT: Duration = Duration::from_millis(40);
 pub struct VoiceLink {
     conn: quinn::Connection,
     waiting: Arc<Waiting>,
-    /// Ends with the last clone, so it doesn't keep the connection open.
+    /// These end with the last clone, so they don't keep the connection open.
     _pump: Arc<AbortOnDrop>,
+    nudging_task: Option<Arc<AbortOnDrop>>,
 }
 
 #[derive(Debug)]
@@ -63,7 +64,20 @@ impl VoiceLink {
             empty_space: conn.datagram_send_buffer_space(),
         });
         let pump = tokio::spawn(pump(conn.clone(), waiting.clone()));
-        Self { conn, waiting, _pump: Arc::new(AbortOnDrop(pump)) }
+        Self { conn, waiting, _pump: Arc::new(AbortOnDrop(pump)), nudging_task: None }
+    }
+
+    /// Also has the connection notice sooner that the network is back after dropping out, by sending a
+    /// datagram too short to be voice (see `nudge.rs`). Only for when the other end does this too: one
+    /// that doesn't comes back later than without it, or not at all.
+    pub fn nudging(mut self) -> Self {
+        self.nudging_task = Some(Arc::new(AbortOnDrop(tokio::spawn(crate::nudge::watch(self.conn.clone())))));
+        self
+    }
+
+    /// Whether it's [`VoiceLink::nudging`].
+    pub fn nudges(&self) -> bool {
+        self.nudging_task.is_some()
     }
 
     pub fn conn(&self) -> &quinn::Connection {

@@ -113,11 +113,12 @@ fn name_from_file(stem: &str, taken: &[CustomEmoji]) -> String {
 
 impl State {
     pub fn pick_custom_emoji(&mut self, tx: &mut Tx) {
+        let Some(server) = self.current().map(|sv| sv.bookmark.id) else { return };
         // Emoji are drawn at most a few lines tall, so 128 px is plenty even on HiDPI.
         let most = (limits::MAX_EMOJI_BYTES, 128);
-        self.pick_server_image(tx, "Choose an emoji image", most, |s, image, stem| {
-            let name = name_from_file(&stem, current(s));
-            s.admin(AdminAction::AddEmoji { name, image });
+        self.pick_server_image(tx, "Choose an emoji image", most, move |s, image, stem| {
+            let name = name_from_file(&stem, of(s, server));
+            s.admin_on(server, AdminAction::AddEmoji { name, image });
         });
     }
 
@@ -254,5 +255,38 @@ mod tests {
         assert_eq!(name_from_file("blob-wave", &taken), "blob_wave");
         assert_eq!(name_from_file("日本", &taken), "emoji");
         assert!(limits::clean_name(&name_from_file(&"x".repeat(80), &taken)).is_some());
+    }
+
+    #[test]
+    fn an_emoji_goes_to_the_server_it_was_picked_for() {
+        use crate::test_support::{come_back, with_app};
+        use fireside_core::Command;
+        use fireside_proto::ClientMsg;
+
+        let mut s = crate::offline_state();
+        crate::demo(&mut s);
+        let asked = s.current().unwrap().bookmark.id;
+        let (core, mut commands) = fireside_core::CoreHandle::detached();
+        s.core = Some(core);
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        let app = with_app(&mut rt);
+        rt.update(|s, tx| s.pick_custom_emoji(tx));
+        let file = rune::FileHandle::from_bytes("blob wave.png", crate::sunset_png(40, 40));
+        rt.resolve_file_dialog_handles(Some(vec![file])).unwrap();
+        rt.frame(0.0);
+        rt.update(|s, _| s.select(1));
+        assert_ne!(rt.state.current().unwrap().bookmark.id, asked);
+        // Read, and then shrunk.
+        come_back(&mut rt, &app);
+        come_back(&mut rt, &app);
+        let added: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|c| match c {
+                Command::Send { server, msg: ClientMsg::Admin(AdminAction::AddEmoji { name, .. }) } => {
+                    Some((server, name))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(added, [(asked, "blob_wave".to_owned())]);
     }
 }

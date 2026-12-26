@@ -95,6 +95,7 @@ where
     else {
         bail!("first message wasn't Hello");
     };
+    let link = link.nudging_with(version);
 
     // Everything below either rejects with a reason or ends in Welcome.
     macro_rules! reject {
@@ -243,7 +244,7 @@ where
     // The welcome is queued under the registration lock, so it's this session's first message.
     let welcome = |users: &[UserInfo]| {
         let users = users.to_vec();
-        Some(ServerMsg::Welcome {
+        let welcome = ServerMsg::Welcome {
             version: PROTOCOL_VERSION,
             session,
             server,
@@ -251,7 +252,8 @@ where
             channels,
             users,
             categories,
-        })
+        };
+        crate::welcome::in_frames(welcome, session)
     };
     if ctx.hub.register_with(me, tx.clone(), Some(link.clone()), max_clients, welcome).is_err() {
         drop(role_guard);
