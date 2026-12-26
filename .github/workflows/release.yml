@@ -236,6 +236,17 @@ jobs:
       - name: Build
         run: tools/build-web.sh web
 
+      # Clippy can't tell whether the page starts. Firefox 150 is there for what newer browsers have and it hasn't.
+      - name: Start it in browsers
+        timeout-minutes: 15
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/150.0/linux-x86_64/en-US/firefox-150.0.tar.xz
+          echo "2ff987e94bfa6ed51f53d6b4baa7f0f8ec3fc26c4c47bd9f86c70d11aa0fbd60  $RUNNER_TEMP/firefox.tar.xz" | sha256sum --check
+          tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/firefox/distribution"  # or it's a newer one by the time it's opened again
+          echo '{"policies": {"DisableAppUpdate": true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
+          python3 tools/check-web.py web "$RUNNER_TEMP/firefox/firefox" firefox google-chrome
+
       - name: Package
         run: |
           # The server only takes a build with its page, and leaves alone a page that isn't a stock one.
