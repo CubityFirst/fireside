@@ -451,9 +451,11 @@ async fn pump<W: AsyncWrite + Unpin>(
                         let _ = bulk.send(msg);
                     }
                     // A stream's start or stop goes first if it came first: the server takes a start
-                    // for the channel you're in by then.
+                    // for the channel you're in by then. Only what's there now: an upload adds more
+                    // as it's written.
                     (ClientMsg::JoinVoice { .. } | ClientMsg::LeaveVoice, _) => {
-                        while let Ok(earlier) = internal_rx.try_recv() {
+                        for _ in 0..internal_rx.len() {
+                            let Ok(earlier) = internal_rx.try_recv() else { break };
                             write_frame(send, &earlier).await?;
                         }
                         write_frame(send, &msg).await?;
@@ -1056,6 +1058,60 @@ mod tests {
                 assert_eq!(read_frame::<_, ClientMsg>(&mut wire).await.unwrap(), want);
             }
         }
+    }
+
+    /// Each message written makes room for another, as uploads without a stream of their own do.
+    struct Uploading {
+        control: mpsc::UnboundedSender<ClientMsg>,
+        left: usize,
+        wire: Vec<u8>,
+    }
+
+    impl AsyncWrite for Uploading {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.left > 0 {
+                self.left -= 1;
+                self.control.send(ClientMsg::StopVideo { stream: 1 }).unwrap();
+            }
+            self.wire.extend_from_slice(bytes);
+            std::task::Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn leaving_voice_doesnt_wait_for_an_upload_to_end() {
+        let (ui, mut rx) = mpsc::unbounded_channel();
+        let (control, mut internal_rx) = mpsc::unbounded_channel();
+        control.send(ClientMsg::StopVideo { stream: 1 }).unwrap();
+        ui.send(ClientMsg::LeaveVoice).unwrap();
+        let mut send = Uploading { control, left: 1000, wire: Vec::new() };
+        // Everything goes out well within this.
+        let pumping = pump(&mut send, None, &mut rx, &mut internal_rx, std::future::pending());
+        assert!(rt::timeout(Duration::from_millis(500), pumping).await.is_err());
+        let mut wire = &send.wire[..];
+        let mut before = 0;
+        while read_frame::<_, ClientMsg>(&mut wire).await.unwrap() != ClientMsg::LeaveVoice {
+            before += 1;
+        }
+        assert!(before < 200, "{before} messages went before it");
     }
 
     /// The server may keep the rest of the connection open, and then nothing else ends it.
