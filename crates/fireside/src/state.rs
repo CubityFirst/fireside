@@ -137,6 +137,8 @@ pub struct Server {
     /// [`crate::replies`]). New messages aren't added to these; each has the id of the latest that
     /// arrived since the last page was asked for (0 for none).
     pub detached: HashMap<ChannelId, MessageId>,
+    /// The last switch of voice channel you asked for, until the server has dealt with it.
+    pub(crate) voice_asked: Option<VoiceAsked>,
     /// Sessions transmitting voice right now.
     pub speaking: HashSet<SessionId>,
     /// Last non-fatal error from the server.
@@ -260,6 +262,7 @@ impl Server {
             last_text: None,
             open_voice: None,
             detached: HashMap::new(),
+            voice_asked: None,
             speaking: HashSet::new(),
             notice: None,
             typing: Default::default(),
@@ -605,6 +608,17 @@ impl Server {
         self.me().and_then(|u| u.voice_channel)
     }
 
+    /// The voice channel you'll be in once the server has dealt with what you asked for.
+    pub fn voice_destination(&self) -> Option<ChannelId> {
+        self.voice_asked.as_ref().map_or_else(|| self.my_voice_channel(), |asked| asked.to)
+    }
+
+    /// Whether you've asked to join or leave a voice channel and the server hasn't dealt with it.
+    /// No camera or share starts meanwhile: only where you see that you are.
+    pub fn switching_voice(&self) -> bool {
+        self.voice_asked.is_some()
+    }
+
     pub fn channel(&self, id: ChannelId) -> Option<&Channel> {
         self.channels.iter().find(|c| c.id == id)
     }
@@ -814,6 +828,16 @@ pub struct RoleSave {
     before: Role,
     /// The question for an older server: a UID nobody has, which the answer repeats.
     pub end: Option<String>,
+}
+
+/// A switch of voice channel that's on its way. The server answers one with your new channel or an
+/// error, which could also be about something else, or with nothing. So a question follows it, as
+/// after a [`RoleSave`].
+pub(crate) struct VoiceAsked {
+    /// The channel you'll be in, or `None` when you leave.
+    pub(crate) to: Option<ChannelId>,
+    /// The question: a UID nobody has, which the answer repeats.
+    end: String,
 }
 
 impl RoleSave {
@@ -1405,6 +1429,12 @@ impl State {
         self.servers.iter().find(|s| s.my_voice_channel().is_some())
     }
 
+    /// Whether a camera or share can start on `server` now (see [`Server::switching_voice`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn can_start_video(&self, server: u64) -> bool {
+        self.servers.iter().any(|s| s.bookmark.id == server && !s.switching_voice())
+    }
+
     /// The picture for `hash`, to draw now. One that isn't here is asked of the core, in case
     /// it was let go of to save memory (see [`Pictures`]), and draws once it's back. `None` too
     /// for one that couldn't be decoded, so whatever stands in for a missing picture shows.
@@ -1609,6 +1639,7 @@ impl State {
         server.status = Status::Connecting;
         server.removed = None;
         server.retry.attempting();
+        server.voice_asked = None;
         let command = Command::Connect {
             server: server.bookmark.id,
             address: server.bookmark.address.clone(),
@@ -2151,8 +2182,10 @@ impl State {
     /// server is asked, so a camera that's still opening doesn't start in the channel you join.
     pub fn toggle_voice(&mut self, channel: ChannelId) {
         let Some(server) = self.current() else { return };
-        if server.my_voice_channel() == Some(channel) {
-            self.video.call_open = Some(server.bookmark.id);
+        if server.voice_destination() == Some(channel) {
+            if !server.switching_voice() {
+                self.video.call_open = Some(server.bookmark.id);
+            }
             return;
         }
         if !server.can_in(channel, Permissions::CONNECT_VOICE) {
@@ -2162,20 +2195,33 @@ impl State {
             return;
         }
         let here = server.bookmark.id;
-        let elsewhere = self.servers.iter().filter(|s| s.bookmark.id != here && s.my_voice_channel().is_some());
-        for other in elsewhere.map(|s| s.bookmark.id).collect::<Vec<_>>() {
-            self.end_streams_on(other);
-            self.command(Command::Send { server: other, msg: ClientMsg::LeaveVoice });
-        }
-        self.end_streams_on(here);
-        self.send(ClientMsg::JoinVoice { channel });
+        self.leave_voice_except(Some(here));
+        self.ask_voice(here, Some(channel));
     }
 
     pub fn leave_voice(&mut self) {
-        if let Some(server) = self.voice_server().map(|s| s.bookmark.id) {
-            self.end_streams_on(server);
-            self.command(Command::Send { server, msg: ClientMsg::LeaveVoice });
+        self.leave_voice_except(None);
+    }
+
+    /// Leaves voice on every server but `here`, also where you've only asked to join.
+    fn leave_voice_except(&mut self, here: Option<u64>) {
+        let elsewhere = self.servers.iter().filter(|s| Some(s.bookmark.id) != here && s.voice_destination().is_some());
+        for server in elsewhere.map(|s| s.bookmark.id).collect::<Vec<_>>() {
+            self.ask_voice(server, None);
         }
+    }
+
+    /// Asks `server` to put you in voice channel `to`, or in none.
+    fn ask_voice(&mut self, server: u64, to: Option<ChannelId>) {
+        static SWITCHES: AtomicU64 = AtomicU64::new(0);
+        self.end_streams_on(server);
+        let end = format!("voice-{}", SWITCHES.fetch_add(1, Ordering::Relaxed));
+        if let Some(s) = self.servers.iter_mut().find(|s| s.bookmark.id == server) {
+            s.voice_asked = Some(VoiceAsked { to, end: end.clone() });
+        }
+        let switch = to.map_or(ClientMsg::LeaveVoice, |channel| ClientMsg::JoinVoice { channel });
+        self.command(Command::Send { server, msg: switch });
+        self.command(Command::Send { server, msg: ClientMsg::FetchUser { uid: end } });
     }
 
     pub fn send_draft(&mut self) {
@@ -3542,6 +3588,7 @@ impl State {
                     // isn't for the new one.
                     for server in &mut self.servers {
                         server.session = None;
+                        server.voice_asked = None;
                     }
                 }
             }
@@ -3957,6 +4004,7 @@ impl State {
                         answered = true;
                     }
                     ServerMsg::UserUnknown { uid } => {
+                        s.voice_asked.take_if(|asked| asked.end == uid);
                         save_over = s.role_save.take_if(|save| save.end.as_ref() == Some(&uid));
                     }
                     ServerMsg::RoleUpdateDone { role } => {
@@ -3988,6 +4036,7 @@ impl State {
                         s.status = if reason == "disconnected" { Status::Offline } else { Status::Failed(reason) };
                     }
                     s.session = None;
+                    s.voice_asked = None;
                     s.users.clear();
                     s.pins.clear();
                     s.scheduled.clear();

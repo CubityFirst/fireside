@@ -254,7 +254,7 @@ impl State {
         if !mine && server.user(session).is_some_and(|u| server.is_me(u)) {
             return;
         }
-        if my_channel != Some(channel) {
+        if server.voice_destination() != Some(channel) {
             let allowed = server.can_in(channel, fireside_proto::Permissions::CONNECT_VOICE);
             self.toggle_voice(channel);
             // Refused (toggle_voice said why): the call would wait for a stream that never comes.
@@ -464,15 +464,16 @@ impl State {
     }
 
     /// Whether you're in the channel of a stream: `None` if it ended, or you left after having
-    /// `arrived` there.
+    /// `arrived` there and aren't on your way back.
     fn at_stream(&self, (server, session, stream): FeedKey, arrived: bool) -> Option<bool> {
         if self.my_stream((server, session, stream)).is_some() {
             return Some(true);
         }
         let channel = self.video.stream(server, session, stream)?.channel;
-        let here = self.servers.iter().find(|s| s.bookmark.id == server).and_then(|s| s.my_voice_channel());
-        let there = here == Some(channel);
-        (there || !arrived).then_some(there)
+        let server = self.servers.iter().find(|s| s.bookmark.id == server);
+        let there = server.and_then(|s| s.my_voice_channel()) == Some(channel);
+        let coming = server.and_then(|s| s.voice_destination()) == Some(channel);
+        (there || coming || !arrived).then_some(there)
     }
 
     /// Unfocuses a stream that ended, or whose channel you left after arriving in it.
@@ -571,9 +572,12 @@ impl State {
             ServerMsg::UserUpdated(user) => {
                 let Some(s) = self.servers.iter().find(|s| s.bookmark.id == server) else { return };
                 let moved = s.session == Some(user.session) && s.my_voice_channel() != user.voice_channel;
+                // Not on your way to another channel, whose call you may have opened.
+                let left =
+                    user.voice_channel.is_none() && s.voice_asked.as_ref().is_none_or(|asked| asked.to.is_none());
                 if moved {
                     self.end_streams_on(server);
-                    if user.voice_channel.is_none() && self.video.call_open == Some(server) {
+                    if left && self.video.call_open == Some(server) {
                         self.video.call_open = None;
                     }
                 }

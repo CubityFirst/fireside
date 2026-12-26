@@ -128,7 +128,7 @@ impl State {
         let Some(picker) = &self.video.camera_picker else { return };
         let Some(device) = picker.selected_device().cloned() else { return };
         let server = picker.server;
-        if self.camera_on(&device.id) {
+        if self.camera_on(&device.id) || !self.can_start_video(server) {
             return;
         }
         let Some(stream) = self.free_camera_stream(server) else { return };

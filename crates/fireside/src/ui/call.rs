@@ -756,13 +756,16 @@ impl State {
     pub fn see_cameras(&mut self, channel: fireside_proto::ChannelId) {
         let Some(server) = self.current() else { return };
         let id = server.bookmark.id;
-        if server.my_voice_channel() != Some(channel) {
+        let there = server.my_voice_channel() == Some(channel);
+        if server.voice_destination() != Some(channel) {
             let allowed = server.can_in(channel, fireside_proto::Permissions::CONNECT_VOICE);
             self.toggle_voice(channel);
             // Refused (toggle_voice said why): nothing to open.
             if !allowed {
                 return;
             }
+        }
+        if !there {
             // The old channel's stream goes, and mustn't close this call when it does.
             self.unfocus();
         }
@@ -889,7 +892,8 @@ pub fn camera_picker(s: &State, p: &Palette) -> Option<El> {
         }
         (Some(_), None) => {
             let free = s.free_camera_stream(picker.server).is_some();
-            let ready = free && channel.is_some() && limits.max_cameras > 0;
+            let switching = !s.can_start_video(picker.server);
+            let ready = free && channel.is_some() && limits.max_cameras > 0 && !switching;
             let mut on = button("camera-picker/on", "Turn on", Kind::Primary, p).disabled(!ready);
             if ready {
                 on = on.on_press(|s: &mut State, tx: &mut Tx| {
@@ -900,6 +904,8 @@ pub fn camera_picker(s: &State, p: &Palette) -> Option<El> {
                 on = on.help("This server doesn't allow cameras");
             } else if !free {
                 on = on.help(allowed.clone());
+            } else if switching {
+                on = on.help("You're switching voice channels");
             }
             on
         }
