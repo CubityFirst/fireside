@@ -237,8 +237,13 @@ pub fn picker(s: &State, window: (f32, f32), p: &Palette) -> Option<El> {
     let sound = sound_option(s, picker, p);
 
     let chosen = picker.selected_source();
-    let mut go = button("picker/go-live", "Go live", Kind::Primary, p).disabled(chosen.is_none() || channel.is_none());
-    if chosen.is_some() && channel.is_some() {
+    let switching = !s.can_start_video(picker.server);
+    let ready = chosen.is_some() && channel.is_some() && !switching;
+    let mut go = button("picker/go-live", "Go live", Kind::Primary, p).disabled(!ready);
+    if switching {
+        go = go.help("You're switching voice channels");
+    }
+    if ready {
         go = go.on_press(|s: &mut State, tx: &mut Tx| {
             tx.instant();
             s.start_share()

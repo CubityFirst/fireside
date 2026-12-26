@@ -254,7 +254,7 @@ impl State {
         if !mine && server.user(session).is_some_and(|u| server.is_me(u)) {
             return;
         }
-        if my_channel != Some(channel) {
+        if server.voice_destination() != Some(channel) {
             let allowed = server.can_in(channel, fireside_proto::Permissions::CONNECT_VOICE);
             self.toggle_voice(channel);
             // Refused (toggle_voice said why): the call would wait for a stream that never comes.

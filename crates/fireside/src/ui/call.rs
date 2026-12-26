@@ -889,7 +889,8 @@ pub fn camera_picker(s: &State, p: &Palette) -> Option<El> {
         }
         (Some(_), None) => {
             let free = s.free_camera_stream(picker.server).is_some();
-            let ready = free && channel.is_some() && limits.max_cameras > 0;
+            let switching = !s.can_start_video(picker.server);
+            let ready = free && channel.is_some() && limits.max_cameras > 0 && !switching;
             let mut on = button("camera-picker/on", "Turn on", Kind::Primary, p).disabled(!ready);
             if ready {
                 on = on.on_press(|s: &mut State, tx: &mut Tx| {
@@ -900,6 +901,8 @@ pub fn camera_picker(s: &State, p: &Palette) -> Option<El> {
                 on = on.help("This server doesn't allow cameras");
             } else if !free {
                 on = on.help(allowed.clone());
+            } else if switching {
+                on = on.help("You're switching voice channels");
             }
             on
         }

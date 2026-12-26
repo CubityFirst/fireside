@@ -179,6 +179,9 @@ impl State {
         let Some(picker) = &self.video.picker else { return };
         let Some(source) = picker.selected_source().cloned() else { return };
         let server = picker.server;
+        if !self.can_start_video(server) {
+            return;
+        }
         let sound = picker.sound && self.no_share_sound(picker).is_none();
         let (fps, resolution) = self.share_choices(server);
         let (share, start) = MyShare::start(server, source, fps, resolution, sound);
@@ -504,6 +507,196 @@ mod tests {
         }
     }
 
+    /// Sharing, with a camera on, in channel 3 of server 1. You may join 3, 4 and 5, there and on
+    /// server 2. And the commands sent from here on.
+    fn two_servers() -> (State, impl FnMut() -> Vec<Command>) {
+        let mut s = sharing();
+        camera(&mut s);
+        let bookmark = store::Bookmark { id: 2, name: "y".into(), address: "y.example".into(), fingerprint: None };
+        let mut other = Server::new(bookmark);
+        other.session = Some(1);
+        other.users = vec![me(None)];
+        s.servers.push(other);
+        for server in &mut s.servers {
+            server.roles = vec![role(EVERYONE_ROLE, Permissions::ALL)];
+            server.channels = [3, 4, 5].map(|id| Channel { kind: ChannelKind::Voice, ..channel(id, "Call") }).into();
+        }
+        let (core, mut rx) = fireside_core::CoreHandle::detached();
+        s.core = Some(core);
+        (s, move || std::iter::from_fn(|| rx.try_recv().ok()).collect())
+    }
+
+    /// How the servers answer what's sent to them, in order: a join with your new channel, or an
+    /// error if it's to `refuses`.
+    struct Far {
+        /// Where you are on each, by its id.
+        places: [Option<i64>; 3],
+        refuses: Option<i64>,
+    }
+
+    impl Far {
+        fn answers(&mut self, commands: Vec<Command>) -> Vec<(u64, ServerMsg)> {
+            let mut answers = Vec::new();
+            for command in commands {
+                let Command::Send { server, msg } = command else { continue };
+                let place = &mut self.places[server as usize];
+                let to = match msg {
+                    ClientMsg::JoinVoice { channel } if self.refuses == Some(channel) => {
+                        answers.push((server, ServerMsg::Error { message: "you can't".into() }));
+                        continue;
+                    }
+                    ClientMsg::JoinVoice { channel } => Some(channel),
+                    ClientMsg::LeaveVoice => None,
+                    ClientMsg::FetchUser { uid } => {
+                        answers.push((server, ServerMsg::UserUnknown { uid }));
+                        continue;
+                    }
+                    _ => continue,
+                };
+                // It says nothing when that changes nothing.
+                if std::mem::replace(place, to) != to {
+                    answers.push((server, ServerMsg::UserUpdated(me(to))));
+                }
+            }
+            answers
+        }
+    }
+
+    fn hear(s: &mut State, (server, msg): (u64, ServerMsg)) {
+        s.apply(Event::Server { server, event: ServerEvent::Message(msg) });
+    }
+
+    /// Where the app shows you.
+    fn places(s: &State) -> [Option<i64>; 2] {
+        [0, 1].map(|i| s.servers[i].my_voice_channel())
+    }
+
+    #[test]
+    fn however_fast_you_switch_you_end_up_where_you_clicked_last() {
+        type Click = (usize, Option<i64>);
+        let none = None::<i64>;
+        // Where you start on server 1, what you click (a channel of a server, or leave), and where
+        // that puts you.
+        let runs: [(Option<i64>, &[Click], [Option<i64>; 2]); 8] = [
+            (none, &[(0, Some(3)), (1, Some(4))], [none, Some(4)]),
+            (Some(3), &[(0, Some(4)), (1, Some(4))], [none, Some(4)]),
+            (Some(3), &[(1, Some(4)), (0, Some(3))], [Some(3), none]),
+            (Some(3), &[(0, Some(4)), (0, Some(3))], [Some(3), none]),
+            (Some(3), &[(0, Some(4)), (0, Some(5)), (0, Some(4))], [Some(4), none]),
+            (Some(3), &[(0, None), (0, Some(3))], [Some(3), none]),
+            (Some(3), &[(0, Some(4)), (0, None)], [none, none]),
+            (none, &[(0, Some(3)), (0, None)], [none, none]),
+        ];
+        for (start, clicks, end) in runs {
+            let (mut s, mut sent) = two_servers();
+            hear(&mut s, (1, ServerMsg::UserUpdated(me(start))));
+            sent();
+            let mut far = Far { places: [None, start, None], refuses: None };
+            for &(server, to) in clicks {
+                s.selected = Some(server);
+                match to {
+                    Some(channel) => s.toggle_voice(channel),
+                    None => s.leave_voice(),
+                }
+                // Something else went wrong meanwhile. It says nothing about the switch.
+                for server in [1, 2] {
+                    hear(&mut s, (server, ServerMsg::Error { message: "too fast".into() }));
+                }
+            }
+            for answer in far.answers(sent()) {
+                hear(&mut s, answer);
+            }
+            assert_eq!((places(&s), &far.places[1..]), (end, &end[..]), "{start:?}, then {clicks:?}");
+        }
+    }
+
+    #[test]
+    fn a_camera_or_share_only_starts_where_you_see_that_you_are() {
+        let runs: [&[i64]; 5] = [&[4], &[4, 3], &[4, 5], &[4, 5, 4], &[4, 3, 4]];
+        for clicks in runs {
+            for refuses in [None, Some(4), Some(5)] {
+                let how = format!("{clicks:?}, {refuses:?} refused");
+                let (mut s, mut sent) = two_servers();
+                s.toggle_voice(clicks[0]);
+                s.open_share_picker();
+                s.apply(Event::ScreenSources(Ok(vec![source(11, "One")])));
+                s.pick_source(SourceId::Window(11));
+                s.open_camera_picker();
+                let id = fireside_core::video::CameraId("cam".into());
+                s.apply(Event::Cameras(Ok(vec![fireside_core::video::CameraDevice { id, name: "Cam".into() }])));
+                for &channel in &clicks[1..] {
+                    s.toggle_voice(channel);
+                }
+                let mut far = Far { places: [None, Some(3), None], refuses };
+                let answers = far.answers(sent());
+                let last = answers.len() - 1;
+                for (i, answer) in answers.into_iter().enumerate() {
+                    assert!(!s.can_start_video(1), "{how}: before answer {i}");
+                    s.start_share();
+                    s.turn_camera_on();
+                    assert!(s.video.sharing.is_none() && s.video.cameras.is_empty(), "{how}: before answer {i}");
+                    hear(&mut s, answer);
+                    assert_eq!(s.can_start_video(1), i == last, "{how}: after answer {i}");
+                }
+                assert_eq!(places(&s)[0], far.places[1], "{how}");
+                // The dialogs stayed open, and work now.
+                sent();
+                s.start_share();
+                s.turn_camera_on();
+                let started = sent().iter().filter(|c| matches!(c, Command::StartVideo { .. })).count();
+                assert_eq!(started, 2, "{how}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_switch_is_over_when_its_connection_is() {
+        let ends: [fn(&mut State); 3] = [
+            |s| s.apply(server_event(ServerEvent::Disconnected { reason: "lost".into() })),
+            |s| s.connect(0),
+            |s| {
+                let me = fireside_core::IdentitySummary { uid: "someone else".into(), ..s.me.clone() };
+                s.apply(Event::Identity(me));
+            },
+        ];
+        for end in ends {
+            let (mut s, _sent) = two_servers();
+            s.toggle_voice(4);
+            assert!(s.servers[0].switching_voice());
+            end(&mut s);
+            assert!(!s.servers[0].switching_voice());
+        }
+    }
+
+    #[test]
+    fn clicking_your_channel_opens_the_call_once_youre_there() {
+        let (mut s, mut sent) = two_servers();
+        let mut far = Far { places: [None, Some(3), None], refuses: None };
+        s.toggle_voice(4);
+        // A double click.
+        s.toggle_voice(4);
+        assert_eq!(s.video.call_open, None);
+        for answer in far.answers(sent()) {
+            hear(&mut s, answer);
+        }
+        s.toggle_voice(4);
+        assert_eq!((s.video.call_open, sent().len()), (Some(1), 0));
+    }
+
+    #[test]
+    fn seeing_cameras_opens_the_call_of_a_channel_youre_already_joining() {
+        let (mut s, mut sent) = two_servers();
+        s.video.focus = Some(crate::video::Focus { key: (1, 9, 0), opened_call: true, arrived: true });
+        s.video.call_open = Some(1);
+        s.toggle_voice(4);
+        s.see_cameras(4);
+        let mut far = Far { places: [None, Some(3), None], refuses: None };
+        for answer in far.answers(sent()) {
+            hear(&mut s, answer);
+        }
+        assert_eq!((s.video.call_open, s.video.focus.is_none()), (Some(1), true));
+    }
+
     /// They stop before the server is asked, not once it answers.
     #[test]
     fn nothing_you_send_is_on_when_you_ask_to_switch_or_leave() {
@@ -523,27 +716,11 @@ mod tests {
             ("leaving", |s| s.leave_voice(), leaves),
         ];
         for (how, switch, asks) in switches {
-            let mut s = sharing();
-            camera(&mut s);
-            let mut other = Server::new(store::Bookmark {
-                id: 2,
-                name: "y".into(),
-                address: "y.example".into(),
-                fingerprint: None,
-            });
-            other.session = Some(1);
-            other.users = vec![me(None)];
-            s.servers.push(other);
-            for server in &mut s.servers {
-                server.roles = vec![role(EVERYONE_ROLE, Permissions::ALL)];
-                server.channels = [3, 4].map(|id| Channel { kind: ChannelKind::Voice, ..channel(id, "Call") }).into();
-            }
-            let (core, mut rx) = fireside_core::CoreHandle::detached();
-            s.core = Some(core);
+            let (mut s, mut sent) = two_servers();
             switch(&mut s);
             assert!(s.video.sharing.is_none() && s.video.cameras.is_empty(), "{how}");
             let mut stopped = Vec::new();
-            let asked = std::iter::from_fn(|| rx.try_recv().ok()).any(|c| match c {
+            let asked = sent().into_iter().any(|c| match c {
                 Command::StopVideo { stream } => {
                     stopped.push(stream);
                     false
