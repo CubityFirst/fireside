@@ -1,0 +1,4 @@
+# (eval) Only here to be found: tools/build-web.sh looks for Rune's scripts from this file. See lib/stubs.mjs.
+[package]
+name = "rune"
+version.workspace = true
