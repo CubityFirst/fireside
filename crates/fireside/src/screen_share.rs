@@ -217,12 +217,12 @@ mod tests {
 
     use fireside_core::video::Picture;
     use fireside_core::{ServerEvent, store};
-    use fireside_proto::{ServerMsg, UserInfo};
+    use fireside_proto::{Channel, ChannelKind, ClientMsg, EVERYONE_ROLE, Permissions, ServerMsg, UserInfo};
     use fireside_video::{EncodedFrame, FrameSink, ShareConfig, SharePreview, Sharer};
 
     use super::*;
     use crate::state::Server;
-    use crate::test_support::{channel, user};
+    use crate::test_support::{channel, role, user};
 
     fn me(voice_channel: Option<i64>) -> UserInfo {
         UserInfo { voice_channel, ..user(1, "me") }
@@ -502,6 +502,66 @@ mod tests {
                 .collect();
             assert_eq!(stopped, [SCREEN_STREAM, 1], "{how}");
         }
+    }
+
+    /// They stop before the server is asked, not once it answers.
+    #[test]
+    fn nothing_you_send_is_on_when_you_ask_to_switch_or_leave() {
+        type Switch = (&'static str, fn(&mut State), fn(&ClientMsg) -> bool);
+        let joins: fn(&ClientMsg) -> bool = |m| matches!(m, ClientMsg::JoinVoice { channel: 4 });
+        let leaves: fn(&ClientMsg) -> bool = |m| matches!(m, ClientMsg::LeaveVoice);
+        let switches: [Switch; 3] = [
+            ("another channel", |s| s.toggle_voice(4), joins),
+            (
+                "another server",
+                |s| {
+                    s.selected = Some(1);
+                    s.toggle_voice(4);
+                },
+                leaves,
+            ),
+            ("leaving", |s| s.leave_voice(), leaves),
+        ];
+        for (how, switch, asks) in switches {
+            let mut s = sharing();
+            camera(&mut s);
+            let mut other = Server::new(store::Bookmark {
+                id: 2,
+                name: "y".into(),
+                address: "y.example".into(),
+                fingerprint: None,
+            });
+            other.session = Some(1);
+            other.users = vec![me(None)];
+            s.servers.push(other);
+            for server in &mut s.servers {
+                server.roles = vec![role(EVERYONE_ROLE, Permissions::ALL)];
+                server.channels = [3, 4].map(|id| Channel { kind: ChannelKind::Voice, ..channel(id, "Call") }).into();
+            }
+            let (core, mut rx) = fireside_core::CoreHandle::detached();
+            s.core = Some(core);
+            switch(&mut s);
+            assert!(s.video.sharing.is_none() && s.video.cameras.is_empty(), "{how}");
+            let mut stopped = Vec::new();
+            let asked = std::iter::from_fn(|| rx.try_recv().ok()).any(|c| match c {
+                Command::StopVideo { stream } => {
+                    stopped.push(stream);
+                    false
+                }
+                Command::Send { server: 1, msg } => asks(&msg),
+                _ => false,
+            });
+            assert!(asked, "{how}");
+            assert_eq!(stopped, [SCREEN_STREAM, 1], "{how}");
+        }
+
+        // Opening the call you're in, or a channel you can't join, leaves them on.
+        let mut s = sharing();
+        camera(&mut s);
+        s.toggle_voice(3);
+        s.toggle_voice(4);
+        assert!(s.servers[0].notice.is_some());
+        assert!(s.video.sharing.is_some() && !s.video.cameras.is_empty());
     }
 
     #[test]
