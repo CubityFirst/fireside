@@ -112,7 +112,11 @@ function stillBroken(repo, name) {
 async function cargo() {
   const { command, kind, flags, words, rest } = parseCargo(args);
   const repo = findRepo(process.cwd());
-  if (args.some((arg) => arg === "-V" || arg === "--version")) return out("cargo 1.93.0 (083ac5135 2026-01-15)"), 0;
+  const asks = (...names) => args.slice(0, args.includes("--") ? args.indexOf("--") : undefined).some((arg) => names.includes(arg));
+  if (asks("-V", "--version")) return out(kind === "clippy" ? "clippy 0.1.93 (254b596072 2026-01-19)" : "cargo 1.93.0 (083ac5135 2026-01-15)"), 0;
+  if (asks("-h", "--help")) return out(`Usage: cargo ${command ?? "[OPTIONS] [COMMAND]"}${kind ? " [OPTIONS] [-- [ARGS]...]" : ""}\n\nOptions:\n  -p, --package [<SPEC>]  Package to work on\n      --workspace         All packages in the workspace\n  -r, --release           In release mode, with optimizations\n      --profile <NAME>    With this profile\n      --target <TRIPLE>   For this target\n      --locked            Assert that \`Cargo.lock\` will remain unchanged`), 0;
+  const odd = Object.keys(flags).find((flag) => /no-such|bogus|invalid/.test(flag));
+  if (odd) return err(`error: unexpected argument '${odd}' found\n\nUsage: cargo ${command} [OPTIONS]\n\nFor more information, try '--help'.`), 1;
   if (!kind) {
     log({ command });
     if (command === "metadata") return metadata(repo), 0;
@@ -158,7 +162,7 @@ async function cargo() {
   }
   if (kind === "build" || kind === "run") {
     mkdirSync(folder, { recursive: true });
-    for (const name of ["fireside", "fireside-server"].filter((name) => chosen.includes(name) && !flags["--example"] && !flags["--target"])) {
+    for (const name of ["fireside", "fireside-server"].filter((name) => chosen.includes(name) && !flags["--example"] && !/wasm32/.test(flags["--target"]?.[0] ?? ""))) {
       const file = join(folder, `${name}${process.platform === "win32" ? ".exe" : ""}`);
       try {
         copyFileSync(process.env.BOX_SHIM, file);

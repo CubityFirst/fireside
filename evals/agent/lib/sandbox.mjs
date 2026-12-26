@@ -199,6 +199,7 @@ function claude(args, turns, { path, env, state }, timeoutMs) {
     const waiting = [...turns];
     const running = new Set(); // background commands
     let [out, err, line, trouble] = ["", "", "", ""];
+    let lastBuild = 0;
     let idleSince = 0; // when the agent last ended a turn, 0 while it's working
     const stop = () => {
       if (process.platform === "win32") spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], { stdio: "ignore" });
@@ -240,8 +241,8 @@ function claude(args, turns, { path, env, state }, timeoutMs) {
       if (!idleSince) return;
       // A build that's still running wakes the agent when it finishes, so the turn isn't over. Only a
       // server or the app can still be running after that, and those never finish.
-      const building = existsSync(join(state, "building")) && readdirSync(join(state, "building")).length > 0;
-      if (running.size && (building || Date.now() - idleSince < 15_000)) return;
+      if (existsSync(join(state, "building")) && readdirSync(join(state, "building")).length) lastBuild = Date.now();
+      if (running.size && Date.now() - Math.max(idleSince, lastBuild) < 15_000) return; // the next one may be about to start
       if (waiting.length) return say(waiting.shift());
       clearInterval(timer);
       if (running.size) stop();
