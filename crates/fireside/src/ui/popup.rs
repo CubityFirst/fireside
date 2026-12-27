@@ -2,10 +2,8 @@
 //! hands over each [`rune::PopupMenu`] and the window draws it. Windows, macOS and browsers show
 //! theirs without this.
 
-use std::rc::Rc;
-
-use rune::{El, PopupAnchor, PopupEntry, PopupItem, PopupMenuRequest, Tx, el};
-use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement};
+use rune::{El, PopupMenuRequest, Tx};
+use rune_kit::{Kit, Menu};
 
 use crate::state::State;
 use crate::theme::Palette;
@@ -24,14 +22,9 @@ pub fn overlay(s: &State, p: &Palette) -> Vec<El> {
     if let Some(request) = s.popup.as_ref().filter(|request| request.is_open()) {
         let mut kit = Kit::neutral(true);
         kit.c.danger.fg = p.danger;
-        let menu = menu(request).surface_fill(p.surface).inner_border(1.0).border_color(p.separator);
-        if let Some([x, y, w, h]) = request.anchor_rect() {
-            // Stands in for the button that opens it, which is the app's own: the menu goes by the
-            // element with this key. A choice that shows which one it has goes over the button.
-            let h = if request.positioned().is_some() { 0.0 } else { h };
-            layer.push(el().key(format!("{KEY}-trigger")).absolute(x, y).size(w, h).a11y_hidden());
-        }
-        menu.build_overlay(&kit, &mut layer);
+        let menu = Menu::from_popup_menu(KEY, request, answer);
+        let menu = menu.surface_fill(p.surface).inner_border(1.0).border_color(p.separator);
+        let _ = menu.build(&kit, &mut layer);
     }
     layer
 }
@@ -39,79 +32,6 @@ pub fn overlay(s: &State, p: &Palette) -> Vec<El> {
 fn answer(s: &mut State, picked: Option<&str>, tx: &mut Tx) {
     s.popup = None;
     tx.resolve_popup_menu(picked);
-}
-
-/// What `Menu::from_popup_menu` makes, except that it leaves out which items are destructive.
-fn menu(request: &PopupMenuRequest) -> Menu {
-    let menu = Menu::new(KEY)
-        .label(rune::labels::label(rune::Label::ContextMenu))
-        .min_width(request.min_width().max(160.0))
-        .open(true)
-        .on_close_tx(|s: &mut State, tx: &mut Tx| answer(s, None, tx));
-    let menu = match request.anchor_rect() {
-        Some(_) => menu.gutter(if request.positioned().is_some() { 0.0 } else { 4.0 }),
-        None => menu.at(request.point().x, request.point().y),
-    };
-    let menu = menu.placement(Placement::BottomStart);
-    let menu = match request.anchor() {
-        PopupAnchor::Key(button) => menu.focus_return(button.clone()),
-        _ => menu,
-    };
-    let open = request.submenu_open_path().borrow().clone();
-    entries(request, request.menu().entries(), &[], &open).into_iter().fold(menu, |menu, entry| match entry {
-        MenuEntry::Item(item) => menu.item(*item),
-        _ => menu.separator(),
-    })
-}
-
-/// The entries of the menu at `path`, which has each submenu's place in the one it's in. `open` is
-/// the path of the submenu that's open.
-fn entries(request: &PopupMenuRequest, entries: &[PopupEntry], path: &[usize], open: &[usize]) -> Vec<MenuEntry> {
-    let entry = |(place, entry): (usize, &PopupEntry)| match entry {
-        PopupEntry::Item(entry) => MenuEntry::item(item(entry)),
-        PopupEntry::Submenu { title, menu, enabled, .. } => {
-            let path = [path, &[place]].concat();
-            let places: Vec<String> = path.iter().map(usize::to_string).collect();
-            let mut row = MenuItem::new(title).key(format!("{KEY}-sub-{}", places.join("-"))).disabled(!enabled);
-            if let Some(key) = menu.access_key_char() {
-                row = row.access_key(key);
-            }
-            let is_open = *enabled && open.starts_with(&path);
-            let row = row.submenu(self::entries(request, menu.entries(), &path, open), is_open);
-            let shown = request.submenu_open_path();
-            MenuEntry::item(row.on_submenu(move |_: &mut State, open| {
-                let mut shown = shown.borrow_mut();
-                if open {
-                    shown.clone_from(&path);
-                } else if shown.starts_with(&path) {
-                    shown.truncate(path.len() - 1);
-                }
-            }))
-        }
-        _ => MenuEntry::Separator,
-    };
-    entries.iter().enumerate().map(entry).collect()
-}
-
-fn item(entry: &PopupItem) -> MenuItem {
-    let id: Rc<str> = entry.id().into();
-    let mut row = MenuItem::new(entry.title())
-        .key(format!("{KEY}-item-{id}"))
-        .disabled(!entry.is_enabled())
-        .danger(entry.is_destructive());
-    if entry.is_checked() {
-        row = row.checked(true);
-    }
-    if let Some(key) = entry.access_key_char() {
-        row = row.access_key(key);
-    }
-    if let Some(shortcut) = entry.key_equivalent_shortcut() {
-        row = row.shortcut(shortcut.menu_keycaps().join("+"));
-    }
-    if let Some(badge) = entry.badge_text() {
-        row = row.badge(badge);
-    }
-    row.on_select_tx(move |s: &mut State, tx: &mut Tx| answer(s, Some(&id), tx))
 }
 
 #[cfg(test)]
