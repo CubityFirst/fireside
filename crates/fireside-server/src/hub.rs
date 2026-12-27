@@ -11,12 +11,14 @@
 //! The hub announces changes as each session sees them, so going invisible reads as leaving and
 //! coming back as joining.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use fireside_proto::{Channel, ChannelId, Permissions, Presence, Role, RoleId, ServerMsg, SessionId, UserInfo};
+use fireside_proto::{
+    Channel, ChannelId, Permissions, Presence, Role, RoleId, ServerMsg, SessionId, SoundId, UserInfo,
+};
 
 use crate::link::Link;
 use crate::outbox::Sender;
@@ -53,6 +55,17 @@ struct Sessions {
     /// Identities under a server mute or deafen, as `(mute, deaf)` by UID, whether or not they're
     /// connected: every session of theirs is registered with it. See [`Hub::set_server_voice`].
     silenced: HashMap<String, (bool, bool)>,
+    /// Identities that are timed out, connected or not: every session of theirs is server muted,
+    /// whatever `silenced` says. See [`Hub::set_timed_out`].
+    timed_out: HashSet<String>,
+}
+
+impl Sessions {
+    /// Whether every session of `uid` is server muted and deafened.
+    fn server_voice(&self, uid: &str) -> (bool, bool) {
+        let (mute, deaf) = self.silenced.get(uid).copied().unwrap_or_default();
+        (mute || self.timed_out.contains(uid), deaf)
+    }
 }
 
 impl Deref for Sessions {
@@ -175,8 +188,10 @@ impl Hub {
         if sessions.len() >= max_clients {
             return Err(Full);
         }
-        (info.voice.server_mute, info.voice.server_deaf) =
-            sessions.silenced.get(&info.uid).copied().unwrap_or_default();
+        (info.voice.server_mute, info.voice.server_deaf) = sessions.server_voice(&info.uid);
+        if sessions.timed_out.contains(&info.uid) {
+            info.entry_sound = None;
+        }
         if let Some(other) = sessions.values().find(|s| s.info.uid == info.uid) {
             // Another device may have changed it since the caller read it from the database.
             info.presence = other.info.presence;
@@ -292,9 +307,29 @@ impl Hub {
         } else {
             sessions.silenced.remove(uid);
         }
+        let voice = sessions.server_voice(uid);
+        modify(&mut sessions, uid, |s| (s.info.voice.server_mute, s.info.voice.server_deaf) = voice);
+    }
+
+    /// Whether `uid` is under a server mute and deafen of their own, apart from any timeout.
+    pub fn server_voice(&self, uid: &str) -> (bool, bool) {
+        self.sessions.lock().unwrap().silenced.get(uid).copied().unwrap_or_default()
+    }
+
+    /// Mutes identity `uid` on every session it has or opens for as long as it's timed out, and
+    /// tells everyone, older clients too, who know it as a server mute. The sound people hear when
+    /// they join voice goes for that long, and is `entry_sound` again after.
+    pub fn set_timed_out(&self, uid: &str, on: bool, entry_sound: Option<SoundId>) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if on {
+            sessions.timed_out.insert(uid.to_owned());
+        } else {
+            sessions.timed_out.remove(uid);
+        }
+        let (mute, _) = sessions.server_voice(uid);
         modify(&mut sessions, uid, |s| {
             s.info.voice.server_mute = mute;
-            s.info.voice.server_deaf = deaf;
+            s.info.entry_sound = entry_sound.filter(|_| !on);
         });
     }
 

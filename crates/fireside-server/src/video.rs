@@ -166,6 +166,8 @@ pub enum ShareError {
     TooManyCameras(u8),
     #[error("this server doesn't allow cameras")]
     CamerasOff,
+    #[error("you're timed out, so you can't share your screen or camera")]
+    TimedOut,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +263,10 @@ impl Registry {
     /// Ends a stream. Returns its viewers, or `None` if there was no such stream.
     pub fn stop(&mut self, key: Key) -> Option<BTreeSet<SessionId>> {
         self.shares.remove(&key).map(|s| s.viewers)
+    }
+
+    fn streams_of(&self, sharer: SessionId) -> Vec<StreamId> {
+        self.shares.range((sharer, 0)..=(sharer, StreamId::MAX)).map(|(&(_, stream), _)| stream).collect()
     }
 
     /// Adds a viewer. `Ok(false)` if they were already watching.
@@ -494,6 +500,15 @@ pub struct Video {
     state: Mutex<State>,
 }
 
+/// Whoever is on `session`, unless they're timed out: then they can't share.
+fn may_share(ctx: &Ctx, session: SessionId) -> Result<Option<UserInfo>, ShareError> {
+    let user = ctx.hub.user(session);
+    if user.as_ref().is_some_and(|u| ctx.timeouts.is(&u.uid)) {
+        return Err(ShareError::TimedOut);
+    }
+    Ok(user)
+}
+
 impl Video {
     /// Starts or updates one of `sharer`'s streams and announces it.
     pub fn start(&self, ctx: &Ctx, key: Key, request: ShareRequest, limits: &Limits) -> Result<(), ShareError> {
@@ -509,7 +524,7 @@ impl Video {
         let (accepted, stream_limits) = {
             let mut state = self.state.lock().unwrap();
             // Read under the lock, so a voice change can't slip in between and miss this stream.
-            let user = hub.user(key.0);
+            let user = may_share(ctx, key.0)?;
             let channel = user.as_ref().and_then(|u| u.voice_channel);
             request.sound &= user.is_some_and(|u| ctx.may_speak(&u));
             let before = state.registry.request(key);
@@ -541,6 +556,14 @@ impl Video {
         }
         self.announce(ctx);
         Ok(())
+    }
+
+    /// Ends every stream `sharer` has, telling them `why`. They go on watching other people's.
+    pub fn stop_all(&self, ctx: &Ctx, sharer: SessionId, why: &str) {
+        let streams = self.state.lock().unwrap().registry.streams_of(sharer);
+        for stream in streams {
+            self.stop(ctx, (sharer, stream), Some(why));
+        }
     }
 
     /// Ends one of `sharer`'s streams, telling them `why` if the server ended it.

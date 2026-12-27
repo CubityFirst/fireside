@@ -686,6 +686,9 @@ pub fn camera_button(s: &State, wide: bool, p: &Palette) -> El {
     } else {
         icon_button("me/camera", &icons::VIDEOCAM, help, color, p)
     };
+    if s.call_timeout().is_some() {
+        return b.disabled(true).dim(0.4).help("You're timed out, so you can't turn your camera on");
+    }
     b.on_press(|s: &mut State, tx: &mut Tx| {
         tx.instant();
         s.open_camera_picker()

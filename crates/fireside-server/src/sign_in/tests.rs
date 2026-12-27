@@ -11,7 +11,8 @@ use fireside_identity::Identity;
 use fireside_identity::backup::{Backup, RecoveryCode};
 use fireside_proto::sign_in::{CODE_PARAM, Code, DENIED, ERROR_PARAM, Found, PORT_PARAM, SINCE};
 use fireside_proto::{
-    ClientMsg, PROTOCOL_VERSION, Permissions, RejectReason, RoleId, ServerMsg, read_frame, sign_in, write_frame,
+    ClientMsg, PROTOCOL_VERSION, Permissions, RejectReason, RoleId, ServerMsg, read_frame, sign_in, timeouts,
+    write_frame,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
@@ -826,6 +827,44 @@ async fn a_banned_person_s_account_doesnt_let_a_new_identity_in() {
     assert_eq!(failure(&w.signs_in(&mut other, "other", json!({})).await), None);
 }
 
+/// A timeout is no easier to get out of than a ban: not by signing in again, nor with the account on
+/// a new identity.
+#[tokio::test]
+async fn a_timed_out_person_s_account_doesnt_let_a_new_identity_in() {
+    let w = World::new(Settings::default()).await;
+    let ctx = &w.s.ctx;
+    let mut old = Device::connect(ctx, "old", false).await;
+    let mut other = Device::connect(ctx, "other", false).await;
+    w.signs_in(&mut old, "old", json!({})).await;
+    w.signs_in(&mut other, "other", json!({})).await;
+    let time_out = async |left: i64| {
+        ctx.db.set_timeout("old", 7200, "calm down", None, now() - 7200 + left).await.unwrap().unwrap();
+        ctx.sync_timeouts(now()).await.unwrap();
+    };
+    time_out(7200).await;
+
+    // They come and go as they like, and it's still on.
+    old.send(ClientMsg::SignOut).await;
+    assert_eq!(failure(&w.signs_in(&mut old, "old", json!({ "roles": ["admin"] })).await), None);
+    assert_eq!(w.roles_of("old").await, [ADMIN]);
+    assert!(ctx.timeouts.is("old") && ctx.acting_permissions(&ctx.hub.user(old.session()).unwrap()).is_empty());
+    old.send(ClientMsg::SignOut).await;
+
+    let mut new = Device::connect(ctx, "new", false).await;
+    let heard = w.signs_in(&mut new, "new", json!({ "roles": ["admin"] })).await;
+    let why =
+        "Another identity with that account is timed out here for 2 hours. Use that one, or try again after that.";
+    assert_eq!(failure(&heard), Some(why));
+    assert_eq!(w.roles_of("new").await, NONE);
+    assert!(state(&heard).is_none(), "nothing changed");
+    assert_eq!(failure(&w.signs_in(&mut new, "new", json!({ "sub": "sub-2" })).await), None, "another account");
+    // One that had the account before isn't timed out with it, as with a ban.
+    assert_eq!(failure(&w.signs_in(&mut other, "other", json!({})).await), None);
+    // Its time is up, whether or not anything has noticed.
+    ctx.db.set_timeout("old", 7200, "", None, now() - 7200).await.unwrap().unwrap();
+    assert_eq!(failure(&w.signs_in(&mut new, "new", json!({})).await), None);
+}
+
 #[tokio::test]
 async fn sign_ins_outlast_a_restart_that_doesnt_change_them() {
     let groups = &[("family", "Family")];
@@ -1178,6 +1217,48 @@ async fn on_a_new_device_the_account_brings_the_identity_back() {
     // Once.
     let again = w.knock(&new.identity, PROTOCOL_VERSION, Some(code)).await;
     assert!(matches!(rejection(&again), Some(RejectReason::SignInRequired { .. })), "{again:?}");
+}
+
+/// The identity that's back is still timed out, and where signing in is a must, nobody new gets in
+/// with the account. Older apps are told in words.
+#[tokio::test]
+async fn an_account_brings_its_timeout_back_too() {
+    let w = World::new(Settings { required: true, ..Default::default() }).await;
+    let ctx = &w.s.ctx;
+    let (ash, new) = (Person::new("ash"), Person::new("new"));
+    drop(w.leaves_backup(&ash, json!({})).await);
+    w.run_out(&ash.uid).await;
+    ctx.db.set_timeout(&ash.uid, 7200, "calm down", None, now()).await.unwrap().unwrap();
+    ctx.sync_timeouts(now()).await.unwrap();
+
+    let code = w.code(&new.uid, json!({})).await;
+    let heard = w.knock(&new.identity, PROTOCOL_VERSION, Some(code.clone())).await;
+    let back = Backup::from_bytes(&found(&heard).unwrap()[0].backup).unwrap().open(&ash.code).unwrap();
+    let heard = w.knock(&back, PROTOCOL_VERSION, Some(code)).await;
+    assert!(heard.iter().any(|m| matches!(m, ServerMsg::TimedOut(Some(t)) if t.reason == "calm down")), "{heard:?}");
+
+    // Without a copy to find, so it's as somebody new.
+    sqlx::query("DELETE FROM identity_backups").execute(&ctx.db.pool).await.unwrap();
+    let words =
+        "Another identity with that account is timed out here for 2 hours. Use that one, or try again after that.";
+    for version in [PROTOCOL_VERSION, timeouts::SINCE - 1] {
+        let code = w.code(&new.uid, json!({})).await;
+        let heard = w.knock(&new.identity, version, Some(code)).await;
+        let why = rejection(&heard).unwrap_or_else(|| panic!("{heard:?}"));
+        match why {
+            RejectReason::AccountTimedOut { left_secs } if version == PROTOCOL_VERSION => {
+                assert!((7190..=7200).contains(left_secs));
+                assert_eq!(why.to_string(), words);
+            }
+            RejectReason::Banned { reason } if version < timeouts::SINCE => assert_eq!(reason, words),
+            _ => panic!("{version}: {why:?}"),
+        }
+    }
+    // Once it's over they may.
+    ctx.db.lift_timeout(&ash.uid, None, now()).await.unwrap().unwrap();
+    let code = w.code(&new.uid, json!({})).await;
+    let heard = w.knock(&new.identity, PROTOCOL_VERSION, Some(code)).await;
+    assert!(matches!(heard[0], ServerMsg::Welcome { .. }), "{heard:?}");
 }
 
 #[tokio::test]

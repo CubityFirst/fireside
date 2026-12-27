@@ -2,8 +2,8 @@
 //! pings.
 
 use fireside_proto::audit::{AuditEntry, AuditFilter, AuditKind, KEPT_DAYS};
-use fireside_proto::{ImageHash, automod, bans};
-use rune::{El, InlineIcon, Span, col, rich, row, text};
+use fireside_proto::{ImageHash, automod, bans, timeouts};
+use rune::{El, InlineIcon, Span, col, el, icon, rich, row, text};
 
 use super::settings::card;
 use super::widgets::{Kind, button, picture, segment, segments};
@@ -14,8 +14,10 @@ use crate::theme::{self, Palette};
 
 pub fn page(s: &State, server: &Server, p: &Palette) -> El {
     let log = &server.audit;
+    let has_timeouts = server.supports(timeouts::SINCE);
+    let removals = if has_timeouts { "Kicks, bans and timeouts" } else { "Kicks and bans" };
     let mut filters =
-        vec![(AuditFilter::All, "All"), (AuditFilter::Members, "Kicks and bans"), (AuditFilter::Channels, "Channels")];
+        vec![(AuditFilter::All, "All"), (AuditFilter::Members, removals), (AuditFilter::Channels, "Channels")];
     if server.supports(automod::SINCE) {
         filters.push((AuditFilter::Automod, "AutoMod"));
     }
@@ -52,6 +54,7 @@ pub fn page(s: &State, server: &Server, p: &Palette) -> El {
     } else if log.next.is_none() {
         let nothing = match log.filter {
             AuditFilter::All => "Nothing has been logged yet.",
+            AuditFilter::Members if has_timeouts => "No kicks, bans or timeouts have been logged.",
             AuditFilter::Members => "No kicks or bans have been logged.",
             AuditFilter::Channels => "No changes to channels have been logged.",
             AuditFilter::Automod => "No messages AutoMod held have been decided on, and its list hasn't changed.",
@@ -98,10 +101,21 @@ fn entry_row(s: &State, server: &Server, e: &AuditEntry, last: bool, p: &Palette
         words = words.child(text(change).font(theme::LABEL).color(p.muted).w_full().wrap_anywhere().selectable(true));
     }
     // Names can be anyone's, so the tooltip has the UIDs.
-    let mut exact = format!("{} by {} ({})", super::timestamp::full(e.at), e.by.name, e.by.id);
+    let nobody = e.by.id.is_empty();
+    let mut exact = super::timestamp::full(e.at);
+    if !nobody {
+        exact += &format!(" by {} ({})", e.by.name, e.by.id);
+    }
     let to_someone = matches!(
         e.kind,
-        AuditKind::Kick | AuditKind::Ban | AuditKind::Unban | AuditKind::HeldApproved | AuditKind::HeldDeclined
+        AuditKind::Kick
+            | AuditKind::Ban
+            | AuditKind::Unban
+            | AuditKind::TimedOut
+            | AuditKind::TimeoutLifted
+            | AuditKind::TimeoutEnded
+            | AuditKind::HeldApproved
+            | AuditKind::HeldDeclined
     );
     if to_someone {
         exact += &format!(", to {} ({})", e.target.name, e.target.id);
@@ -114,7 +128,11 @@ fn entry_row(s: &State, server: &Server, e: &AuditEntry, last: bool, p: &Palette
         .px(16.0)
         .py(12.0)
         .gap(12.0)
-        .child(picture(s, avatar(server, &e.by.id), &e.by.name, &e.by.id, 36.0, false, p))
+        .child(if nobody {
+            el().size(36.0, 36.0).radius(18.0).center().fill(p.surface).child(icon(&icons::GEAR, 20.0).color(p.muted))
+        } else {
+            picture(s, avatar(server, &e.by.id), &e.by.name, &e.by.id, 36.0, false, p)
+        })
         .child(words);
     if !last {
         r = r.border_sides([0.0, 0.0, 1.0, 0.0], p.separator);

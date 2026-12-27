@@ -50,6 +50,8 @@ pub enum ScheduleFailure {
     ChannelGone,
     /// You no longer have the Send messages permission.
     NoPermission,
+    /// You were timed out (see [`crate::timeouts`]). Older versions read it as [`Self::Other`].
+    TimedOut,
     /// A reason added in a later version than this one.
     #[serde(other)]
     Other,
@@ -60,6 +62,7 @@ impl std::fmt::Display for ScheduleFailure {
         f.write_str(match self {
             Self::ChannelGone => "the channel was deleted",
             Self::NoPermission => "you can no longer send messages there",
+            Self::TimedOut => "you were timed out",
             Self::Other => "it couldn't be posted",
         })
     }
@@ -71,6 +74,7 @@ impl ScheduleFailure {
         match self {
             Self::ChannelGone => "channel_gone",
             Self::NoPermission => "no_permission",
+            Self::TimedOut => "timed_out",
             Self::Other => "other",
         }
     }
@@ -79,6 +83,7 @@ impl ScheduleFailure {
         match word {
             "channel_gone" => Some(Self::ChannelGone),
             "no_permission" => Some(Self::NoPermission),
+            "timed_out" => Some(Self::TimedOut),
             "other" => Some(Self::Other),
             _ => None,
         }
@@ -121,7 +126,7 @@ mod tests {
 
     #[test]
     fn failures_round_trip_through_storage() {
-        for f in [ScheduleFailure::ChannelGone, ScheduleFailure::NoPermission] {
+        for f in [ScheduleFailure::ChannelGone, ScheduleFailure::NoPermission, ScheduleFailure::TimedOut] {
             assert_eq!(ScheduleFailure::from_word(f.word()), Some(f));
         }
         assert_eq!(ScheduleFailure::from_word("nope"), None);

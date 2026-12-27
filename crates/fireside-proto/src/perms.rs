@@ -13,7 +13,7 @@
 //! ├─ TEXT_MANAGEMENT            DELETE_MESSAGES, SET_TOPICS, MENTION_EVERYONE,
 //! │                             BYPASS_SLOW_MODE, PIN_MESSAGES
 //! ├─ VOICE_MANAGEMENT           MUTE_MEMBERS, DEAFEN_MEMBERS, DISCONNECT_MEMBERS
-//! └─ MEMBER_MANAGEMENT          KICK_MEMBERS, BAN_MEMBERS, PRUNE_MEMBERS
+//! └─ MEMBER_MANAGEMENT          KICK_MEMBERS, BAN_MEMBERS, PRUNE_MEMBERS, TIMEOUT_MEMBERS
 //! base (on @everyone by default) VIEW_CHANNELS, SEND_MESSAGES, ATTACH_FILES, ADD_REACTIONS,
 //!                                CONNECT_VOICE, SPEAK
 //! ```
@@ -31,7 +31,7 @@
 //! client, a role or a role's name) and passed on with [`crate::AdminAction::TransferOwnership`].
 //! It isn't a role and has no rank: the owner may edit *any* role
 //! ([`Hierarchy::may_edit_role`]) and grant it anything ([`Hierarchy::may_add_permissions`]),
-//! nobody can kick or ban them (see [`crate::bans`]), and they're otherwise held to the roles they
+//! nobody can kick, ban or time them out (see [`crate::bans`]), and they're otherwise held to the roles they
 //! have. Clients hear who it is in [`crate::ServerMsg::ServerOwner`].
 //!
 //! # Channel overrides
@@ -128,6 +128,8 @@ impl Permissions {
     /// Remove long-absent members ranked below you, with their roles (see
     /// [`crate::AdminAction::PruneMembers`]).
     pub const PRUNE_MEMBERS: Self = Self(1 << 42);
+    /// Keep people ranked below you from taking part for a while (see [`crate::timeouts`]).
+    pub const TIMEOUT_MEMBERS: Self = Self(1 << 43);
 
     // Base permissions, on `@everyone` by default.
     pub const SEND_MESSAGES: Self = Self(1 << 48);
@@ -479,6 +481,14 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
         "prune_members",
         "Prune members",
         "Remove people ranked below them who haven't been seen for a while, with their roles.",
+        Some(P::MEMBER_MANAGEMENT),
+        false,
+    ),
+    info(
+        P::TIMEOUT_MEMBERS,
+        "timeout_members",
+        "Time out members",
+        "Keep people ranked below them from writing, speaking or taking part for a while, and end that early.",
         Some(P::MEMBER_MANAGEMENT),
         false,
     ),

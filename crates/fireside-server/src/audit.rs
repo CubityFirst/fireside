@@ -5,10 +5,16 @@
 //! reading a page while something happens finds it in the page, hears of it afterwards, or both.
 //! `Ctx::audit_lock` is held for each, so people hear of entries in the order of their ids.
 //!
+//! Timeouts are the exception ([`crate::timeouts`]): the host's command line changes them from another
+//! process, so an entry is stored in one transaction with the change, and a running server looks for
+//! those nobody on it made ([`Ctx::tell_what_the_host_did`]). One that can't be stored doesn't stop
+//! the change there either.
+//!
 //! What entries say (reasons, names, topics) goes to people with the permission, not to the
 //! server's own log.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fireside_proto::audit::{
@@ -16,7 +22,7 @@ use fireside_proto::audit::{
     MAX_ENTRIES, MAX_WORDS, PAGE,
 };
 use fireside_proto::{Channel, Overwrite, Permissions, ServerMsg, UserInfo};
-use sqlx::{FromRow, QueryBuilder, Row, Sqlite};
+use sqlx::{FromRow, QueryBuilder, Row, Sqlite, SqliteExecutor};
 
 use crate::Ctx;
 use crate::db::{Db, kind_from_sql, kind_to_sql, now};
@@ -43,30 +49,59 @@ type AuditRow = (
     String,
 );
 
+/// Stores `entry` and returns the id it got.
+pub async fn add_entry(db: impl SqliteExecutor<'_>, entry: &AuditEntry) -> anyhow::Result<i64> {
+    let done = sqlx::query(
+        "INSERT INTO audit_log (at, by_uid, by_nickname, kind, target_id, target_name, channel_kind, place_id,
+                                place_name, role_id, role_name, reason, changes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(entry.at)
+    .bind(&entry.by.id)
+    .bind(&entry.by.name)
+    .bind(entry.kind.key())
+    .bind(&entry.target.id)
+    .bind(&entry.target.name)
+    .bind(entry.channel.map(kind_to_sql))
+    .bind(entry.place.as_ref().map(|p| &p.id))
+    .bind(entry.place.as_ref().map(|p| &p.name))
+    .bind(entry.role.as_ref().map(|r| &r.id))
+    .bind(entry.role.as_ref().map(|r| &r.name))
+    .bind(&entry.reason)
+    .bind(serde_json::to_string(&entry.changes)?)
+    .execute(db)
+    .await?;
+    Ok(done.last_insert_rowid())
+}
+
+/// Stores `entry` and gives it its id. What it's about has happened by now, or does with this
+/// transaction, so if it can't be stored that's only noted, and it stays without one.
+pub async fn store(db: impl SqliteExecutor<'_>, entry: &mut AuditEntry) {
+    match add_entry(db, entry).await {
+        Ok(id) => entry.id = id,
+        Err(e) => tracing::warn!(by = %entry.by.id, kind = entry.kind.key(), "couldn't add to the audit log: {e:#}"),
+    }
+}
+
 impl Db {
-    /// Stores `entry` and returns the id it got.
-    async fn add_audit_entry(&self, entry: &AuditEntry) -> anyhow::Result<i64> {
-        let done = sqlx::query(
-            "INSERT INTO audit_log (at, by_uid, by_nickname, kind, target_id, target_name, channel_kind, place_id,
-                                    place_name, role_id, role_name, reason, changes)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    /// The id of the newest entry, or 0.
+    pub async fn newest_audit_entry(&self) -> anyhow::Result<i64> {
+        let (id,): (i64,) = sqlx::query_as("SELECT COALESCE(MAX(id), 0) FROM audit_log").fetch_one(&self.pool).await?;
+        Ok(id)
+    }
+
+    /// The entries after `after`, up to `newest`, with nobody on the server behind them, oldest first.
+    async fn nobodys_audit_entries(&self, after: i64, newest: i64) -> anyhow::Result<Vec<AuditEntry>> {
+        let rows: Vec<AuditRow> = sqlx::query_as(
+            "SELECT id, at, by_uid, by_nickname, kind, target_id, target_name, channel_kind, place_id, place_name,
+                    role_id, role_name, reason, changes
+             FROM audit_log WHERE id > ? AND id <= ? AND by_uid = '' ORDER BY id",
         )
-        .bind(entry.at)
-        .bind(&entry.by.id)
-        .bind(&entry.by.name)
-        .bind(entry.kind.key())
-        .bind(&entry.target.id)
-        .bind(&entry.target.name)
-        .bind(entry.channel.map(kind_to_sql))
-        .bind(entry.place.as_ref().map(|p| &p.id))
-        .bind(entry.place.as_ref().map(|p| &p.name))
-        .bind(entry.role.as_ref().map(|r| &r.id))
-        .bind(entry.role.as_ref().map(|r| &r.name))
-        .bind(&entry.reason)
-        .bind(serde_json::to_string(&entry.changes)?)
-        .execute(&self.pool)
+        .bind(after)
+        .bind(newest)
+        .fetch_all(&self.pool)
         .await?;
-        Ok(done.last_insert_rowid())
+        Ok(rows.into_iter().map(entry_from_row).collect())
     }
 
     /// The newest [`PAGE`] entries `filter` includes, or the newest older than `before`, newest
@@ -234,19 +269,30 @@ pub fn word_changes(lost: &[String], gained: &[String]) -> Vec<AuditChange> {
 impl Ctx {
     /// Stores an entry for something that was just done, and tells everyone who may read the log.
     /// Call with `audit_lock` held.
-    ///
-    /// What it's about has happened by now, so if it can't be stored that's only noted.
     pub async fn log_action(&self, mut entry: AuditEntry) {
-        entry.id = match self.db.add_audit_entry(&entry).await {
-            Ok(id) => id,
-            Err(e) => {
-                tracing::warn!(by = %entry.by.id, kind = entry.kind.key(), "couldn't add to the audit log: {e:#}");
-                return;
-            }
-        };
-        let roles = self.roles();
-        let may_read = |u: &UserInfo| u.permissions(&roles).has(Permissions::VIEW_AUDIT_LOG);
+        store(&self.db.pool, &mut entry).await;
+        self.tell_logged(entry);
+    }
+
+    /// Tells everyone who may read the log of an entry that was just stored, if it could be. Call with
+    /// `audit_lock` held since before it was.
+    pub fn tell_logged(&self, entry: AuditEntry) {
+        if entry.id == 0 {
+            return;
+        }
+        let may_read = |u: &UserInfo| self.acting_permissions(u).has(Permissions::VIEW_AUDIT_LOG);
         self.hub.broadcast_if(&ServerMsg::AuditLogged(entry), may_read);
+    }
+
+    /// Tells them of what was stored since the last time, up to entry `newest`, with nobody on the
+    /// server behind it: by the host's command line, or because a timeout's time was up.
+    pub async fn tell_what_the_host_did(&self, newest: i64) -> anyhow::Result<()> {
+        let _guard = self.audit_lock.lock().await;
+        for entry in self.db.nobodys_audit_entries(self.audit_told.load(Ordering::Relaxed), newest).await? {
+            self.tell_logged(entry);
+        }
+        self.audit_told.fetch_max(newest, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -657,7 +703,7 @@ mod tests {
 
     async fn add(ctx: &Ctx, kind: Kind, at: i64) -> i64 {
         let entry = AuditEntry { at, ..entry(subject("admin", "admin"), kind, subject("1", "it")) };
-        ctx.db.add_audit_entry(&entry).await.unwrap()
+        add_entry(&ctx.db.pool, &entry).await.unwrap()
     }
 
     #[tokio::test]

@@ -1378,6 +1378,61 @@ async fn a_ban_waits_for_whats_being_posted() {
     assert_eq!(s.ctx.db.ban_reason("ash").await.unwrap().as_deref(), Some("spam"));
 }
 
+/// A timeout pauses the same things in the same way. Someone else's app can't be used to speak
+/// either, not even with an answer that was on its way.
+#[tokio::test]
+async fn a_timeout_pauses_what_someone_answers_for_until_its_over() {
+    let time_out =
+        |uid: &str| ClientMsg::Admin(AdminAction::TimeOut { uid: uid.into(), secs: 3600, reason: "calm down".into() });
+    let lift = |uid: &str| ClientMsg::Admin(AdminAction::LiftTimeout { uid: uid.into() });
+    let s = server().await;
+    let port = serve(&s);
+    let general = general(&s.ctx);
+    let bots = manager_role(&s.ctx).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    allow(&s.ctx, &[address]);
+    let mut admin = Device::connect(&s.ctx, "admin", true).await;
+    let mut birch = Device::with_roles(&s.ctx, "birch", &[bots]).await;
+    let mut misty = Device::with_roles(&s.ctx, "misty", &[bots]).await;
+    let mut ash = Device::connect(&s.ctx, "ash", false).await;
+    let (_, url) = made(&mut misty, general, "CI bot").await;
+    let (dice, _) = added(&mut misty, setup(&[general], &format!("http://{address}/"), &["roll"])).await;
+    let told = |msgs: Vec<ServerMsg>| msgs.iter().filter(|m| matches!(m, ServerMsg::Available(_))).count();
+
+    birch.received();
+    admin.send(time_out("misty")).await;
+    assert_eq!(told(birch.received()), 1);
+    birch.send(ClientMsg::FetchIntegrations).await;
+    let list = listed(&birch.received());
+    let why = Some("its owner is timed out".to_owned());
+    assert!(list.webhooks[0].paused == why && list.apps[0].paused == why, "{list:?}");
+    assert!(!format!("{list:?}").contains("calm down"));
+    assert_eq!(say(port, &url, "one").await, 403);
+    let (_, error) = ran(&mut birch, run(general, dice, "roll", "")).await;
+    assert_eq!(error.as_deref(), Some("Dice is paused: its owner is timed out"));
+    birch.received();
+    // By itself, as well as when it's lifted.
+    s.ctx.sync_timeouts(crate::db::now() + 7200).await.unwrap();
+    assert_eq!(told(birch.received()), 1);
+    assert_eq!(say(port, &url, "two").await, 200);
+
+    for whose in ["ash", "misty"] {
+        ash.received();
+        ash.send(run(general, dice, "roll", "")).await;
+        let (tcp, _) = listener.accept().await.unwrap();
+        admin.send(time_out(whose)).await;
+        admin.received();
+        let (tx, _got) = mpsc::unbounded_channel();
+        tokio::spawn(answer_on(TokioIo::new(tcp), tx, || reply(200, r#"{"text":"too late"}"#)));
+        let msgs = until(&mut ash, |m| matches!(m, ServerMsg::CommandDone { .. })).await;
+        assert!(matches!(msgs.last(), Some(ServerMsg::CommandDone { posted: false, error: Some(_), .. })), "{whose}");
+        assert!(texts(&admin.received()).is_empty(), "{whose}");
+        admin.send(lift(whose)).await;
+    }
+    assert_eq!(s.ctx.db.history(general).await.unwrap().len(), 1, "only the webhook's");
+}
+
 /// They aren't people: naming one bans nobody, least of all whoever set it up.
 #[tokio::test]
 async fn a_webhook_cant_be_banned() {

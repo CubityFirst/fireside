@@ -316,9 +316,9 @@ impl Ctx {
         Ok(Ok(id))
     }
 
-    /// Whether `user` decides about messages held in `channel`.
+    /// Whether `user` decides about messages held in `channel`. Not while they're timed out.
     pub fn moderates(&self, user: &UserInfo, channel: ChannelId) -> bool {
-        user.permissions(&self.roles()).has(Permissions::DELETE_MESSAGES) && self.can_view(user, channel)
+        self.acting_permissions(user).has(Permissions::DELETE_MESSAGES) && self.can_view(user, channel)
     }
 
     /// Answers [`fireside_proto::ClientMsg::FetchHeld`].
@@ -448,8 +448,7 @@ impl Ctx {
             self.log_action(AuditEntry { changes, ..entry(person(me), AuditKind::AutomodWords, subject("", "")) })
                 .await;
         }
-        let roles = self.roles();
-        let may_see = |u: &UserInfo| u.permissions(&roles).has(Permissions::EDIT_SERVER);
+        let may_see = |u: &UserInfo| self.acting_permissions(u).has(Permissions::EDIT_SERVER);
         self.hub.broadcast_if(&ServerMsg::AutomodWords(list), may_see);
         Ok(Ok(()))
     }

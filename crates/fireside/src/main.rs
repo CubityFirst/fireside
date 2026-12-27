@@ -28,6 +28,7 @@ mod channel_admin;
 mod channel_links;
 mod compose;
 mod demo_role_gradients;
+mod demo_timeouts;
 mod demo_voice_messages;
 mod dms;
 mod editing;
@@ -60,6 +61,7 @@ mod state;
 #[cfg(test)]
 mod test_support;
 mod theme;
+mod timeouts;
 mod typing;
 mod ui;
 mod video;
@@ -320,6 +322,7 @@ const SCENES: &[Scene] = &[
     ("audit", audit_log),
     ("audit-more", audit_log_more),
     ("audit-more-failed", audit_log_more_failed),
+    ("audit-members", audit_log_members),
     ("audit-channels", audit_log_channels),
     ("audit-empty", audit_log_empty),
     ("audit-automod", audit_log_automod),
@@ -347,6 +350,18 @@ const SCENES: &[Scene] = &[
     ("recovery-found", recovery_found),
     ("recovery-found-wrong", recovery_found_wrong),
     ("recovery-profile", recovery_profile),
+    ("timeout-dialog", demo_timeouts::dialog),
+    ("timeout-dialog-other", demo_timeouts::dialog_other),
+    ("timeout-dialog-change", demo_timeouts::dialog_change),
+    ("timeout-dialog-end", demo_timeouts::dialog_end),
+    ("timeout-members", demo_timeouts::some_timed_out),
+    ("timeout-card", demo_timeouts::card),
+    ("timeout-members-tab", demo_timeouts::members_tab),
+    ("timed-out", demo_timeouts::timed_out),
+    ("timed-out-long", demo_timeouts::timed_out_long),
+    ("timed-out-held", demo_timeouts::timed_out_held),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("timed-out-call", demo_timeouts::timed_out_call),
     ("server-update", server_update),
     ("message-delete", message_delete),
     ("message-hover", message_hover),
@@ -1465,6 +1480,10 @@ fn demo_audit() -> Vec<fireside_proto::audit::AuditEntry> {
         reason: String::new(),
         changes: Vec::new(),
     };
+    let by_itself = |what: &str, kind, target| AuditEntry {
+        by: AuditSubject { id: String::new(), name: what.into() },
+        ..entry("", kind, target)
+    };
     let channel = |by: &str, kind, name: &str, changes| AuditEntry {
         channel: Some(ChannelKind::Text),
         changes,
@@ -1476,7 +1495,7 @@ fn demo_audit() -> Vec<fireside_proto::audit::AuditEntry> {
     let solid = "W".repeat(fireside_proto::MAX_CHANNEL_NAME_CHARS);
     let reason =
         "Posted **the same link** in every channel after being asked to stop, then pinged @everyone. ".repeat(2);
-    use AuditField::{Bitrate, Category, Name, SlowMode, Topic};
+    use AuditField::{Bitrate, Category, Name, SlowMode, Timeout, Topic};
     let entries = vec![
         AuditEntry { reason: "Spam".into(), ..entry("Juniper", AuditKind::Ban, person("Rook")) },
         channel("Juniper", AuditKind::ChannelUpdated, "lobby", vec![change(Name, "general", "lobby")]),
@@ -1503,6 +1522,15 @@ fn demo_audit() -> Vec<fireside_proto::audit::AuditEntry> {
                 "Lounge",
                 vec![allow(Permissions::SPEAK, INHERIT, DENY)],
             ))
+        },
+        AuditEntry {
+            reason: "Take a breather".into(),
+            changes: vec![change(Timeout, "0", "3600")],
+            ..entry("Juniper", AuditKind::TimedOut, person("Finch"))
+        },
+        AuditEntry {
+            changes: vec![change(Timeout, "300", "0")],
+            ..by_itself("The server", AuditKind::TimeoutEnded, person("Moss"))
         },
         AuditEntry { reason, ..entry(long, AuditKind::Kick, person("Elderberry Wintersong of the Nor")) },
         channel(
@@ -1610,6 +1638,46 @@ fn audit_log_automod(s: &mut State) {
     let numbered = (0..).zip(entries);
     let entries = numbered.map(|(i, e)| AuditEntry { id: 90 - i, at: blank.at - i * i * 3_000, ..e }).collect();
     show_audit(s, AuditFilter::Automod, entries, None);
+}
+
+/// Kicks, bans and timeouts: every way one starts and ends, also with nobody behind it.
+fn audit_log_members(s: &mut State) {
+    use fireside_proto::audit::{AuditChange, AuditEntry, AuditField, AuditKind, AuditSubject};
+    let person = |nick: &str| AuditSubject { id: demo_uid(nick), name: nick.into() };
+    let mut entries = demo_audit();
+    entries.retain(|e| AuditFilter::Members.includes(e.kind));
+    let blank = AuditEntry { reason: String::new(), changes: Vec::new(), ..entries[0].clone() };
+    let secs = |field, old: u32, new: u32| AuditChange {
+        field,
+        permission: Permissions::NONE,
+        old: old.to_string(),
+        new: new.to_string(),
+    };
+    let timeout = |by: &str, kind, target: &str, was, is, left: Option<u32>| AuditEntry {
+        by: if by.starts_with("The server") { AuditSubject { id: String::new(), name: by.into() } } else { person(by) },
+        kind,
+        target: person(target),
+        changes: std::iter::once(secs(AuditField::Timeout, was, is))
+            .chain(left.map(|left| secs(AuditField::TimeoutLeft, left, 0)))
+            .collect(),
+        ..blank.clone()
+    };
+    use AuditKind::{TimedOut, TimeoutLifted};
+    let long = "Elderberry Wintersong of the Nor";
+    entries.extend([
+        timeout("Wren", TimeoutLifted, "Heron", 86_400, 0, Some(5 * 3600 + 1200)),
+        AuditEntry { reason: "Still at it".into(), ..timeout("Hazel", TimedOut, "Heron", 3600, 86_400, Some(20 * 60)) },
+        AuditEntry {
+            reason: "Spam from a hacked account".into(),
+            ..timeout("The server's host", TimedOut, "Rook", 0, 7 * 86_400, None)
+        },
+        timeout("The server's host", TimeoutLifted, long, 28 * 86_400, 0, Some(27 * 86_400 + 3 * 3600)),
+    ]);
+    let newest = entries.len() as i64;
+    let numbered = (0..).zip(entries);
+    let at = state::unix_now();
+    let entries = numbered.map(|(i, e)| AuditEntry { id: newest - i, at: at - 40 - i * i * 4_000, ..e }).collect();
+    show_audit(s, AuditFilter::Members, entries, None);
 }
 
 fn audit_log_empty(s: &mut State) {

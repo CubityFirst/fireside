@@ -35,7 +35,7 @@ impl Server {
     pub fn can_join_reactions(&self, channel: ChannelId) -> bool {
         let need =
             if self.supports(reaction::JOIN_SINCE) { Permissions::VIEW_CHANNELS } else { Permissions::ADD_REACTIONS };
-        self.status == Status::Online && self.supports(SINCE) && self.can_in(channel, need)
+        self.status == Status::Online && !self.timed_out() && self.supports(SINCE) && self.can_in(channel, need)
     }
 
     /// How the server's settings describe `ADD_REACTIONS` when this server means more by it than

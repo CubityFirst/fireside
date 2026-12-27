@@ -389,6 +389,11 @@ impl Uploads {
         let Some(upload) = self.open.get_mut(&id) else { return Ok(None) };
         let left = upload.size - upload.received;
         let refuse = |reason: &str| Ok(Some(ServerMsg::UploadRefused { id, reason: reason.into() }));
+        // Timed out since it started. Files in direct messages go on.
+        if let (UploadTarget::Channel(_), Some(why)) = (&upload.target, ctx.timeouts.refusal(&me.uid)) {
+            self.open.remove(&id);
+            return refuse(&why);
+        }
         // Every chunk is whole but the last, so a file takes no more frames than it has to.
         if data.len() as u64 != left.min(CHUNK as u64) {
             self.open.remove(&id);
@@ -474,7 +479,9 @@ async fn may_upload(ctx: &Ctx, me: &UserInfo, target: &UploadTarget) -> anyhow::
             let perms = ctx.channel_permissions(me, *channel).filter(|p| p.has(Permissions::VIEW_CHANNELS));
             Ok(match perms {
                 None => Err("no such channel".into()),
-                Some(p) if p.has(Permissions::SEND_MESSAGES | Permissions::ATTACH_FILES) => Ok(()),
+                Some(p) if p.has(Permissions::SEND_MESSAGES | Permissions::ATTACH_FILES) => {
+                    ctx.timeouts.refusal(&me.uid).map_or(Ok(()), Err)
+                }
                 Some(_) => Err("you don't have permission to attach files in this channel".into()),
             })
         }

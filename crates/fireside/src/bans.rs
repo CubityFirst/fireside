@@ -1,10 +1,11 @@
-//! Kicking, banning and lifting bans: the dialog every menu opens first, the ban list in server
-//! settings, and being the one removed. The server decides for real (see
-//! [`fireside_proto::bans`]); the checks here pick what's offered. Drawing lives in `ui/bans.rs`.
+//! Timing out, kicking, banning, and lifting timeouts and bans: the dialog every menu opens first,
+//! the ban list in server settings, and being the one removed. The server decides for real (see
+//! [`fireside_proto::bans`] and [`fireside_proto::timeouts`]); the checks here pick what's offered.
+//! Drawing lives in `ui/bans.rs`.
 
 use fireside_proto::bans::{self, Ban, MAX_REASON_CHARS};
 use fireside_proto::perms::Hierarchy;
-use fireside_proto::{AdminAction, ClientMsg, ImageHash, Member, Permissions, RoleId, ServerMsg};
+use fireside_proto::{AdminAction, ClientMsg, ImageHash, Member, Permissions, RoleId, ServerMsg, timeouts};
 use rune::{PopupItem, TextEdit, Tx};
 
 use crate::state::{Page, Server, ServerForm, ServerTab, State, Status};
@@ -20,26 +21,46 @@ pub enum Action {
     Kick,
     Ban,
     Unban,
+    /// Also to change the one they're in.
+    TimeOut,
+    LiftTimeout,
 }
 
 impl Action {
+    /// What it goes by in menus and keys.
     pub fn verb(self) -> &'static str {
         match self {
             Self::Kick => "kick",
             Self::Ban => "ban",
             Self::Unban => "unban",
+            Self::TimeOut => "time-out",
+            Self::LiftTimeout => "lift-timeout",
         }
+    }
+
+    /// The action a menu's `pick` stands for, if it's one of [`Server::moderation_items`].
+    pub fn picked(pick: &str) -> Option<Self> {
+        Self::OFFERED.into_iter().find(|a| a.verb() == pick)
+    }
+
+    /// What menus and cards offer, in this order.
+    pub const OFFERED: [Self; 4] = [Self::TimeOut, Self::LiftTimeout, Self::Kick, Self::Ban];
+
+    /// Whether the dialog asks for a reason.
+    pub fn takes_reason(self) -> bool {
+        matches!(self, Self::Kick | Self::Ban | Self::TimeOut)
     }
 
     fn permission(self) -> Permissions {
         match self {
             Self::Kick => Permissions::KICK_MEMBERS,
             Self::Ban | Self::Unban => Permissions::BAN_MEMBERS,
+            Self::TimeOut | Self::LiftTimeout => Permissions::TIMEOUT_MEMBERS,
         }
     }
 }
 
-/// The open "Kick, ban or unban them?" dialog. It names an identity, not a session, so it stays
+/// The open "Time them out, kick, ban or unban them?" dialog. It names an identity, not a session, so it stays
 /// about the same person whatever device they're on.
 pub struct Moderation {
     /// Bookmark id of the server it's on.
@@ -146,10 +167,18 @@ impl Server {
         if self.is_my_uid(uid) {
             return Some("That's you.");
         }
+        if self.timed_out() {
+            return Some("You're timed out, so you can't do this right now.");
+        }
+        let timeout = matches!(what, Action::TimeOut | Action::LiftTimeout);
+        if timeout && !self.supports(timeouts::SINCE) {
+            return Some("This server is too old for timeouts.");
+        }
         if !self.can(what.permission()) {
             return Some(match what {
                 Action::Kick => "You don't have the Kick members permission any more.",
                 Action::Ban | Action::Unban => "You don't have the Ban members permission any more.",
+                Action::TimeOut | Action::LiftTimeout => "You don't have the Time out members permission any more.",
             });
         }
         let online = self.person(uid);
@@ -158,14 +187,17 @@ impl Server {
                 Some(ban) => &ban.roles,
                 None => return Some("They aren't banned any more."),
             },
-            _ if self.is_owner(uid) => return Some("They own this server, so nobody can kick or ban them."),
+            Action::LiftTimeout if self.timeout_of(uid).is_none() => return Some("They aren't timed out any more."),
+            _ if self.is_owner(uid) => {
+                return Some("They own this server, so nobody can time them out, kick or ban them.");
+            }
             Action::Kick => match online {
                 Some(u) => &u.roles,
                 None => return Some("They've already left."),
             },
-            Action::Ban => match (online, self.member(uid)) {
+            Action::Ban | Action::TimeOut | Action::LiftTimeout => match (online, self.member(uid)) {
                 (Some(u), _) => &u.roles,
-                (None, _) if !self.supports(bans::SINCE) => {
+                (None, _) if what == Action::Ban && !self.supports(bans::SINCE) => {
                     return Some("They've left, and this server is too old to ban people who aren't connected.");
                 }
                 (None, Some(m)) => &m.roles,
@@ -176,12 +208,19 @@ impl Server {
         (!outranked).then_some("They're ranked level with or above you.")
     }
 
-    /// The kick and ban entries of someone's menu, those you may use.
+    /// The time out, kick and ban entries of someone's menu, those you may use.
     pub fn moderation_items(&self, uid: &str, nickname: &str) -> Vec<PopupItem> {
-        [(Action::Kick, "Kick"), (Action::Ban, "Ban")]
+        let label = |what| match what {
+            Action::TimeOut if self.timeout_of(uid).is_some() => format!("Change {nickname}'s timeout…"),
+            Action::TimeOut => format!("Time out {nickname}…"),
+            Action::LiftTimeout => format!("End {nickname}'s timeout…"),
+            Action::Kick => format!("Kick {nickname}…"),
+            Action::Ban | Action::Unban => format!("Ban {nickname}…"),
+        };
+        Action::OFFERED
             .into_iter()
-            .filter(|(what, _)| self.cant_moderate(*what, uid).is_none())
-            .map(|(what, label)| PopupItem::new(what.verb(), format!("{label} {nickname}…")).destructive(true))
+            .filter(|what| self.cant_moderate(*what, uid).is_none())
+            .map(|what| PopupItem::new(what.verb(), label(what)).destructive(what.takes_reason()))
             .collect()
     }
 }
@@ -189,7 +228,7 @@ impl Server {
 impl State {
     /// A menu's pick, if it's one of [`Server::moderation_items`].
     pub fn moderation_pick(&mut self, pick: &str, uid: &str, tx: &mut Tx) {
-        if let Some(what) = [Action::Kick, Action::Ban].into_iter().find(|a| a.verb() == pick) {
+        if let Some(what) = Action::picked(pick) {
             self.ask_moderation(what, uid, tx);
         }
     }
@@ -197,7 +236,7 @@ impl State {
     /// Opens the dialog, ready to type a reason.
     pub fn ask_moderation(&mut self, what: Action, uid: &str, tx: &mut Tx) {
         self.open_moderation(what, uid);
-        if self.moderation.is_some() && what != Action::Unban {
+        if self.moderation.is_some() && what.takes_reason() {
             tx.focus_when_shown(REASON, false);
         }
     }
@@ -214,6 +253,7 @@ impl State {
         .unwrap_or_default();
         self.moderation = Some(Moderation { server: server.bookmark.id, uid: uid.to_owned(), nickname, avatar, what });
         self.moderation_reason = TextEdit::new("");
+        self.moderation_length = Default::default();
         self.profile_card = None;
     }
 
@@ -234,11 +274,17 @@ impl State {
         if self.reason_too_long() > 0 || server.cant_moderate(dialog.what, &dialog.uid).is_some() {
             return;
         }
+        let length = self.moderation_length.secs();
         let (uid, reason) = (dialog.uid.clone(), bans::clean_reason(&self.moderation_reason.text));
         // Whichever device they're on now. It's the person who's removed, from all of them.
         let session = server.person(&uid).map(|u| u.session);
         let action = match (dialog.what, session) {
             (Action::Unban, _) => AdminAction::Unban { uid },
+            (Action::LiftTimeout, _) => AdminAction::LiftTimeout { uid },
+            (Action::TimeOut, _) => match length {
+                Ok(secs) => AdminAction::TimeOut { uid, secs, reason },
+                Err(_) => return,
+            },
             (Action::Ban, _) if server.supports(bans::SINCE) => AdminAction::BanMember { uid, reason },
             (Action::Ban, Some(session)) => AdminAction::Ban { session, reason },
             (Action::Kick, Some(session)) => AdminAction::Kick { session, reason },
@@ -307,7 +353,7 @@ impl ServerForm {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use fireside_core::{Command, Event, ServerEvent};
     use fireside_proto::bans::BannedBy;
     use fireside_proto::{PROTOCOL_VERSION, RejectReason, Role};
@@ -316,13 +362,13 @@ mod tests {
     use super::*;
     use crate::test_support::{click, right_click};
 
-    const JUNIPER: &str = "Juniper-uid-0000000000000000000";
-    const ROOK: &str = "Rook-uid-0000000000000000000";
+    pub(crate) const JUNIPER: &str = "Juniper-uid-0000000000000000000";
+    pub(crate) const ROOK: &str = "Rook-uid-0000000000000000000";
     const HAZEL: &str = "Hazel-uid-0000000000000000000";
     const ME: &str = "ember-uid-0000000000000000000";
 
     /// The demo server with everyone who's been there, you an administrator, and what's sent.
-    fn window(version: u32) -> (Runtime<State>, impl FnMut() -> Vec<Command>) {
+    pub(crate) fn window(version: u32) -> (Runtime<State>, impl FnMut() -> Vec<Command>) {
         let mut s = crate::offline_state();
         crate::members_offline(&mut s);
         s.servers[0].protocol = version;
@@ -342,7 +388,7 @@ mod tests {
         event(rt, ServerEvent::Message(msg));
     }
 
-    fn pick(rt: &mut Runtime<State>, item: &str) {
+    pub(crate) fn pick(rt: &mut Runtime<State>, item: &str) {
         rt.resolve_popup(Some(item)).unwrap();
         rt.frame(1.0);
     }
@@ -355,7 +401,7 @@ mod tests {
         has
     }
 
-    fn sent(commands: Vec<Command>) -> Vec<ClientMsg> {
+    pub(crate) fn sent(commands: Vec<Command>) -> Vec<ClientMsg> {
         let sent = |c| if let Command::Send { msg, .. } = c { Some(msg) } else { None };
         commands.into_iter().filter_map(sent).collect()
     }
@@ -383,7 +429,7 @@ mod tests {
     }
 
     /// The demo's roles, with your administrator one changed.
-    fn roles(rt: &mut Runtime<State>, change: impl FnOnce(&mut Role)) {
+    pub(crate) fn roles(rt: &mut Runtime<State>, change: impl FnOnce(&mut Role)) {
         let mut roles = rt.state.servers[0].roles.clone();
         change(roles.iter_mut().find(|r| r.name == "Admin").unwrap());
         says(rt, ServerMsg::RolesUpdated(roles));

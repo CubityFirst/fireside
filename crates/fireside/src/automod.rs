@@ -324,6 +324,28 @@ mod tests {
     }
 
     #[test]
+    fn someone_timed_out_only_sees_their_own_wait() {
+        let (mut rt, mut sent) = window(PROTOCOL_VERSION, &[crate::MODERATOR]);
+        says(&mut rt, ServerMsg::HeldMessages(vec![held(15, "kestrel", 1), held(25, ME, 1)]));
+        click(&mut rt, "held-15/approve");
+        assert!(rt.state.servers[0].automod.is_deciding(15));
+        sent();
+        let own = fireside_proto::timeouts::OwnTimeout { left_secs: 60, reason: String::new() };
+        says(&mut rt, ServerMsg::TimedOut(Some(own)));
+        assert_eq!(sent(), [ClientMsg::FetchHeld]);
+        assert!(rt.find("held-15").is_none() && rt.find("channel-1/held").is_none());
+        assert!(rt.find("held-25").is_some() && rt.find("held-25/withdraw").is_none());
+        says(&mut rt, ServerMsg::HeldMessages(vec![held(25, ME, 1)]));
+        // What came meanwhile is asked for once it's over, and what the server refused is there again.
+        says(&mut rt, ServerMsg::TimedOut(None));
+        assert!(sent().contains(&ClientMsg::FetchHeld));
+        says(&mut rt, ServerMsg::HeldMessages(vec![held(15, "kestrel", 1), held(16, "kestrel", 1), held(25, ME, 1)]));
+        click(&mut rt, "held-15/approve");
+        assert_eq!(sent(), [ClientMsg::ReviewHeld { message: 15, approve: true }]);
+        assert!(rt.find("held-16/approve").is_some() && rt.find("held-25/decline").is_some());
+    }
+
+    #[test]
     fn losing_the_permission_hides_other_peoples() {
         let (mut rt, mut sent) = window(PROTOCOL_VERSION, &[crate::MODERATOR]);
         says(&mut rt, ServerMsg::HeldMessages(vec![held(15, "kestrel", 1), held(25, ME, 1)]));

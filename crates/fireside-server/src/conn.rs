@@ -11,6 +11,7 @@ use fireside_proto::audit::{self, AuditChange, AuditEntry, AuditField, AuditKind
 use fireside_proto::bans::{BANS_PAGE, SINCE as BANS_SINCE};
 use fireside_proto::perms::{MANAGE_SOUNDBOARD_SINCE, OWNER_SINCE, permission_info};
 use fireside_proto::sign_in::SINCE as SIGN_IN_SINCE;
+use fireside_proto::timeouts::{self, TIMEOUTS_PAGE};
 use fireside_proto::{
     AUTH_EXPORTER_LABEL, AUTH_EXPORTER_LEN, AdminAction, AttachmentId, CategoryId, Channel, ChannelId, ChannelKind,
     ClientMsg, EVERYONE_NAME, FrameError, Hierarchy, ImageHash, JoinMethod, MAX_CATEGORIES, MAX_CATEGORY_NAME_CHARS,
@@ -35,6 +36,7 @@ use crate::link::{Link, Sparing};
 use crate::outbox::{self, Sender};
 use crate::sign_in::{self, backups::HandedIn, store::Outcome};
 use crate::throttle::{Costly, Throttle};
+use crate::timeouts::{Meanwhile, while_timed_out};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Messages waiting on an image upload, per connection. Older ones are dropped.
@@ -166,15 +168,37 @@ where
         drop(role_guard);
         reject!(RejectReason::Banned { reason: bans::reason_for(reason, true, version) });
     }
-    if let Some(account) = &account
-        && let Outcome::Banned(reason) = ctx.attach_account(&uid, account).await?
-    {
-        if ctx.sign_in_needed(&uid).await?.is_some() {
-            drop(role_guard);
-            reject!(RejectReason::Banned { reason });
+    if let Some(account) = &account {
+        let refused = match ctx.attach_account(&uid, account).await? {
+            Outcome::SignedIn { .. } => None,
+            Outcome::Banned(reason) => Some((sign_in::banned(&reason), RejectReason::Banned { reason })),
+            Outcome::TimedOut(left_secs) => {
+                let why = timeouts::account_refusal(left_secs);
+                Some(if version < timeouts::SINCE {
+                    (why.clone(), RejectReason::Banned { reason: why })
+                } else {
+                    (why, RejectReason::AccountTimedOut { left_secs })
+                })
+            }
+        };
+        if let Some((message, reason)) = refused {
+            if ctx.sign_in_needed(&uid).await?.is_some() {
+                drop(role_guard);
+                reject!(reason);
+            }
+            sign_in_news = Some(ServerMsg::SignInFailed { message });
         }
-        sign_in_news = Some(ServerMsg::SignInFailed { message: sign_in::banned(&reason) });
     }
+    // Until they're signed in: a timeout that starts meanwhile waits for that, so it finds every
+    // session and none of what follows comes after it.
+    let gate = ctx.timeouts.gate(&uid).await;
+    let own_timeout = ctx.timeouts.own(&uid, crate::db::now());
+    // Timed out already, they keep the name, picture and profile people know them by.
+    let kept = if own_timeout.is_some() { ctx.db.known_user(&uid).await? } else { None };
+    let (nickname, avatar, profile) = match kept {
+        Some(known) => (known.nickname, known.avatar, known.profile),
+        None => (nickname, avatar, profile),
+    };
     if let Some(token) = privilege_key.filter(|t| !t.trim().is_empty()) {
         let redeemed = ctx.db.redeem_privilege_key(&token, &uid).await?;
         match &redeemed {
@@ -264,6 +288,10 @@ where
     if let Some(uid) = owner {
         let _ = tx.send(ServerMsg::ServerOwner { uid: Some(uid) });
     }
+    // Under the lock timeouts change under, likewise.
+    if own_timeout.is_some() {
+        let _ = tx.send(ServerMsg::TimedOut(own_timeout));
+    }
     drop(role_guard);
     // A channel change between reading the snapshot and registering reached neither the welcome
     // nor this session's broadcasts, so it's sent now. Later changes arrive by broadcast.
@@ -314,6 +342,7 @@ where
         }
     });
     ctx.db.set_avatar(&uid, &nickname, avatar.as_ref().filter(|_| avatar_known)).await?;
+    drop(gate);
     let via = if link.is_web() { "browser" } else { "app" };
     tracing::info!(%remote, %uid, session, "{nickname} connected from the {via} (security level {level}, protocol v{version})");
 
@@ -624,6 +653,19 @@ impl Client {
         }
     }
 
+    /// Answers a message from someone who's timed out, in the way whoever sent it is waiting for.
+    fn not_now(&self, msg: ClientMsg, why: String) {
+        match msg {
+            // The app sends these by itself.
+            ClientMsg::Typing { .. } => {}
+            ClientMsg::RunCommand { id, .. } => {
+                self.send(ServerMsg::CommandDone { id, posted: false, error: Some(why) })
+            }
+            ClientMsg::StartVideo { stream, .. } => self.send(ServerMsg::VideoStopped { stream, reason: why }),
+            _ => self.error(why),
+        }
+    }
+
     fn me(&self) -> Option<UserInfo> {
         self.ctx.hub.user(self.session)
     }
@@ -717,6 +759,18 @@ impl Client {
         if self.me().is_none() {
             return Ok(());
         }
+        // Held until it's done, so a timeout doesn't start in between (see `crate::timeouts`).
+        let _gate = match while_timed_out(&msg) {
+            Meanwhile::May | Meanwhile::Decided => None,
+            Meanwhile::MayNot => {
+                let gate = ctx.timeouts.gate(&self.uid).await;
+                if let Some(why) = ctx.timeouts.refusal(&self.uid) {
+                    self.not_now(msg, why);
+                    return Ok(());
+                }
+                Some(gate)
+            }
+        };
         match msg {
             ClientMsg::Hello { .. } | ClientMsg::Challenge => self.error("already authenticated"),
             ClientMsg::JoinVoice { channel } => match self.channel_access(channel) {
@@ -989,6 +1043,15 @@ impl Client {
                     self.send(ServerMsg::AutomodWords(ctx.automod_list()));
                 }
             }
+            ClientMsg::FetchTimeouts { after } => {
+                // As with bans.
+                let _guard = ctx.role_lock.lock().await;
+                if self.require(Permissions::TIMEOUT_MEMBERS) {
+                    let timeouts = ctx.db.timeouts(after.as_deref(), TIMEOUTS_PAGE).await?;
+                    let next = timeouts.get(TIMEOUTS_PAGE - 1).map(|t| t.uid.clone());
+                    self.send(ServerMsg::Timeouts { after, timeouts, next });
+                }
+            }
             ClientMsg::FetchMembers => {
                 // Anyone may list members (the sidebar shows who's offline); how each joined is
                 // for those who manage roles, since it names privilege keys.
@@ -1232,6 +1295,10 @@ impl Client {
                 }
                 // Under `role_lock`, which registration holds while reading it, like the status.
                 let _guard = ctx.role_lock.lock().await;
+                if let Some(why) = ctx.timeouts.refusal(&self.uid) {
+                    self.error(why);
+                    return Ok(());
+                }
                 ctx.db.set_entry_sound(&self.uid, sound).await?;
                 self.update_identity(|u| u.entry_sound = sound);
             }
@@ -1289,42 +1356,22 @@ impl Client {
     /// The action itself. Go through [`Self::admin`], which logs it.
     async fn run_admin(&mut self, action: AdminAction, msg: &ClientMsg) -> anyhow::Result<()> {
         let ctx = self.ctx.clone();
-        // Role changes run one at a time, so each one's checks see the roles it changes.
-        let role_change = matches!(
-            action,
-            AdminAction::CreateRole { .. }
-                | AdminAction::UpdateRole { .. }
-                | AdminAction::DeleteRole { .. }
-                | AdminAction::MoveRole { .. }
-                | AdminAction::SetMemberRole { .. }
-                // These go by rank and by who owns the server (see `crate::bans`).
-                | AdminAction::Kick { .. }
-                | AdminAction::Ban { .. }
-                | AdminAction::BanMember { .. }
-                | AdminAction::Unban { .. }
-                // So is a prune, which also reads members' roles.
-                | AdminAction::PruneMembers { .. }
-                // Overrides too: each merges into the stored one, so they mustn't interleave.
-                | AdminAction::SetChannelOverwrite { .. }
-                // A server mute is stored, then applied: two for one person mustn't interleave.
-                | AdminAction::SetUserVoice { .. }
-                // These check, then change, in several steps: taking the permission away mustn't land
-                // in between.
-                | AdminAction::AddEmoji { .. }
-                | AdminAction::RenameEmoji { .. }
-                | AdminAction::DeleteEmoji { .. }
-                | AdminAction::AddSound { .. }
-                | AdminAction::RenameSound { .. }
-                | AdminAction::DeleteSound { .. }
-                // Two at once mustn't each count the other's as the text channel that's left.
-                | AdminAction::DeleteChannel { .. }
-                | AdminAction::ChangeAutomodWords { .. }
-                // Role edits check who the owner is.
-                | AdminAction::TransferOwnership { .. }
-        );
-        let _guard = if role_change { Some(ctx.role_lock.lock().await) } else { None };
-        // Changes to channels and categories run one at a time as well, so the audit log says what
-        // each one really changed.
+        // One at a time, also with sign-ins and timeouts: each one's checks see the roles, the ranks
+        // and who's timed out as they are, and they stay that way until it's done.
+        let _guard = ctx.role_lock.lock().await;
+        ctx.sync_timeouts(crate::db::now()).await?;
+        if let Some(why) = ctx.timeouts.refusal(&self.uid) {
+            match action {
+                AdminAction::Integration { .. } => {
+                    self.give_up(msg.clone(), &why);
+                    *self.admin_log.refused.lock().unwrap() = Some(why);
+                }
+                _ => self.error(why),
+            }
+            return Ok(());
+        }
+        // Changes to channels and categories hold this one too, so the audit log says what each
+        // one really changed.
         let channel_change = matches!(
             action,
             AdminAction::CreateChannel { .. }
@@ -1459,9 +1506,17 @@ impl Client {
                     self.error("that user has left");
                     return Ok(());
                 };
-                let mutes = target.voice.server_mute != server_mute;
-                let deafens = target.voice.server_deaf != server_deaf;
+                let (muted, deafened) = ctx.hub.server_voice(&target.uid);
+                // Clients show someone who's timed out as muted, whether or not they are apart from
+                // that, so asking for it changes nothing then.
+                let timed_out = ctx.timeouts.is(&target.uid);
+                let server_mute = if timed_out && server_mute { muted } else { server_mute };
+                let mutes = muted != server_mute;
+                let deafens = deafened != server_deaf;
                 if !mutes && !deafens {
+                    if timed_out && !server_mute {
+                        self.error(format!("{} stays muted until their timeout ends", target.nickname));
+                    }
                     return Ok(());
                 }
                 check!(!mutes || self.need(&rank, Permissions::MUTE_MEMBERS));
@@ -1479,6 +1534,13 @@ impl Client {
             AdminAction::Unban { uid } => {
                 let lifted = ctx.lift_ban(self.session, &uid).await?;
                 self.settle(lifted.and_then(|name| name.ok_or_else(|| "They aren't banned.".to_owned())));
+            }
+            AdminAction::TimeOut { uid, secs, reason } => {
+                self.settle(ctx.time_out(self.session, &uid, secs, &reason).await?)
+            }
+            AdminAction::LiftTimeout { uid } => {
+                let lifted = ctx.lift_timeout(self.session, &uid).await?;
+                self.settle(lifted.and_then(|name| name.ok_or_else(|| "They aren't timed out any more.".to_owned())));
             }
             AdminAction::CreateCategory { name } => {
                 check!(self.need(&rank, Permissions::MANAGE_CATEGORIES));
@@ -2003,6 +2065,11 @@ impl Client {
                     self.error(format!("{} is banned", member.nickname));
                     return Ok(());
                 }
+                // Nobody can time the owner out, so nor can someone who is become it.
+                if ctx.timeouts.is(&uid) {
+                    self.error(format!("{} is timed out", member.nickname));
+                    return Ok(());
+                }
                 if ctx.db.transfer_owner(&self.uid, &uid).await? {
                     ctx.announce_owner().await?;
                 } else {
@@ -2164,6 +2231,10 @@ impl Client {
 
     /// True if I hold `need` under the current roles; otherwise tells the client what's missing.
     fn require(&self, need: Permissions) -> bool {
+        if let Some(why) = self.ctx.timeouts.refusal(&self.uid) {
+            self.error(why);
+            return false;
+        }
         let roles = self.ctx.roles();
         self.me().is_some_and(|u| self.need(&u.hierarchy(&roles), need))
     }
@@ -2191,6 +2262,7 @@ impl Client {
             (MANAGE_SOUNDBOARD_SINCE, Permissions::MANAGE_SOUNDBOARD),
             (integration::SINCE, Permissions::MANAGE_WEBHOOKS),
             (audit::SINCE, Permissions::VIEW_AUDIT_LOG),
+            (timeouts::SINCE, Permissions::TIMEOUT_MEMBERS),
         ] {
             if self.version < since {
                 known = known.difference(permission);
@@ -2285,7 +2357,11 @@ impl Client {
     async fn keeps_an_admin(&self, without: Without<'_>) -> anyhow::Result<bool> {
         let db = &self.ctx.db;
         if db.admin_count(without).await? > 0 {
-            return Ok(true);
+            if !db.leaves_no_admin(without).await? {
+                return Ok(true);
+            }
+            self.error("everyone else with the Administrator permission is timed out; end that first");
+            return Ok(false);
         }
         if db.admin_count(Without::default()).await? == 0 {
             // Nobody has it, so whoever redeems an admin key will: that takes a role to grant.
@@ -2483,6 +2559,10 @@ fn admin_summary(action: &AdminAction) -> String {
             format!("ban-member uid={} reason_len={}", id_or_len(uid), reason.len())
         }
         AdminAction::Unban { uid } => format!("unban uid={}", id_or_len(uid)),
+        AdminAction::TimeOut { uid, secs, reason } => {
+            format!("time-out uid={} secs={secs} reason_len={}", id_or_len(uid), reason.len())
+        }
+        AdminAction::LiftTimeout { uid } => format!("lift-timeout uid={}", id_or_len(uid)),
         AdminAction::CreateCategory { name } => format!("create-category name_len={}", name.len()),
         AdminAction::RenameCategory { category, name } => {
             format!("rename-category category={category} name_len={}", name.len())
@@ -2778,6 +2858,9 @@ fn for_reader(mut msg: ServerMsg, version: u32, session: SessionId, ctx: &Ctx) -
 
 /// The part of [`for_reader`] that's the same for everyone on `version`.
 fn for_version(mut msg: ServerMsg, version: u32, ctx: &Ctx) -> Option<ServerMsg> {
+    if version < timeouts::SINCE {
+        msg = crate::timeouts::for_older_client(msg)?;
+    }
     if version < emoji::TOKENS_SINCE {
         untag_emoji(&mut msg, ctx);
     }

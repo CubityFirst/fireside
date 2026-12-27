@@ -22,7 +22,7 @@ pub enum Costly {
     Image,
     /// What the server remembers about one identity.
     User,
-    /// The whole member list, a page of the ban list, or AutoMod's words.
+    /// The whole member list, a page of the bans or the timeouts, or AutoMod's words.
     Members,
     /// A change to your scheduled messages, answered with the whole list.
     Scheduled,
@@ -64,7 +64,10 @@ impl Costly {
             | ClientMsg::FetchPins { .. } => Self::History,
             ClientMsg::FetchImage { .. } | ClientMsg::FetchSound { .. } => Self::Image,
             ClientMsg::FetchUser { .. } => Self::User,
-            ClientMsg::FetchMembers | ClientMsg::FetchBans { .. } | ClientMsg::FetchAutomodWords => Self::Members,
+            ClientMsg::FetchMembers
+            | ClientMsg::FetchBans { .. }
+            | ClientMsg::FetchTimeouts { .. }
+            | ClientMsg::FetchAutomodWords => Self::Members,
             ClientMsg::ScheduleText { .. } | ClientMsg::CancelScheduled { .. } => Self::Scheduled,
             ClientMsg::SearchMessages { .. } => Self::Search,
             ClientMsg::StartUpload { .. } | ClientMsg::FetchAttachment { .. } => Self::File,

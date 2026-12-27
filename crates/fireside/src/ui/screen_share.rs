@@ -35,6 +35,9 @@ pub fn share_button(s: &State, wide: bool, p: &Palette) -> El {
     } else {
         icon_button("me/share-screen", &icons::SCREEN_SHARE, help, color, p)
     };
+    if s.call_timeout().is_some() {
+        return b.disabled(true).dim(0.4).help("You're timed out, so you can't share your screen");
+    }
     b.on_press(|s: &mut State, tx: &mut Tx| {
         tx.instant();
         s.open_share_picker()

@@ -32,6 +32,8 @@ pub enum Outcome {
     },
     /// The account is that of an identity banned for this reason, and this isn't one of its own.
     Banned(String),
+    /// The same, but timed out, for this many more seconds.
+    TimedOut(u32),
 }
 
 impl Db {
@@ -61,6 +63,20 @@ impl Db {
         .await?;
         if let Some((reason,)) = banned {
             return Ok(Outcome::Banned(reason));
+        }
+        // Nor is a new identity a way out of a timeout.
+        let (until,): (Option<i64>,) = sqlx::query_as(
+            "SELECT MAX(t.until) FROM sign_ins s JOIN timeouts t ON t.uid = s.uid
+             WHERE s.issuer = ?1 AND s.sub = ?2
+               AND NOT EXISTS (SELECT 1 FROM sign_ins WHERE uid = ?3 AND issuer = ?1 AND sub = ?2)",
+        )
+        .bind(issuer)
+        .bind(&account.sub)
+        .bind(uid)
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Some(left) = until.map(|until| until - now()).filter(|left| *left > 0) {
+            return Ok(Outcome::TimedOut(left.try_into().unwrap_or(u32::MAX)));
         }
         sqlx::query(
             "INSERT OR REPLACE INTO sign_ins

@@ -77,9 +77,9 @@ sudo apt install build-essential pkg-config libasound2-dev nasm
   list, and messages you send from any device are yours on all of them. Nickname, picture,
   profile, groups and server mute follow the identity, so changing them on one device changes them
   everywhere. Voice is one device at a time: joining a voice channel on one takes the other out of
-  the call, which says so. Kicks and bans remove the person from every device. A server mute or
-  deafen stays until someone lifts it: reconnecting doesn't clear it, nor does restarting the
-  server.
+  the call, which says so. Kicks and bans remove the person from every device, and a timeout holds
+  on all of them. A server mute or deafen stays until someone lifts it: reconnecting doesn't clear
+  it, nor does restarting the server.
 - **Status:** Online, Away, Do Not Disturb or Invisible, picked on your own card (press your name
   at the bottom left, or right-click it). Each server remembers it for your identity, so it follows
   you across reconnects and devices; picking one sets it on every server you're connected to.
@@ -277,12 +277,12 @@ UID.
 
 Owning the server only covers editing roles: name, colour, options and permissions. Creating,
 deleting, reordering and giving out roles, kicking, banning and everything else still go by the
-roles the owner holds. Nobody can kick or ban the owner, whatever their rank, from the app or over
-IRC. If the owner is the one who has to go, run `owner clear`, or `owner set` with someone else's
-UID, and then kick or ban them like anyone else. The owner can't take the Administrator permission
-from the last people who have it either, nor, before anyone has it, from the last role an admin key
-could give. Ownership isn't a role, so it stays with the identity through role changes, pruning and
-restarts.
+roles the owner holds. Nobody can time out, kick or ban the owner, whatever their rank, from the app
+or over IRC. If the owner is the one who has to go, run `owner clear`, or `owner set` with someone
+else's UID, and then kick or ban them like anyone else. The owner can't take the Administrator
+permission from the last people who have it either, nor, before anyone has it, from the last role an
+admin key could give. Ownership isn't a role, so it stays with the identity through role changes,
+pruning and restarts.
 
 ### GIF search (optional)
 
@@ -436,7 +436,12 @@ Over IRC:
   follow the app's rules
 - `KICK #channel nick :reason` and `MODE #channel +b <mask> :reason` give the person a reason, and
   `MODE #channel b` lists the bans with who made each, when and why
-- kicks, bans and topics set from IRC are in the server's audit log, which only the app shows
+- kicks, bans, timeouts and topics set from IRC are in the server's audit log, which only the app
+  shows
+- `TIMEOUT nick 2h :reason` times someone out, and `TIMEOUT nick off` ends it (`/quote TIMEOUT …` in
+  most clients; `*!*@<UID>` works here too). It needs the Time out members permission. Someone
+  who's timed out gets a notice of how long and why, stays in the channels, and is refused whatever
+  takes part
 - `nick: hi` and `@nick` ping that person in the app, and `@Role` pings a role, as they would
   from the app
 - markdown becomes IRC formatting and back; images are links. Control characters typed in the app
@@ -837,9 +842,9 @@ The app answers with `{"text": "…"}`, which is posted under its name with who 
 ### Who answers for them
 
 A webhook or app works for as long as its owner, whoever made it, could still set it up. If they
-leave, are banned, or lose Manage webhooks or sight of one of its channels, it's **paused**, and
-starts again if they get that back. Someone else takes over a webhook by giving it a new URL, and an
-app by saving it or giving it a new signing secret.
+leave, are banned or timed out, or lose Manage webhooks or sight of one of its channels, it's
+**paused**, and starts again if they get that back. Someone else takes over a webhook by giving it a
+new URL, and an app by saving it or giving it a new signing secret.
 
 ### Limits
 
@@ -994,22 +999,57 @@ audit log permission are told why someone was banned.
 A ban made before protocol 46 is listed without when and by whom. Servers before then have no ban
 list in the app, and there it can only ban people who are connected.
 
-**Server settings → Audit log** lists who did what, newest first: kicks, bans and lifted bans with
-their reasons; channels created, deleted, moved or edited (name, topic, slow mode and bitrate, before
-and after); changes to a channel's permissions; and categories created, renamed, deleted or moved.
-What's done over IRC is in it too. It also has AutoMod's history: who approved, declined or
-took back which person's message, in which channel and for which words, and what was added to the list
-or taken off it. It can show everything, only kicks and bans, only channels, or only AutoMod.
+**Time out**, in the same places, keeps someone from taking part for a while: a minute to 28 days,
+with a reason if you like. It takes the Time out members permission and follows the same rules as a
+ban; when a server is updated to protocol 60, roles with Ban members get it. They, and people with
+that permission, see how much longer it lasts and why. It can be ended early or changed to another
+length, and it ends by itself, by the server's clock.
+
+- **What they can still do:** read, search and listen, join voice channels, watch streams, set their
+  status, and send direct messages, which are between two people.
+- **What they can't:** write, edit, delete or schedule messages, react, pin, type, send files or
+  voice messages, use app commands or the soundboard, speak, share a screen or camera, change their
+  name, picture or profile, or use any permission they have as a moderator or administrator. In a
+  call they stay as a listener: the server drops their voice and ends their streams, sound included.
+- **Everywhere:** it goes by identity, so it holds on every device, in browsers and over IRC, for
+  new connections, and after a restart. A kick or ban leaves it running.
+- **What they set up:** scheduled messages that come due meanwhile aren't posted, and stay in their
+  list, marked. Webhooks and apps they answer for are paused until it's over, as with a ban.
+- **AutoMod:** a message of theirs that was already waiting stays, and a moderator can still approve
+  or decline it. They can't take it back until it's over.
+- **Signing in:** with their recovery code or on another device they're the same identity, so it's
+  still on. As with a ban, their account can't be put on a new identity meanwhile.
+- **Administrators** can be timed out by people ranked above them, but not the last one who could
+  still act.
+- **Older versions:** older apps are told in words when it starts and when they try something, and
+  show the person as muted by the server. On older servers it isn't offered.
+
+The host can do it too, also while the server runs (it notices within a few seconds):
+
+```sh
+fireside-server --data /srv/fireside timeout set <UID> 2h --reason "calm down"   # 30m, 2h, 3d, 1w…
+fireside-server --data /srv/fireside timeout list
+fireside-server --data /srv/fireside timeout lift <UID>
+```
+
+**Server settings → Audit log** lists who did what, newest first: kicks, bans, lifted bans and
+timeouts, with their reasons, how long, and how a timeout ended; channels created, deleted, moved or
+edited (name, topic, slow mode and bitrate, before and after); changes to a channel's permissions;
+and categories created, renamed, deleted or moved. What's done over IRC is in it too, and timeouts
+from the host's command line. It also has AutoMod's history: who approved, declined or took back
+which person's message, in which channel and for which words, and what was added to the list or
+taken off it. It can show everything, only kicks, bans and timeouts, only channels, or only AutoMod.
 
 - **Who can see it:** people with the View audit log permission. It covers every channel, including
-  ones they can't see themselves, and the reasons for kicks and bans, so give it to people you'd
-  trust with both. Administrators have it already, and so does any role with the whole Server
+  ones they can't see themselves, and the reasons for kicks, bans and timeouts, so give it to people
+  you'd trust with both. Administrators have it already, and so does any role with the whole Server
   management group.
 - **How long it's kept:** 90 days, or the newest 100,000 entries if that's less, in the server's
   database. Nobody can edit or delete entries from the app. Names are as they were at the time, so an
   entry still reads once the person or channel is gone.
 - **Older versions:** it starts when the server is updated to protocol 57; nothing from before is in
-  it. Older apps don't show it, and leave the permission as it is when they edit a role.
+  it. Older apps don't show it, and leave the permission as it is when they edit a role. Timeouts
+  are in it from protocol 60; apps from before that say of them that they need an update.
 
 **Server settings → AutoMod** is a list of words and phrases that hold a message back until a
 moderator has looked at it. A held message shows in the chat only to its author and to people who can

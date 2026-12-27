@@ -37,7 +37,9 @@ fn name_from_file(stem: &str) -> String {
 /// Why you can't play sounds in your voice channel right now, if you can't.
 fn cant_play(s: &State, server: &Server) -> Option<&'static str> {
     let me = server.me()?;
-    if !server.may_speak(me) {
+    if server.timed_out() {
+        Some("You're timed out, so you can't play sounds or change your entry sound.")
+    } else if !server.may_speak(me) {
         Some("You don't have permission to speak here, so you can't play sounds.")
     } else if me.voice.server_mute {
         Some("A moderator has muted you, so you can't play sounds.")
@@ -174,7 +176,7 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
 
     let mut grid = el().w_full().auto_fill_columns(MIN_TILE_W).gap(8.0);
     for sound in list {
-        grid = grid.child(tile(sound, entry == Some(sound.id), blocked.is_some(), p));
+        grid = grid.child(tile(sound, entry == Some(sound.id), blocked.is_some(), server.timed_out(), p));
     }
     let body = if list.is_empty() {
         let hint = if server.can_manage_sounds() {
@@ -201,12 +203,12 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
         dialog = dialog.child(text(why).font(theme::LABEL).color(p.warn).w_full().wrap());
     }
     let footer = text(entry_words).key("soundboard/footer").font(theme::LABEL).color(p.faint).w_full().wrap_anywhere();
-    dialog = dialog.child(body).child(footer);
+    dialog = dialog.child(body).children((!server.timed_out()).then_some(footer));
     Some(panel_over_everything("soundboard", dialog).padding(16.0))
 }
 
 /// One sound in the dialog: press to play it, star it to make it your entry sound.
-fn tile(sound: &Sound, is_entry: bool, blocked: bool, p: &Palette) -> El {
+fn tile(sound: &Sound, is_entry: bool, blocked: bool, timed_out: bool, p: &Palette) -> El {
     let id = sound.id;
     let play = row()
         .key(format!("soundboard/play-{id}"))
@@ -228,8 +230,11 @@ fn tile(sound: &Sound, is_entry: bool, blocked: bool, p: &Palette) -> El {
     } else {
         (&icons::STAR_OUTLINE, p.faint, "Play this instead of the join chime when you join voice here")
     };
-    let star = icon_button(&format!("soundboard/entry-{id}"), glyph, help, color, p)
-        .on_press(move |s: &mut State| s.set_entry_sound((!is_entry).then_some(id)));
+    let mut star = icon_button(&format!("soundboard/entry-{id}"), glyph, help, color, p);
+    if timed_out {
+        star = star.disabled(true).dim(0.4).help("You're timed out, so you can't change your entry sound");
+    }
+    let star = star.on_press(move |s: &mut State| s.set_entry_sound((!is_entry).then_some(id)));
     row()
         .key(format!("soundboard/sound-{id}"))
         .w_full()
